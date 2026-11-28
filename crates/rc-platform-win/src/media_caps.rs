@@ -113,20 +113,28 @@ pub fn probed_or_probe() -> &'static MediaCaps {
     CAPS.get_or_init(probe)
 }
 
-/// 本机是否有一条硬件档的 HEVC（编码或解码任一）。
+/// 本机的 HEVC 硬件路径是不是两头都通：**编码和解码都有硬件档**才算。
 ///
-/// core 的老接口 `supports_hevc` 说的就是「HEVC 低延迟硬件路径」：软件档不算，免得控制端
-/// 以为自己能硬解、去要 HEVC 的流。
+/// core 只有这一个布尔值，却在两种角色里含义不同：被控端拿它当「能不能按请求出 HEVC」
+/// （响应 `SetCodec` / `SetStream` 里的 hevc、给菜单加 HiDPI 预设），控制端拿它当「能不能收
+/// HEVC」（参与 `client_supports_hevc`：超出 H.264 高刷甜点区时自动切 HEVC、手动选 HEVC）。
+/// 所以只能有一头的机器必须说「不支持」——开发机就是能硬编 HEVC、解码却在 CPU 上，要是
+/// 只看编码就报支持，它做控制端时会在高分辨率高帧率下自动切到 HEVC，然后落在 CPU 上解码。
+///
+/// 说「不支持」在被控端那头只影响按请求切换和 HiDPI 预设：会话开始时 core 按双方能力表
+/// 自动选型（`select_codec_plan`）走的是另一条路，不看这个值，能硬解 HEVC 的对端照样用得上
+/// 本机的 HEVC 硬编。
 pub fn supports_hevc() -> bool {
     probed().is_some_and(has_hardware_hevc)
 }
 
-/// 这份能力表里有没有硬件档的 HEVC（编码或解码任一）。
+/// 这份能力表里 HEVC 是不是编码、解码都有硬件档。
 fn has_hardware_hevc(caps: &MediaCaps) -> bool {
-    caps.encode
-        .iter()
-        .chain(&caps.decode)
-        .any(|cap| cap.codec == rc_encode::Codec::Hevc && cap.hardware)
+    let hardware_hevc = |caps: &[CodecCapability]| {
+        caps.iter()
+            .any(|cap| cap.codec == rc_encode::Codec::Hevc && cap.hardware)
+    };
+    hardware_hevc(&caps.encode) && hardware_hevc(&caps.decode)
 }
 
 /// 探测本机编解码能力（会真建编码器、真编几帧、真配解码器，要几百毫秒到几秒）。
@@ -437,16 +445,35 @@ mod tests {
         assert_eq!(decode_ladder(Codec::Av1).len(), 4);
     }
 
+    /// 拼一条能力项（硬件档、4K，像素率无所谓）。
+    fn tier(codec: Codec, hardware: bool) -> CodecCapability {
+        let mut cap = decode(codec, Some((4096, 2304)), None).unwrap();
+        cap.hardware = hardware;
+        cap
+    }
+
     #[test]
-    fn hevc_counts_as_supported_only_with_a_hardware_tier() {
+    fn hevc_counts_as_supported_only_when_both_sides_have_a_hardware_tier() {
         let mut caps = MediaCaps::default();
         assert!(!has_hardware_hevc(&caps), "空的当然不算");
-        // 只有软件档：不算（控制端会以为自己能硬解、去要 HEVC 的流）
-        caps.encode
-            .push(decode(Codec::Hevc, Some((4096, 2304)), None).unwrap());
+        // 只有软件档：不算
+        caps.encode.push(tier(Codec::Hevc, false));
+        caps.decode.push(tier(Codec::Hevc, false));
         assert!(!has_hardware_hevc(&caps));
-        caps.decode
-            .push(decode(Codec::Hevc, Some((4096, 2304)), Some((4096, 2304))).unwrap());
-        assert!(has_hardware_hevc(&caps), "解码那边有硬件档就算");
+        // 开发机的样子：能硬编、不能硬解。控制端会拿这个值当「能收 HEVC」，所以不能报支持
+        caps.encode.push(tier(Codec::Hevc, true));
+        assert!(!has_hardware_hevc(&caps), "只有编码一头是硬件档，不算");
+        // 只有解码一头是硬件档：被控端会拿这个值当「能按请求出 HEVC」，同样不算
+        caps.encode.pop();
+        caps.decode.push(tier(Codec::Hevc, true));
+        assert!(!has_hardware_hevc(&caps));
+        // 两头都有：算
+        caps.encode.push(tier(Codec::Hevc, true));
+        assert!(has_hardware_hevc(&caps));
+        // 别的 codec 的硬件档不掺和
+        caps.encode.retain(|cap| cap.codec == Codec::H264);
+        caps.decode.push(tier(Codec::Av1, true));
+        caps.decode.push(tier(Codec::H264, true));
+        assert!(!has_hardware_hevc(&caps));
     }
 }
