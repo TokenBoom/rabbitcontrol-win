@@ -215,6 +215,26 @@ impl SignalRuntime {
         }
     }
 
+    /// 实时开关「远程唤醒本机」的上报（Wake-on-LAN）。
+    ///
+    /// 开：把主网卡 MAC（由平台钩子按用户偏好决定给不给）和开关一起报给服务端；
+    /// 关：撤回。信令还没连上时发送会失败，但值已经记进客户端，重连后的注册帧
+    /// 会带上——调用方在离线时可以忽略这个错误。
+    pub fn set_wol_enabled(&self, enabled: bool) -> Result<(), String> {
+        let inner = self.inner.lock().expect("信令运行时锁");
+        let Some(signal) = inner.signal.as_ref() else {
+            return Ok(());
+        };
+        // `set_mac_addr(None)` 只清本地缓存、不发帧：所以关的时候顺序是「先清、再报关」
+        let mac = if enabled {
+            rc_client_core::platform::primary_mac_address()
+        } else {
+            None
+        };
+        let _ = signal.set_mac_addr(mac);
+        signal.set_wol_enabled(enabled)
+    }
+
     /// 发起 9 位码连接请求（阻塞，调用方须在工作线程执行）。
     // M2 会话接线时移除该 allow。
     #[allow(dead_code)]
@@ -348,6 +368,26 @@ mod tests {
     fn assist_gate_requires_running_signal() {
         let (runtime, dir) = test_runtime("assist");
         assert!(runtime.set_allow_remote_assist(false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wol_gate_is_a_noop_without_a_running_signal() {
+        let (runtime, dir) = test_runtime("wol");
+        // 信令没起（登录前 / 登出后）：不该报错
+        assert!(runtime.set_wol_enabled(true).is_ok());
+        assert!(runtime.set_wol_enabled(false).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wol_gate_before_the_signal_connects_fails_to_send_but_stores() {
+        let (runtime, dir) = test_runtime("wol-offline");
+        runtime.sync(true).expect("sync 失败");
+        // 服务器未配置：发送一定失败——这是「还没连上」的正常情况，值已经记下，
+        // 调用方据此忽略错误（与「允许他人远程协助」门控同一口径）
+        assert!(runtime.set_wol_enabled(true).is_err());
+        assert!(runtime.set_wol_enabled(false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

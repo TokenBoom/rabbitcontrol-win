@@ -266,7 +266,9 @@ impl DuplicationSource {
                 *invalidation = Some(InvalidationReason::AccessLost);
                 return Ok(None);
             }
-            return Err(recoverable(format!("AcquireNextFrame 失败：{err}")));
+            // 文案带「DXGI」：core 按这个关键字把它归到错误目录里 Windows 专属的
+            // 「显示输出重置」（platform.windows.dxgi_lost），界面才知道该说「正在自动重建」
+            return Err(recoverable(format!("DXGI AcquireNextFrame 失败：{err}")));
         }
 
         // 铁律 2：无内容更新（鼠标-only）不产帧
@@ -290,9 +292,9 @@ impl DuplicationSource {
             return Ok(None);
         }
         let desktop: ID3D11Texture2D = resource
-            .ok_or_else(|| recoverable("AcquireNextFrame 未返回桌面帧"))?
+            .ok_or_else(|| recoverable("DXGI AcquireNextFrame 未返回桌面帧"))?
             .cast()
-            .map_err(|e| recoverable(format!("桌面帧非纹理：{e}")))?;
+            .map_err(|e| recoverable(format!("DXGI 桌面帧非纹理：{e}")))?;
         let (width, height) = texture_size(&desktop);
         self.ensure_relay(width, height)?;
         let relay = self
@@ -301,7 +303,7 @@ impl DuplicationSource {
             .ok_or_else(|| Error::InvalidConfig("中转纹理尚未创建".into()))?;
         let src: ID3D11Resource = desktop
             .cast()
-            .map_err(|e| recoverable(format!("桌面帧转资源失败：{e}")))?;
+            .map_err(|e| recoverable(format!("DXGI 桌面帧转资源失败：{e}")))?;
         let dst: ID3D11Resource = relay
             .writer
             .cast()

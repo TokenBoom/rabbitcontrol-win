@@ -300,6 +300,8 @@ impl Engine {
         if let Err(err) = self.runtime.sync(self.prefs.allow_remote_assist) {
             return self.go_idle(Some(format!("信令启动失败：{err}")));
         }
+        // 「允许远程唤醒本机」按保存的偏好上报：值先记进信令客户端，连上后的注册帧会带上
+        let _ = self.runtime.set_wol_enabled(self.prefs.allow_wol);
         // 信令换了句柄：被控服务手里的那份跟着换（中继 → P2P 复探要用）
         self.host.set_signal_client(self.runtime.signal_client());
         self.state = RunState::Active;

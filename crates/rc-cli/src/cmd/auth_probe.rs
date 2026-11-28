@@ -72,6 +72,13 @@ pub fn run(origin: &str, email: &str, password: &str) -> Result<(), String> {
         .map_err(|err| format!("设备列表失败：{err:?}"))?;
     println!("      共 {} 台设备：", devices.len());
     for device in &devices {
+        // 「可远程唤醒」= 对端开着「允许远程唤醒本机」并且上报了网卡 MAC（服务端据此判定 wol_capable）
+        let state = match (device.online, device.wol_capable) {
+            (true, true) => "在线，可远程唤醒",
+            (true, false) => "在线",
+            (false, true) => "离线，可远程唤醒",
+            (false, false) => "离线",
+        };
         println!(
             "      {} {}（{}，{}）",
             server_config::format_device_id(&device.device_id),
@@ -81,7 +88,7 @@ pub fn run(origin: &str, email: &str, password: &str) -> Result<(), String> {
                 device.alias.as_str()
             },
             device.os,
-            if device.online { "在线" } else { "离线" },
+            state,
         );
     }
 

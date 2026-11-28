@@ -1,15 +1,92 @@
 //! 认证错误文案与本机标识（主界面与后台被控进程共用，GUI-free）。
+//!
+//! 错误文案统一来自 core 的错误目录（`AuthClientError::to_ui_error`，取
+//! `ErrorPlatform::Windows` 的平台文案）。应用层不再维护自己的映射表，这里只做两件事：
+//! 给「登录请求」补上语境（登录时 401 = 账号或密码错误），以及把服务端给出的具体原因
+//! 接在目录文案后面。
 
 use rc_client_core::auth_client::AuthClientError;
+use rc_client_core::ui_error::{self, codes, ErrorPlatform, IntoUiError, UiError};
 
 /// core 结构化错误 → 界面文案：标题 +（恢复建议）。
-///
-/// 只在错误码确实存在于 core 错误目录时调用——目录里没有的码会落到
-/// 「发生未知错误」，那种情况应沿用本地文案（例如 HTTP 429 限流）。
-pub fn ui_error_text(ui: &rc_client_core::ui_error::UiError) -> String {
+pub fn ui_error_text(ui: &UiError) -> String {
     let mut text = ui.title.clone();
     if !ui.suggestion.is_empty() {
         text.push_str(&format!("（{}）", ui.suggestion));
+    }
+    text
+}
+
+/// 认证 / 账号相关错误 → 界面文案（core 错误目录，Windows 平台文案）。
+///
+/// 服务端在 `message` 里给出的具体原因（账号停用、参数不合法…）不该丢，接在目录文案
+/// 后面。401 不接（那是「凭据不对」，服务端没有更多可说的）；「需要先改密码」也不接
+/// （恢复建议里已经写清楚了）。
+pub fn format_auth_error(err: AuthClientError) -> String {
+    let server_message = match &err {
+        AuthClientError::Api { message, .. } => Some(message.as_str()),
+        _ => None,
+    };
+    render(err.to_ui_error(ErrorPlatform::Windows), server_message)
+}
+
+/// 用户当场输入凭据的请求（登录、修改密码时的当前密码）失败的文案：与 [`format_auth_error`]
+/// 一样，只多一条语境——这类请求返回 401 就是「账号或密码错误」。core 按通用规则把 401 归到「未登录或认证失效」，那是已登录
+/// 会话失效时的说法，放在登录页上会让人摸不着头脑。
+pub fn format_credentials_error(err: AuthClientError) -> String {
+    let server_message = match &err {
+        AuthClientError::Api { status: 401, .. } => None,
+        AuthClientError::Api { message, .. } => Some(message.as_str()),
+        _ => None,
+    };
+    let ui = match &err {
+        AuthClientError::Api { status: 401, .. } => ui_error::resolve_ui_error(
+            codes::AUTH_INVALID_CREDENTIALS,
+            ErrorPlatform::Windows,
+            &[],
+            Some(401),
+            None,
+        ),
+        _ => err.to_ui_error(ErrorPlatform::Windows),
+    };
+    render(ui, server_message)
+}
+
+/// 「需要 Windows 管理员权限（UAC）」：提权被取消 / 失败时的目录文案。
+pub fn uac_required_text() -> String {
+    ui_error_text(&ui_error::resolve_ui_error(
+        codes::PLATFORM_WINDOWS_UAC_REQUIRED,
+        ErrorPlatform::Windows,
+        &[],
+        None,
+        None,
+    ))
+}
+
+/// 被控服务报的错 → 结构化错误。
+///
+/// core 已经归好类的直接用；没归类的按 Windows 的特殊情况补一刀：DXGI 桌面复制中断
+/// 对应错误目录里 Windows 专属的「显示输出重置」（文案里带着「系统正在自动重建」）。
+pub fn host_error(message: &str, ui_error: Option<UiError>, platform: ErrorPlatform) -> UiError {
+    if let Some(ui) = ui_error {
+        return ui;
+    }
+    let code = if message.to_ascii_lowercase().contains("dxgi") {
+        codes::PLATFORM_WINDOWS_DXGI_LOST
+    } else {
+        codes::COMMON_UNKNOWN
+    };
+    ui_error::resolve_ui_error(code, platform, &[], None, Some(message.to_string()))
+}
+
+fn render(ui: UiError, server_message: Option<&str>) -> String {
+    let mut text = ui_error_text(&ui);
+    let detail = server_message.map(str::trim).unwrap_or_default();
+    let keep = !detail.is_empty()
+        && ui.status != Some(401)
+        && ui.code != codes::AUTH_PASSWORD_CHANGE_REQUIRED;
+    if keep {
+        text.push_str(&format!(" 服务端说明：{detail}"));
     }
     text
 }
@@ -27,94 +104,60 @@ pub fn local_hostname() -> String {
     "Windows".to_string()
 }
 
-/// 将认证客户端错误映射为适合界面展示的中文提示。
-///
-/// 能对上 core 错误目录（`ui_error`）的走目录文案（标题 + 恢复建议，全平台
-/// 一致）；目录没有覆盖的保留本地的中文映射——限流（429）目录里就没有条目，
-/// 不能硬套一个不存在的码（会落到「发生未知错误」）。
-pub fn format_auth_error(err: AuthClientError) -> String {
-    use rc_client_core::ui_error;
-    let platform = ui_error::current_platform();
-    // 目录文案：标题 +（恢复建议）
-    let catalog = |code: &str, status: Option<u16>| {
-        ui_error_text(&ui_error::resolve_ui_error(
-            code,
-            platform,
-            &[],
-            status,
-            None,
-        ))
-    };
-    match &err {
-        AuthClientError::Api {
-            status,
-            code,
-            message,
-        } => {
-            let trimmed = message.trim();
-            match (status, code.as_str()) {
-                (401, _) => catalog("auth.invalid_credentials", Some(*status)),
-                (403, "password_change_required") => {
-                    catalog("auth.password_change_required", Some(*status))
-                }
-                (403, _) => {
-                    // 账号停用等具体原因由服务端 message 给出，保留在文案里
-                    let mut text = catalog("auth.forbidden", Some(*status));
-                    if !trimmed.is_empty() {
-                        text.push_str(&format!(" 服务端说明：{trimmed}"));
-                    }
-                    text
-                }
-                (429, _) => "登录尝试过于频繁，请稍后再试。".to_string(),
-                _ if !trimmed.is_empty() => trimmed.to_string(),
-                _ => format!("请求失败（{code}）。"),
-            }
-        }
-        AuthClientError::ReloginRequired(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            let code = if lower.contains("reuse") || msg.contains("重放") {
-                "auth.token_reuse_detected"
-            } else {
-                "auth.relogin_required"
-            };
-            catalog(code, None)
-        }
-        // 网络 / TLS / 配置 / 协议等本地错误：沿用错误自身的描述
-        other => other.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn maps_auth_errors_to_chinese_messages() {
+    fn credential_failures_come_from_the_core_catalog() {
         let api = |status: u16, code: &str, message: &str| AuthClientError::Api {
             status,
             code: code.to_string(),
             message: message.to_string(),
         };
-        // core 错误目录文案（标题 + 恢复建议）
+        // 登录时 401 = 账号或密码错误（core 的通用说法是「未登录或认证失效」，不适合登录页）
         assert_eq!(
-            format_auth_error(api(401, "unauthorized", "")),
+            format_credentials_error(api(401, "unauthorized", "")),
             "账号或密码错误（请核对邮箱地址与密码（注意大小写）后重试；若忘记密码请联系管理员重置。）"
         );
         assert_eq!(
-            format_auth_error(api(403, "password_change_required", "must change")),
+            format_credentials_error(api(403, "password_change_required", "must change")),
             "请先修改初始密码（请立即设置新密码（8–128 字节），修改完成后将自动解锁全部功能。）"
         );
-        // 403 其他原因：目录标题 + 服务端说明
+        // 403 其它原因：core 能从服务端的错误码认出具体条目（这里是「设备被禁用」），
+        // 服务端说明接在后面
         assert_eq!(
-            format_auth_error(api(403, "device_disabled", "设备已被管理员停用")),
-            "无权执行此操作（请确认当前账号角色，或联系服务器管理员授予相应权限。） 服务端说明：设备已被管理员停用"
+            format_credentials_error(api(403, "device_disabled", "设备已被管理员停用")),
+            "设备已被禁用（请联系服务器管理员在设备管理页面重新启用该设备。） 服务端说明：设备已被管理员停用"
         );
-        // 目录没有限流条目：保留本地文案，不能落到「未知错误」
+        // 认不出的错误码按状态码归类
         assert_eq!(
-            format_auth_error(api(429, "rate_limited", "")),
-            "登录尝试过于频繁，请稍后再试。"
+            format_credentials_error(api(403, "", "区域限制")),
+            "无权执行此操作（请确认当前账号角色，或联系服务器管理员授予相应权限。） 服务端说明：区域限制"
         );
-        // 登录态失效：目录文案（不能被误判成网络不可达）
+        // 限流：目录里现在有这一条（network.rate_limited），不用再自己写文案
+        assert_eq!(
+            format_credentials_error(api(429, "rate_limited", "")),
+            "操作过于频繁（请等待 1 分钟后再重新尝试认证或发起连接。）"
+        );
+    }
+
+    #[test]
+    fn other_requests_keep_the_generic_unauthorized_wording() {
+        let expired = AuthClientError::Api {
+            status: 401,
+            code: "unauthorized".to_string(),
+            message: String::new(),
+        };
+        // 已登录会话里遇到的 401：core 的通用说法是对的
+        assert_eq!(
+            format_auth_error(expired),
+            "未登录或认证失效（请重新登录账号后再执行当前操作。）"
+        );
+    }
+
+    #[test]
+    fn login_state_and_local_errors_use_the_catalog_too() {
         assert_eq!(
             format_auth_error(AuthClientError::ReloginRequired(String::new())),
             "需要重新登录（请点击重新登录以恢复远控与设备同步服务。）"
@@ -123,20 +166,60 @@ mod tests {
             format_auth_error(AuthClientError::ReloginRequired("token_reuse".into())),
             "检测到异常令牌重放（请立即重新登录账号，如非本人操作建议尽快修改登录密码。）"
         );
-        // 其余 API 错误保留服务端 message / 错误码
+        // 服务端内部错误：目录文案 + 服务端说明
+        let internal = AuthClientError::Api {
+            status: 500,
+            code: "internal".to_string(),
+            message: "服务器内部错误".to_string(),
+        };
         assert_eq!(
-            format_auth_error(api(500, "internal", "服务器内部错误")),
-            "服务器内部错误"
+            format_auth_error(internal),
+            "服务器内部错误（请稍后重试，如问题持续发生请联系服务器管理员并提供服务端日志。） 服务端说明：服务器内部错误"
         );
+        // 没有服务端说明就只有目录文案
+        let bad_gateway = AuthClientError::Api {
+            status: 502,
+            code: "bad_gateway".to_string(),
+            message: String::new(),
+        };
         assert_eq!(
-            format_auth_error(api(502, "bad_gateway", "")),
-            "请求失败（bad_gateway）。"
+            format_auth_error(bad_gateway),
+            "服务器内部错误（请稍后重试，如问题持续发生请联系服务器管理员并提供服务端日志。）"
         );
-        // 本地错误沿用自身描述
+        // 本地网络错误：也走目录（带恢复建议），不再用错误自身的英文描述
         assert_eq!(
-            format_auth_error(AuthClientError::Network("timeout".into())),
-            AuthClientError::Network("timeout".into()).to_string()
+            format_auth_error(AuthClientError::Network("connection timed out".into())),
+            "网络连接超时（请检查当前网络延迟或服务器负载情况，稍后重试。）"
         );
+    }
+
+    #[test]
+    fn uac_copy_comes_from_the_windows_specific_entry() {
+        let text = uac_required_text();
+        assert!(
+            text.starts_with("需要 Windows 管理员权限（UAC）"),
+            "目录里的 Windows 平台标题：{text}"
+        );
+        assert!(
+            text.contains("以管理员身份重新启动"),
+            "Windows 平台覆写的恢复建议：{text}"
+        );
+    }
+
+    #[test]
+    fn host_errors_map_dxgi_to_the_windows_specific_entry() {
+        let platform = ErrorPlatform::Windows;
+        let dxgi = host_error("DXGI AcquireNextFrame 失败：访问丢失", None, platform);
+        assert_eq!(dxgi.code, "platform.windows.dxgi_lost");
+        // Windows 平台的恢复建议：没自动恢复就点重连
+        assert!(dxgi.suggestion.contains("重连"), "{}", dxgi.suggestion);
+        // 认不出的原因：通用的「未知错误」，原始原因留在 detail 里
+        let other = host_error("奇怪的失败", None, platform);
+        assert_eq!(other.code, "common.unknown");
+        assert_eq!(other.detail.as_deref(), Some("奇怪的失败"));
+        // core 已经归好类的原样返回
+        let given = ui_error::resolve_ui_error(codes::NETWORK_TIMEOUT, platform, &[], None, None);
+        assert_eq!(host_error("x", Some(given.clone()), platform), given);
     }
 
     #[test]

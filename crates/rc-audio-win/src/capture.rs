@@ -176,9 +176,15 @@ fn pump_loop(
         if stop.load(Ordering::SeqCst) {
             return;
         }
+        // 以下三处出错退出都是「采集流自己断了」（默认音频设备被切换 / 停用 / 驱动重置），
+        // 不是有人调了 stop：线程一退出，`is_stopped` 就会变成 true，core 的 host_bridge
+        // 据此自动重建采集。所以这里只记一行日志，不吞掉也不慌。
         let mut packet = match unsafe { capture.GetNextPacketSize() } {
             Ok(p) => p,
-            Err(_) => return,
+            Err(err) => {
+                eprintln!("[audio] 环回采集中断（GetNextPacketSize）：{err}");
+                return;
+            }
         };
         if packet == 0 {
             std::thread::sleep(POLL_INTERVAL);
@@ -188,8 +194,10 @@ fn pump_loop(
             let mut data = std::ptr::null_mut::<u8>();
             let mut frames = 0u32;
             let mut flags = 0u32;
-            if unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }.is_err()
+            if let Err(err) =
+                unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }
             {
+                eprintln!("[audio] 环回采集中断（GetBuffer）：{err}");
                 return;
             }
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
@@ -214,7 +222,10 @@ fn pump_loop(
             let _ = unsafe { capture.ReleaseBuffer(frames) };
             packet = match unsafe { capture.GetNextPacketSize() } {
                 Ok(p) => p,
-                Err(_) => return,
+                Err(err) => {
+                    eprintln!("[audio] 环回采集中断（GetNextPacketSize）：{err}");
+                    return;
+                }
             };
         }
         // 20ms 块出队（立体声 2 采样/帧）
@@ -255,6 +266,17 @@ impl AudioCapture for LoopbackCapture {
             let _ = thread.join();
         }
     }
+
+    /// 采集流还在不在：显式 `stop` 过、泵线程已经退出（设备被切换 / 停用）都算停了。
+    ///
+    /// core 的 `host_bridge` 靠它发现采集掉线并自动重建，所以设备失效不能假装还在采。
+    fn is_stopped(&self) -> bool {
+        let running = match &self.thread {
+            Some(thread) => !thread.is_finished(),
+            None => false,
+        };
+        self.stop_flag.load(Ordering::SeqCst) || !running
+    }
 }
 
 #[cfg(test)]
@@ -265,5 +287,16 @@ mod tests {
     fn creation_is_graceful_without_device() {
         // 无音频端点的环境（CI/远程会话）应优雅失败而非 panic
         let _ = LoopbackCapture::new();
+    }
+
+    #[test]
+    fn is_stopped_follows_the_pump_thread() {
+        // 有音频设备的环境：刚创建时在采，stop 之后算停了（没有设备就跳过）
+        let Ok(mut capture) = LoopbackCapture::new() else {
+            return;
+        };
+        assert!(!capture.is_stopped(), "泵线程还在跑，不算停");
+        capture.stop();
+        assert!(capture.is_stopped(), "显式 stop 之后要报告已停止");
     }
 }
