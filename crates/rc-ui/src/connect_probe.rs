@@ -127,11 +127,27 @@ fn wait_signal_online(runtime: &SignalRuntime) -> Result<(), String> {
 fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
     rc_platform_win::register_all();
     rc_appcore::p2p_port_lease::register_hook();
+    // 和主界面 / 后台进程一样：先恢复保存的出站代理，再登录、连信令——
+    // 代理这条路径有没有真的生效，靠这个探针来验证（配置目录里写什么代理就走什么代理）
+    let prefs =
+        rc_client_core::app_prefs::load_from_path(&rc_client_core::app_prefs::default_prefs_path());
+    rc_client_core::proxy::set_global_proxy_config(prefs.proxy.clone());
+    match rc_client_core::proxy::resolve_effective_proxy(&prefs.proxy) {
+        Ok(Some(resolved)) => eprintln!(
+            "[probe] 出站代理：{}://{}:{}",
+            resolved.protocol.as_scheme(),
+            resolved.host,
+            resolved.port
+        ),
+        Ok(None) => eprintln!("[probe] 出站代理：不使用（直连）"),
+        Err(err) => return Err(format!("代理配置无效：{err}")),
+    }
     let auth_runtime = auth::AuthRuntime::new()?;
     let account = sign_in(&auth_runtime.manager(), &auth_runtime.server_path(), args)?;
 
     let runtime = SignalRuntime::new(auth_runtime.manager());
     runtime.sync(true)?;
+    let _ = runtime.set_wol_enabled(prefs.allow_wol);
     wait_signal_online(&runtime)?;
     eprintln!("[probe] 请求连接 {code} …");
     let grant = runtime.request_connect(code, sess::CONNECT_TIMEOUT)?;

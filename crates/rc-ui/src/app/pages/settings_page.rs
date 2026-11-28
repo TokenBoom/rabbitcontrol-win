@@ -14,9 +14,11 @@
 use super::{super::actions::*, super::App};
 use windows::core::Result;
 
+use crate::biz::proxy_cfg;
 use crate::biz::settings as biz_settings;
 use rc_client_core::app_prefs::{self, AppPrefs, SecurityPrefsPatch};
 use rc_client_core::cert_manager::DeviceCertMetadata;
+use rc_client_core::proxy::ProxyMode;
 use windows::core::{Interface, HSTRING};
 use windows::UI::Xaml::Controls::Primitives::{Selector, ToggleButton};
 use windows::UI::Xaml::Controls::{ComboBox, PasswordBox, TextBox, ToggleSwitch};
@@ -25,6 +27,15 @@ use windows::UI::Xaml::Controls::{ComboBox, PasswordBox, TextBox, ToggleSwitch};
 const VERIFY_MODE_TEMP: i32 = 0;
 /// 「被控验证方式」下拉：自定义密码。
 const VERIFY_MODE_CUSTOM: i32 = 1;
+
+/// 代理下拉的三个选项对应的 core 代理模式。
+fn proxy_mode_of(mode: u8) -> ProxyMode {
+    match mode {
+        proxy_cfg::MODE_MANUAL => ProxyMode::Manual,
+        proxy_cfg::MODE_SYSTEM => ProxyMode::System,
+        _ => ProxyMode::None,
+    }
+}
 
 /// 本机设备证书的状态文案（与 macOS 设置页同一口径）。
 pub(crate) fn cert_status_text(metadata: Option<&DeviceCertMetadata>, now_unix_sec: u64) -> String {
@@ -47,6 +58,18 @@ fn now_unix_sec() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_secs())
         .unwrap_or(0)
+}
+
+/// 「允许远程唤醒本机」开关下面那句话。
+fn wol_caption(on: bool, mac: Option<&str>) -> String {
+    if !on {
+        return "开启后，同一账号下的其它设备可以对这台电脑发起远程开机；需要网卡与固件支持并开启 WoL"
+            .to_string();
+    }
+    match mac {
+        Some(mac) => format!("已上报本机网卡 {mac}；需要网卡与固件支持并开启 WoL"),
+        None => "没有找到可用的物理网卡，远程开机可能无法使用".to_string(),
+    }
 }
 
 impl App {
@@ -107,10 +130,19 @@ impl App {
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("AssistToggle") {
             toggle.SetIsOn(prefs.allow_remote_assist)?;
         }
-        // 代理地址只显示不含密码的形式
-        if let Some(box_) = self.find_opt::<TextBox>("ProxyUrl") {
-            box_.SetText(HSTRING::from(crate::biz::proxy_cfg::display(&prefs.proxy)))?;
+        if let Some(toggle) = self.find_opt::<ToggleSwitch>("WolToggle") {
+            toggle.SetIsOn(prefs.allow_wol)?;
         }
+        self.render_wol_caption()?;
+        // 代理：下拉指到已保存的模式，地址只显示不含密码的形式
+        if let Some(combo) = self.find_opt::<ComboBox>("ProxyModeBox") {
+            let selector: Selector = combo.cast()?;
+            selector.SetSelectedIndex(i32::from(proxy_cfg::mode_index(&prefs.proxy)))?;
+        }
+        if let Some(box_) = self.find_opt::<TextBox>("ProxyUrl") {
+            box_.SetText(HSTRING::from(proxy_cfg::display(&prefs.proxy)))?;
+        }
+        self.sync_proxy_mode_ui()?;
         // 自定义访问密码（留空 = 使用临时码）：后台被控进程接管时沿用同一份偏好
         let custom_password = prefs
             .custom_host_password
@@ -118,9 +150,14 @@ impl App {
             .filter(|password| !password.is_empty());
         self.sync_host_password_box(custom_password.as_deref())?;
         self.show_host_verify_mode(custom_password.is_some())?;
+        let core = rc_client_core::version::core_build_info();
         self.label(
             "VersionText",
-            &format!("版本 {}", env!("CARGO_PKG_VERSION")),
+            &format!(
+                "版本 {} · core {}",
+                env!("CARGO_PKG_VERSION"),
+                core.core_version
+            ),
         )?;
         self.refresh_cert_status()
     }
@@ -208,6 +245,95 @@ impl App {
                 Ok(false)
             }
         }
+    }
+
+    /// 代理模式下拉变了：手动模式才让填地址；说明句跟着模式走（跟随系统时带上读到的系统代理）。
+    pub(crate) fn sync_proxy_mode_ui(&self) -> Result<()> {
+        let mode = self.proxy_mode()?;
+        let manual = mode == proxy_cfg::MODE_MANUAL;
+        self.set_enabled("ProxyUrl", manual)?;
+        let system = rc_client_core::platform::resolve_system_proxy();
+        self.label(
+            "ProxyModeCaption",
+            &proxy_cfg::mode_caption(proxy_mode_of(mode), system.as_ref()),
+        )
+    }
+
+    /// 代理下拉当前选的是哪一项（0 不使用 / 1 手动指定 / 2 跟随系统）。
+    fn proxy_mode(&self) -> Result<u8> {
+        let Some(combo) = self.find_opt::<ComboBox>("ProxyModeBox") else {
+            return Ok(proxy_cfg::MODE_NONE);
+        };
+        let selector: Selector = combo.cast()?;
+        Ok(selector.SelectedIndex()?.clamp(0, 2) as u8)
+    }
+
+    /// 「应用」：按下拉的模式 + 输入的地址得到新配置，立即生效并落盘（密码不回显）。
+    pub(crate) fn on_proxy_apply(&mut self) -> Result<()> {
+        let mode = self.proxy_mode()?;
+        let input = self
+            .find_opt::<TextBox>("ProxyUrl")
+            .and_then(|b| b.Text().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let saved = self.prefs.lock().unwrap().proxy.clone();
+        let cfg = match proxy_cfg::build_with_mode(mode, &input, &saved) {
+            Ok(cfg) => cfg,
+            Err(err) => return self.label("ProxyStatus", &format!("失败：{err}")),
+        };
+        rc_client_core::proxy::set_global_proxy_config(cfg.clone());
+        let switched = self.runtime.set_proxy(cfg.clone());
+        // 输入框回写为不含密码的地址
+        if let Some(box_) = self.find_opt::<TextBox>("ProxyUrl") {
+            let _ = box_.SetText(HSTRING::from(proxy_cfg::display(&cfg)));
+        }
+        self.save_prefs_patch({
+            let cfg = cfg.clone();
+            move |prefs| {
+                prefs.proxy = cfg;
+                Ok(())
+            }
+        })?;
+        let text = match (&switched, cfg.mode) {
+            (Ok(()), _) => "代理已生效，正在通过新通道重连…",
+            (Err(_), ProxyMode::None) => "已关闭代理",
+            (Err(_), _) => "代理已保存，登录时生效",
+        };
+        self.label("ProxyStatus", text)
+    }
+
+    /// 「允许远程唤醒本机」开关：落盘后立刻上报 / 撤回（#7 Wake-on-LAN 的被唤醒方）。
+    ///
+    /// 开关被程序拨到已保存的值时也会发 `Toggled`：与已保存的值一致就不是用户在操作。
+    pub(crate) fn on_wol_toggled(&mut self, on: bool) -> Result<()> {
+        if on == self.prefs.lock().unwrap().allow_wol {
+            return Ok(());
+        }
+        if !self.on_security_toggle(
+            "WolToggle",
+            |prefs| {
+                prefs.allow_wol = on;
+                Ok(())
+            },
+            "已保存远程唤醒设置",
+        )? {
+            return Ok(());
+        }
+        // 信令还没连上时发送会失败：值已经记进客户端，重连后的注册帧会带上，不必报错
+        let _ = self.runtime.set_wol_enabled(on);
+        self.show_toast(if on {
+            "已允许远程唤醒本机"
+        } else {
+            "已关闭远程唤醒"
+        })?;
+        self.render_wol_caption()
+    }
+
+    /// 开关下面那句话：开着时说明上报的是哪块网卡（找不到就直说）。
+    fn render_wol_caption(&self) -> Result<()> {
+        let on = self.prefs.lock().unwrap().allow_wol;
+        let mac = rc_client_core::platform::primary_mac_address();
+        self.label("WolCaption", &wol_caption(on, mac.as_deref()))
     }
 
     /// 「被控验证方式」下拉变了：临时验证码 ⇄ 自定义密码。
@@ -392,6 +518,17 @@ mod tests {
         assert_eq!(
             cert_status_text(Some(&cert(now - 1)), now),
             "mTLS 设备证书已过期，请点击右侧立即续签设备证书"
+        );
+    }
+
+    #[test]
+    fn wol_caption_names_the_reported_nic_only_when_on() {
+        let off = wol_caption(false, Some("aa:bb:cc:dd:ee:ff"));
+        assert!(off.starts_with("开启后"), "没开就不提网卡：{off}");
+        assert!(wol_caption(true, Some("aa:bb:cc:dd:ee:ff")).contains("aa:bb:cc:dd:ee:ff"));
+        assert!(
+            wol_caption(true, None).contains("没有找到"),
+            "开了但找不到网卡要直说"
         );
     }
 }

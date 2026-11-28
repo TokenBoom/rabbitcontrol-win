@@ -97,7 +97,7 @@ impl Drop for AuthRuntime {
 }
 
 // 本机标识与认证错误文案下沉到共享 crate（后台被控进程同样需要）
-pub use rc_appcore::auth_text::{format_auth_error, local_hostname};
+pub use rc_appcore::auth_text::{format_auth_error, format_credentials_error, local_hostname};
 
 /// 探测并保存新服务器配置；若端点变更则清理旧凭据并在后台通知旧服务器登出。
 pub fn probe_and_save_server(
@@ -184,7 +184,7 @@ pub fn login(
     let hostname = local_hostname();
     let sess = manager
         .login(email, password, Some(&hostname), Some(std::env::consts::OS))
-        .map_err(format_auth_error)?;
+        .map_err(format_credentials_error)?;
 
     if sess.must_change_password {
         let _ = manager.logout(None);

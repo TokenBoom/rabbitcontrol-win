@@ -111,6 +111,10 @@ pub struct App {
     /// M4 工具面板状态。
     tool_panel_visible: bool,
     tool_tab: u8,
+    /// 对端通告的工具权限（文件互传 / 终端 / 端口映射）；会话刚建、还没收到通告时按全开。
+    tool_perms: rc_session::proto::ToolPermissions,
+    /// 通道被拒时对端给的说法（文件 / 端口映射），比通用原因更具体；权限恢复时清掉。
+    tool_denied_notes: [Option<String>; 2],
     terminal: crate::biz::terminal::Terminal,
     terminal_view: pages::terminal_view::TerminalView,
     terminal_blink: crate::biz::terminal::Blink,
@@ -262,6 +266,8 @@ impl App {
             fullscreen: false,
             tool_panel_visible: false,
             tool_tab: 0,
+            tool_perms: rc_session::proto::ToolPermissions::default(),
+            tool_denied_notes: [None, None],
             terminal: crate::biz::terminal::Terminal::new(
                 pages::tools::FALLBACK_COLS,
                 pages::tools::FALLBACK_ROWS,
@@ -467,6 +473,7 @@ impl App {
         self.switch_toggled("LockOnExitToggle", Action::LockOnExitToggled(true))?;
         self.switch_toggled("HostSwitch", Action::HostToggle(true))?;
         self.switch_toggled("AutoStartToggle", Action::AutoStartToggled(true))?;
+        self.switch_toggled("WolToggle", Action::WolToggled(true))?;
         self.switch_toggled("FileTransferToggle", Action::FileTransferToggled(true))?;
         self.click("HostVerifySaveButton", Action::HostVerifySave)?;
         self.click("HostRotateCodeButton", Action::HostRotateCode)?;
@@ -484,6 +491,18 @@ impl App {
             )?;
         }
         self.click("ProxyApplyButton", Action::ProxyApply)?;
+        {
+            let sender = self.sender();
+            let combo: windows::UI::Xaml::Controls::Primitives::Selector = self
+                .find::<ComboBox>("ProxyModeBox")?
+                .cast::<windows::UI::Xaml::Controls::Primitives::Selector>()?;
+            combo.SelectionChanged(
+                windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
+                    sender.send(Event::Click(Action::ProxyModeChanged));
+                    Ok(())
+                }),
+            )?;
+        }
         self.click("BackToLogin", Action::BackToLogin)?;
         self.click("CheckUpdateButton", Action::CheckUpdate)?;
         self.click("HostApprove", Action::HostApprove)?;
@@ -940,6 +959,8 @@ impl App {
                     match launch.result {
                         Ok(handle) => {
                             let watch_only = self.peer_watch_only;
+                            // 对端的工具权限在握手时就定了：先取一份，之后以通告为准
+                            let tool_perms = handle.tool_permissions();
                             self.ensure_session_window(&target_name)?;
                             self.session = Some(ActiveSession {
                                 handle,
@@ -948,6 +969,7 @@ impl App {
                                 target_name,
                                 target_id,
                             });
+                            self.tool_perms = tool_perms;
                             self.session_view = SessionView::Idle;
                             self.session_hud = None;
                             self.apply_session_view();
@@ -997,7 +1019,13 @@ impl App {
                         }
                         Err(err) => {
                             let _ = self.set_switch_on("AutoStartToggle", false);
-                            self.label("AutoStartCaption", &format!("失败：{err}"))?;
+                            // 提权被取消 / 失败：用错误目录里 Windows 专属的那条说法（带「去哪儿开」的建议）
+                            let caption = if err.contains("UAC") {
+                                rc_appcore::auth_text::uac_required_text()
+                            } else {
+                                format!("失败：{err}")
+                            };
+                            self.label("AutoStartCaption", &caption)?;
                         }
                     }
                 }
@@ -1079,12 +1107,22 @@ impl App {
                     self.set_visible("HostBanner", false)?;
                     self.on_host_assist_active(false)?;
                 }
+                rc_client_core::host_bridge::HostUpdate::Error { message, ui_error } => {
+                    // 被控服务报的错（DXGI 输出重置、证书、超时…）：按错误目录建议的形式显示，
+                    // 本设备卡片下面同时留一行具体原因
+                    let ui = rc_appcore::auth_text::host_error(
+                        &message,
+                        ui_error,
+                        rc_client_core::ui_error::ErrorPlatform::Windows,
+                    );
+                    self.set_host_error(&message)?;
+                    self.show_ui_error(&ui, "HostError")?;
+                }
                 rc_client_core::host_bridge::HostUpdate::Stopped => {
                     self.set_visible("HostBanner", false)?;
                     self.on_host_assist_active(false)?;
                     self.refresh_host_code()?;
                 }
-                _ => {}
             }
         }
         // 横幅计时（每 ~1s 刷新一次）
@@ -1559,40 +1597,8 @@ impl App {
             Action::PortmapRule(id, op) => self.on_portmap_rule(id, op),
             Action::PromptOk => self.on_prompt_ok(),
             Action::CheckUpdate => self.on_check_update(),
-            Action::ProxyApply => {
-                let input = self
-                    .find_opt::<windows::UI::Xaml::Controls::TextBox>("ProxyUrl")
-                    .and_then(|b| b.Text().ok())
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                let saved = self.prefs.lock().unwrap().proxy.clone();
-                let cfg = match crate::biz::proxy_cfg::build(&input, &saved) {
-                    Ok(cfg) => cfg,
-                    Err(err) => return self.label("ProxyStatus", &format!("失败：{err}")),
-                };
-                rc_client_core::proxy::set_global_proxy_config(cfg.clone());
-                let switched = self.runtime.set_proxy(cfg.clone());
-                // 输入框回写为不含密码的地址
-                let shown = crate::biz::proxy_cfg::display(&cfg);
-                if let Some(box_) =
-                    self.find_opt::<windows::UI::Xaml::Controls::TextBox>("ProxyUrl")
-                {
-                    let _ = box_.SetText(HSTRING::from(shown));
-                }
-                self.save_prefs_patch({
-                    let cfg = cfg.clone();
-                    move |prefs| {
-                        prefs.proxy = cfg;
-                        Ok(())
-                    }
-                })?;
-                let text = match &switched {
-                    Ok(()) => "代理已生效，正在通过新通道重连…",
-                    Err(_) if input.trim().is_empty() => "已关闭代理",
-                    Err(_) => "代理已保存，登录时生效",
-                };
-                self.label("ProxyStatus", text)
-            }
+            Action::ProxyApply => self.on_proxy_apply(),
+            Action::ProxyModeChanged => self.sync_proxy_mode_ui(),
             Action::FileTransferToggled(on) => {
                 // v0.2.2 工具权限门控：先记住期望值（下次启动被控服务时生效），
                 // 被控服务已在运行则同时热切换
@@ -1722,7 +1728,11 @@ impl App {
             Action::UpdateDownload => self.open_update_link(true),
             Action::UpdateOpenPage => self.open_update_link(false),
             Action::UpdateAutoCheckToggled(on) => self.on_update_auto_check_toggled(on),
-            Action::ModalClose => self.on_lock_dialog_dismissed(),
+            // 关弹窗：只有解锁框关掉之后还需要提醒「仍然锁着」，其余的直接关
+            Action::ModalClose => match self.chrome.modal {
+                Some(pages::chrome::Modal::LockUnlock) => self.on_lock_dialog_dismissed(),
+                _ => self.close_modal(),
+            },
             // ===== 客户端安全锁定（流程在 pages/client_lock.rs） =====
             Action::OpenSecurityLock => self.on_open_security_lock(),
             Action::OpenLockSettings => self.on_open_lock_settings(),
@@ -1732,6 +1742,8 @@ impl App {
             Action::LockRecoverLogout => self.on_lock_recover_logout(),
             Action::LockAutoAssistToggled(on) => self.on_lock_auto_assist_toggled(on),
             Action::LockAutoStartToggled(on) => self.on_lock_auto_start_toggled(on),
+            // 设置页「允许远程唤醒本机」
+            Action::WolToggled(on) => self.on_wol_toggled(on),
             Action::ToggleHostCodeVisibility => self.on_toggle_host_code_visibility(),
             // 验证方式旁边的齿轮：去设置页的「安全」tab 改自定义密码
             Action::OpenVerifySettings => {

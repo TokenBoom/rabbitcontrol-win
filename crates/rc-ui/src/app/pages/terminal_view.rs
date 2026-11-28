@@ -1164,6 +1164,14 @@ impl App {
                 return self
                     .set_terminal_hint(&format!("对方不允许使用终端：{}", ui_error.message));
             }
+            // 对端重新通告了工具权限：文件 / 端口映射入口跟着变
+            SessionUpdate::ToolPermissionsUpdated(perms) => {
+                self.on_tool_permissions(*perms)?;
+            }
+            // 文件 / 端口映射被拒：入口收起来并在面板里说明（终端的在上面一条）
+            SessionUpdate::ToolPermissionDenied { channel, ui_error } => {
+                self.on_tool_denied(*channel, ui_error)?;
+            }
             _ => {}
         }
         Ok(())

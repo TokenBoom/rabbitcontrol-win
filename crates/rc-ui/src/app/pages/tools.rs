@@ -82,7 +82,73 @@ impl App {
     /// 面板头部右侧的操作只留当前 tab 用得上的那几个（终端：＋ / ×；文件：↑ ↓）。
     fn sync_tool_actions(&self) -> Result<()> {
         self.set_visible("TerminalActions", self.tool_tab == 0)?;
-        self.set_visible("FileActions", self.tool_tab == 1)
+        self.set_visible("FileActions", self.tool_tab == 1)?;
+        // 对端给的权限：不允许的通道把入口收起来，面板里说明原因（#6 文件互传门控的控制端）
+        let watch_only = self
+            .session
+            .as_ref()
+            .is_some_and(|active| active.watch_only);
+        let (file, portmap) = (
+            tool_denied_reason(&self.tool_perms, watch_only, ToolChannel::File),
+            tool_denied_reason(&self.tool_perms, watch_only, ToolChannel::Portmap),
+        );
+        for name in ["FileUploadPick", "FileDownloadPick"] {
+            self.set_enabled(name, file.is_none())?;
+        }
+        for name in [
+            "PortmapAdd",
+            "PortmapName",
+            "PortmapLocalPort",
+            "PortmapTargetAddr",
+            "PortmapTargetPort",
+        ] {
+            self.set_enabled(name, portmap.is_none())?;
+        }
+        self.show_denied_hint("FilesDeniedHint", 0, file)?;
+        self.show_denied_hint("PortmapDeniedHint", 1, portmap)
+    }
+
+    /// 面板里「这个通道用不了」的说明行：有原因就显示（对端给过说法就用它的），没有就收起。
+    fn show_denied_hint(&self, name: &str, slot: usize, reason: Option<String>) -> Result<()> {
+        let text = reason.map(|generic| self.tool_denied_notes[slot].clone().unwrap_or(generic));
+        self.label(name, text.as_deref().unwrap_or(""))?;
+        self.set_visible(name, text.is_some())
+    }
+
+    /// 对端（或本地前置拦截）拒绝了文件 / 端口映射通道：入口收起来，并把原因记下来给面板显示。
+    pub(crate) fn on_tool_denied(
+        &mut self,
+        channel: u8,
+        ui_error: &rc_client_core::ui_error::UiError,
+    ) -> Result<()> {
+        let slot = match channel {
+            rc_session::proto::TOOL_CHANNEL_FILE => {
+                self.tool_perms.allow_file_transfer = false;
+                0
+            }
+            rc_session::proto::TOOL_CHANNEL_PORTMAP => {
+                self.tool_perms.allow_port_map = false;
+                1
+            }
+            _ => return Ok(()),
+        };
+        self.tool_denied_notes[slot] = Some(ui_error.message.clone());
+        self.sync_tool_actions()
+    }
+
+    /// 对端重新通告了工具权限：以它为准；重新放开的通道把之前的拒绝说法清掉。
+    pub(crate) fn on_tool_permissions(
+        &mut self,
+        perms: rc_session::proto::ToolPermissions,
+    ) -> Result<()> {
+        self.tool_perms = perms;
+        if perms.allow_file_transfer {
+            self.tool_denied_notes[0] = None;
+        }
+        if perms.allow_port_map {
+            self.tool_denied_notes[1] = None;
+        }
+        self.sync_tool_actions()
     }
 
     /// 放一段写在会话窗口 XAML 里的动画（按名字取）。
@@ -690,6 +756,8 @@ impl App {
         self.terminal_view.invalidate();
         self.terminal_id = None;
         self.terminal_allowed = true;
+        self.tool_perms = rc_session::proto::ToolPermissions::default();
+        self.tool_denied_notes = [None, None];
         self.terminal_lock = Default::default();
         self.terminal_lock_username = None;
         self.terminal_dirty = true;
@@ -715,5 +783,80 @@ fn fmt_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{v:.1} {}", UNITS[unit])
+    }
+}
+
+/// 工具面板里受对端权限约束的两个通道（终端另有一套状态：`terminal_allowed`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolChannel {
+    File,
+    Portmap,
+}
+
+/// 这个通道现在用不了的原因；能用返回 `None`。
+///
+/// 权限以对端通告为准；仅观看模式下即使对端允许也不给用（控制端自己的约束）。
+fn tool_denied_reason(
+    perms: &rc_session::proto::ToolPermissions,
+    watch_only: bool,
+    channel: ToolChannel,
+) -> Option<String> {
+    match channel {
+        ToolChannel::File if !perms.allow_file_transfer => Some("对方不允许文件互传".to_string()),
+        ToolChannel::Portmap if !perms.allow_port_map => Some("对方不允许使用端口映射".to_string()),
+        ToolChannel::File if watch_only => Some("仅观看模式下不能传输文件".to_string()),
+        ToolChannel::Portmap if watch_only => Some("仅观看模式下不能添加端口映射".to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tool_permission_tests {
+    use super::{tool_denied_reason, ToolChannel};
+    use rc_session::proto::ToolPermissions;
+
+    #[test]
+    fn everything_is_allowed_by_default() {
+        let perms = ToolPermissions::default();
+        assert_eq!(tool_denied_reason(&perms, false, ToolChannel::File), None);
+        assert_eq!(
+            tool_denied_reason(&perms, false, ToolChannel::Portmap),
+            None
+        );
+    }
+
+    #[test]
+    fn peer_denials_win_over_watch_only_wording() {
+        let perms = ToolPermissions {
+            allow_file_transfer: false,
+            allow_port_map: false,
+            allow_terminal: true,
+        };
+        assert_eq!(
+            tool_denied_reason(&perms, false, ToolChannel::File).as_deref(),
+            Some("对方不允许文件互传")
+        );
+        assert_eq!(
+            tool_denied_reason(&perms, true, ToolChannel::File).as_deref(),
+            Some("对方不允许文件互传"),
+            "对端明确拒绝时，说法以对端为准"
+        );
+        assert_eq!(
+            tool_denied_reason(&perms, false, ToolChannel::Portmap).as_deref(),
+            Some("对方不允许使用端口映射")
+        );
+    }
+
+    #[test]
+    fn watch_only_blocks_both_even_when_the_peer_allows() {
+        let perms = ToolPermissions::default();
+        assert_eq!(
+            tool_denied_reason(&perms, true, ToolChannel::File).as_deref(),
+            Some("仅观看模式下不能传输文件")
+        );
+        assert_eq!(
+            tool_denied_reason(&perms, true, ToolChannel::Portmap).as_deref(),
+            Some("仅观看模式下不能添加端口映射")
+        );
     }
 }

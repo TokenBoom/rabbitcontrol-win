@@ -409,7 +409,6 @@
                   <ToggleSwitch x:Name="AutoStartToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0" IsEnabled="True"/>
                 </Grid>
               </Border>
-              <TextBlock Text="出站代理" Style="{StaticResource CaptionText}" Margin="0,10,0,4"/>
               <Border Style="{StaticResource SettingRowBorder}">
                 <Grid>
                   <Grid.ColumnDefinitions>
@@ -417,17 +416,12 @@
                     <ColumnDefinition Width="Auto"/>
                   </Grid.ColumnDefinitions>
                   <StackPanel Spacing="2">
-                    <TextBlock Text="SOCKS5 / HTTP 代理" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="填代理地址（如 socks5://127.0.0.1:1080），留空直连；REST/信令/中继自动走代理" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                    <TextBlock Text="允许远程唤醒本机（Wake-on-LAN）" Style="{StaticResource BodyText}"/>
+                    <TextBlock x:Name="WolCaption" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap" MaxWidth="440" HorizontalAlignment="Left"/>
                   </StackPanel>
-                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
-                    <TextBox x:Name="ProxyUrl" Style="{StaticResource SoftTextBox}" Width="180" Height="32" FontSize="12"
-                             PlaceholderText="socks5://host:port"/>
-                    <Button x:Name="ProxyApplyButton" Content="应用" Style="{StaticResource SecondaryButton}" Height="32"/>
-                  </StackPanel>
+                  <ToggleSwitch x:Name="WolToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
                 </Grid>
               </Border>
-              <TextBlock x:Name="ProxyStatus" FontSize="12" Foreground="{ThemeResource TextTertiaryBrush}" TextWrapping="Wrap" Margin="24,0,24,0"/>
               <TextBlock Text="更新" Style="{StaticResource CaptionText}" Margin="0,10,0,4"/>
               <Border Style="{StaticResource SettingRowBorder}">
                 <Grid>
@@ -600,6 +594,32 @@
                   <TextBlock x:Name="NetworkError" Style="{StaticResource CaptionText}" Foreground="{ThemeResource DangerBrush}" TextWrapping="Wrap"/>
                 </StackPanel>
               </Border>
+              <TextBlock Text="代理设置" Style="{StaticResource CaptionText}" Margin="10,4,0,0"/>
+              <Border Style="{StaticResource SettingRowBorder}">
+                <StackPanel Spacing="10">
+                  <StackPanel Spacing="2">
+                    <TextBlock Text="出站代理" Style="{StaticResource BodyText}"/>
+                    <TextBlock Text="登录、信令、中继三条连接都会走它" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="ProxyModeCaption" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                  </StackPanel>
+                  <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto"/>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <ComboBox x:Name="ProxyModeBox" Width="128" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
+                      <ComboBoxItem Content="不使用代理"/>
+                      <ComboBoxItem Content="手动指定"/>
+                      <ComboBoxItem Content="跟随系统"/>
+                    </ComboBox>
+                    <TextBox x:Name="ProxyUrl" Grid.Column="1" Style="{StaticResource SoftTextBox}" Height="36" FontSize="13"
+                             PlaceholderText="socks5://host:port 或 http://host:port"/>
+                    <Button x:Name="ProxyApplyButton" Grid.Column="2" Content="应用" Style="{StaticResource SecondaryButton}" Height="36"/>
+                  </Grid>
+                  <TextBlock x:Name="ProxyStatus" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+              </Border>
               <TextBlock x:Name="CurrentServerCaption" Style="{StaticResource CaptionText}" Margin="0,2"/>
             </StackPanel>
           </StackPanel>
@@ -759,6 +779,13 @@
                 <Button x:Name="LockRecoverLogout" Content="忘记密钥？退出登录" Style="{StaticResource DangerLinkButton}" Height="36" Padding="12,0"/>
                 <Button x:Name="LockUnlockSubmit" Content="确定解锁" Style="{StaticResource PrimaryButton}" Width="120"/>
               </StackPanel>
+            </StackPanel>
+
+            <!-- 通用提示：core 错误目录里标为「弹窗」的错误（标题写在卡片顶上） -->
+            <StackPanel x:Name="ModalNotice" Spacing="12" Visibility="Collapsed">
+              <TextBlock x:Name="NoticeMessage" Text="" FontSize="14" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" MaxWidth="380"/>
+              <TextBlock x:Name="NoticeSuggestion" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap" MaxWidth="380"/>
+              <Button x:Name="NoticeOk" Content="知道了" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right" Width="110"/>
             </StackPanel>
 
             <!-- 关于 -->

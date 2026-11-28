@@ -12,7 +12,14 @@ use windows::UI::Xaml::Controls::{IconElement, Image, MenuFlyoutItem, PasswordBo
 use windows::UI::Xaml::Media::Animation::Storyboard;
 use windows::UI::Xaml::{FrameworkElement, RoutedEventHandler};
 
+use rc_client_core::ui_error::{ErrorPresentation, UiError};
+
 use crate::biz::update_check::{self, UpdateCheck};
+
+/// 结构化错误的一句话文案（标题 + 恢复建议），与认证错误同一口径。
+fn ui_error_text(ui: &UiError) -> String {
+    rc_appcore::auth_text::ui_error_text(ui)
+}
 use crate::ui::widgets;
 
 /// 顶部轻提示显示这么多个 tick（50ms 一个）后消失。
@@ -31,16 +38,19 @@ pub(crate) enum Modal {
     LockSetup,
     LockUnlock,
     About,
+    /// 结构化错误的提示框（core 错误目录标为「弹窗」的错误）。
+    Notice,
 }
 
 /// 模态框的面板与它的名字（XAML 里同名的 `StackPanel`）。
-const MODAL_PANELS: [(&str, Modal); 6] = [
+const MODAL_PANELS: [(&str, Modal); 7] = [
     ("ModalAccount", Modal::Account),
     ("ModalChangePassword", Modal::ChangePassword),
     ("ModalUpdate", Modal::Update),
     ("ModalLockSetup", Modal::LockSetup),
     ("ModalLockUnlock", Modal::LockUnlock),
     ("ModalAbout", Modal::About),
+    ("ModalNotice", Modal::Notice),
 ];
 
 /// 关模态框时顺手清空的密码框（不清的话下次打开还留着上次输到一半的）。
@@ -101,6 +111,7 @@ impl App {
         // 关于弹窗
         self.click("AboutRepo", Action::OpenRepo)?;
         self.click("AboutIssues", Action::OpenIssues)?;
+        self.click("NoticeOk", Action::ModalClose)?;
         // 安全锁定（流程在 client_lock.rs）
         self.switch_toggled("LockAutoAssistToggle", Action::LockAutoAssistToggled(true))?;
         self.switch_toggled("LockAutoStartToggle", Action::LockAutoStartToggled(true))?;
@@ -155,6 +166,31 @@ impl App {
             button.SetIsEnabled(true)?;
         }
         self.set_visible("ModalOverlay", false)
+    }
+
+    /// 按 core 错误目录建议的形式显示一个结构化错误（#3 统一错误回显）。
+    ///
+    /// 目录给每个错误标了展示级别：`inline` 写进调用方指定的文字位（`inline` 是元素名）；
+    /// `toast` 弹轻提示；`modal` 弹提示框。`banner`（常驻横幅）主窗口没有通用的横幅位，
+    /// 按轻提示显示——都是「不挡操作、说清楚就行」的错误。
+    pub(crate) fn show_ui_error(&mut self, ui: &UiError, inline: &str) -> Result<()> {
+        match ui.presentation {
+            ErrorPresentation::Inline => self.label(inline, &ui_error_text(ui)),
+            ErrorPresentation::Modal => {
+                self.label("NoticeMessage", &ui.message)?;
+                let suggestion = if ui.suggestion.is_empty() {
+                    String::new()
+                } else {
+                    format!("建议：{}", ui.suggestion)
+                };
+                self.label("NoticeSuggestion", &suggestion)?;
+                self.open_modal(Modal::Notice, &ui.title)
+            }
+            ErrorPresentation::Toast | ErrorPresentation::Banner => {
+                let text = ui_error_text(ui);
+                self.show_toast(&text)
+            }
+        }
     }
 
     /// 顶部轻提示：一句话的反馈，3 秒后自动消失。
@@ -288,7 +324,8 @@ impl App {
             let result = manager
                 .change_password(&current, &new)
                 .map(|_| ())
-                .map_err(rc_appcore::auth_text::format_auth_error);
+                // 用户当场输入的凭据：401 要说成「当前密码不对」，而不是「未登录」
+                .map_err(rc_appcore::auth_text::format_credentials_error);
             events.send(Event::PasswordChanged(result));
         });
         Ok(())
@@ -450,9 +487,15 @@ impl App {
     // ===== 关于 / 链接 =====
 
     pub(crate) fn on_open_about(&mut self) -> Result<()> {
+        let core = rc_client_core::version::core_build_info();
         self.label(
             "AboutVersion",
-            &format!("版本 {}", update_check::CURRENT_VERSION),
+            &format!(
+                "版本 {} · core {}（会话协议 v{}）",
+                update_check::CURRENT_VERSION,
+                core.core_version,
+                core.session_protocol_version
+            ),
         )?;
         if let Some(bitmap) = crate::ui::brand::icon_bitmap(144) {
             if let Ok(source) = bitmap.cast::<windows::UI::Xaml::Media::ImageSource>() {

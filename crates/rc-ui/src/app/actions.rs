@@ -90,6 +90,10 @@ pub(crate) enum Action {
     RenamePromptOk,
     RenamePromptCancel,
     AutoStartToggled(bool),
+    /// 设置页「允许远程唤醒本机」开关。
+    WolToggled(bool),
+    /// 设置页「出站代理」的模式下拉变了（不使用 / 手动指定 / 跟随系统）。
+    ProxyModeChanged,
     /// 标题栏「更多」菜单：安全锁定（没设密钥 = 去设置；设了 = 一键锁定；锁着 = 去解锁）。
     OpenSecurityLock,
     OpenFeedback,
@@ -248,6 +252,7 @@ impl Action {
             Action::LockOnExitToggled(_) => Some(Action::LockOnExitToggled(on)),
             Action::HostToggle(_) => Some(Action::HostToggle(on)),
             Action::AutoStartToggled(_) => Some(Action::AutoStartToggled(on)),
+            Action::WolToggled(_) => Some(Action::WolToggled(on)),
             Action::FileTransferToggled(_) => Some(Action::FileTransferToggled(on)),
             Action::AssistToggled(_) => Some(Action::AssistToggled(on)),
             Action::UpdateAutoCheckToggled(_) => Some(Action::UpdateAutoCheckToggled(on)),
@@ -270,6 +275,7 @@ impl Action {
                 | Action::AssistToggled(_)
                 | Action::FileTransferToggled(_)
                 | Action::UpdateAutoCheckToggled(_)
+                | Action::WolToggled(_)
         )
     }
 
@@ -298,6 +304,7 @@ impl Action {
                 | Action::OpenLockSettings
                 | Action::LockAutoAssistToggled(_)
                 | Action::LockAutoStartToggled(_)
+                | Action::WolToggled(_)
         )
     }
 }

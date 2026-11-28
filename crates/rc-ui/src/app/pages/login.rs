@@ -103,6 +103,9 @@ impl App {
                 self.label("AssistError", &format!("信令启动失败：{err}")),
             )?;
         }
+        // 「允许远程唤醒本机」按保存的偏好上报：值先记进信令客户端，连上后的注册帧会带上
+        let allow_wol = self.prefs.lock().unwrap().allow_wol;
+        let _ = self.runtime.set_wol_enabled(allow_wol);
         // 信令换了句柄：被控服务手里的那份跟着换
         self.sync_host_signal_client();
         ctx("渲染设备列表", self.render_devices())?;

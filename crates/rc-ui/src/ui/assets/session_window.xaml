@@ -247,6 +247,8 @@
             </Grid.RowDefinitions>
             <!-- 上传 / 下载的进度与结果；平时是空的（操作入口的说明在下面的空态卡片里） -->
             <TextBlock x:Name="FileHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap" Margin="0,0,10,0"/>
+            <!-- 对方不允许文件互传（或仅观看模式）：入口收起来，这里说明原因 -->
+            <TextBlock x:Name="FilesDeniedHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" Margin="0,6,10,0" Visibility="Collapsed"/>
             <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,10,0,0">
               <StackPanel x:Name="TransferList" Spacing="6"/>
             </ScrollViewer>
@@ -267,6 +269,8 @@
                 <TextBox x:Name="PortmapTargetPort" Style="{StaticResource SoftTextBox}" PlaceholderText="被控端目标端口"/>
                 <Button x:Name="PortmapAdd" Content="添加映射" Style="{StaticResource DarkPrimaryButton}" HorizontalAlignment="Right"/>
                 <TextBlock x:Name="PortmapError" FontSize="12" Foreground="{ThemeResource DarkDangerBrush}" TextWrapping="Wrap"/>
+                <!-- 对方不允许端口映射（或仅观看模式）：表单收起来，这里说明原因 -->
+                <TextBlock x:Name="PortmapDeniedHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" Visibility="Collapsed"/>
               </StackPanel>
             </Border>
             <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,10,0,0">
