@@ -204,6 +204,36 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
             label: "d3d11",
         })
     }
+
+    /// Windows 的系统代理：「Internet 选项 → 连接 → 局域网设置」里手动配置的代理服务器。
+    ///
+    /// 没开、或只配了自动配置脚本（PAC）时返回 `None`，core 会回退到环境变量。
+    fn resolve_system_proxy(&self) -> Option<rc_client_core::proxy::ProxyConfig> {
+        let found = rc_win32core::net::system_proxy()?;
+        Some(rc_client_core::proxy::ProxyConfig {
+            mode: rc_client_core::proxy::ProxyMode::Manual,
+            protocol: Some(if found.socks5 {
+                rc_client_core::proxy::ProxyProtocol::Socks5
+            } else {
+                rc_client_core::proxy::ProxyProtocol::Http
+            }),
+            host: found.host,
+            port: found.port,
+            ..Default::default()
+        })
+    }
+
+    /// 本机主网卡 MAC（「远程开机」上报用）。
+    ///
+    /// 只在用户打开了「允许远程唤醒本机」时才给：用户没开，就不该把硬件地址报给服务端。
+    /// core 在建信令客户端时会调一次，所以开关一开、下次重连（或重启）就带上。
+    fn primary_mac_address(&self) -> Option<String> {
+        let prefs_path = rc_client_core::app_prefs::default_prefs_path();
+        if !rc_client_core::app_prefs::load_from_path(&prefs_path).allow_wol {
+            return None;
+        }
+        rc_win32core::net::primary_mac_address()
+    }
 }
 
 /// 幂等注册全部 Windows 硬件提供者与原生钩子（应在主程序/Agent/CLI 入口最早阶段调用）。

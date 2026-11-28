@@ -32,6 +32,7 @@
 
 mod com;
 pub mod mf;
+pub mod net;
 pub mod power;
 
 pub use com::ApartmentModel;
