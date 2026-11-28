@@ -1,0 +1,452 @@
+//! 本机编解码能力：真建、真编、真配出来的多档能力表。
+//!
+//! core 选 codec 时问的就是这里上报的清单（`encode_capabilities` / `decode_capabilities`），
+//! 所以每一项都必须是本机验证过的，不按型号猜、不照搬别的平台：
+//!
+//! - **编码**（被控端用）：对 AV1 / HEVC / H.264 各探两档。硬件档按分辨率阶梯从高档往低档
+//!   试，每一级都真建编码器、真编一帧、认得出关键帧才算过，第一个过的高档就是这一档的上限；
+//!   过不了的 codec 不列。软件档另量十几帧的耗时，量出来的吞吐再压到保守上限以内。
+//! - **编码档有就不列软件档**：core 选型时同一 codec 只看最好的一档，硬件档在，软件档永远
+//!   轮不上；没有硬件档才探软件档、把它列出来兜底。
+//! - **解码**（控制端用）：解码器按尺寸真配起来，取配得起来的最高一档。「是不是硬解」以
+//!   **实测**为准——真解一段有分量的码流，量调用线程的 CPU 时间占墙钟时间的比例，走显卡时
+//!   CPU 几乎不干活。不看 MFT 的注册标记（微软自家的解码器全标「软件」），也不能只问显卡
+//!   （实测里 HEVC 扩展解码器明明显卡支持，却在 CPU 上解）。实测走显卡，再问显卡能硬解到
+//!   多大的尺寸；实测走 CPU、或者本机编不出测试码流验证不了，一律报软件档。
+//!
+//! 探测结果进程内只算一次（`OnceLock`），core 另有磁盘缓存。建连热路径只读已算好的结果
+//! （[`supports_hevc`]），探测没做完就当不支持，绝不在这里等——那是后台线程的活。
+
+#![deny(missing_docs)]
+
+use std::sync::OnceLock;
+
+use rc_pipeline::{ChromaSubsampling, CodecCapability, LatencyTier};
+use rc_types::Resolution;
+
+/// 一次探测的结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaCaps {
+    /// 被控端用的编码能力：按 AV1 / HEVC / H.264 的顺序，每种一档（有硬件档就是硬件档，
+    /// 没有才是软件档）。
+    pub encode: Vec<CodecCapability>,
+    /// 控制端用的解码能力：每种 codec 一档（能硬解就是硬件档）。
+    pub decode: Vec<CodecCapability>,
+    /// 探测过程的明细（每一档选了谁、没选上的为什么），诊断命令行打印用。
+    pub notes: Vec<String>,
+}
+
+static CAPS: OnceLock<MediaCaps> = OnceLock::new();
+
+/// 探测顺序：压缩效率高的在前（和 core 的倾向一致），只为清单和日志好读。
+const CODECS: [rc_encode::Codec; 3] = [
+    rc_encode::Codec::Av1,
+    rc_encode::Codec::Hevc,
+    rc_encode::Codec::H264,
+];
+
+/// 硬件编码档的分辨率阶梯，高档在前。4K（4096×2304）是 H.264 的规范上限，也是这里对
+/// 硬件编码的保守封顶；AV1 硬编还新，封顶到 3840×2160。
+const ENCODE_HW_LADDER: [Resolution; 3] = [
+    Resolution::new(4096, 2304),
+    Resolution::new(2560, 1440),
+    Resolution::new(1920, 1080),
+];
+const ENCODE_HW_LADDER_AV1: [Resolution; 3] = [
+    Resolution::new(3840, 2160),
+    Resolution::new(2560, 1440),
+    Resolution::new(1920, 1080),
+];
+/// 解码档的分辨率阶梯：HEVC / AV1 多探一级 5K（5120×2880，Retina 主机的画面），
+/// H.264 规范上到不了。
+const DECODE_LADDER: [Resolution; 3] = [
+    Resolution::new(4096, 2304),
+    Resolution::new(2560, 1440),
+    Resolution::new(1920, 1080),
+];
+const DECODE_LADDER_5K: [Resolution; 4] = [
+    Resolution::new(5120, 2880),
+    Resolution::new(4096, 2304),
+    Resolution::new(2560, 1440),
+    Resolution::new(1920, 1080),
+];
+/// 软件档的分辨率封顶（1080p）：CPU 编码扛不动更大的画面，软件解码 4K 同样不现实。
+const SOFTWARE_MAX: Resolution = Resolution::new(1920, 1080);
+/// 硬件解码档的保守吞吐上限（px/s），依次是 H.264 / HEVC / AV1（与 core 的默认值一致）。
+const DECODE_HW_PIXEL_RATE: [u64; 3] = [280_000_000, 600_000_000, 400_000_000];
+/// 软件解码档的保守吞吐上限（px/s，约 1080p30）。
+const DECODE_SW_PIXEL_RATE: u64 = 62_000_000;
+/// 实测解码用的码流规格：720p、60 帧。帧数要够多——线程的 CPU 时间按系统时钟节拍记账
+/// （十几毫秒一跳），解得太少，显卡解码和软件解码在数字上分不开。
+const DECODE_PROBE_SIZE: Resolution = Resolution::new(1280, 720);
+const DECODE_PROBE_FRAMES: u8 = 60;
+
+fn codec_index(codec: rc_encode::Codec) -> usize {
+    match codec {
+        rc_encode::Codec::H264 => 0,
+        rc_encode::Codec::Hevc => 1,
+        rc_encode::Codec::Av1 => 2,
+    }
+}
+
+fn encode_ladder(codec: rc_encode::Codec) -> &'static [Resolution] {
+    match codec {
+        rc_encode::Codec::Av1 => &ENCODE_HW_LADDER_AV1,
+        _ => &ENCODE_HW_LADDER,
+    }
+}
+
+fn decode_ladder(codec: rc_encode::Codec) -> &'static [Resolution] {
+    match codec {
+        rc_encode::Codec::H264 => &DECODE_LADDER,
+        _ => &DECODE_LADDER_5K,
+    }
+}
+
+/// 已探测好的结果；还没探测完返回 `None`。建连热路径只用这个，不等待。
+pub fn probed() -> Option<&'static MediaCaps> {
+    CAPS.get()
+}
+
+/// 取探测结果，没有就在当前线程探测一次。后台探测线程和诊断命令行用。
+pub fn probed_or_probe() -> &'static MediaCaps {
+    CAPS.get_or_init(probe)
+}
+
+/// 本机是否有一条硬件档的 HEVC（编码或解码任一）。
+///
+/// core 的老接口 `supports_hevc` 说的就是「HEVC 低延迟硬件路径」：软件档不算，免得控制端
+/// 以为自己能硬解、去要 HEVC 的流。
+pub fn supports_hevc() -> bool {
+    probed().is_some_and(has_hardware_hevc)
+}
+
+/// 这份能力表里有没有硬件档的 HEVC（编码或解码任一）。
+fn has_hardware_hevc(caps: &MediaCaps) -> bool {
+    caps.encode
+        .iter()
+        .chain(&caps.decode)
+        .any(|cap| cap.codec == rc_encode::Codec::Hevc && cap.hardware)
+}
+
+/// 探测本机编解码能力（会真建编码器、真编几帧、真配解码器，要几百毫秒到几秒）。
+pub fn probe() -> MediaCaps {
+    let mut caps = MediaCaps::default();
+    let device = rc_d3d11::SharedDevice::get().ok();
+    caps.notes.push(match device.as_ref() {
+        Some(device) => format!(
+            "D3D11 设备：{:?}（{:?} 是软件光栅化，没有硬件编解码）",
+            device.kind(),
+            rc_d3d11::DeviceKind::Warp
+        ),
+        None => "没有 D3D11 设备：只能软件档".to_string(),
+    });
+    for codec in CODECS {
+        probe_encode(codec, &mut caps);
+        probe_decode(codec, device.as_deref(), &mut caps);
+    }
+    caps
+}
+
+/// 自测用的编码配置：帧率 30，码率按分辨率给（探测问的是「行不行」，不是画质）。
+fn probe_config(codec: rc_encode::Codec, size: Resolution) -> rc_encode::EncoderConfig {
+    rc_encode::EncoderConfig {
+        codec,
+        resolution: size,
+        fps: 30,
+        bitrate_bps: if size.width >= 2560 {
+            16_000_000
+        } else {
+            6_000_000
+        },
+        ..rc_encode::EncoderConfig::default()
+    }
+}
+
+fn probe_encode(codec: rc_encode::Codec, caps: &mut MediaCaps) {
+    for size in encode_ladder(codec) {
+        let result = rc_encode_mf::probe_encoder(
+            probe_config(codec, *size),
+            rc_encode_mf::EncoderTier::Hardware,
+        );
+        match result {
+            Ok(probe) => {
+                caps.encode.push(CodecCapability {
+                    codec,
+                    hardware: true,
+                    max_width: size.width,
+                    max_height: size.height,
+                    max_pixel_rate: probe.pixel_rate,
+                    screen_content_tools: false,
+                    chroma: ChromaSubsampling::Yuv420,
+                    latency_tier: LatencyTier::UltraLow,
+                });
+                caps.notes.push(format!(
+                    "{codec:?} 编码·硬件：{} @ {}×{}，上限 {} px/s",
+                    probe.info.mft, size.width, size.height, probe.pixel_rate
+                ));
+                return;
+            }
+            Err(err) => caps.notes.push(format!(
+                "{codec:?} 编码·硬件 {}×{} 不行：{err}",
+                size.width, size.height
+            )),
+        }
+    }
+    let result = rc_encode_mf::probe_encoder(
+        probe_config(codec, SOFTWARE_MAX),
+        rc_encode_mf::EncoderTier::Software,
+    );
+    match result {
+        Ok(probe) => {
+            caps.encode.push(CodecCapability {
+                codec,
+                hardware: false,
+                max_width: SOFTWARE_MAX.width,
+                max_height: SOFTWARE_MAX.height,
+                max_pixel_rate: probe.pixel_rate,
+                screen_content_tools: false,
+                chroma: ChromaSubsampling::Yuv420,
+                latency_tier: LatencyTier::Normal,
+            });
+            caps.notes.push(format!(
+                "{codec:?} 编码·软件：{} @ 1080p，实测上限 {} px/s",
+                probe.info.mft, probe.pixel_rate
+            ));
+        }
+        Err(err) => caps.notes.push(format!("{codec:?} 编码·软件不行：{err}")),
+    }
+}
+
+fn probe_decode(
+    codec: rc_encode::Codec,
+    device: Option<&rc_d3d11::SharedDevice>,
+    caps: &mut MediaCaps,
+) {
+    let ladder = decode_ladder(codec);
+    // 解码器配得起来的最高一档
+    let mut configured = None;
+    for size in ladder {
+        match rc_decode_mf::probe_decoder_at(codec, *size) {
+            Ok(info) => {
+                configured = Some((*size, info));
+                break;
+            }
+            Err(err) => caps.notes.push(format!(
+                "{codec:?} 解码 {}×{} 配不起来：{err}",
+                size.width, size.height
+            )),
+        }
+    }
+    let Some((ceiling, info)) = configured else {
+        caps.notes
+            .push(format!("{codec:?} 解码：本机没有能用的解码器"));
+        return;
+    };
+    // 实测：真解一段有分量的码流，看解码是不是真走显卡
+    let measured_on_gpu = match decode_in_practice(codec) {
+        Ok(measure) => {
+            let per_frame =
+                |total: std::time::Duration| rc_win32core::per_call_ms(total, measure.calls);
+            caps.notes.push(format!(
+                "{codec:?} 解码实测（{} 解 {} 帧）：CPU {:.2} ms/帧 · 墙钟 {:.2} ms/帧 → {}",
+                info.mft,
+                measure.calls,
+                per_frame(measure.cpu),
+                per_frame(measure.wall),
+                if measure.runs_off_cpu() {
+                    "走显卡"
+                } else {
+                    "走 CPU"
+                }
+            ));
+            measure.runs_off_cpu()
+        }
+        Err(reason) => {
+            caps.notes.push(format!(
+                "{codec:?} 解码：{reason}——验证不了是否走显卡，按软件档报"
+            ));
+            false
+        }
+    };
+    // 实测走显卡，才去问显卡能硬解到多大的尺寸；上限不能超过解码器配得起来的那一档
+    let hardware_max = if measured_on_gpu {
+        device.and_then(|device| rc_decode_mf::gpu_decode_ceiling(codec, &info, device, ladder))
+    } else {
+        None
+    };
+    let Some(cap) = decide_decode(codec, Some(ceiling), hardware_max) else {
+        return;
+    };
+    caps.notes.push(if cap.hardware {
+        format!(
+            "{codec:?} 解码·硬件：{} @ {}×{}",
+            info.mft, cap.max_width, cap.max_height
+        )
+    } else {
+        format!(
+            "{codec:?} 解码·软件：{} @ {}×{}",
+            info.mft, cap.max_width, cap.max_height
+        )
+    });
+    caps.decode.push(cap);
+}
+
+/// 实测解码：编一段测试码流、真解一遍，返回量出来的数。编不出测试码流、或者一帧都解不出，
+/// 返回原因。
+fn decode_in_practice(
+    codec: rc_encode::Codec,
+) -> std::result::Result<rc_decode_mf::DecodeMeasure, String> {
+    let stream = rc_encode_mf::encode_test_stream(codec, DECODE_PROBE_SIZE, DECODE_PROBE_FRAMES)
+        .map_err(|err| format!("本机编不出 {:?} 测试码流（{err}）", codec))?;
+    rc_decode_mf::measure_decode(codec, DECODE_PROBE_SIZE, &stream)
+        .map_err(|err| format!("测试码流解不出来（{err}）"))
+}
+
+/// 解码档怎么定：`decoder_max` 是解码器配得起来的最高一档，`gpu_max` 是显卡能硬解的最高一档
+/// （没有就是 `None`）。两样都有 → 硬件档，上限逐边取两者里低的；显卡硬解不了 → 软件档，
+/// 封顶 1080p。解码器都没有就返回 `None`。
+fn decide_decode(
+    codec: rc_encode::Codec,
+    decoder_max: Option<Resolution>,
+    gpu_max: Option<Resolution>,
+) -> Option<CodecCapability> {
+    let decoder_max = decoder_max?;
+    Some(match gpu_max {
+        Some(gpu) => CodecCapability {
+            codec,
+            hardware: true,
+            max_width: gpu.width.min(decoder_max.width),
+            max_height: gpu.height.min(decoder_max.height),
+            max_pixel_rate: DECODE_HW_PIXEL_RATE[codec_index(codec)],
+            screen_content_tools: false,
+            chroma: ChromaSubsampling::Yuv420,
+            // AV1 硬解的延迟比 H.264 / HEVC 略高（和 macOS 侧的上报一致）
+            latency_tier: if codec == rc_encode::Codec::Av1 {
+                LatencyTier::Low
+            } else {
+                LatencyTier::UltraLow
+            },
+        },
+        None => CodecCapability {
+            codec,
+            hardware: false,
+            max_width: decoder_max.width.min(SOFTWARE_MAX.width),
+            max_height: decoder_max.height.min(SOFTWARE_MAX.height),
+            max_pixel_rate: DECODE_SW_PIXEL_RATE,
+            screen_content_tools: false,
+            chroma: ChromaSubsampling::Yuv420,
+            latency_tier: LatencyTier::Normal,
+        },
+    })
+}
+
+/// 把探测结果写成一行一层的说明（诊断命令行打印用）。
+pub fn describe(caps: &MediaCaps) -> String {
+    let line = |cap: &CodecCapability| {
+        format!(
+            "{:?} {} {}×{} {} px/s",
+            cap.codec,
+            if cap.hardware { "硬件" } else { "软件" },
+            cap.max_width,
+            cap.max_height,
+            cap.max_pixel_rate
+        )
+    };
+    let mut out = String::from("编码能力（被控端用）：\n");
+    if caps.encode.is_empty() {
+        out.push_str("  （没有能用的编码器）\n");
+    }
+    for cap in &caps.encode {
+        out.push_str(&format!("  {}\n", line(cap)));
+    }
+    out.push_str("解码能力（控制端用）：\n");
+    if caps.decode.is_empty() {
+        out.push_str("  （没有能用的解码器）\n");
+    }
+    for cap in &caps.decode {
+        out.push_str(&format!("  {}\n", line(cap)));
+    }
+    out.push_str("探测明细：\n");
+    for note in &caps.notes {
+        out.push_str(&format!("  {note}\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rc_encode::Codec;
+
+    fn decode(
+        codec: Codec,
+        decoder: Option<(u32, u32)>,
+        gpu: Option<(u32, u32)>,
+    ) -> Option<CodecCapability> {
+        let size = |pair: Option<(u32, u32)>| pair.map(|(w, h)| Resolution::new(w, h));
+        decide_decode(codec, size(decoder), size(gpu))
+    }
+
+    #[test]
+    fn decode_is_hardware_only_when_the_gpu_can_do_it_at_a_size_the_decoder_accepts() {
+        // GTX 970 的样子：解码器配到 5K，显卡硬解只到 4K → 硬件档、上限 4K
+        let cap = decode(Codec::Hevc, Some((5120, 2880)), Some((4096, 2304))).unwrap();
+        assert!(cap.hardware);
+        assert_eq!((cap.max_width, cap.max_height), (4096, 2304));
+        assert_eq!(cap.max_pixel_rate, 600_000_000);
+        assert_eq!(cap.latency_tier, LatencyTier::UltraLow);
+        // 显卡能到 5K，解码器只配得起 4K → 上限取低的那个
+        let cap = decode(Codec::Hevc, Some((4096, 2304)), Some((5120, 2880))).unwrap();
+        assert!(cap.hardware);
+        assert_eq!((cap.max_width, cap.max_height), (4096, 2304));
+        // AV1 硬解的延迟档
+        let cap = decode(Codec::Av1, Some((4096, 2304)), Some((3840, 2160))).unwrap();
+        assert!(cap.hardware);
+        assert_eq!(cap.latency_tier, LatencyTier::Low);
+        assert_eq!(cap.max_pixel_rate, 400_000_000);
+    }
+
+    #[test]
+    fn decode_falls_back_to_software_capped_at_1080p() {
+        // 没有 AV1 解码档的显卡 + 装了 AV1 解码扩展：软件档
+        let cap = decode(Codec::Av1, Some((4096, 2304)), None).unwrap();
+        assert!(!cap.hardware);
+        assert_eq!((cap.max_width, cap.max_height), (1920, 1080));
+        assert_eq!(cap.max_pixel_rate, DECODE_SW_PIXEL_RATE);
+        assert_eq!(cap.latency_tier, LatencyTier::Normal);
+        // 解码器本身只配得起 720p：按 720p，不往上抬
+        let cap = decode(Codec::H264, Some((1280, 720)), None).unwrap();
+        assert_eq!((cap.max_width, cap.max_height), (1280, 720));
+        // 显卡能硬解 4K，但解码器只认 1080p：硬解按 1080p 算
+        let cap = decode(Codec::H264, Some((1920, 1080)), Some((4096, 2304))).unwrap();
+        assert!(cap.hardware);
+        assert_eq!((cap.max_width, cap.max_height), (1920, 1080));
+        // 解码器根本没有：不列
+        assert!(decode(Codec::H264, None, Some((1920, 1080))).is_none());
+        assert!(decode(Codec::H264, None, None).is_none());
+    }
+
+    #[test]
+    fn ladders_start_high_and_av1_encode_is_capped_below_4k() {
+        assert_eq!(encode_ladder(Codec::H264)[0], Resolution::new(4096, 2304));
+        assert_eq!(encode_ladder(Codec::Av1)[0], Resolution::new(3840, 2160));
+        // H.264 规范上到不了 5K，解码阶梯不探 5K；HEVC / AV1 探
+        assert_eq!(decode_ladder(Codec::H264)[0], Resolution::new(4096, 2304));
+        assert_eq!(decode_ladder(Codec::Hevc)[0], Resolution::new(5120, 2880));
+        assert_eq!(decode_ladder(Codec::Av1).len(), 4);
+    }
+
+    #[test]
+    fn hevc_counts_as_supported_only_with_a_hardware_tier() {
+        let mut caps = MediaCaps::default();
+        assert!(!has_hardware_hevc(&caps), "空的当然不算");
+        // 只有软件档：不算（控制端会以为自己能硬解、去要 HEVC 的流）
+        caps.encode
+            .push(decode(Codec::Hevc, Some((4096, 2304)), None).unwrap());
+        assert!(!has_hardware_hevc(&caps));
+        caps.decode
+            .push(decode(Codec::Hevc, Some((4096, 2304)), Some((4096, 2304))).unwrap());
+        assert!(has_hardware_hevc(&caps), "解码那边有硬件档就算");
+    }
+}

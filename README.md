@@ -29,7 +29,7 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 - **信令接入**：UPnP 端口映射、中继/LAN 双路直入、同账号 OwnerTicket 免密自控
 - **审批**：结构化审批弹窗（对端地址/分辨率/密码状态），超时自动拒绝
 - **采集**：DXGI Desktop Duplication（静态帧零输出、分辨率变化自动重建）
-- **编码**：MF H.264 硬件编码（零拷贝 NV12 纹理入、CBR + 低延迟 + 按需 IDR）
+- **编码**：Media Foundation，H.264 / HEVC / AV1 按本机实际有的 MFT 分档——显卡驱动的硬件编码器在前（零拷贝 NV12 纹理入、CBR + 低延迟 + 按需 IDR），系统自带的软件编码器在 1080p 以内兜底；每一档都真建起来编一帧验证过才上报
 - **注入**：SendInput（虚拟屏多屏映射、E0 前缀扫描码）
 - **音频**：WASAPI 环回采集（float32→i16、20ms 块）
 - **后台被控进程 `rc-host-agent`**：主界面关掉以后仍保持在线、可被控；托盘图标显示状态，菜单提供打开主界面 / 开关被控 / 断开连接 / 退出；有人请求控制时弹出独立的审批小窗（主界面没开也能审批）
@@ -38,9 +38,9 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 
 ### 工具与诊断
 
-- `rc-cli probe`：硬件能力探测（D3D11/DXGI/MF/WASAPI）
-- `rc-cli loopback`：进程内全链路回环（采集→编码→打包→解包→解码→呈现，Windows 真实后端）；`--source dxgi` 采真实桌面、`--source synthetic` 用合成动画帧（锁屏 / 熄屏时也能跑）、默认 auto
-- `rc-cli hw-loop`：合成帧→编码→解码→读回校验，单独验证编解码链路
+- `rc-cli probe`：硬件能力探测（D3D11/DXGI/MF/WASAPI），外加「真建真试」出来的编解码能力表——每种 codec 有没有硬件档 / 软件档、最大到什么分辨率、探测明细里写了每一档为什么这样定
+- `rc-cli loopback`：进程内全链路回环（采集→编码→打包→解包→解码→呈现，Windows 真实后端）；`--source dxgi` 采真实桌面、`--source synthetic` 用合成动画帧（锁屏 / 熄屏时也能跑）、默认 auto；`--codec h264|hevc|av1` 指定码流
+- `rc-cli hw-loop`：合成帧→编码→解码→读回校验，单独验证编解码链路；`--codec h264|hevc|av1`、`--tier auto|hardware|software`（编码档）、`--texture`（每帧换相的棋盘纹理，编解码都有活干）。跑到一半会向编码器要一个关键帧，验证「按需 IDR」真的生效；报线程 CPU 时间和墙钟时间——CPU 时间远小于墙钟的就是真在显卡上跑
 - `rc-cli capture-probe`：DXGI 桌面复制能否出帧（不经过会话管线）
 - `rc-cli power-probe`：显示器熄屏通知、熄屏唤醒、锁屏查询
 - `rc-cli relay-check`：桌面采集的跨设备中转链路自检（不依赖桌面内容）
@@ -53,17 +53,18 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 
 ## 架构设计要点
 
-1. **共享 D3D11 设备（`rc-d3d11`）**：色彩转换输出、MF 编码输入、MF 解码输出、渲染上屏在同一设备上零拷贝。全进程设备单例，后端间传递裸纹理指针。**桌面复制是例外**：它放在独立的采集专用设备上，帧经共享纹理中转——阻塞的 `AcquireNextFrame` 若等在共享设备上，会把同设备上其它线程的 D3D11 调用一并卡住，硬件编码器只能按显示器垂直同步周期出帧。
+1. **共享 D3D11 设备（`rc-d3d11`）**：色彩转换输出、MF 编码输入、MF 解码输出、渲染上屏在同一设备上零拷贝。全进程设备单例，后端间传递裸纹理指针。设备创建时带 `D3D11_CREATE_DEVICE_VIDEO_SUPPORT`——不带它显卡解码接口用不了，解码器会悄悄退回 CPU 解码、再把结果拷进显卡纹理（表面「认 D3D11」，实际没走显卡）。**桌面复制是例外**：它放在独立的采集专用设备上，帧经共享纹理中转——阻塞的 `AcquireNextFrame` 若等在共享设备上，会把同设备上其它线程的 D3D11 调用一并卡住，硬件编码器只能按显示器垂直同步周期出帧。
 2. **统一 Win32 基础层（`rc-win32core`）**：COM 套间、隐藏消息窗口与消息泵、MMCSS 线程 QoS、电源请求、QPC 时钟集中管理。
 3. **界面约定**：设计令牌与控件模板只有一份（`rc-ui/src/ui/assets/styles.xaml`），浅色主窗口与深色会话窗口共用。按钮一律不带边框线（实心 / 幽灵图标 / 文字 / 分段开关四种模板，悬停渐亮、按下缩放）；文本框、密码框、下拉是填充式，悬停 / 聚焦的底色与描边靠覆盖系统模板引用的 `TextControl*` 资源接管（聚焦前后底色不跳）。运行时用 `XamlReader` 加载的字典写不了 `ThemeDictionaries`，所以深色会话窗口的覆盖放在它自己的根 `Resources` 里、按窗口就近生效。标题栏与侧栏是同一块灰底、内容区更浅；导航项悬停浅灰，选中 = 灰底 + 紧贴窗口左缘的蓝色竖条；侧栏页脚只放服务连接状态，账号与退出登录在右上角的账号弹窗里。首页只放设备列表，本机 ID / 验证码 / 开关只在「远程协助」页：卡片分「标题行 + 分隔线 + 内容」（对齐 UU 远程）。下拉菜单的底色、文字、悬停色也通过覆盖 `MenuFlyout*` 资源接管（系统默认的悬停是 20% 黑，太重）。
 4. **被控端三进程（与 macOS 客户端同一模型）**：`rabbitcontrol-win.exe`（主界面，控制端）、`rc-host-agent.exe`（后台被控进程：托盘、审批小窗、信令与被控服务）、`rc-daemon.exe`（LocalSystem 服务：登录时把后台进程拉进用户会话，以及需要提权的操作）。同一设备同一时刻只能有一条信令连接（服务端会以新连接顶掉旧连接），所以主界面打开期间由主界面托管、后台进程让位，主界面退出后后台进程自动接管。三者的信令运行时与被控编排共用 `rc-appcore` 里的同一份实现。
+5. **编解码能力按本机实际有的 MFT 分档（`rc-platform-win::media_caps`）**：不按型号猜，也不照搬别的平台。编码：对 AV1 / HEVC / H.264 各探硬件档（按分辨率阶梯从 4K 往下逐级试，每一级都真建编码器、真编一帧、认得出关键帧才算过）和软件档（另量吞吐），有硬件档就不列软件档；解码：解码器按尺寸真配起来，「是不是硬解」以实测为准（真解一段有分量的码流，看调用线程的 CPU 时间是不是远小于墙钟时间），实测走显卡再问显卡能硬解到多大。Media Foundation 的注册标记不可信——微软自家的解码器全标「软件」，而 HEVC 扩展解码器明显卡支持、实测却在 CPU 上解。探测结果进程内缓存一次，core 另有磁盘缓存；建连热路径只读缓存、不等探测。实测细节见根目录 `AGENTS.md` §4。
 
 ## 仓库结构（15 crates）
 
 | 分层 | Crate | 职责 |
 |---|---|---|
 | 平台基础 | `rc-win32core`, `rc-d3d11` | COM 套间/消息泵/MMCSS/时钟；共享 D3D11 设备上下文 |
-| 硬件后端 | `rc-capture-win`, `rc-encode-mf`, `rc-decode-mf`, `rc-render-win` | DXGI Duplication 采集、MF 零拷贝 H.264 编解码（`GetOutputAvailableType` 协商）、D3D11 渲染 |
+| 硬件后端 | `rc-capture-win`, `rc-encode-mf`, `rc-decode-mf`, `rc-render-win` | DXGI Duplication 采集、MF 编解码（H.264 / HEVC / AV1，硬件 MFT 在前、软件 MFT 兜底，硬件走零拷贝）、D3D11 渲染 |
 | 系统后端 | `rc-input-win`, `rc-audio-win`, `rc-clipboard-win` | SendInput 注入、WASAPI 环回采集与播放、Win32 剪贴板 |
 | 共享应用逻辑 | `rc-appcore` | 信令运行时、被控编排、认证文案、进程间管道协议（主界面与后台进程共用） |
 | 被控端 | `rc-host-win`, `rc-daemon` | 后台被控进程 `rc-host-agent`（引擎/托盘/审批窗/管道服务）与 LocalSystem 服务 |
@@ -81,7 +82,10 @@ cargo run -p rc-ui          # 桌面端
 cargo run -p rc-cli -- probe
 cargo run -p rc-cli -- loopback --duration 10                 # 全链路回环（桌面锁屏时自动改用合成帧）
 cargo run -p rc-cli -- loopback --source dxgi --strict        # 必须采真实桌面
-cargo run -p rc-cli -- hw-loop --width 1920 --height 1080     # 只验编解码
+cargo run -p rc-cli -- hw-loop --width 1920 --height 1080     # 只验编解码（默认 H.264）
+cargo run -p rc-cli -- hw-loop --codec hevc --texture           # HEVC 硬编 → 解码，看 CPU 时间判是否走显卡
+cargo run -p rc-cli -- hw-loop --codec h264 --tier software     # 只测软件编码档
+cargo run -p rc-cli -- loopback --codec hevc --source synthetic # HEVC 全链路回环
 cargo run -p rc-cli -- relay-check                            # 采集跨设备中转自检
 
 # 发布打包（产出 dist/*.zip）

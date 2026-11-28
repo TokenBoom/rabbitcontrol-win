@@ -5,15 +5,22 @@
 //!
 //! ```text
 //! rc-cli hw-loop --width 1920 --height 1080 --fps 30 --seconds 3
+//! rc-cli hw-loop --codec hevc --tier hardware     # 只测 HEVC 硬件档
+//! rc-cli hw-loop --codec h264 --tier software     # 只测 H.264 软件档
 //! ```
 //!
 //! 合成帧是一张张只有亮度变化的灰阶图（16 → 235 扫描，色度中性），每帧编完立刻解码，
-//! 再把中心像素读回来和源值比对。
+//! 再把中心像素读回来和源值比对。跑到一半会向编码器要一个关键帧，验证「按需 IDR」
+//! 真的生效（丢包后的恢复靠它）。
+//!
+//! 除了墙钟耗时还报 CPU 时间：走显卡的编解码 CPU 时间远小于墙钟时间，一眼能看出
+//! 这一档是不是真的在硬件上跑。
 
 use std::time::{Duration, Instant};
 
+use clap::ValueEnum;
 use rc_decode::{DecodeOutput, Decoder};
-use rc_encode::{EncodedFrame, Encoder, EncoderConfig};
+use rc_encode::{Codec, EncodedFrame, Encoder, EncoderConfig};
 use rc_types::{FrameKind, Resolution, Timestamp};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{
@@ -22,6 +29,48 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
+/// 码流类型（命令行用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CodecArg {
+    /// H.264
+    H264,
+    /// HEVC（H.265）
+    Hevc,
+    /// AV1
+    Av1,
+}
+
+impl CodecArg {
+    pub(super) fn codec(self) -> Codec {
+        match self {
+            Self::H264 => Codec::H264,
+            Self::Hevc => Codec::Hevc,
+            Self::Av1 => Codec::Av1,
+        }
+    }
+}
+
+/// 编码档（命令行用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TierArg {
+    /// 硬件在前、软件兜底（会话里的选法）
+    Auto,
+    /// 只要硬件编码器
+    Hardware,
+    /// 只要软件编码器
+    Software,
+}
+
+impl TierArg {
+    fn tier(self) -> rc_encode_mf::EncoderTier {
+        match self {
+            Self::Auto => rc_encode_mf::EncoderTier::Auto,
+            Self::Hardware => rc_encode_mf::EncoderTier::Hardware,
+            Self::Software => rc_encode_mf::EncoderTier::Software,
+        }
+    }
+}
+
 /// 解码后亮度与合成值的允许误差（有损编码 + 有限范围量化）。
 const LUMA_TOLERANCE: i32 = 8;
 /// 中性色度（U = V = 128）的允许误差。
@@ -29,29 +78,72 @@ const CHROMA_TOLERANCE: i32 = 6;
 /// 单帧编 / 解码的超时预算。
 const FRAME_DEADLINE_US: u32 = 2_000_000;
 
-/// 运行编解码回环。全部帧解码成功、亮度色度都对得上才算通过。
-pub fn run(width: u32, height: u32, fps: u32, seconds: u64) -> Result<(), String> {
+/// 运行编解码回环。全部帧解码成功、亮度色度都对得上、中途要的关键帧真的来了，才算通过。
+pub fn run(
+    width: u32,
+    height: u32,
+    fps: u32,
+    seconds: u64,
+    codec: CodecArg,
+    tier: TierArg,
+    texture: bool,
+) -> Result<(), String> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)?;
     rc_platform_win::register_all();
     let shared =
         rc_d3d11::SharedDevice::get().map_err(|err| format!("共享 D3D11 设备不可用：{err}"))?;
-    let frames = (fps * seconds as u32).clamp(1, 600);
+    let frames = (fps * seconds as u32).clamp(2, 600);
     println!(
-        "== 编解码回环 ==\n{width}x{height} @ {fps} fps · {frames} 帧 · H.264 8 Mbps · 合成灰阶帧"
+        "== 编解码回环 ==\n{width}x{height} @ {fps} fps · {frames} 帧 · {:?} 8 Mbps · 编码档 {tier:?} · {}",
+        codec.codec(),
+        if texture {
+            "合成棋盘纹理帧（每帧换相，编解码都有活干）"
+        } else {
+            "合成灰阶帧"
+        }
     );
 
-    let mut encoder = rc_encode_mf::MfEncoder::new(EncoderConfig {
-        resolution: Resolution::new(width, height),
-        fps,
-        bitrate_bps: 8_000_000,
-        ..EncoderConfig::default()
-    })
+    let mut encoder = rc_encode_mf::MfEncoder::with_tier(
+        EncoderConfig {
+            codec: codec.codec(),
+            resolution: Resolution::new(width, height),
+            fps,
+            bitrate_bps: 8_000_000,
+            ..EncoderConfig::default()
+        },
+        tier.tier(),
+    )
     .map_err(|err| format!("编码器创建失败：{err}"))?;
     let mut decoder = rc_decode_mf::new_decoder(rc_decode_mf::MfDecoderConfig {
-        codec: rc_encode::Codec::H264,
-        max_resolution: Resolution::new(4096, 4096),
+        codec: codec.codec(),
+        frame_size: Resolution::new(width, height),
+        ..rc_decode_mf::MfDecoderConfig::default()
     })
     .map_err(|err| format!("解码器创建失败：{err}"))?;
+    let encoder_info = encoder.info().clone();
+    println!(
+        "编码：{}（{}，{}按需关键帧）",
+        encoder_info.mft,
+        if encoder_info.hardware {
+            "硬件"
+        } else {
+            "软件"
+        },
+        if encoder_info.force_keyframe {
+            "支持"
+        } else {
+            "不支持"
+        }
+    );
+    println!(
+        "解码：{}（注册表里标的是{}）",
+        decoder.info().mft,
+        if decoder.info().hardware {
+            "硬件"
+        } else {
+            "软件"
+        }
+    );
 
     // 合成帧源：一张 NV12 纹理，CPU 侧填好灰阶后整帧上传
     let source = shared
@@ -63,15 +155,18 @@ pub fn run(width: u32, height: u32, fps: u32, seconds: u64) -> Result<(), String
     let context = shared.context();
     let mut pixels = Pixels::default();
 
-    let (mut encoded_bytes, mut max_encode, mut max_decode) =
-        (0usize, Duration::ZERO, Duration::ZERO);
-    let (mut decoded, mut mismatches) = (0u32, 0u32);
+    // 跑到一半要一个关键帧
+    let idr_at = frames / 2;
+    let mut stats = Stats::default();
     let started = Instant::now();
     for index in 0..frames {
         let luma = 16 + index * 219 / frames;
         // NV12 两个平面行距相同：Y 平面 width × height，UV 交错平面 width × height / 2
         let mut plane = vec![luma as u8; (width * height) as usize];
         plane.resize((width * height * 3 / 2) as usize, 128);
+        if texture {
+            fill_checkerboard(&mut plane, width, height, luma, index % 2);
+        }
         unsafe {
             context.UpdateSubresource(&source_resource, 0, None, plane.as_ptr().cast(), width, 0)
         };
@@ -85,19 +180,23 @@ pub fn run(width: u32, height: u32, fps: u32, seconds: u64) -> Result<(), String
             resource_guard: None,
         };
         let deadline = Timestamp(frame.timestamp.0 + FRAME_DEADLINE_US);
+        // 和管线里一样：想要关键帧就走 `request_idr`，下一帧不带 force 参数
+        if index == idr_at {
+            encoder.request_idr();
+        }
 
-        let encode_started = Instant::now();
+        let running = Running::start();
         let encoded = encoder
             .encode(&frame, index == 0, deadline)
             .map_err(|err| format!("第 {} 帧编码失败：{err}", index + 1))?;
-        max_encode = max_encode.max(encode_started.elapsed());
-        encoded_bytes += encoded.data.len();
+        stats.encode.add(running.finish());
+        stats.encode.bytes += encoded.data.len();
 
-        let decode_started = Instant::now();
+        let running = Running::start();
         let output = decoder
             .decode(&encoded.data, encoded.kind, deadline)
             .map_err(|err| format!("第 {} 帧解码失败：{err}", index + 1))?;
-        max_decode = max_decode.max(decode_started.elapsed());
+        stats.decode.add(running.finish());
         let decoded_frame = match output {
             DecodeOutput::Frame(frame) => frame,
             DecodeOutput::NeedKeyframe => {
@@ -116,23 +215,30 @@ pub fn run(width: u32, height: u32, fps: u32, seconds: u64) -> Result<(), String
                 ));
             }
         };
-        decoded += 1;
+        stats.decoded += 1;
+        stats.keyframes += u32::from(encoded.is_keyframe);
+        if index == idr_at && !encoded.is_keyframe {
+            return Err(format!(
+                "第 {} 帧向编码器要了关键帧，出来的却是 {}（按需 IDR 没生效）",
+                index + 1,
+                frame_kind(&encoded)
+            ));
+        }
         let decoded_texture = texture_of(&decoded_frame)?;
         let (actual_luma, actual_chroma) = pixels.sample(&shared, &decoded_texture)?;
         let luma_ok = (actual_luma as i32 - luma as i32).abs() <= LUMA_TOLERANCE;
         let chroma_ok = (actual_chroma as i32 - 128).abs() <= CHROMA_TOLERANCE;
-        if index < 3 {
-            let (source_luma, source_chroma) = pixels.sample(&shared, &source)?;
+        if index < 3 || index == idr_at {
             println!(
-                "  第 {} 帧：源读回 亮度 {source_luma} 色度 {source_chroma} → {} 字节 {} → 解出 亮度 {actual_luma} 色度 {actual_chroma}",
+                "  第 {} 帧：源亮度 {luma} → {} 字节 {} → 解出 亮度 {actual_luma} 色度 {actual_chroma}",
                 index + 1,
                 encoded.data.len(),
                 frame_kind(&encoded)
             );
         }
         if !luma_ok || !chroma_ok {
-            mismatches += 1;
-            if mismatches <= 5 {
+            stats.mismatches += 1;
+            if stats.mismatches <= 5 {
                 println!(
                     "  第 {} 帧：应为 亮度 {luma} 色度 128，解出 亮度 {actual_luma} 色度 {actual_chroma}（{}）",
                     index + 1,
@@ -143,25 +249,130 @@ pub fn run(width: u32, height: u32, fps: u32, seconds: u64) -> Result<(), String
     }
     let elapsed = started.elapsed();
     println!(
-        "编码 {frames} 帧共 {encoded_bytes} 字节（平均 {:.0} kbps）· 解码 {decoded} 帧 · 像素不符 {mismatches} 帧",
-        encoded_bytes as f64 * 8.0 / 1000.0 / elapsed.as_secs_f64().max(0.001),
+        "编码 {frames} 帧共 {} 字节（平均 {:.0} kbps，其中关键帧 {} 帧）· 解码 {} 帧 · 像素不符 {} 帧",
+        stats.encode.bytes,
+        stats.encode.bytes as f64 * 8.0 / 1000.0 / elapsed.as_secs_f64().max(0.001),
+        stats.keyframes,
+        stats.decoded,
+        stats.mismatches,
     );
     println!(
-        "耗时：单帧编码最长 {:.2} ms · 解码最长 {:.2} ms · 实测 {:.1} fps",
-        max_encode.as_secs_f64() * 1000.0,
-        max_decode.as_secs_f64() * 1000.0,
-        frames as f64 / elapsed.as_secs_f64()
+        "编码耗时：平均 {:.2} ms · 最长 {:.2} ms · CPU 平均 {:.2} ms",
+        stats.encode.avg_ms(frames),
+        stats.encode.max.as_secs_f64() * 1000.0,
+        rc_win32core::per_call_ms(stats.encode.cpu, frames),
     );
-    if decoded != frames {
-        return Err(format!("只解出 {decoded}/{frames} 帧"));
+    println!(
+        "解码耗时：平均 {:.2} ms · 最长 {:.2} ms · CPU 平均 {:.2} ms{}",
+        stats.decode.avg_ms(frames),
+        stats.decode.max.as_secs_f64() * 1000.0,
+        rc_win32core::per_call_ms(stats.decode.cpu, frames),
+        verdict(&stats.decode, frames),
+    );
+    println!("实测 {:.1} fps", frames as f64 / elapsed.as_secs_f64());
+    if stats.decoded != frames {
+        return Err(format!("只解出 {}/{frames} 帧", stats.decoded));
     }
-    if mismatches > 0 {
+    if stats.mismatches > 0 {
         return Err(format!(
-            "{mismatches} 帧解出的像素与源不符（亮度误差 > {LUMA_TOLERANCE} 或色度误差 > {CHROMA_TOLERANCE}）"
+            "{} 帧解出的像素与源不符（亮度误差 > {LUMA_TOLERANCE} 或色度误差 > {CHROMA_TOLERANCE}）",
+            stats.mismatches
         ));
     }
     println!("通过：编解码链路正常");
     Ok(())
+}
+
+/// 按线程 CPU 时间与墙钟时间的关系，说一句这一段活像不像真在显卡上跑（判定见
+/// [`rc_win32core::ThreadWork::runs_off_cpu`]）。
+fn verdict(phase: &Phase, frames: u32) -> &'static str {
+    let work = rc_win32core::ThreadWork {
+        calls: frames,
+        wall: phase.wall,
+        cpu: phase.cpu,
+    };
+    if work.runs_off_cpu() {
+        "（线程大部分时间在等：像是在硬件上跑）"
+    } else {
+        "（线程一直在忙：像是在 CPU 上跑）"
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    encode: Phase,
+    decode: Phase,
+    decoded: u32,
+    keyframes: u32,
+    mismatches: u32,
+}
+
+#[derive(Default)]
+struct Phase {
+    wall: Duration,
+    cpu: Duration,
+    max: Duration,
+    bytes: usize,
+}
+
+impl Phase {
+    fn add(&mut self, timed: Timed) {
+        self.wall += timed.wall;
+        self.cpu += timed.cpu;
+        self.max = self.max.max(timed.wall);
+    }
+
+    fn avg_ms(&self, frames: u32) -> f64 {
+        rc_win32core::per_call_ms(self.wall, frames)
+    }
+}
+
+/// 一段活的墙钟时间与 CPU 时间。
+#[derive(Default, Clone, Copy)]
+struct Timed {
+    wall: Duration,
+    cpu: Duration,
+}
+
+/// 给一段活计时：进入时记下线程 CPU 时间，`finish` 时再读一次相减。
+struct Running {
+    wall: Instant,
+    cpu: Duration,
+}
+
+impl Running {
+    fn start() -> Self {
+        Self {
+            wall: Instant::now(),
+            cpu: rc_win32core::thread_cpu_time(),
+        }
+    }
+
+    fn finish(self) -> Timed {
+        Timed {
+            wall: self.wall.elapsed(),
+            cpu: rc_win32core::thread_cpu_time().saturating_sub(self.cpu),
+        }
+    }
+}
+
+/// 亮度平面铺 8×8 棋盘：亮块是 `luma`、暗块是 `luma + 40`，`phase` 逐帧换相，于是每一帧
+/// 每个 8×8 块的内容都和上一帧不同——编解码器没法靠「跳过」糊弄，量出来的是真开销。
+/// 画面正中一块 16×16 恒为 `luma`（读回校验取样正中那个像素；整块稳定，有损编码也压得准）。
+fn fill_checkerboard(plane: &mut [u8], width: u32, height: u32, luma: u32, phase: u32) {
+    let (w, h) = (width as usize, height as usize);
+    let (probe_x, probe_y) = (w / 2, h / 2);
+    for y in 0..h {
+        for x in 0..w {
+            let in_probe_block = x.abs_diff(probe_x) < 16 && y.abs_diff(probe_y) < 16;
+            let dark = !in_probe_block && (x / 8 + y / 8 + phase as usize) % 2 == 1;
+            plane[y * w + x] = if dark {
+                (luma + 40).min(235) as u8
+            } else {
+                luma as u8
+            };
+        }
+    }
 }
 
 fn frame_kind(frame: &EncodedFrame) -> &'static str {

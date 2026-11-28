@@ -34,10 +34,12 @@ mod com;
 pub mod mf;
 pub mod net;
 pub mod power;
+pub mod thread;
 
 pub use com::ApartmentModel;
 pub use com::ComApartment;
 pub use power::{display_is_asleep, screen_is_locked, wake_display_if_asleep, PowerRequest};
+pub use thread::{per_call_ms, thread_cpu_time, ThreadWork};
 
 /// 宽字符（UTF-16）缓冲转 Rust 字符串，按首个 NUL 截断。
 ///

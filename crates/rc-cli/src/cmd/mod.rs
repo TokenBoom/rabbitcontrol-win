@@ -49,6 +49,15 @@ pub enum Command {
         /// 帧数 = 帧率 × 秒数（上限 600 帧）。
         #[arg(long, default_value_t = 3)]
         seconds: u64,
+        /// 码流类型。
+        #[arg(long, value_enum, default_value_t = hw_loop::CodecArg::H264)]
+        codec: hw_loop::CodecArg,
+        /// 编码档：auto = 硬件在前、软件兜底（会话里的选法）。
+        #[arg(long, value_enum, default_value_t = hw_loop::TierArg::Auto)]
+        tier: hw_loop::TierArg,
+        /// 用每帧换相的棋盘纹理（编解码都有活干，能量出这一档是真走显卡还是走 CPU）。
+        #[arg(long, default_value_t = false)]
+        texture: bool,
     },
     /// 实测 BGRA → NV12 视频处理器转换（含缩放）的 GPU 耗时。
     ConvBench {
@@ -102,6 +111,9 @@ pub enum Command {
         /// 严格模式：必须用真实桌面采集，不允许退到合成帧。
         #[arg(long, default_value_t = false)]
         strict: bool,
+        /// 码流类型。
+        #[arg(long, value_enum, default_value_t = hw_loop::CodecArg::H264)]
+        codec: hw_loop::CodecArg,
     },
     /// 联调登录回归（探测 → 登录 → 设备列表，凭据不落盘）。
     AuthProbe {
@@ -134,7 +146,11 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             height,
             fps,
             seconds,
-        } => hw_loop::run(width, height, fps, seconds).map(|()| ExitCode::SUCCESS),
+            codec,
+            tier,
+            texture,
+        } => hw_loop::run(width, height, fps, seconds, codec, tier, texture)
+            .map(|()| ExitCode::SUCCESS),
         Command::ConvBench {
             width,
             height,
@@ -156,9 +172,9 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             fps,
             source,
             strict,
-        } => {
-            loopback::run(duration, width, height, fps, source, strict).map(|()| ExitCode::SUCCESS)
-        }
+            codec,
+        } => loopback::run(duration, width, height, fps, source, strict, codec)
+            .map(|()| ExitCode::SUCCESS),
         Command::AuthProbe {
             origin,
             email,
@@ -171,7 +187,7 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     }
 }
 
-/// 硬件能力探测：D3D11 设备 / DXGI 输出 / MF 编解码 MFT。
+/// 硬件能力探测：D3D11 设备 / DXGI 输出 / MF 编解码 MFT / 真建真试出来的编解码能力。
 fn run_probe() {
     println!("== D3D11 设备 ==");
     match rc_d3d11::probe::probe_device() {
@@ -242,4 +258,11 @@ fn run_probe() {
             Err(err) => println!("  {list}探测失败：{err}"),
         }
     }
+
+    // 注册表里有什么 ≠ 用得了什么：真建编码器编一帧、真配解码器，再问显卡能不能硬解
+    println!("== 编解码能力（真建真试） ==");
+    print!(
+        "{}",
+        rc_platform_win::media_caps::describe(rc_platform_win::media_caps::probed_or_probe())
+    );
 }

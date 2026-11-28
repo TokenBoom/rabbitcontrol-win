@@ -15,14 +15,25 @@ pub mod probe;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::core::Interface;
+use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    ID3D11VideoDevice, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_DECODER_CONFIG,
+    D3D11_VIDEO_DECODER_DESC,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+
+/// 设备创建标志。
+///
+/// `VIDEO_SUPPORT` 是显卡视频解码的前提：不带它，`ID3D11VideoContext::DecoderBeginFrame` 用不了，
+/// Media Foundation 的解码 MFT 绑了设备也只会退回 CPU 解码、再把结果拷进显卡纹理——表面
+/// 「认 D3D11」，实际没走显卡（实测：HEVC 解码 CPU 时间接近墙钟、显卡解码单元占用率 0%）。
+fn device_flags() -> D3D11_CREATE_DEVICE_FLAG {
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+}
 
 /// D3D11 设备类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +112,7 @@ impl SharedDevice {
                 None,
                 driver_type,
                 windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                device_flags(),
                 Some(&[
                     windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
                     windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_10_0,
@@ -159,7 +170,7 @@ impl SharedDevice {
                 &adapter,
                 windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
                 windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                device_flags(),
                 Some(&[
                     windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
                     windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_10_0,
@@ -226,6 +237,54 @@ impl SharedDevice {
         .map_err(|err| format!("创建 NV12 纹理失败：{err:?}"))?;
         texture.ok_or_else(|| "CreateTexture2D 未返回纹理".to_string())
     }
+
+    /// 显卡经 DXVA 支持的硬件视频解码档（`D3D11_DECODER_PROFILE_*`，只要能输出 NV12 的）。
+    ///
+    /// Media Foundation 的解码 MFT 走的就是这些档。注册表里它们多半标成「软件」（微软自家
+    /// 的解码器都这样），所以「本机能不能硬解某种码流」要问显卡，不能看 MFT 的标记。
+    /// WARP 软件设备没有视频解码接口，返回空。
+    pub fn video_decoder_profiles(&self) -> Vec<GUID> {
+        let Ok(video) = self.device().cast::<ID3D11VideoDevice>() else {
+            return Vec::new();
+        };
+        let count = unsafe { video.GetVideoDecoderProfileCount() };
+        (0..count)
+            .filter_map(|index| unsafe { video.GetVideoDecoderProfile(index) }.ok())
+            .filter(|profile| {
+                unsafe { video.CheckVideoDecoderFormat(profile, DXGI_FORMAT_NV12) }
+                    .is_ok_and(|supported| supported.as_bool())
+            })
+            .collect()
+    }
+
+    /// 显卡能不能按 `profile` 在 `width × height` 下建出硬件视频解码器：真建一个、马上放掉。
+    ///
+    /// 只枚举到解码档不够——老显卡的 H.264 硬解可能只到 1080p，再大解码器配得起来、
+    /// 实际却退回 CPU。显存紧张这类临时原因也会让这一下失败，调用方据此按阶梯往下试。
+    pub fn can_create_video_decoder(&self, profile: &GUID, width: u32, height: u32) -> bool {
+        let Ok(video) = self.device().cast::<ID3D11VideoDevice>() else {
+            return false;
+        };
+        let desc = D3D11_VIDEO_DECODER_DESC {
+            Guid: *profile,
+            SampleWidth: width,
+            SampleHeight: height,
+            OutputFormat: DXGI_FORMAT_NV12,
+        };
+        unsafe {
+            let Ok(configs) = video.GetVideoDecoderConfigCount(&desc) else {
+                return false;
+            };
+            // 第一种配置建得出来就算；驱动偶尔对个别配置挑剔，多试两种
+            (0..configs.min(3)).any(|index| {
+                let mut config = D3D11_VIDEO_DECODER_CONFIG::default();
+                video
+                    .GetVideoDecoderConfig(&desc, index, &mut config)
+                    .is_ok()
+                    && video.CreateVideoDecoder(&desc, &config).is_ok()
+            })
+        }
+    }
 }
 
 /// 诊断：设备移除原因（占位枚举，M3 完善）。
@@ -239,4 +298,61 @@ pub enum DeviceRemovedReason {
     DriverUpgrade,
     /// 未知原因。
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+        D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+    };
+
+    /// 实机：显卡报哪些硬件解码档、三种主流码流在各级分辨率下建不建得出解码器。
+    /// `cargo test -p rc-d3d11 video_decoder_on_this_machine -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn video_decoder_on_this_machine() {
+        let shared = SharedDevice::get().expect("D3D11");
+        let profiles = shared.video_decoder_profiles();
+        let name = |guid: &GUID| {
+            [
+                ("H.264", &D3D11_DECODER_PROFILE_H264_VLD_NOFGT),
+                ("HEVC", &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN),
+                ("AV1", &D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0),
+            ]
+            .into_iter()
+            .find(|(_, known)| *known == guid)
+            .map(|(name, _)| name)
+            .unwrap_or("其它")
+        };
+        eprintln!(
+            "设备 {:?}：{} 个能输出 NV12 的解码档（{}）",
+            shared.kind(),
+            profiles.len(),
+            profiles.iter().map(name).collect::<Vec<_>>().join(" / ")
+        );
+        for (label, profile) in [
+            ("H.264", D3D11_DECODER_PROFILE_H264_VLD_NOFGT),
+            ("HEVC", D3D11_DECODER_PROFILE_HEVC_VLD_MAIN),
+            ("AV1", D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0),
+        ] {
+            let ladder: Vec<String> = [
+                (5120u32, 2880u32),
+                (4096, 2304),
+                (3840, 2160),
+                (2560, 1440),
+                (1920, 1080),
+            ]
+            .into_iter()
+            .map(|(w, h)| {
+                format!(
+                    "{w}x{h}={}",
+                    shared.can_create_video_decoder(&profile, w, h)
+                )
+            })
+            .collect();
+            eprintln!("{label}：{}", ladder.join("  "));
+        }
+    }
 }

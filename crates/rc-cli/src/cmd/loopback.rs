@@ -6,7 +6,8 @@
 //!
 //! - `--source dxgi`：真实桌面采集（桌面要解锁、显示器要亮着，否则采集挂起不出帧）；
 //! - `--source synthetic`：合成的动画帧（锁屏、熄屏时也能验证管线与编解码 / 呈现）；
-//! - `--source auto`（默认）：采集没挂起就用 dxgi，否则退到合成帧；`--strict` 时禁止退回。
+//! - `--source auto`（默认）：采集没挂起就用 dxgi，否则退到合成帧；`--strict` 时禁止退回；
+//! - `--codec h264|hevc|av1`（默认 h264）：走哪种码流，编码器按本机实际有的 MFT 选。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -40,6 +41,7 @@ pub fn run(
     fps: u32,
     source: Source,
     strict: bool,
+    codec: super::hw_loop::CodecArg,
 ) -> Result<(), String> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)?;
     let duration = Duration::from_secs(duration_s);
@@ -58,12 +60,14 @@ pub fn run(
         diff: DiffMode::TrustPlatform,
         clock_origin_us: Some(origin_us),
         max_packet_payload: MAX_PAYLOAD,
+        codec: codec.codec(),
         ..PipelineConfig::default()
     };
     pcfg.validate()
         .map_err(|err| format!("管线配置非法：{err}"))?;
     println!(
-        "== 全链路回环（Windows 真实后端）==\n{width}x{height} @ {fps} fps · 8 Mbps · 时长 {duration_s} s · 采集源 {source:?}"
+        "== 全链路回环（Windows 真实后端）==\n{width}x{height} @ {fps} fps · {:?} 8 Mbps · 时长 {duration_s} s · 采集源 {source:?}",
+        codec.codec()
     );
 
     let (capture, capture_label) = select_capture(&pcfg, source, strict, origin_us)?;

@@ -5,11 +5,14 @@
 //! 注册至 rabbitcontrol-core 的抽象提供者槽位。
 //!
 //! 主程序 / 被控代理 / CLI 入口最早阶段调用 [`register_all`] 即可。
+//! 编解码能力（H.264 / HEVC / AV1 各有哪些档）由 [`media_caps`] 真建真试探出来再上报。
 //! 各后端共享 [`rc_d3d11::SharedDevice`] 设备与 [`rc_win32core`] 的
 //! COM/消息/时钟设施，由本 crate 保证初始化顺序。
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
+
+pub mod media_caps;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -23,7 +26,7 @@ use rc_client_core::platform::{
 use rc_decode::Decoder;
 use rc_encode::Encoder;
 use rc_input::InputInjector;
-use rc_pipeline::{PipelineConfig, PlatformMediaProvider};
+use rc_pipeline::{CodecCapability, PipelineConfig, PlatformMediaProvider};
 use rc_render::Renderer;
 use rc_types::{Resolution, Result};
 
@@ -57,21 +60,33 @@ impl PlatformMediaProvider for WinMediaProvider {
     }
 
     fn create_decoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>, &'static str)> {
+        // H.264 / HEVC / AV1 都按本机实际有的解码 MFT 来（硬件在前、软件兜底）；声明尺寸
+        // 取协商出来的画面尺寸——商店的解码扩展认死理，不带尺寸配不起来
         let dec = rc_decode_mf::new_decoder(rc_decode_mf::MfDecoderConfig {
             codec: cfg.codec,
+            frame_size: cfg.resolution.to_even(),
             max_resolution: Resolution::new(
                 cfg.resolution.width.max(4096),
                 cfg.resolution.height.max(4096),
             ),
+            // 会话里的解码器按默认线程数跑；单线程只是能力探测时为了量得准
+            single_thread: false,
         })?;
         Ok((Box::new(dec), "mediafoundation"))
     }
 
+    /// 建连热路径会调：只读探测好的结果，探测没做完就当不支持（不在这里等探测）。
     fn supports_hevc(&self) -> bool {
-        // TODO: MFT 枚举探测 HEVC 硬编/硬解能力后再上报。
-        // v0.2.2 Av1 (7e-1)：Codec::Av1 协商时 encode/decode 均返回
-        // InvalidConfig fail-closed（rc-encode-mf/decode-mf 仅支持 H.264）。
-        false
+        media_caps::supports_hevc()
+    }
+
+    /// 只有 core 的后台探测线程会调，在这里真建编码器 / 真编几帧是可以的。
+    fn encode_capabilities(&self) -> Vec<CodecCapability> {
+        media_caps::probed_or_probe().encode.clone()
+    }
+
+    fn decode_capabilities(&self) -> Vec<CodecCapability> {
+        media_caps::probed_or_probe().decode.clone()
     }
 
     fn create_renderer(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Renderer>, &'static str)> {
