@@ -24,6 +24,24 @@
         <SplineDoubleKeyFrame KeyTime="0:0:0.5" Value="0.3"/>
       </DoubleAnimationUsingKeyFrames>
     </Storyboard>
+    <!-- 启动视图「正在启动」的三点脉冲（由代码 Begin / Stop，与上面同款） -->
+    <Storyboard x:Name="StartupSpinnerPulse">
+      <DoubleAnimationUsingKeyFrames Storyboard.TargetName="StartupDot1" Storyboard.TargetProperty="Opacity" RepeatBehavior="Forever">
+        <DiscreteDoubleKeyFrame KeyTime="0:0:0" Value="0.3"/>
+        <SplineDoubleKeyFrame KeyTime="0:0:0.18" Value="1"/>
+        <SplineDoubleKeyFrame KeyTime="0:0:0.5" Value="0.3"/>
+      </DoubleAnimationUsingKeyFrames>
+      <DoubleAnimationUsingKeyFrames Storyboard.TargetName="StartupDot2" Storyboard.TargetProperty="Opacity" BeginTime="0:0:0.14" RepeatBehavior="Forever">
+        <DiscreteDoubleKeyFrame KeyTime="0:0:0" Value="0.3"/>
+        <SplineDoubleKeyFrame KeyTime="0:0:0.18" Value="1"/>
+        <SplineDoubleKeyFrame KeyTime="0:0:0.5" Value="0.3"/>
+      </DoubleAnimationUsingKeyFrames>
+      <DoubleAnimationUsingKeyFrames Storyboard.TargetName="StartupDot3" Storyboard.TargetProperty="Opacity" BeginTime="0:0:0.28" RepeatBehavior="Forever">
+        <DiscreteDoubleKeyFrame KeyTime="0:0:0" Value="0.3"/>
+        <SplineDoubleKeyFrame KeyTime="0:0:0.18" Value="1"/>
+        <SplineDoubleKeyFrame KeyTime="0:0:0.5" Value="0.3"/>
+      </DoubleAnimationUsingKeyFrames>
+    </Storyboard>
 
     <!-- ===== 动效 =====
          每个目标各有一段写死目标的 Storyboard，由 `app/motion.rs` 按名字播。
@@ -1094,6 +1112,20 @@
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
       <Button x:Name="LoginMinimize" AutomationProperties.Name="最小化" Content="&#xE921;" Style="{StaticResource CaptionButton}"/>
       <Button x:Name="LoginClose" AutomationProperties.Name="关闭" Content="&#xE8BB;" Style="{StaticResource CaptionCloseButton}"/>
+    </StackPanel>
+    <!-- 启动视图：有保存的登录态时，窗口一出来先显示它（品牌 + 正在启动），恢复登录期间不露登录表单；
+         恢复失败或没有登录态才切到下面的表单（代码：App::new / show_login_form） -->
+    <StackPanel x:Name="StartupView" Width="360" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed">
+      <StackPanel HorizontalAlignment="Center" Margin="0,0,0,28">
+        <Image x:Name="StartupLogo" Width="80" Height="80" HorizontalAlignment="Center" Margin="0,0,0,4"/>
+        <TextBlock Text="RabbitControl" FontSize="24" FontWeight="Bold" Foreground="{ThemeResource TextPrimaryBrush}" HorizontalAlignment="Center"/>
+        <TextBlock x:Name="StartupHint" Text="正在启动…" HorizontalAlignment="Center" Foreground="{ThemeResource TextTertiaryBrush}" FontSize="13" Margin="0,6,0,0"/>
+      </StackPanel>
+      <Grid x:Name="StartupSpinner" Width="22" Height="16" HorizontalAlignment="Center">
+        <Ellipse x:Name="StartupDot1" Width="6" Height="6" Fill="{ThemeResource PrimaryBrush}" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="1,0,0,0" Opacity="0.3"/>
+        <Ellipse x:Name="StartupDot2" Width="6" Height="6" Fill="{ThemeResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.3"/>
+        <Ellipse x:Name="StartupDot3" Width="6" Height="6" Fill="{ThemeResource PrimaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,1,0" Opacity="0.3"/>
+      </Grid>
     </StackPanel>
     <!-- 登录视图：定宽居中（窗口恒 1000×660 逻辑尺寸，内容必容纳，无需滚动） -->
     <StackPanel x:Name="LoginView" Width="360" HorizontalAlignment="Center" VerticalAlignment="Center">

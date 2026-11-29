@@ -143,10 +143,22 @@ impl App {
         let _ = self.set_title_bar_visible(false);
         self.set_visible("MainShell", false)?;
         self.set_visible("LoginOverlay", true)?;
-        self.set_visible("LoginView", true)?;
         self.set_visible("ServerSettingsView", false)?;
-        self.label("LoginError", &message)?;
+        self.show_login_form(&message)?;
         self.set_busy(false)
+    }
+
+    /// 露出登录表单、收起启动视图：没有登录态、恢复登录失败、退出登录后回到这里时用。
+    pub(crate) fn show_login_form(&mut self, error: &str) -> Result<()> {
+        self.set_visible("StartupView", false)?;
+        // 三点脉冲是循环动画，收起启动视图时停掉
+        if let Some(pulse) =
+            self.find_opt::<windows::UI::Xaml::Media::Animation::Storyboard>("StartupSpinnerPulse")
+        {
+            pulse.Stop()?;
+        }
+        self.set_visible("LoginView", true)?;
+        self.label("LoginError", error)
     }
 
     pub(crate) fn save_server_settings(&mut self) -> Result<()> {

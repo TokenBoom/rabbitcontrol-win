@@ -406,7 +406,11 @@ impl App {
         app.apply_scale()?;
         if app.auth.has_saved_session() {
             app.set_busy(true)?;
-            app.label("LoginError", "正在恢复登录…")?;
+            // 恢复登录要等网络：这段时间显示「正在启动」，不露登录表单（以前每次启动都先闪一下表单）。
+            // 必须赶在下面 set_content 之前切，窗口一出来看到的就是启动视图
+            app.set_visible("StartupView", true)?;
+            app.set_visible("LoginView", false)?;
+            app.play_named("StartupSpinnerPulse");
             let manager = app.auth.manager();
             let server_path = app.auth.server_path();
             let events = app.events.clone();
@@ -1035,8 +1039,9 @@ impl App {
                     self.set_busy(false)?;
                     match result {
                         Ok(Some(account)) => self.open_main(&account)?,
-                        Ok(None) => self.label("LoginError", "")?,
-                        Err(message) => self.label("LoginError", &message)?,
+                        // 没恢复出登录态 / 恢复失败：这才露出登录表单
+                        Ok(None) => self.show_login_form("")?,
+                        Err(message) => self.show_login_form(&message)?,
                     }
                 }
                 Event::LoginFinished(result) => {
@@ -2141,14 +2146,18 @@ impl App {
             .is_some_and(|v| v == Visibility::Visible)
     }
 
-    /// 标题栏 + 登录页使用仓库 `app.ico` 的真实 logo：按实际显示倍率挑一张
+    /// 标题栏 + 登录页 / 启动视图使用仓库 `app.ico` 的真实 logo：按实际显示倍率挑一张
     /// 「不小于目标的最小帧」，各 DPI 下都是清晰的原始像素。
     fn apply_brand(&self) {
         // 根布局带小屏适配的缩放，实际显示倍率 = DPI 倍率 × 适配系数
         let dpi = f64::from(unsafe { GetDpiForWindow(self.hwnd) }.max(96));
         let scale = dpi / 96.0 * self.fit;
         // 母版四周留白约占 10%，Image 框等比放大后可见图形保持原定尺寸
-        for (name, dip) in [("TitleLogo", 22.0), ("BrandLogo", 80.0)] {
+        for (name, dip) in [
+            ("TitleLogo", 22.0),
+            ("BrandLogo", 80.0),
+            ("StartupLogo", 80.0),
+        ] {
             let Some(bitmap) = crate::ui::brand::icon_bitmap((dip * scale).round() as u32) else {
                 continue;
             };
