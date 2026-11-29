@@ -190,8 +190,9 @@ pub fn bitrate_preset_to_bps(preset: &str) -> u32 {
 }
 
 /// 自适应档按流像素与帧率的推荐码率（core 的单一真源，与 macOS 同一张表）：
-/// 像素率 ≥ 700M → 120 Mbps、≥ 450M → 80、≥ 250M → 50、≥ 150M → 30、其余 14。
-/// 例如 `3024×1964@60` → 50 Mbps、`@90` → 80 Mbps、`@120` → 120 Mbps，`1080p60` → 14 Mbps。
+/// 像素率 ≥ 700M → 36 Mbps、≥ 450M → 24、≥ 300M → 16、≥ 150M → 14、其余 10
+/// （core v0.2.14 校准过的档位；之前是 14–120 Mbps，实网 UDP 直连时轻载也会被抬到 35 Mbps 以上）。
+/// 例如 `3024×1964@60` → 16 Mbps、`@90` → 24 Mbps、`@120` → 36 Mbps，`1080p60` → 10 Mbps。
 pub fn recommended_auto_bitrate(width: u32, height: u32, fps: u32) -> u32 {
     app_prefs::recommended_auto_bitrate_bps(width, height, fps)
 }
@@ -950,17 +951,17 @@ mod tests {
     #[test]
     fn auto_bitrate_follows_stream_pixels_and_frame_rate() {
         // Retina 2× 流
-        assert_eq!(recommended_auto_bitrate(3024, 1964, 60), 50_000_000);
-        assert_eq!(recommended_auto_bitrate(3024, 1964, 90), 80_000_000);
-        assert_eq!(recommended_auto_bitrate(3024, 1964, 120), 120_000_000);
+        assert_eq!(recommended_auto_bitrate(3024, 1964, 60), 16_000_000);
+        assert_eq!(recommended_auto_bitrate(3024, 1964, 90), 24_000_000);
+        assert_eq!(recommended_auto_bitrate(3024, 1964, 120), 36_000_000);
         // 4K60 落在 450M–700M 档
-        assert_eq!(recommended_auto_bitrate(3840, 2160, 60), 80_000_000);
-        // 1080p60 不够 150M：14 Mbps；1440p60（221M）落在 150M–250M 档：30 Mbps
-        assert_eq!(recommended_auto_bitrate(1920, 1080, 60), 14_000_000);
-        assert_eq!(recommended_auto_bitrate(2560, 1440, 60), 30_000_000);
-        // 1080p120 是 249M，差一点不到 250M：30 Mbps；1080p144（299M）：50 Mbps
-        assert_eq!(recommended_auto_bitrate(1920, 1080, 120), 30_000_000);
-        assert_eq!(recommended_auto_bitrate(1920, 1080, 144), 50_000_000);
+        assert_eq!(recommended_auto_bitrate(3840, 2160, 60), 24_000_000);
+        // 1080p60 不够 150M：10 Mbps；1440p60（221M）落在 150M–300M 档：14 Mbps
+        assert_eq!(recommended_auto_bitrate(1920, 1080, 60), 10_000_000);
+        assert_eq!(recommended_auto_bitrate(2560, 1440, 60), 14_000_000);
+        // 1080p144 是 298.6M，差一点不到 300M：14 Mbps；1080p150（311M）进 300M–450M 档：16 Mbps
+        assert_eq!(recommended_auto_bitrate(1920, 1080, 144), 14_000_000);
+        assert_eq!(recommended_auto_bitrate(1920, 1080, 150), 16_000_000);
     }
 
     fn sample_quality() -> QualityState {

@@ -39,6 +39,24 @@
 //! 送进编码器的样本时间戳是**单调的 VFR PTS**（[`MonotonicPts`]）：帧间隔取自采集
 //! 时间戳的差值，上限钳在一个帧周期——桌面静止再久，下一帧也只按一个帧周期的预算给。
 //!
+//! # 轻载码率：macOS 的两个做法在 MF 上都不采纳（core v0.2.14）
+//!
+//! macOS 端 VideoToolbox 编码器在 v0.2.12 做了两件事：按脏区把轻载时的目标码率降到
+//! `0.55× / 0.25× / 0.20×`（`ContentAdaptiveRateController`），峰值上限收到 `1.35×`。
+//! 用像真实桌面的画面（系统字体的文档和代码）在这台开发机上量过，MF 上都不能照搬：
+//!
+//! - **轻载衰减会伤文字**。现状下轻载本来就不高（光标闪 2–4 Mbps、打字 0.2–3.4 Mbps，
+//!   上限 14 Mbps）；开了衰减只省零点几到 1.6 Mbps，而 MF 的硬件编码器是 CBR——调低目标
+//!   码率就是直接调低每帧的比特预算，慢速打字时敲出来的字从 49 dB 掉到 33–36 dB，
+//!   HEVC 连静止的文字都被带糊 6 dB。VideoToolbox 是质量驱动的 VBR，降码率不伤文字，
+//!   所以它能这么做。实网 UDP 直连轻载飙到 35 Mbps 的根因在 core 的探测码率不认手动
+//!   上限，core v0.2.14 已经修了。
+//! - **峰值 `1.35×` 不比 CBR 紧**：峰值受限 VBR 在轻载下和 CBR 几乎一样，满屏噪声时
+//!   反而更松（H.264 在 14 Mbps 目标下 14.61 → 17.57 Mbps）。兜住突发和码率的是 VBV。
+//!
+//! 所以 Windows 被控端保持 CBR + 探测出来的 VBV。那套衰减逻辑留在测试里当对照工具
+//! （`hardware_light_load`，三个变体一张表），换别的显卡可以重跑。
+//!
 //! 这一套的数值都是在这台开发机（GTX 970 的 NVIDIA H.264 / HEVC 硬编、微软 H.264 / HEVC
 //! 软编）上实测出来的，结论和量法见各类型的文档；别的显卡由探测当场量。
 //!
@@ -618,6 +636,10 @@ struct RateControlApplied {
 /// 写码控：恒定码率、可选的 VBV 缓冲、平均码率。缓冲先于平均码率写（微软的软件编码器
 /// 按「缓冲 + 平均」一起建码控，写晚了不认）。不认的键跳过，不让建立失败。
 fn apply_cbr(codec: &ICodecAPI, vbv_bytes: Option<u32>, bitrate_bps: u32) -> RateControlApplied {
+    #[cfg(test)]
+    if let Some(permille) = LIGHT_LOAD_PEAK_VBR.with(std::cell::Cell::get) {
+        return apply_peak_vbr_for_light_load(codec, vbv_bytes, bitrate_bps, permille);
+    }
     let _ = set_u32(
         codec,
         &CODECAPI_AVEncCommonRateControlMode,
@@ -626,6 +648,35 @@ fn apply_cbr(codec: &ICodecAPI, vbv_bytes: Option<u32>, bitrate_bps: u32) -> Rat
     // 写完读回来核对：有的编码器返回成功却没存下（NVIDIA 在类型设好之后就是这样）
     let vbv = vbv_bytes
         .is_some_and(|bytes| set_u32_checked(codec, &CODECAPI_AVEncCommonBufferSize, bytes));
+    let mean_bitrate = set_u32(codec, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps).is_ok();
+    RateControlApplied { vbv, mean_bitrate }
+}
+
+// 实机轻载实验（`hardware_light_load`）用：设了就把编码器按「峰值受限 VBR、峰值 = 目标 × 千分比」建。
+#[cfg(test)]
+thread_local! {
+    static LIGHT_LOAD_PEAK_VBR: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn apply_peak_vbr_for_light_load(
+    codec: &ICodecAPI,
+    vbv_bytes: Option<u32>,
+    bitrate_bps: u32,
+    permille: u64,
+) -> RateControlApplied {
+    use windows::Win32::Media::MediaFoundation::{
+        eAVEncCommonRateControlMode_PeakConstrainedVBR, CODECAPI_AVEncCommonMaxBitRate,
+    };
+    let _ = set_u32(
+        codec,
+        &CODECAPI_AVEncCommonRateControlMode,
+        eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+    );
+    let vbv = vbv_bytes
+        .is_some_and(|bytes| set_u32_checked(codec, &CODECAPI_AVEncCommonBufferSize, bytes));
+    let peak = u32::try_from((u64::from(bitrate_bps) * permille + 500) / 1_000).unwrap_or(u32::MAX);
+    let _ = try_set_u32(codec, &CODECAPI_AVEncCommonMaxBitRate, peak);
     let mean_bitrate = set_u32(codec, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps).is_ok();
     RateControlApplied { vbv, mean_bitrate }
 }
@@ -1322,6 +1373,13 @@ impl MfEncoder {
         self.idr_pending = true;
         tracing::info!("[encoder] 码率 {old_bps} → {bps} bps 超过两倍，按新码率重建了编码器");
         Ok(())
+    }
+
+    /// 实机实验用：直接改写编码器的平均码率（不经过上限、不触发重建），给
+    /// `hardware_light_load` 里的内容自适应码率对照用。
+    #[cfg(test)]
+    fn set_mean_bitrate_for_test(&mut self, bitrate_bps: u32) -> bool {
+        set_u32(&self.codec, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps).is_ok()
     }
 }
 
@@ -2427,7 +2485,7 @@ mod tests {
                         break;
                     };
                     let source = shared.create_nv12_texture(width, height).unwrap();
-                    let resource: ID3D11Resource = source.clone().cast().unwrap();
+                    let resource: super::ID3D11Resource = source.clone().cast().unwrap();
                     let frame = CapturedFrame {
                         texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
                         timestamp: Timestamp(1),
@@ -2731,7 +2789,7 @@ mod tests {
         let shared = SharedDevice::get().expect("D3D11");
         let base = desktop_nv12(WIDTH, HEIGHT);
         let source = shared.create_nv12_texture(WIDTH, HEIGHT).unwrap();
-        let resource: ID3D11Resource = source.clone().cast().unwrap();
+        let resource: super::ID3D11Resource = source.clone().cast().unwrap();
 
         for codec in [Codec::H264, Codec::Hevc] {
             let config = EncoderConfig {
@@ -2845,6 +2903,861 @@ mod tests {
                 );
                 if let Some(bytes) = plan.vbv_bytes(3_000_000) {
                     assert_eq!(rebuilt, Some(bytes), "重建后缓冲要按新码率重新算");
+                }
+            }
+        }
+    }
+
+    /// macOS 端 VideoToolbox 编码器的 `ContentAdaptiveRateController`（v0.2.12），原样搬过来
+    /// 只给实机对照实验 `hardware_light_load` 用——**Windows 被控端不启用它**，原因和数据
+    /// 写在那个测试的文档里。
+    ///
+    /// 按每一帧的脏区占比，在码率上限以内平滑地下调、或者一帧之内恢复写给编码器的目标码率：
+    ///
+    /// - 关键帧、或脏区 ≥ 20%：当前目标一帧之内回到上限；
+    /// - 脏区 5%–20%：目标 = 上限 × 0.55；< 5%：上限 × 0.25；< 5% 且帧间隔在 80 ms 到 10 s
+    ///   之间（阅读、慢速打字这类稀疏更新）：上限 × 0.20。都不低于文字清晰度底线；
+    /// - 向下不一步到位：连续 12 帧低变动、持续 ≥ 600 ms、距上次下调 ≥ 500 ms 才降一步
+    ///   （每步降「与目标的差」的 25%，至少当前目标的 10%），免得码率来回抽搐；
+    /// - 不知道脏区（`None`）时按 100% 上限，不误限流；明确零变化（零面积矩形）按 0 算。
+    #[derive(Debug, Clone)]
+    struct ContentAdaptiveRate {
+        /// 文字清晰度底线（bps），按 codec 和分辨率算出来的值；用的时候再和上限取小。
+        text_floor_bps: u32,
+        /// 一帧的像素数。
+        frame_pixels: u64,
+        /// 用户 / 网络设定的码率上限。
+        ceiling_bps: u32,
+        /// 当前写给编码器的目标码率。
+        active_bps: u32,
+        /// 上一帧的采集时间戳。
+        last_frame_ts_us: Option<u32>,
+        /// 连续「目标低于当前目标」的帧数。
+        low_demand_streak: u32,
+        /// 这一轮低变动从哪一帧开始。
+        low_demand_since_ts_us: Option<u32>,
+        /// 上一次下调（或抬升）的时间戳，冷却从这里算。
+        last_decay_ts_us: Option<u32>,
+    }
+
+    /// 连续低变动帧的最少帧数（防抖）。
+    const DECAY_STREAK_MIN: u32 = 12;
+    /// 低变动至少持续这么久才开始下调（微秒）。
+    const DECAY_HOLD_US: u32 = 600_000;
+    /// 两次下调的最短间隔（微秒）。
+    const DECAY_COOLDOWN_US: u32 = 500_000;
+    /// 稀疏更新的帧间隔范围（微秒）：低于 12.5 fps。
+    const SPARSE_GAP_US: std::ops::RangeInclusive<u32> = 80_000..=10_000_000;
+
+    /// 文字清晰度底线（bps）：按 codec 每像素每秒多少比特折算，再钳在经验范围内。
+    /// H.264 在 1080p 约 2.0 Mbps，HEVC 约 1.35 Mbps，AV1 约 1.14 Mbps。
+    fn text_floor_bps(codec: Codec, frame_pixels: u64) -> u32 {
+        // （分子，分母，下限，上限）
+        let (num, den, min, max): (u64, u64, u64, u64) = match codec {
+            Codec::H264 => (100, 100, 1_200_000, 3_800_000),
+            Codec::Hevc => (65, 100, 800_000, 2_500_000),
+            Codec::Av1 => (55, 100, 650_000, 2_200_000),
+        };
+        u32::try_from(
+            frame_pixels
+                .saturating_mul(num)
+                .saturating_div(den)
+                .clamp(min, max),
+        )
+        .unwrap_or(u32::MAX)
+    }
+
+    impl ContentAdaptiveRate {
+        fn new(codec: Codec, resolution: Resolution, ceiling_bps: u32) -> Self {
+            let ceiling_bps = ceiling_bps.max(1);
+            let frame_pixels =
+                u64::from(resolution.width.max(1)) * u64::from(resolution.height.max(1));
+            Self {
+                text_floor_bps: text_floor_bps(codec, frame_pixels),
+                frame_pixels,
+                ceiling_bps,
+                active_bps: ceiling_bps,
+                last_frame_ts_us: None,
+                low_demand_streak: 0,
+                low_demand_since_ts_us: None,
+                last_decay_ts_us: None,
+            }
+        }
+
+        /// 脏区占比对应的码率倍数（相对上限），写成（分子，分母）。
+        fn scale_for(dirty_ratio: f64, gap_us: u32, force_idr: bool) -> (u64, u64) {
+            if force_idr || dirty_ratio >= 0.20 {
+                (1, 1)
+            } else if dirty_ratio >= 0.05 {
+                (55, 100)
+            } else if SPARSE_GAP_US.contains(&gap_us) {
+                (20, 100)
+            } else {
+                (25, 100)
+            }
+        }
+
+        /// 这一帧期望的目标码率：上限 × 倍数（四舍五入），钳在清晰度底线和上限之间。
+        fn desired_bps(&self, dirty: Option<rc_types::Rect>, gap_us: u32, force_idr: bool) -> u32 {
+            let dirty_ratio = match dirty {
+                Some(rect) => {
+                    let area = u64::from(rect.width).saturating_mul(u64::from(rect.height));
+                    (area as f64 / self.frame_pixels.max(1) as f64).clamp(0.0, 1.0)
+                }
+                None => 1.0,
+            };
+            let (num, den) = Self::scale_for(dirty_ratio, gap_us, force_idr);
+            let scaled = (u64::from(self.ceiling_bps) * num + den / 2) / den;
+            u32::try_from(scaled)
+                .unwrap_or(u32::MAX)
+                .clamp(self.text_floor_bps.min(self.ceiling_bps), self.ceiling_bps)
+        }
+
+        fn clear_streak(&mut self) {
+            self.low_demand_streak = 0;
+            self.low_demand_since_ts_us = None;
+        }
+
+        /// 编码前评估这一帧：需要改写编码器的目标码率时返回新值。`dirty` 是采集端报的脏区，
+        /// `frame_ts_us` 是采集时间戳（`u32` 微秒，按回绕算差值）。
+        fn on_frame(
+            &mut self,
+            dirty: Option<rc_types::Rect>,
+            frame_ts_us: u32,
+            force_idr: bool,
+        ) -> Option<u32> {
+            let gap_us = self
+                .last_frame_ts_us
+                .map_or(0, |prev| frame_ts_us.wrapping_sub(prev));
+            self.last_frame_ts_us = Some(frame_ts_us);
+            let desired_bps = self.desired_bps(dirty, gap_us, force_idr);
+
+            // 1）即时抬升：大变动 / 关键帧一帧之内回到目标。差不到 12% 的不做无谓的改写
+            if force_idr || desired_bps > self.active_bps {
+                self.clear_streak();
+                let big_enough = u64::from(desired_bps) * 100 >= u64::from(self.active_bps) * 112;
+                let back_to_ceiling =
+                    desired_bps == self.ceiling_bps && self.active_bps < self.ceiling_bps;
+                if big_enough || back_to_ceiling {
+                    self.active_bps = desired_bps;
+                    self.last_decay_ts_us = Some(frame_ts_us);
+                    return Some(self.active_bps);
+                }
+                return None;
+            }
+
+            // 2）平滑衰减：连续低变动帧够多、持续够久、过了冷却，才降一步
+            if desired_bps >= self.active_bps {
+                self.clear_streak();
+                return None;
+            }
+            if self.low_demand_streak == 0 {
+                self.low_demand_since_ts_us = Some(frame_ts_us);
+            }
+            self.low_demand_streak = self.low_demand_streak.saturating_add(1);
+            if self.low_demand_streak < DECAY_STREAK_MIN {
+                return None;
+            }
+            let since = self.low_demand_since_ts_us?;
+            if frame_ts_us.wrapping_sub(since) < DECAY_HOLD_US {
+                return None;
+            }
+            if let Some(last) = self.last_decay_ts_us {
+                if frame_ts_us.wrapping_sub(last) < DECAY_COOLDOWN_US {
+                    return None;
+                }
+            }
+            // 差得不多就不动：免得为了几个百分点反复改写
+            let gap = u64::from(self.active_bps.saturating_sub(desired_bps));
+            let min_step = (u64::from(self.active_bps) * 10 / 100).max(1);
+            if gap < min_step {
+                return None;
+            }
+            let step = (gap * 25 / 100).max(min_step);
+            self.active_bps = self
+                .active_bps
+                .saturating_sub(u32::try_from(step).unwrap_or(u32::MAX))
+                .max(desired_bps);
+            self.last_decay_ts_us = Some(frame_ts_us);
+            Some(self.active_bps)
+        }
+
+        /// 上限要变了：先算出新上限下当前目标该是多少、要不要改写编码器。
+        /// 新上限低于当前目标 → 立刻压到新上限；没在衰减中（当前目标就是上限）→ 跟着新上限走；
+        /// 正在衰减中、新上限又不低于当前目标 → 当前目标不动，等下次大变动再抬（不向上暴冲）。
+        fn plan_ceiling_change(&self, ceiling_bps: u32) -> (u32, bool) {
+            let ceiling_bps = ceiling_bps.max(1);
+            let next_active =
+                if ceiling_bps < self.active_bps || self.active_bps == self.ceiling_bps {
+                    ceiling_bps
+                } else {
+                    self.active_bps
+                };
+            (next_active, next_active != self.active_bps)
+        }
+
+        /// 改写成功（或本来不用改写）之后记下新上限和当前目标。
+        fn commit_ceiling_change(&mut self, ceiling_bps: u32, next_active_bps: u32) {
+            let ceiling_bps = ceiling_bps.max(1);
+            let clamped = next_active_bps.clamp(1, ceiling_bps);
+            if clamped != self.active_bps {
+                self.clear_streak();
+                self.last_decay_ts_us = None;
+            }
+            self.ceiling_bps = ceiling_bps;
+            self.active_bps = clamped;
+        }
+    }
+
+    #[test]
+    fn adaptive_rate_holds_the_ceiling_without_dirty_info() {
+        let mut ctrl =
+            ContentAdaptiveRate::new(Codec::Hevc, Resolution::new(2464, 1600), 14_000_000);
+        assert_eq!(ctrl.active_bps, 14_000_000);
+        // 不知道脏区：按满载算，目标就是上限，不用改写编码器
+        assert_eq!(ctrl.on_frame(None, 1_000, false), None);
+        // 关键帧：回到上限（已经在上限，同样不用改写）
+        assert_eq!(ctrl.on_frame(None, 2_000, true), None);
+        assert_eq!(ctrl.active_bps, 14_000_000);
+    }
+
+    #[test]
+    fn adaptive_rate_decays_smoothly_on_small_dirty_and_snaps_back() {
+        let mut ctrl =
+            ContentAdaptiveRate::new(Codec::Hevc, Resolution::new(2464, 1600), 14_000_000);
+        let small = Some(rc_types::Rect::new(0, 0, 360, 240)); // 约 2% 画面
+        let mut ts = 500_000u32;
+        // 前 600 ms：再小的变动也不降
+        for _ in 0..30 {
+            ts += 16_667;
+            assert_eq!(ctrl.on_frame(small, ts, false), None);
+        }
+        assert_eq!(ctrl.active_bps, 14_000_000);
+        // 之后每过 500 ms 冷却降一步：只向下、不低于目标（上限 × 0.25 = 3.5 Mbps），
+        // 最后一步差得不多就停，所以落点略高于目标
+        let mut last = ctrl.active_bps;
+        let mut steps = 0usize;
+        for _ in 0..360 {
+            ts += 16_667;
+            if let Some(bps) = ctrl.on_frame(small, ts, false) {
+                assert!(
+                    bps < last && bps >= 3_500_000,
+                    "第 {steps} 步：{last} → {bps}"
+                );
+                last = bps;
+                steps += 1;
+            }
+        }
+        assert!((3_500_000..=3_700_000).contains(&last), "降到位：{last}");
+        assert!(
+            (8..=12).contains(&steps),
+            "600 ms 保持 + 500 ms 冷却，6 秒里降了 {steps} 步"
+        );
+        // 大变动：一帧之内回到上限；已经在上限了再来关键帧，不用再改写
+        let big = Some(rc_types::Rect::new(0, 0, 1200, 740)); // 约 22%
+        ts += 16_667;
+        assert_eq!(ctrl.on_frame(big, ts, false), Some(14_000_000));
+        assert_eq!(ctrl.on_frame(big, ts + 16_667, true), None);
+        // 衰减中的关键帧：同样一帧之内回到上限
+        let mut idr =
+            ContentAdaptiveRate::new(Codec::Hevc, Resolution::new(2464, 1600), 14_000_000);
+        for _ in 0..60 {
+            ts += 200_000;
+            let _ = idr.on_frame(small, ts, false);
+        }
+        assert!(idr.active_bps < 5_000_000, "先衰减下去：{}", idr.active_bps);
+        assert_eq!(idr.on_frame(small, ts + 16_667, true), Some(14_000_000));
+    }
+
+    #[test]
+    fn adaptive_rate_goes_lower_on_sparse_updates_and_respects_the_text_floor() {
+        // 1080p H.264 的清晰度底线：每像素 1 比特每秒 ≈ 2.07 Mbps
+        let mut ctrl =
+            ContentAdaptiveRate::new(Codec::H264, Resolution::new(1920, 1080), 14_000_000);
+        assert_eq!(ctrl.text_floor_bps, 2_073_600);
+        let cursor = Some(rc_types::Rect::new(1400, 600, 2, 16));
+        let mut ts = 1_000u32;
+        // 60 fps 的光标闪（帧间隔 16.7 ms，不算稀疏）：目标 = 上限 × 0.25 = 3.5 Mbps
+        for _ in 0..420 {
+            ts += 16_667;
+            let _ = ctrl.on_frame(cursor, ts, false);
+        }
+        assert!(
+            (3_500_000..=3_700_000).contains(&ctrl.active_bps),
+            "{}",
+            ctrl.active_bps
+        );
+        // 稀疏（每 200 ms 一帧）：目标 = 上限 × 0.20 = 2.8 Mbps
+        let mut sparse =
+            ContentAdaptiveRate::new(Codec::H264, Resolution::new(1920, 1080), 14_000_000);
+        for _ in 0..60 {
+            ts += 200_000;
+            let _ = sparse.on_frame(cursor, ts, false);
+        }
+        assert!(
+            (2_800_000..=2_900_000).contains(&sparse.active_bps),
+            "{}",
+            sparse.active_bps
+        );
+        // 清晰度底线：4K H.264 钳在经验上限 3.8 Mbps；HEVC 每像素 0.65 比特；小画面不低于下限
+        assert_eq!(text_floor_bps(Codec::H264, 3840 * 2160), 3_800_000);
+        assert_eq!(text_floor_bps(Codec::Hevc, 1920 * 1080), 1_347_840);
+        assert_eq!(text_floor_bps(Codec::H264, 320 * 240), 1_200_000);
+    }
+
+    #[test]
+    fn adaptive_rate_ceiling_change_never_jumps_up_while_decayed() {
+        let cursor = Some(rc_types::Rect::new(0, 0, 2, 16));
+        let mut ctrl =
+            ContentAdaptiveRate::new(Codec::Hevc, Resolution::new(2464, 1600), 14_000_000);
+        let mut ts = 0u32;
+        for _ in 0..60 {
+            ts += 200_000;
+            let _ = ctrl.on_frame(cursor, ts, false);
+        }
+        let decayed = ctrl.active_bps;
+        assert!(decayed < 5_000_000, "先衰减下去：{decayed}");
+        // 衰减中上限降到 10.5 Mbps（仍不低于当前目标）：不向上暴冲，也不用改写编码器
+        assert_eq!(ctrl.plan_ceiling_change(10_500_000), (decayed, false));
+        ctrl.commit_ceiling_change(10_500_000, decayed);
+        assert_eq!(ctrl.active_bps, decayed);
+        // 大变动：回到新上限
+        let big = Some(rc_types::Rect::new(0, 0, 2000, 1400));
+        assert_eq!(ctrl.on_frame(big, ts + 16_667, false), Some(10_500_000));
+        // 上限降到比当前目标还低：立刻压到新上限
+        let mut low =
+            ContentAdaptiveRate::new(Codec::Hevc, Resolution::new(2464, 1600), 14_000_000);
+        assert_eq!(low.plan_ceiling_change(1_500_000), (1_500_000, true));
+        low.commit_ceiling_change(1_500_000, 1_500_000);
+        assert_eq!(low.active_bps, 1_500_000);
+        // 上限低于清晰度底线时，目标就是上限，不再往下衰减
+        for _ in 0..60 {
+            ts += 200_000;
+            let _ = low.on_frame(cursor, ts, false);
+        }
+        assert_eq!(low.active_bps, 1_500_000);
+        // 时间戳回绕（上一帧接近 u32::MAX、这一帧从 0 附近重新开始）差值仍按回绕算
+        let mut wrap =
+            ContentAdaptiveRate::new(Codec::H264, Resolution::new(1920, 1080), 14_000_000);
+        let _ = wrap.on_frame(cursor, u32::MAX - 100_000, false);
+        assert_eq!(wrap.on_frame(cursor, 100_000, false), None);
+        assert_eq!(wrap.last_frame_ts_us, Some(100_000));
+    }
+
+    /// 读 24 位 BMP（GDI+ 写出来的那种）：返回（宽，高，自上而下的 BGR 像素）。
+    fn load_bmp24(path: &std::path::Path) -> Option<(usize, usize, Vec<u8>)> {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() < 54 || bytes[0] != b'B' || bytes[1] != b'M' {
+            return None;
+        }
+        let offset = u32::from_le_bytes(bytes.get(10..14)?.try_into().ok()?) as usize;
+        let width = i32::from_le_bytes(bytes.get(18..22)?.try_into().ok()?);
+        let height = i32::from_le_bytes(bytes.get(22..26)?.try_into().ok()?);
+        let bpp = u16::from_le_bytes(bytes.get(28..30)?.try_into().ok()?);
+        if width <= 0 || bpp != 24 {
+            return None;
+        }
+        let (width, height_abs) = (width as usize, height.unsigned_abs() as usize);
+        let stride = (width * 3 + 3) & !3;
+        let end = offset.checked_add(stride.checked_mul(height_abs)?)?;
+        if bytes.len() < end {
+            return None;
+        }
+        let mut bgr = vec![0u8; width * height_abs * 3];
+        for row in 0..height_abs {
+            // 高度为正是自下而上存储
+            let source_row = if height > 0 {
+                height_abs - 1 - row
+            } else {
+                row
+            };
+            let at = offset + source_row * stride;
+            bgr[row * width * 3..(row + 1) * width * 3].copy_from_slice(&bytes[at..at + width * 3]);
+        }
+        Some((width, height_abs, bgr))
+    }
+
+    /// BT.709 有限范围的亮度：和被控端采集把 BGRA 转 NV12 时同一种折算。
+    fn bt709_luma(bgr: &[u8]) -> u8 {
+        let (blue, green, red) = (f64::from(bgr[0]), f64::from(bgr[1]), f64::from(bgr[2]));
+        let y = 16.0 + (0.2126 * red + 0.7152 * green + 0.0722 * blue) * 219.0 / 255.0;
+        y.round().clamp(0.0, 255.0) as u8
+    }
+
+    /// 像真实桌面的测试画面（由 `gen.ps1` 用系统字体渲染）：一张 1920×1080 的桌面
+    /// （白底文档窗口 + 深色代码编辑器 + 任务栏）和一张「字符表」——编辑器里要「打」出来的
+    /// 116 个字符，每个字符在自己的格子里，和编辑器同一套等宽网格、同一种颜色，
+    /// 所以把格子贴到编辑器的空行上，和真在那里敲出这个字符是一模一样的像素。
+    struct RealContent {
+        width: usize,
+        height: usize,
+        /// 桌面的亮度平面。
+        base: Vec<u8>,
+        /// 字符表的亮度：第 `i` 个字符占 `[i * cw, (i + 1) * cw) × [0, ch)`。
+        atlas: Vec<u8>,
+        /// 字符格宽、高，编辑器的行高。
+        cw: usize,
+        ch: usize,
+        lh: usize,
+        /// 编辑器文字区左上角。
+        x0: usize,
+        y0: usize,
+        /// 一行多少格、从第几行起空几行（打字的位置）。
+        cols: usize,
+        blank_from: usize,
+        /// 字符表里有几个字符。
+        n: usize,
+    }
+
+    /// 真实桌面画面放在哪：环境变量 `RC_TEST_CONTENT` 指定的目录，默认是临时目录下的
+    /// `rc-encode-mf-content`。里面没有就先生成一次。
+    fn real_content_dir() -> std::path::PathBuf {
+        let dir = std::env::var_os("RC_TEST_CONTENT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("rc-encode-mf-content"));
+        if !dir.join("meta.txt").is_file() {
+            generate_real_content(&dir);
+        }
+        dir
+    }
+
+    /// 跑 `tests/content/gen_desktop.ps1` 生成测试画面（PowerShell + 系统字体，不开窗口）。
+    fn generate_real_content(dir: &std::path::Path) {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("content");
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(fixtures.join("gen_desktop.ps1"))
+            .arg("-OutDir")
+            .arg(dir)
+            .arg("-SampleDir")
+            .arg(&fixtures)
+            .output()
+            .expect("起不了 powershell：测试画面靠它用系统字体渲染");
+        assert!(
+            output.status.success(),
+            "gen_desktop.ps1 失败：{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn real_content() -> &'static RealContent {
+        static CONTENT: super::OnceLock<RealContent> = super::OnceLock::new();
+        CONTENT.get_or_init(|| {
+            let dir = real_content_dir();
+            let meta: Vec<usize> = std::fs::read_to_string(dir.join("meta.txt"))
+                .expect("找不到测试画面：先用 gen.ps1 生成（见 real_content 的文档）")
+                .split_whitespace()
+                .map(|value| value.parse().expect("meta.txt 里的数"))
+                .collect();
+            let [cw, ch, lh, x0, y0, cols, blank_from, _blank_lines, n] = meta[..] else {
+                panic!("meta.txt 应该是 9 个数：{meta:?}");
+            };
+            let (width, height, bgr) = load_bmp24(&dir.join("desktop.bmp")).expect("desktop.bmp");
+            let base: Vec<u8> = bgr.chunks_exact(3).map(bt709_luma).collect();
+            let (atlas_width, atlas_height, atlas_bgr) =
+                load_bmp24(&dir.join("atlas.bmp")).expect("atlas.bmp");
+            assert_eq!(
+                (atlas_width, atlas_height),
+                (n * cw, ch),
+                "字符表的尺寸和 meta.txt 对不上"
+            );
+            let mut atlas = vec![0u8; n * cw * ch];
+            for index in 0..n {
+                for row in 0..ch {
+                    for col in 0..cw {
+                        let at = (row * atlas_width + index * cw + col) * 3;
+                        atlas[index * cw * ch + row * cw + col] =
+                            bt709_luma(&atlas_bgr[at..at + 3]);
+                    }
+                }
+            }
+            RealContent {
+                width,
+                height,
+                base,
+                atlas,
+                cw,
+                ch,
+                lh,
+                x0,
+                y0,
+                cols,
+                blank_from,
+                n,
+            }
+        })
+    }
+
+    impl RealContent {
+        /// 桌面这一帧（NV12，色度取中性）。
+        fn frame(&self) -> Vec<u8> {
+            let plane = self.width * self.height;
+            let mut pixels = vec![0x80u8; plane * 3 / 2];
+            pixels[..plane].copy_from_slice(&self.base);
+            pixels
+        }
+
+        /// 第 `index` 个字符该落在的格子。
+        fn cell(&self, index: usize) -> rc_types::Rect {
+            let (line, col) = (index / self.cols, index % self.cols);
+            rc_types::Rect::new(
+                u32::try_from(self.x0 + col * self.cw).unwrap(),
+                u32::try_from(self.y0 + (self.blank_from + line) * self.lh).unwrap(),
+                u32::try_from(self.cw).unwrap(),
+                u32::try_from(self.ch).unwrap(),
+            )
+        }
+
+        /// 往编辑器的空行上「敲」第 `index` 个字符，返回它的格子。
+        fn type_glyph(&self, pixels: &mut [u8], index: usize) -> rc_types::Rect {
+            let cell = self.cell(index);
+            for row in 0..self.ch {
+                let source = index * self.cw + row * self.n * self.cw;
+                let at = (cell.y as usize + row) * self.width + cell.x as usize;
+                pixels[at..at + self.cw].copy_from_slice(&self.atlas[source..source + self.cw]);
+            }
+            cell
+        }
+
+        /// 前 `count` 个敲出来的字符合起来占的矩形。
+        fn typed_rect(&self, from: usize, count: usize) -> rc_types::Rect {
+            let first = self.cell(from);
+            let last = self.cell(from + count - 1);
+            rc_types::Rect::new(
+                first.x,
+                first.y,
+                last.x + last.width - first.x,
+                last.y + last.height - first.y,
+            )
+        }
+
+        /// 编辑器的文字区（滚动时变动的范围）。
+        fn code_rect(&self) -> rc_types::Rect {
+            let lines = 34;
+            rc_types::Rect::new(
+                u32::try_from(self.x0).unwrap(),
+                u32::try_from(self.y0).unwrap(),
+                u32::try_from(self.cols * self.cw).unwrap(),
+                u32::try_from(lines * self.lh).unwrap(),
+            )
+        }
+
+        /// 编辑器往上滚 `lines` 行（滚出去的行补回底色）。
+        fn scroll(&self, pixels: &mut [u8], lines: usize) {
+            let rect = self.code_rect();
+            let (x, width) = (rect.x as usize, rect.width as usize);
+            let (top, bottom) = (rect.y as usize, (rect.y + rect.height) as usize);
+            let shift = lines * self.lh;
+            for row in top..bottom - shift {
+                let at = row * self.width + x;
+                pixels.copy_within(at + shift * self.width..at + shift * self.width + width, at);
+            }
+            self.restore_rows(pixels, top, top + shift);
+        }
+
+        /// 把编辑器文字区的第 `[from, to)` 行恢复成桌面原来的样子（滚动测试滚到头了重来）。
+        fn restore_code(&self, pixels: &mut [u8]) {
+            let rect = self.code_rect();
+            self.restore_rows(pixels, rect.y as usize, (rect.y + rect.height) as usize);
+        }
+
+        fn restore_rows(&self, pixels: &mut [u8], from: usize, to: usize) {
+            let rect = self.code_rect();
+            let (x, width) = (rect.x as usize, rect.width as usize);
+            for row in from..to {
+                let at = row * self.width + x;
+                pixels[at..at + width].copy_from_slice(&self.base[at..at + width]);
+            }
+        }
+
+        /// 光标闪的那一小块（敲完字之后光标待的地方）。
+        fn cursor_rect(&self) -> rc_types::Rect {
+            let line = self.blank_from + self.n.div_ceil(self.cols);
+            rc_types::Rect::new(
+                u32::try_from(self.x0 + 1).unwrap(),
+                u32::try_from(self.y0 + line * self.lh + 2).unwrap(),
+                2,
+                16,
+            )
+        }
+    }
+
+    /// 一块区域内的峰值信噪比（dB）。
+    fn psnr_rect(source: &[u8], decoded: &[u8], width: usize, rect: rc_types::Rect) -> f64 {
+        let (x, y, w, h) = (
+            rect.x as usize,
+            rect.y as usize,
+            rect.width as usize,
+            rect.height as usize,
+        );
+        let mut sum = 0u64;
+        for row in y..y + h {
+            for col in x..x + w {
+                let d =
+                    i32::from(source[row * width + col]) - i32::from(decoded[row * width + col]);
+                sum += u64::try_from(d * d).unwrap_or(u64::MAX);
+            }
+        }
+        let mse = sum as f64 / (w * h) as f64;
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }
+    }
+
+    /// 跑一个轻载场景，返回一行结果：码率、最大帧、按场景量出来的清晰度。
+    ///
+    /// `variant` 决定编码器怎么建、码率怎么控（见 [`LightLoadVariant`]）。
+    #[allow(clippy::too_many_arguments)]
+    fn light_load_run(
+        codec: Codec,
+        mft: &str,
+        plan: super::BurstPlan,
+        bitrate: u32,
+        variant: LightLoadVariant,
+        scenario: &'static str,
+        frames: usize,
+        step_us: u32,
+    ) -> String {
+        use super::*;
+        use rc_decode::Decoder as _;
+        let content = real_content();
+        let width = u32::try_from(content.width).unwrap();
+        let height = u32::try_from(content.height).unwrap();
+        let shared = SharedDevice::get().expect("D3D11");
+        let source = shared.create_nv12_texture(width, height).unwrap();
+        let resource: ID3D11Resource = source.clone().cast().unwrap();
+        upload_nv12(&shared, &resource, width, height, &content.frame());
+        let mut pixels = content.frame();
+        let config = EncoderConfig {
+            codec,
+            resolution: Resolution::new(width, height),
+            fps: 60,
+            bitrate_bps: bitrate,
+            ..EncoderConfig::default()
+        };
+        LIGHT_LOAD_PEAK_VBR.with(|cell| {
+            cell.set(matches!(variant, LightLoadVariant::PeakVbr135).then_some(1_350))
+        });
+        let mut encoder = {
+            let _setup = rc_win32core::mf::lock_transform_setup();
+            MfEncoder::with_selection_locked(config, Selection::Named(mft), Some(plan))
+        }
+        .expect("建编码器");
+        LIGHT_LOAD_PEAK_VBR.with(|cell| cell.set(None));
+        let mut adaptive = matches!(variant, LightLoadVariant::Adaptive)
+            .then(|| ContentAdaptiveRate::new(codec, config.resolution, bitrate));
+        let mut decoder = rc_decode_mf::new_decoder(rc_decode_mf::MfDecoderConfig {
+            codec,
+            frame_size: Resolution::new(width, height),
+            ..Default::default()
+        })
+        .expect("解码器");
+        let mut frame = CapturedFrame {
+            texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
+            timestamp: Timestamp(1),
+            dirty: None,
+            seq: rc_types::CaptureSeq(1),
+            is_repeat: false,
+            resource_guard: None,
+        };
+        let deadline =
+            |frame: &CapturedFrame| Timestamp(frame.timestamp.0.saturating_add(PROBE_BUDGET_US));
+        let mut decoded_luma = content.base.clone();
+        let (first, _) = encoder
+            .encode_frame(&frame, true, deadline(&frame))
+            .expect("首帧");
+        decoder
+            .decode(&first.data, FrameKind::Idr, Timestamp(1))
+            .expect("解首帧");
+        let (mut total, mut max) = (0usize, 0usize);
+        let typed = frames.min(content.n);
+        for index in 0..frames {
+            frame.timestamp = Timestamp(1 + (index as u32 + 1) * step_us);
+            frame.dirty = match scenario {
+                "光标闪" => {
+                    let rect = content.cursor_rect();
+                    let value = if index % 2 == 0 { 0xD4 } else { 0x1E };
+                    for row in rect.y as usize..(rect.y + rect.height) as usize {
+                        pixels[row * content.width + rect.x as usize
+                            ..row * content.width + (rect.x + rect.width) as usize]
+                            .fill(value);
+                    }
+                    Some(rect)
+                }
+                "滚动" => {
+                    // 每滚 10 次（30 行）文字就滚到头了，把窗口恢复原样接着滚
+                    if index > 0 && index % 10 == 0 {
+                        content.restore_code(&mut pixels);
+                    } else {
+                        content.scroll(&mut pixels, 3);
+                    }
+                    Some(content.code_rect())
+                }
+                "满屏噪声" => {
+                    let noise = &noise_frames()[index % noise_frames().len()];
+                    let plane = content.width * content.height;
+                    pixels[..plane].copy_from_slice(&noise[..plane]);
+                    None
+                }
+                _ => (index < typed).then(|| content.type_glyph(&mut pixels, index)),
+            };
+            // macOS 式的内容自适应码率：编码前按这一帧的脏区决定目标码率要不要动
+            if let Some(controller) = adaptive.as_mut() {
+                if let Some(target_bps) = controller.on_frame(frame.dirty, frame.timestamp.0, false)
+                {
+                    encoder.set_mean_bitrate_for_test(target_bps);
+                }
+            }
+            upload_nv12(&shared, &resource, width, height, &pixels);
+            let (encoded, _) = encoder
+                .encode_frame(&frame, false, deadline(&frame))
+                .expect("编码");
+            total += encoded.data.len();
+            max = max.max(encoded.data.len());
+            if let Ok(rc_decode::DecodeOutput::Frame(out)) =
+                decoder.decode(&encoded.data, FrameKind::P, Timestamp(0))
+            {
+                if let rc_capture::FrameTexture::D3D11(raw) = out.texture {
+                    decoded_luma = unsafe { luma_of(&shared, raw, width, height) };
+                }
+            }
+        }
+        let seconds = frames as f64 * f64::from(step_us) / 1e6;
+        let mut detail = format!("最大帧 {:>4} KiB", max / 1024);
+        if let Some(controller) = &adaptive {
+            detail.push_str(&format!("（目标码率停在 {} bps）", controller.active_bps));
+        }
+        let w = content.width;
+        if scenario.starts_with("打字") {
+            let (early, late) = (
+                content.typed_rect(0, 40),
+                content.typed_rect(typed - 40, 40),
+            );
+            detail.push_str(&format!(
+                " | 敲出来的字的 PSNR：前 40 个 {:>5.1} dB，后 40 个 {:>5.1} dB",
+                psnr_rect(&pixels, &decoded_luma, w, early),
+                psnr_rect(&pixels, &decoded_luma, w, late)
+            ));
+        } else if scenario == "滚动" {
+            detail.push_str(&format!(
+                " | 代码文字区 PSNR {:>5.1} dB",
+                psnr_rect(&pixels, &decoded_luma, w, content.code_rect())
+            ));
+        } else if scenario == "光标闪" {
+            detail.push_str(&format!(
+                " | 编辑器静止文字 PSNR {:>5.1} dB",
+                psnr_rect(&pixels, &decoded_luma, w, content.code_rect())
+            ));
+        }
+        format!(
+            "{:>5.2} Mbps | {}",
+            total as f64 * 8.0 / seconds / 1e6,
+            detail
+        )
+    }
+
+    /// 轻载实验的三个变体。
+    #[derive(Debug, Clone, Copy)]
+    enum LightLoadVariant {
+        /// 现状：CBR + 探测出来的 VBV。
+        Current,
+        /// macOS 式的内容自适应码率（脏区小的时候把目标码率降下去）。
+        Adaptive,
+        /// 峰值受限 VBR，峰值 = 目标 × 1.35（core 在 issue #5 的清单里建议的值）。
+        PeakVbr135,
+    }
+
+    impl LightLoadVariant {
+        fn label(self) -> &'static str {
+            match self {
+                Self::Current => "现状 CBR",
+                Self::Adaptive => "macOS 式衰减",
+                Self::PeakVbr135 => "峰值 1.35×",
+            }
+        }
+    }
+
+    /// 轻载场景表：（名字，帧数，帧间隔微秒）。
+    const LIGHT_LOAD_SCENARIOS: [(&str, usize, u32); 5] = [
+        ("光标闪", 240, 16_667),
+        ("打字 60 字/秒", 116, 16_667),
+        ("打字 5 字/秒", 116, 200_000),
+        ("滚动", 60, 500_000),
+        ("满屏噪声", 60, 16_667),
+    ];
+
+    /// 给实验找一台硬件编码器和它的突发上限方案（按 1080p / 14 Mbps 探测）。
+    fn hardware_encoder(codec: Codec) -> (String, super::BurstPlan) {
+        let probe = super::probe_encoder(
+            EncoderConfig {
+                codec,
+                resolution: Resolution::new(1920, 1080),
+                fps: 60,
+                bitrate_bps: 14_000_000,
+                ..EncoderConfig::default()
+            },
+            EncoderTier::Hardware,
+        )
+        .expect("硬件编码档");
+        (probe.info.mft, probe.burst)
+    }
+
+    /// 实机：轻载码率的三种做法，在像真实桌面的画面上比一比（码率 + 解回来清不清楚）。
+    ///
+    /// **结论（2026-11-29，开发机 GTX 970，1080p）：两种新做法都不采纳，Windows 被控端保持
+    /// 现状（CBR + 探测出来的 VBV）。**
+    ///
+    /// - 现状下轻载本来就不高：光标闪 2–4 Mbps、打字 0.2–3.4 Mbps、滚动 0.3 Mbps
+    ///   （码率上限 14 Mbps；10 Mbps 时更低）。实网 UDP 直连轻载飙到 35 Mbps 的根因在 core 的
+    ///   探测码率不认手动上限，core v0.2.14 已经修了，不在编码器。
+    /// - **macOS 式衰减会伤文字**：只省零点几到 1.6 Mbps，MF 的硬件编码器是 CBR，调低目标
+    ///   码率就是直接调低每帧的比特预算——慢速打字（每秒 5 字）时敲出来的字从 49 dB 掉到
+    ///   33–36 dB，每秒 60 字也掉 3 dB，HEVC 连静止的文字都被带糊 6 dB。macOS 的 VideoToolbox
+    ///   是质量驱动的 VBR，降码率不伤文字，所以它能这么做。
+    /// - **峰值 1.35× 不比 CBR 紧**：轻载下和 CBR 几乎一样（省 3–12%，清晰度 ±1 dB），满屏噪声
+    ///   时反而更松（H.264 在 14 Mbps 目标下 14.61 → 17.57 Mbps）。兜住突发和码率的是 VBV。
+    ///
+    /// 换别的显卡（Intel / AMD）可以重跑一遍：如果「现状」那一列轻载码率明显偏高、而
+    /// 「macOS 式衰减」那一列清晰度几乎不掉，再考虑给那台编码器打开。
+    /// `cargo test -p rc-encode-mf hardware_light_load -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn hardware_light_load() {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_test_writer()
+            .try_init();
+        let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
+            .expect("COM");
+        real_content();
+        for codec in [Codec::H264, Codec::Hevc] {
+            let (mft, plan) = hardware_encoder(codec);
+            eprintln!("{codec:?} {mft}：突发上限 {plan:?}");
+            // 上限 14 Mbps（旧档）和 10 Mbps（core v0.2.14 给 1080p60 的自适应档）
+            for bitrate in [14_000_000u32, 10_000_000] {
+                for (scenario, frames, step_us) in LIGHT_LOAD_SCENARIOS {
+                    let name: &'static str = scenario;
+                    for variant in [
+                        LightLoadVariant::Current,
+                        LightLoadVariant::Adaptive,
+                        LightLoadVariant::PeakVbr135,
+                    ] {
+                        let line = light_load_run(
+                            codec, &mft, plan, bitrate, variant, name, frames, step_us,
+                        );
+                        eprintln!(
+                            "  {:?} 上限 {:>2} Mbps {} {:<12} {line}",
+                            codec,
+                            bitrate / 1_000_000,
+                            variant.label(),
+                            name
+                        );
+                    }
                 }
             }
         }

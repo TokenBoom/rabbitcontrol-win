@@ -1,6 +1,6 @@
 # RabbitControl Windows（`TokenBoom/rabbitcontrol-win`）
 
-RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbitcontrol-core`](https://github.com/TokenBoom/rabbitcontrol-core) v0.2.12 构建：原生低延迟硬件后端、XAML Islands 桌面应用、被控端服务与用户会话代理。
+RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbitcontrol-core`](https://github.com/TokenBoom/rabbitcontrol-core) v0.2.14 构建：原生低延迟硬件后端、XAML Islands 桌面应用、被控端服务与用户会话代理。
 
 ## 功能概览
 
@@ -35,7 +35,7 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 - **采集**：DXGI Desktop Duplication（静态帧零输出、分辨率变化自动重建）；每一帧都把桌面复制的元数据读出来报给 core——这一帧**哪些地方变了**（`dirty` 给外接矩形、`last_dirty_rects` 逐个给，换算到编码输入尺寸；刚重建的首帧和读不出元数据的按全屏报）。**多显示器**：接入桌面的每块屏都能被选（控制端画质菜单「显示器」一组），切屏后采集换到目标屏、输入坐标跟着换
 - **分辨率档位**：主显示器可用的显示模式（宽高比与桌面一致、不超过桌面尺寸）都报给控制端；选了之后变的是画面尺寸（采集后缩放再编码），本机显示器的物理模式不变
 - **锁定远端屏幕**：控制端「锁定远端屏幕」/「断开后锁定远程屏幕」在被控端真的锁屏（`LockWorkStation`）；锁上后 core 的锁屏巡检告知控制端「远端已锁屏，画面已暂停」
-- **编码**：Media Foundation，H.264 / HEVC / AV1 按本机实际有的 MFT 分档——显卡驱动的硬件编码器在前（零拷贝 NV12 纹理入、CBR + 低延迟 + 按需 IDR），系统自带的软件编码器在 1080p 以内兜底；每一档都真建起来编一帧验证过才上报。**突发上限**跟着 core v0.2.12：每台硬件编码器在能力探测时实测一遍 VBV 缓冲守不守，守得住的会话里设上（开发机 NVIDIA H.264 取 500 ms、HEVC 取 2 s，满屏运动的最大帧从 779 / 667 KiB 降到 94 / 175 KiB）；守不住、或者设了反而坏事的照旧默认码控。样本时间戳改成了取自采集时间戳的单调 VFR PTS。**AV1 备注**：开发机（GTX 970）没有 AV1 硬件，本机也没有 AV1 编码 MFT，`rc-cli probe` 如实报「不可用」；AV1 的代码路径已按同一套逻辑写好，但还没在真实的 AV1 硬件上验证过，见下方「待实现 / 待验证」
+- **编码**：Media Foundation，H.264 / HEVC / AV1 按本机实际有的 MFT 分档——显卡驱动的硬件编码器在前（零拷贝 NV12 纹理入、CBR + 低延迟 + 按需 IDR），系统自带的软件编码器在 1080p 以内兜底；每一档都真建起来编一帧验证过才上报。**突发上限**跟着 core v0.2.12：每台硬件编码器在能力探测时实测一遍 VBV 缓冲守不守，守得住的会话里设上（开发机 NVIDIA H.264 取 500 ms、HEVC 取 2 s，满屏运动的最大帧从 779 / 667 KiB 降到 94 / 175 KiB）；守不住、或者设了反而坏事的照旧默认码控。样本时间戳改成了取自采集时间戳的单调 VFR PTS。**轻载码率（core v0.2.14）**：macOS 端给 VideoToolbox 做的两件事——按脏区把轻载时的目标码率降下去、峰值上限收到 1.35×——在 MF 上实测都不采纳（衰减会伤文字清晰度，1.35× 不比 CBR 紧；数据见下方「待实现 / 待验证」），Windows 保持 CBR + 实测出来的 VBV。**AV1 备注**：开发机（GTX 970）没有 AV1 硬件，本机也没有 AV1 编码 MFT，`rc-cli probe` 如实报「不可用」；AV1 的代码路径已按同一套逻辑写好，但还没在真实的 AV1 硬件上验证过，见下方「待实现 / 待验证」
 - **注入**：SendInput（虚拟屏多屏映射、E0 前缀扫描码）
 - **音频**：WASAPI 环回采集（float32→i16、20ms 块）
 - **后台被控进程 `rc-host-agent`**：主界面关掉以后仍保持在线、可被控；托盘图标显示状态——**左键单击或双击打开主界面，右键弹菜单**（菜单提供 复制设备码 / 临时验证码 / 打开主界面 / 开关被控 / 断开连接 / 退出）；被控时托盘状态写明是谁在控制（设备名，没报设备名的退到设备码）；有人请求控制时弹出独立的审批小窗（主界面没开也能审批）
@@ -83,6 +83,8 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 - **4K 下选 30 fps 不满帧（开发机 GTX 970 实测，原因待查）**。同一台机器做被控端、4K 桌面：60 fps 档实测 58–60 fps、端到端约 25 ms；一开始就按 30 fps 协商、或连上后切到 30 fps，实测只有约 20–25 fps、端到端约 120 ms。与切换方式无关（两种进来方式结果一样）。已知的线索：Windows 的 Media Foundation 编码器是同步的（采集和编码不重叠），30 fps 档每帧多等一个采集周期——这是推测，没有定位到具体环节。
 - **AV1 在「能解不能编」的机器上验证不了解码**。解码能力靠「本机编一段测试码流、真解一遍」来实测；没有 AV1 编码器的机器（Intel 11 代核显、RTX 30 这类只有 AV1 解码的）编不出测试码流，只能报软件档，于是 Windows 控制端实际上不会用 AV1。要解决得内置一小段 AV1 测试码流（往仓库加二进制资产），待定。
 - **突发上限（VBV）只在开发机的 NVIDIA 编码器上验证过——Intel / AMD 的显卡请帮忙看一眼探测结论**。数值不是写死的：每台硬件编码器在 `rc-cli probe` 时当场量（1080p / 14 Mbps：首帧会不会被压扁、最大一帧在不在 Pacer 的上限内、码率有没有比默认码控差），量得过才用。开发机的结论是 NVIDIA H.264 取 500 ms、HEVC 取 2 s（原因和量法在根目录 `AGENTS.md` §4）。实测过的范围：`cargo test -p rc-encode-mf hardware_rate_control -- --ignored --nocapture`（探测结论、光标闪烁 / 满屏运动下的最大帧、首帧解码后的 PSNR、运行中改码率时缓冲跟不跟），以及 4K60 / 80 Mbps 下「一开始就按 80 Mbps 建」是 477 KiB / 80.0 Mbps、默认码控是 3544 KiB / 114.8 Mbps。**没有在真实会话里跑过**（本机正在运行的后台被控进程还是旧构建）。别的显卡上请：① `rc-cli probe`——看编码·硬件那一行的突发上限是「VBV … ms」还是「默认码控」；② `rc-cli hw-loop --codec h264 --texture` 和 `--codec hevc`——编解码通不通、像素不符是不是 0；③ `rc-cli loopback --source synthetic`——全链路；把输出贴到 issue 里。「默认码控」不等于有问题，只说明这台编码器设了 VBV 没好处，行为和以前一样。
+- **轻载码率：macOS 的两个做法在这块 NVIDIA 上实测不采纳，Intel / AMD 可以重跑一遍对照**。macOS v0.2.12 给 VideoToolbox 做了「按脏区把轻载时的目标码率降到 0.55× / 0.25× / 0.20×」和「峰值上限 1.35×」（core 在 #5 的清单里也这么建议）。用像真实桌面的画面（系统字体渲染的文档和代码，`crates/rc-encode-mf/tests/content/gen_desktop.ps1` 生成）量下来：现状下轻载本来就不高（光标闪 2–4 Mbps、打字 0.2–3.4 Mbps，上限 14 Mbps）；开了衰减只省零点几到 1.6 Mbps，而 MF 的硬件编码器是 CBR，调低目标码率就是直接调低每帧的比特预算——慢速打字时敲出来的字从 49 dB 掉到 33–36 dB，HEVC 连静止的文字都被带糊 6 dB；峰值 1.35× 在轻载下和 CBR 几乎一样，满屏噪声时反而更松（14 Mbps 目标下 14.61 → 17.57 Mbps）。实网 UDP 直连轻载飙到 35 Mbps 的根因在 core 的探测码率不认手动上限，core v0.2.14 已经修了。换别的显卡请跑 `cargo test -p rc-encode-mf hardware_light_load -- --ignored --nocapture`（三个变体一张表，约 7 分钟；第一次会调 PowerShell 生成画面）：如果「现状 CBR」那一列轻载码率明显偏高、而「macOS 式衰减」那一列清晰度几乎不掉，再考虑给那台编码器打开——那套逻辑留在测试里就是这个用处。
+- **core v0.2.14 的 UDP 直连修复没在真实网络里验过**。这次升级带来的修复都在 core 里：探测码率不再反超用户设的码率上限、拥塞低谷不把码率上限锁死、UDP 乱序不误杀 P 帧、IDR 去重、发送缓冲从 4 MiB 收到 512 KiB、`auto` 档位校准成 10M / 14M / 16M / 24M / 36M。Windows 这边升完只跑了单测、进程内回环和合成画面的实机测试。要验 issue #5 的验收标准（`auto` 档下 1080p / HiDPI 静止或轻载不再飙码率、120 fps 运动不周期性掉帧），需要两台机器，或者把本机的后台被控进程换成新构建后用第二身份连（见根目录 `AGENTS.md` §4 的自连脚本）。
 - **按块静止补帧（画面静止后把文字一小块一小块无损补清楚）整个产品线都还没启用，不是只差 Windows**。2026-11-29 核实过：core 里协议、状态机、收发逻辑和单测都在，但**被控端没有任何生产代码去读采集帧、产补丁块**（`collect_and_enqueue_from_frame` 只有单测在调用）；**渲染器的 `apply_still_tile` 只有测试用的假渲染器实现**，macOS 的 Metal、iOS、Windows 的 D3D11 渲染器都没实现；macOS 自己也明确上报 `refinement_capability.supported = false`，注释写着「真机实测 SCK(BGRA)→VT 与 Metal 叠加色差达标前绝不得虚报」，并用单测守着。所以 Windows 这边照实报不支持，和 macOS 一致。采集端把每一帧的变化区域报给 core 是给它准备的（core 的补帧状态机靠脏区只重发变过的块），现在只是 core 拿到了准确的脏区，画面上看不出区别。要启用得三头一起动：core 的被控端接线（要走 core 的 PR）、各平台渲染器的叠加、采集帧读回与色彩对齐的实测。
 
 ## 架构设计要点
@@ -159,7 +161,7 @@ python scripts/make-icon.py   # 需要 Pillow
 
 ## 依赖
 
-- core `v0.2.12`（git tag 锁定；升级 = 改根 `Cargo.toml` 里 18 个 `rc-*` 的 tag）
+- core `v0.2.14`（git tag 锁定；升级 = 改根 `Cargo.toml` 里 18 个 `rc-*` 的 tag）
 - Rust stable（MSVC），Windows 10 1903+
 - VS 2022 Build Tools「使用 C++ 的桌面开发」工作负载
 - rc-ui 额外依赖 windows-rs 0.37（XAML Islands 投影）+ 0.58（DXGI/WASAPI），通过 `windows58` 别名共存

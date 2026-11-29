@@ -1,0 +1,31 @@
+use std::collections::HashMap;
+use rabbitcontrol::session::{Config, Session};
+// Build the index once and reuse it for every lookup.
+pub fn build_index(items: &[Item]) -> HashMap<u32, Vec<usize>> {
+    let mut index: HashMap<u32, Vec<usize>> = HashMap::new();
+
+    let mut total: u64 = 0;
+    for (pos, item) in items.iter().enumerate() {
+        if item.weight == 0 {
+            continue;
+        }
+        total += u64::from(item.weight);
+        index.entry(item.key).or_default().push(pos);
+    }
+    if total > 1_000_000 {
+        println!("total = {}", total);
+    }
+    match index.get(&7) {
+        Some(v) if !v.is_empty() => return Ok(v.len()),
+        Some(_) => return Err("empty"),
+        None => {}
+    }
+    let scaled = |x: i32| -> i32 { x * 3 + 1 };
+    let pairs: Vec<(usize, bool)> = items
+        .iter()
+        .filter(|i| i.active)
+        .map(|i| (i.key, i.weight > 0))
+        .collect();
+    struct Node { left: Option<Box<Node>>, value: i32 }
+    impl Node {
+let total = index.len(); for (k, v) in &index { if v.len() > LIMIT { return Err("big"); } } sum += scaled(k as i32);
