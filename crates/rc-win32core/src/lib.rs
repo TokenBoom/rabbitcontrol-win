@@ -17,15 +17,19 @@
 //!   注册，获得比普通优先级更稳定的调度延迟。
 //! - **电源与桌面状态** [`power`]：[`PowerRequest`]（被控会话期间用
 //!   `PowerSetRequest` 阻止系统休眠/关屏导致采集中断）、显示器熄屏状态与
-//!   唤醒、锁屏查询。**已实现**。
-//! - **主机时钟** [`host_time_us`]：基于 `QueryPerformanceCounter` 的
-//!   单调微秒时钟，采集帧时间戳与管线时钟的统一基准。
+//!   唤醒、锁屏查询与锁定桌面。**已实现**。
+//! - **网络与硬件信息** [`net`] / [`sysinfo`]：系统代理、主网卡 MAC、CPU 型号、
+//!   物理内存总量、操作系统版本。**已实现**。
+//! - **线程耗时** [`thread`]：调用线程的 CPU 时间（判断一段活是不是真在显卡上跑）。
+//!   **已实现**。
+//! - **主机时钟** [`host_time_us`]：单调微秒时钟，采集帧时间戳与管线时钟的统一基准。
 //!
 //! # 当前状态
 //!
-//! `ComApartment`、[`mf`] 与 [`power`] 已实现；消息窗口/MMCSS/QPC 时钟
-//! 仍为骨架占位。unsafe 策略：crate 级 `deny(unsafe_code)`，FFI 边界
-//! 模块（`com`/`mf`/`power`）定点 `allow` 并在模块头注明安全不变量。
+//! [`ComApartment`]、[`mf`]、[`power`]、[`net`]、[`sysinfo`]、[`thread`] 已实现；
+//! [`MessageWindow`] 与 MMCSS 线程 QoS（[`promote_current_thread_qos`]）仍是骨架占位。
+//! unsafe 策略：crate 级 `deny(unsafe_code)`，FFI 边界模块
+//! （`com`/`mf`/`power`/`net`/`sysinfo`）定点 `allow` 并在模块头注明安全不变量。
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
@@ -34,11 +38,14 @@ mod com;
 pub mod mf;
 pub mod net;
 pub mod power;
+pub mod sysinfo;
 pub mod thread;
 
 pub use com::ApartmentModel;
 pub use com::ComApartment;
-pub use power::{display_is_asleep, screen_is_locked, wake_display_if_asleep, PowerRequest};
+pub use power::{
+    display_is_asleep, lock_workstation, screen_is_locked, wake_display_if_asleep, PowerRequest,
+};
 pub use thread::{per_call_ms, thread_cpu_time, ThreadWork};
 
 /// 宽字符（UTF-16）缓冲转 Rust 字符串，按首个 NUL 截断。

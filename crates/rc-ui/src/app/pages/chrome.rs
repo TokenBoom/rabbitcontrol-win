@@ -40,10 +40,14 @@ pub(crate) enum Modal {
     About,
     /// 结构化错误的提示框（core 错误目录标为「弹窗」的错误）。
     Notice,
+    /// 接管确认：要连的设备正被别的设备控制着（流程在 [`super::session_view`]）。
+    Takeover,
+    /// 设备信息：硬件、系统版本、正在控制它的设备。
+    DeviceInfo,
 }
 
 /// 模态框的面板与它的名字（XAML 里同名的 `StackPanel`）。
-const MODAL_PANELS: [(&str, Modal); 7] = [
+const MODAL_PANELS: [(&str, Modal); 9] = [
     ("ModalAccount", Modal::Account),
     ("ModalChangePassword", Modal::ChangePassword),
     ("ModalUpdate", Modal::Update),
@@ -51,6 +55,8 @@ const MODAL_PANELS: [(&str, Modal); 7] = [
     ("ModalLockUnlock", Modal::LockUnlock),
     ("ModalAbout", Modal::About),
     ("ModalNotice", Modal::Notice),
+    ("ModalTakeover", Modal::Takeover),
+    ("ModalDeviceInfo", Modal::DeviceInfo),
 ];
 
 /// 关模态框时顺手清空的密码框（不清的话下次打开还留着上次输到一半的）。
@@ -112,6 +118,11 @@ impl App {
         self.click("AboutRepo", Action::OpenRepo)?;
         self.click("AboutIssues", Action::OpenIssues)?;
         self.click("NoticeOk", Action::ModalClose)?;
+        // 接管确认（流程在 session_view.rs）
+        self.click("TakeoverCancel", Action::TakeoverCancel)?;
+        self.click("TakeoverConfirm", Action::TakeoverConfirm)?;
+        // 设备信息
+        self.click("DeviceInfoClose", Action::ModalClose)?;
         // 安全锁定（流程在 client_lock.rs）
         self.switch_toggled("LockAutoAssistToggle", Action::LockAutoAssistToggled(true))?;
         self.switch_toggled("LockAutoStartToggle", Action::LockAutoStartToggled(true))?;
@@ -152,6 +163,8 @@ impl App {
 
     pub(crate) fn close_modal(&mut self) -> Result<()> {
         self.chrome.modal = None;
+        // 接管确认框关掉（取消、右上角 ×、或者被别的弹窗顶替）就不接管了
+        self.takeover_target = None;
         for name in MODAL_SECRETS {
             if let Some(box_) = self.find_opt::<PasswordBox>(name) {
                 box_.SetPassword("")?;
@@ -166,6 +179,64 @@ impl App {
             button.SetIsEnabled(true)?;
         }
         self.set_visible("ModalOverlay", false)
+    }
+
+    /// 「设备信息」弹窗：这台设备登录时上报的硬件与系统版本、此刻正在控制它的设备。
+    pub(crate) fn open_device_info(&mut self, device_id: &str) -> Result<()> {
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let or_dash = |text: &str| {
+            let text = text.trim();
+            if text.is_empty() {
+                "—".to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        self.label("DeviceInfoName", &self.device_name_of(&device))?;
+        self.label(
+            "DeviceInfoCode",
+            &rc_client_core::server_config::format_device_id(&device.device_id),
+        )?;
+        self.label("DeviceInfoCpu", &or_dash(&device.cpu_model))?;
+        self.label("DeviceInfoGpu", &or_dash(&device.gpu_model))?;
+        self.label(
+            "DeviceInfoMemory",
+            &crate::biz::session::memory_text(device.total_memory_mb),
+        )?;
+        self.label(
+            "DeviceInfoOs",
+            &crate::biz::session::os_text(&device.os, &device.os_version),
+        )?;
+        self.label("DeviceInfoMac", &or_dash(&device.mac_address))?;
+        self.label(
+            "DeviceInfoVersion",
+            &crate::biz::session::app_version_text(&device.app_version, &device.arch),
+        )?;
+        // 正在被谁控制：以信令实时推送的名单为准，没有就退到拉设备列表时的快照
+        let controllers = self
+            .controlled
+            .get(device_id)
+            .unwrap_or(&device.active_controllers);
+        if controllers.is_empty() {
+            self.set_visible("DeviceInfoControllers", false)?;
+        } else {
+            self.label(
+                "DeviceInfoControllers",
+                &format!(
+                    "正在被远程控制：{}",
+                    crate::biz::session::controller_list_text(controllers)
+                ),
+            )?;
+            self.set_visible("DeviceInfoControllers", true)?;
+        }
+        self.open_modal(Modal::DeviceInfo, "设备信息")
     }
 
     /// 按 core 错误目录建议的形式显示一个结构化错误（#3 统一错误回显）。

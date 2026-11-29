@@ -18,10 +18,10 @@ use std::time::Duration;
 use rc_client_core::app_prefs;
 use rc_client_core::auth_client::AuthSessionManager;
 use rc_client_core::display_ctrl::DisplayPreset;
-use rc_client_core::input_bridge;
+use rc_client_core::input_bridge::{self, UiInputEvent};
 use rc_client_core::relay_transport::SessionMtlsBundle;
 use rc_client_core::session_bridge::{SessionHandle, SessionUpdate, UiSessionConfig};
-use rc_client_core::signal_client::{ConnectGrant, SignalClientHandle};
+use rc_client_core::signal_client::{ActiveControllerSummary, ConnectGrant, SignalClientHandle};
 use rc_session::auth::OwnerTicketSigner;
 
 /// 连接参数（UI → 后台线程的纯值包）。
@@ -737,9 +737,110 @@ pub fn normalize_in_video(
     input_bridge::normalize_pointer_in_video(x, y, stage_w, stage_h, video)
 }
 
-/// 滚轮：Windows `WHEEL_DELTA`（120）→ 行数（I4 约定）。
-pub fn wheel_to_lines(delta: i16) -> i16 {
-    (delta as f64 / 120.0).round() as i16
+/// Windows 的滚轮增量（`PointerWheelChanged.MouseWheelDelta`）做成界面滚轮事件，交给
+/// core 的会话级滚轮累加器（[`SessionHandle::send_ui_input`]）。
+///
+/// Windows 的滚轮增量以 1/120 行为单位：传统滚轮一格是 ±120，精密触控板给出的是
+/// ±12、±24 这样的小增量。这里按「行」上报（`delta_mode = 1`），由 core 攒够一整行才发
+/// 一条 `MouseWheel`：小增量不会丢，滚动距离由对端按它自己的行高决定。直接把增量
+/// 四舍五入成行数的话，触控板的滚动在远端几乎不动（小增量全变成 0）。
+///
+/// 方向：Windows 向上滚为正，DOM `deltaY` 向下滚为正，所以取反。
+pub fn wheel_event(delta: i32) -> UiInputEvent {
+    UiInputEvent::MouseWheel {
+        delta_y_px: -f64::from(delta) / 120.0,
+        line_height_px: 0.0,
+        delta_x_px: 0.0,
+        delta_mode: 1,
+    }
+}
+
+/// 连接 `target` 之前要不要先问「是否接管」：它正被别的设备控制着。
+///
+/// `controllers` 是服务端推送的活跃控制端名单；`self_device_id` 是本机的设备码。名单里
+/// 只有自己（上次的会话异常退出、名单还没清）不算：直接连就行。
+pub fn takeover_needed(
+    controllers: &[ActiveControllerSummary],
+    self_device_id: Option<&str>,
+) -> bool {
+    !controllers.is_empty()
+        && controllers
+            .iter()
+            .any(|controller| Some(controller.controller_device_id.as_str()) != self_device_id)
+}
+
+/// 连接失败的原因是不是「目标设备正在被控制」（没带接管去连一台正被控制的设备）。
+pub fn is_target_in_session(message: &str) -> bool {
+    let ui = rc_client_core::ui_error::classify_signal_error(
+        message,
+        rc_client_core::ui_error::ErrorPlatform::Windows,
+    );
+    ui.code == rc_client_core::ui_error::codes::SIGNAL_TARGET_IN_SESSION
+}
+
+/// 活跃控制端在界面上的说法：「LUOXIAO-LT（本账号 · 远程控制）、OFFICE-PC（协助 · 仅观看）」。
+///
+/// 设备列表的提示、接管确认框、设备信息弹窗共用。
+pub fn controller_list_text(controllers: &[ActiveControllerSummary]) -> String {
+    controllers
+        .iter()
+        .map(|controller| {
+            let name = if controller.controller_device_name.trim().is_empty() {
+                if controller.controller_device_id.trim().is_empty() {
+                    "未知设备"
+                } else {
+                    controller.controller_device_id.trim()
+                }
+            } else {
+                controller.controller_device_name.trim()
+            };
+            format!(
+                "{name}（{} · {}）",
+                if controller.is_owner {
+                    "本账号"
+                } else {
+                    "协助"
+                },
+                rc_appcore::host::controller_mode_label(&controller.mode)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+/// 设备信息弹窗里的内存：「31.8 GB」；不足 1 GB 按 MB；没上报显示「—」。
+pub fn memory_text(total_memory_mb: u64) -> String {
+    if total_memory_mb == 0 {
+        "—".to_string()
+    } else if total_memory_mb < 1024 {
+        format!("{total_memory_mb} MB")
+    } else {
+        format!("{:.1} GB", total_memory_mb as f64 / 1024.0)
+    }
+}
+
+/// 「操作系统 + 版本号」：`windows` + `10.0.26300.10075` → `windows 10.0.26300.10075`；
+/// 缺哪个就只显示另一个，都没有显示「—」。
+pub fn os_text(os: &str, os_version: &str) -> String {
+    let (os, os_version) = (os.trim(), os_version.trim());
+    match (os.is_empty(), os_version.is_empty()) {
+        (true, true) => "—".to_string(),
+        (true, false) => os_version.to_string(),
+        (false, true) => os.to_string(),
+        (false, false) => format!("{os} {os_version}"),
+    }
+}
+
+/// 「应用版本 + 架构」：都没有显示「—」。
+pub fn app_version_text(app_version: &str, arch: &str) -> String {
+    let text = format!("{} {}", app_version.trim(), arch.trim())
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        "—".to_string()
+    } else {
+        text
+    }
 }
 
 /// 复用检查：会话桥 spawn 必须拿到 `ConnectGrant`，此处确保字段语义
@@ -1145,11 +1246,161 @@ mod tests {
         assert!(text2.contains("帧 —"), "{text2}");
     }
 
+    /// 把 `delta` 做成滚轮事件，经 core 的累加器后得到的垂直滚动行数。
+    fn wheel_lines(acc: &mut input_bridge::WheelAccumulator, delta: i32) -> Vec<i16> {
+        let UiInputEvent::MouseWheel {
+            delta_y_px,
+            line_height_px,
+            delta_x_px,
+            delta_mode,
+        } = wheel_event(delta)
+        else {
+            panic!("应当是滚轮事件");
+        };
+        acc.push_wheel(delta_x_px, delta_y_px, line_height_px, delta_mode, true)
+            .into_iter()
+            .map(|event| match event {
+                rc_input::InputEvent::MouseWheel { delta, horizontal } => {
+                    assert!(!horizontal, "Windows 的界面滚轮只有垂直方向");
+                    delta
+                }
+                other => panic!("行模式不该产出别的事件：{other:?}"),
+            })
+            .collect()
+    }
+
     #[test]
-    fn wheel_delta_maps_to_lines() {
-        assert_eq!(wheel_to_lines(120), 1);
-        assert_eq!(wheel_to_lines(-120), -1);
-        assert_eq!(wheel_to_lines(240), 2);
+    fn wheel_event_is_reported_in_lines_with_dom_direction() {
+        let UiInputEvent::MouseWheel {
+            delta_y_px,
+            delta_mode,
+            delta_x_px,
+            line_height_px,
+        } = wheel_event(120)
+        else {
+            panic!("应当是滚轮事件");
+        };
+        assert_eq!(delta_mode, 1, "按行上报");
+        assert_eq!(delta_y_px, -1.0, "Windows 向上滚为正 → DOM 向下为正");
+        assert_eq!(delta_x_px, 0.0);
+        assert_eq!(line_height_px, 0.0, "行模式不需要行高");
+        assert!(matches!(
+            wheel_event(-120),
+            UiInputEvent::MouseWheel { delta_y_px, .. } if delta_y_px == 1.0
+        ));
+    }
+
+    #[test]
+    fn wheel_deltas_add_up_to_whole_lines() {
+        let mut acc = input_bridge::WheelAccumulator::new();
+        // 传统滚轮一格：立刻是向上 1 行
+        assert_eq!(wheel_lines(&mut acc, 120), [1]);
+        assert_eq!(wheel_lines(&mut acc, -120), [-1]);
+        // 精密触控板的增量远小于一格：四舍五入成行数会全变成 0。按行交给 core 的累加器，
+        // 十次 +12 凑出向上 1 行，中间一次都不丢、也不提前输出
+        let mut lines = Vec::new();
+        for _ in 0..10 {
+            lines.extend(wheel_lines(&mut acc, 12));
+        }
+        assert_eq!(lines, [1]);
+        // 凑满一行后余数清零，不带着尾巴影响下一次
+        assert_eq!(wheel_lines(&mut acc, 120), [1]);
+    }
+
+    #[test]
+    fn takeover_is_asked_only_when_someone_else_controls_the_target() {
+        let controller = |id: &str| ActiveControllerSummary {
+            session_id: "s-1".into(),
+            controller_device_id: id.into(),
+            controller_device_name: String::new(),
+            controller_os: "windows".into(),
+            is_owner: false,
+            mode: "remote_control".into(),
+            connected_at_ms: 0,
+        };
+        // 没人控制：不用问
+        assert!(!takeover_needed(&[], Some("111111111")));
+        assert!(!takeover_needed(&[], None));
+        // 别人在控制：要问
+        assert!(takeover_needed(
+            &[controller("222222222")],
+            Some("111111111")
+        ));
+        // 名单里只有自己（上次的会话异常退出后名单还没清）：直接连
+        assert!(!takeover_needed(
+            &[controller("111111111")],
+            Some("111111111")
+        ));
+        // 还不知道自己的设备码：只要有人在控制就问
+        assert!(takeover_needed(&[controller("111111111")], None));
+    }
+
+    #[test]
+    fn target_in_session_is_recognized_from_the_connect_failure() {
+        assert!(is_target_in_session(
+            "服务器拒绝请求 (target_in_session)：目标设备正在被控制"
+        ));
+        assert!(is_target_in_session("HostBusyControlled"));
+        assert!(!is_target_in_session("peer_offline：设备不在线"));
+        assert!(!is_target_in_session("等待服务器下发连接凭据超时"));
+    }
+
+    #[test]
+    fn controller_list_names_each_controller_and_its_relation() {
+        let controller = |name: &str, id: &str, owner: bool, mode: &str| ActiveControllerSummary {
+            session_id: "s-1".into(),
+            controller_device_id: id.into(),
+            controller_device_name: name.into(),
+            controller_os: String::new(),
+            is_owner: owner,
+            mode: mode.into(),
+            connected_at_ms: 0,
+        };
+        assert_eq!(controller_list_text(&[]), "");
+        assert_eq!(
+            controller_list_text(&[controller(
+                "LUOXIAO-LT",
+                "766745052",
+                true,
+                "remote_control"
+            )]),
+            "LUOXIAO-LT（本账号 · 远程控制）"
+        );
+        // 没报设备名的退到设备码；只观看 / 只工具各有说法
+        assert_eq!(
+            controller_list_text(&[
+                controller("LUOXIAO-LT", "766745052", true, "remote_control"),
+                controller("", "123456789", false, "watch_only"),
+            ]),
+            "LUOXIAO-LT（本账号 · 远程控制）、123456789（协助 · 仅观看）"
+        );
+        // 设备名、设备码、模式都没有：仍然说得出「有设备在控制」
+        assert_eq!(
+            controller_list_text(&[controller("  ", "", false, "")]),
+            "未知设备（协助 · 远程控制）"
+        );
+        assert_eq!(
+            controller_list_text(&[controller("OFFICE-PC", "123456789", false, "tools")]),
+            "OFFICE-PC（协助 · 仅工具）"
+        );
+    }
+
+    #[test]
+    fn device_info_texts_handle_missing_fields() {
+        assert_eq!(memory_text(0), "—");
+        assert_eq!(memory_text(512), "512 MB");
+        assert_eq!(memory_text(32605), "31.8 GB");
+        assert_eq!(memory_text(16384), "16.0 GB");
+        assert_eq!(
+            os_text("windows", "10.0.26300.10075"),
+            "windows 10.0.26300.10075"
+        );
+        assert_eq!(os_text("windows", ""), "windows");
+        assert_eq!(os_text("", "15.3"), "15.3");
+        assert_eq!(os_text("  ", "  "), "—");
+        assert_eq!(app_version_text("0.1.0", "x86_64"), "0.1.0 x86_64");
+        assert_eq!(app_version_text("0.1.0", ""), "0.1.0");
+        assert_eq!(app_version_text("", ""), "—");
     }
 
     #[test]

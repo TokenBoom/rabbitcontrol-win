@@ -30,9 +30,14 @@
 //! 挂起期间 `poll_invalidation` 持续上报、`rebuild` 持续返回可恢复错误，管线因此
 //! 把采集线程停靠在 500ms 退避的重试循环里，而不是空转轮询。
 //!
+//! # 多显示器
+//!
+//! 后端建在哪个显示器上由 [`DxgiConfig::display`]（显示器 ID）决定：core 在控制端切屏后
+//! 重建管线，把目标显示器的 ID 放进 `PipelineConfig.display_id` 交给平台层。可切换的
+//! 显示器列表、ID 的规则在 [`crate::displays`]。
+//!
 //! # 已知限制（v1）
 //!
-//! - 仅主适配器（SharedDevice 未绑定多适配器，多 GPU 多显示器场景未覆盖）；
 //! - 屏幕旋转未做坐标补偿；
 //! - 光标不并入帧内容（鼠标-only 更新按无内容帧丢弃，由控制端叠加）；
 //! - 脏区上报为全帧（`dirty: None`），上层按全帧处理。
@@ -173,7 +178,7 @@ struct DuplicationSource {
 }
 
 impl DuplicationSource {
-    /// 在独立设备上枚举目标输出并创建 duplication。
+    /// 在独立设备上打开目标显示器的输出并创建 duplication。
     fn new(display: u32) -> Result<Self> {
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
         let device = shared
@@ -181,7 +186,7 @@ impl DuplicationSource {
             .map_err(Error::InvalidConfig)?;
         let context = unsafe { device.GetImmediateContext() }
             .map_err(|e| Error::InvalidConfig(format!("取采集设备上下文失败：{e}")))?;
-        let output = unsafe { open_output(display) }?;
+        let output = crate::displays::open_output(display)?;
         let duplication = unsafe { output.DuplicateOutput(&device) }
             .map_err(|e| Error::InvalidConfig(format!("DuplicateOutput 失败：{e}")))?;
         let desc = unsafe { duplication.GetDesc() };
@@ -619,37 +624,6 @@ unsafe fn create_converter(
     })
 }
 
-/// 打开第 `index` 个显示输出（IDXGIOutput1）。
-unsafe fn open_output(index: u32) -> Result<IDXGIOutput1> {
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ERROR_NOT_FOUND,
-    };
-    let factory: IDXGIFactory1 = CreateDXGIFactory1()
-        .map_err(|e| Error::InvalidConfig(format!("CreateDXGIFactory1 失败：{e}")))?;
-    let mut adapter_index = 0u32;
-    loop {
-        let adapter: IDXGIAdapter1 = factory
-            .EnumAdapters1(adapter_index)
-            .map_err(|_| Error::InvalidConfig("未找到显示适配器".into()))?;
-        let mut output_index = 0u32;
-        loop {
-            match adapter.EnumOutputs(output_index) {
-                Ok(output) => {
-                    if output_index == index {
-                        return output.cast::<IDXGIOutput1>().map_err(|e| {
-                            Error::InvalidConfig(format!("输出不支持 duplication：{e}"))
-                        });
-                    }
-                    output_index += 1;
-                }
-                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(err) => return Err(Error::InvalidConfig(format!("枚举输出失败：{err}"))),
-            }
-        }
-        adapter_index += 1;
-    }
-}
-
 impl CaptureBackend for DxgiBackend {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
         self.refresh_suspension();
@@ -1050,65 +1024,6 @@ pub fn relay_self_check() -> std::result::Result<(u8, u8), String> {
         (luma, chroma)
     };
     Ok(sample)
-}
-
-/// 主屏逻辑分辨率（当前实现直接返回物理分辨率；HiDPI feature 按需启用）。
-pub fn main_display_logical_resolution() -> Option<Resolution> {
-    // HiDPI feature 未启用：直接取物理分辨率（scale 由调用方按需换算）
-    main_display_backing_resolution()
-}
-
-/// 主屏物理分辨率。
-pub fn main_display_backing_resolution() -> Option<Resolution> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    (w > 0 && h > 0).then(|| Resolution::new(w as u32, h as u32))
-}
-
-/// 显示模式预设。
-#[derive(Debug, Clone, Copy)]
-pub struct DisplayModePreset {
-    /// 宽（像素）。
-    pub width: u32,
-    /// 高（像素）。
-    pub height: u32,
-    /// 是否 HiDPI 模式。
-    pub is_hidpi: bool,
-}
-
-/// 枚举主屏可用显示模式（`EnumDisplaySettingsW`）。
-pub fn list_main_display_modes() -> Vec<DisplayModePreset> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
-    let mut modes = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut dm = DEVMODEW {
-        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-        ..Default::default()
-    };
-    let device_name: Vec<u16> = "\\\\.\\DISPLAY1"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        for mode in [
-            ENUM_CURRENT_SETTINGS,
-            windows::Win32::Graphics::Gdi::ENUM_REGISTRY_SETTINGS,
-        ] {
-            if EnumDisplaySettingsW(PCWSTR(device_name.as_ptr()), mode, &mut dm).as_bool() {
-                let key = (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmBitsPerPel);
-                if seen.insert(key) {
-                    modes.push(DisplayModePreset {
-                        width: dm.dmPelsWidth,
-                        height: dm.dmPelsHeight,
-                        is_hidpi: false,
-                    });
-                }
-            }
-        }
-    }
-    modes
 }
 
 #[cfg(test)]

@@ -83,6 +83,14 @@ pub struct App {
     page: Page,
     devices: Vec<MyDeviceInfo>,
     online_override: std::collections::HashMap<String, bool>,
+    /// 各设备此刻的活跃控制端（设备码 → 名单）；只记有人在控制的设备。
+    /// 来源：拉设备列表时的快照，以及信令实时推送的变更。
+    controlled: std::collections::HashMap<
+        String,
+        Vec<rc_client_core::signal_client::ActiveControllerSummary>,
+    >,
+    /// 「接管设备」确认框要连的设备码。
+    takeover_target: Option<String>,
     lan_codes: Vec<String>,
     history_tab_fav: bool,
     tick: u64,
@@ -106,6 +114,8 @@ pub struct App {
     reconnect_attempts: u32,
     /// 用户主动断开 → 不自动重连。
     manual_disconnect: bool,
+    /// 这次会话是被别的设备接管（顶掉）的：不自动重连，重连按钮改成「重新接管」。
+    session_preempted: bool,
     /// M3.6 独立会话窗口宿主。
     session_host: Option<crate::ui::session_window::SessionWindow>,
     /// 会话窗口是否处于全屏（Esc 退出用）。
@@ -247,6 +257,8 @@ impl App {
             page: Page::Devices,
             devices: Vec::new(),
             online_override: std::collections::HashMap::new(),
+            controlled: std::collections::HashMap::new(),
+            takeover_target: None,
             lan_codes: Vec::new(),
             history_tab_fav: false,
             tick: 0,
@@ -264,6 +276,7 @@ impl App {
             reconnect_target: None,
             reconnect_attempts: 0,
             manual_disconnect: false,
+            session_preempted: false,
             session_host: None,
             fullscreen: false,
             tool_panel_visible: false,
@@ -978,9 +991,42 @@ impl App {
                             self.apply_session_view();
                         }
                         Err(message) => {
-                            self.label("AssistError", &format!("连接失败：{message}"))?;
-                            self.set_session_overlay(&format!("连接失败：{message}"), false);
-                            self.set_visible("SessionReconnect", true)?;
+                            // 目标正被别的设备控制、而我们手上的名单过期了没拦住：问要不要接管。
+                            // 带着接管还被拒就不再问（那是别的原因，照常报错）
+                            if !launch.takeover && sess::is_target_in_session(&message) {
+                                self.open_takeover_prompt(&target_id, Some(&message))?;
+                                // 名单过期了：重新拉一遍，设备的「被控中」标记跟上
+                                self.refresh_devices_silently()?;
+                            } else {
+                                self.label("AssistError", &format!("连接失败：{message}"))?;
+                                self.set_session_overlay(&format!("连接失败：{message}"), false);
+                                self.set_visible("SessionReconnect", true)?;
+                            }
+                        }
+                    }
+                }
+                Event::DeviceDisconnectFinished(target, result) => {
+                    let name = self
+                        .devices
+                        .iter()
+                        .find(|d| d.device_id == target)
+                        .map(|d| self.device_name_of(d))
+                        .unwrap_or(target);
+                    match result {
+                        // 请求发出去了；那台设备的名单清空由信令推送回来，这里不抢先改
+                        Ok(()) => {
+                            self.label(
+                                "DevicesStatus",
+                                &format!("已请求断开 {name} 上的远程连接"),
+                            )?;
+                            self.set_visible("DevicesStatus", true)?;
+                        }
+                        Err(err) => {
+                            self.label(
+                                "DevicesStatus",
+                                &format!("断开 {name} 的远程连接失败：{err}"),
+                            )?;
+                            self.set_visible("DevicesStatus", true)?;
                         }
                     }
                 }
@@ -1090,44 +1136,23 @@ impl App {
                     self.approval_generation = None;
                     self.set_visible("HostApprovalOverlay", false)?;
                 }
-                rc_client_core::host_bridge::HostUpdate::ClientConnected { remote_addr } => {
+                rc_client_core::host_bridge::HostUpdate::ClientConnected { .. }
+                | rc_client_core::host_bridge::HostUpdate::OwnerConnected { .. } => {
                     self.approval_generation = None;
                     self.set_visible("HostApprovalOverlay", false)?;
                     self.host_session_start_tick = self.tick;
-                    self.host_rt.connected_peer = Some(remote_addr);
                     self.set_visible("HostBanner", true)?;
-                    self.on_host_assist_active(true)?;
-                }
-                rc_client_core::host_bridge::HostUpdate::OwnerConnected { remote_addr, .. } => {
-                    self.approval_generation = None;
-                    self.set_visible("HostApprovalOverlay", false)?;
-                    self.host_session_start_tick = self.tick;
-                    self.host_rt.connected_peer = Some(remote_addr);
-                    self.set_visible("HostBanner", true)?;
+                    self.refresh_host_banner()?;
                     self.on_host_assist_active(true)?;
                 }
                 rc_client_core::host_bridge::HostUpdate::ClientDisconnected { .. } => {
+                    // core 收尾时先清名单、后报断开：走到这里名单一定已经空了
                     self.set_visible("HostBanner", false)?;
                     self.on_host_assist_active(false)?;
                 }
-                rc_client_core::host_bridge::HostUpdate::ActiveControllersChanged {
-                    controllers,
-                } => {
-                    // core v0.2.8 多主控：连接 / 断开另有单独的更新，这份是权威名单，拿来对账——
-                    // 名单空了却还显示「被控中」就收横幅；名单里有人却没显示就补上
-                    match controllers.first() {
-                        None if self.host_rt.session_active => {
-                            self.set_visible("HostBanner", false)?;
-                            self.on_host_assist_active(false)?;
-                        }
-                        Some(controller) if !self.host_rt.session_active => {
-                            self.host_session_start_tick = self.tick;
-                            self.host_rt.connected_peer = Some(controller_label(controller));
-                            self.set_visible("HostBanner", true)?;
-                            self.on_host_assist_active(true)?;
-                        }
-                        _ => {}
-                    }
+                // core 的权威名单：横幅上「是谁在控制」按它来
+                rc_client_core::host_bridge::HostUpdate::ActiveControllersChanged { .. } => {
+                    self.refresh_host_banner()?
                 }
                 rc_client_core::host_bridge::HostUpdate::Error { message, ui_error } => {
                     // 被控服务报的错（DXGI 输出重置、证书、超时…）：按错误目录建议的形式显示，
@@ -1147,9 +1172,11 @@ impl App {
                 }
             }
         }
-        // 横幅计时（每 ~1s 刷新一次）
-        if self.host_rt.session_active && self.tick % 20 == 0 {
-            let secs = (self.tick - self.host_session_start_tick) * 50 / 1000;
+        // 横幅计时（每 ~1s 刷新一次；刚连上时立刻刷一次，从 00:00:00 起显示）
+        if self.host_rt.session_active
+            && (self.tick == self.host_session_start_tick || self.tick % 20 == 0)
+        {
+            let secs = (self.tick.saturating_sub(self.host_session_start_tick)) * 50 / 1000;
             let _ = self.label(
                 "BannerTimer",
                 &format!(
@@ -1161,6 +1188,23 @@ impl App {
             );
         }
         Ok(())
+    }
+
+    /// 被控横幅上「是谁在控制」：有 core 的名单按名单（设备名 · 本账号 / 协助 · 模式），
+    /// 名单还没到就先显示对方地址。
+    fn refresh_host_banner(&mut self) -> Result<()> {
+        let controllers = self.host_rt.controllers();
+        let text = if controllers.is_empty() {
+            self.host_rt.connected_peer.clone().unwrap_or_default()
+        } else {
+            sess::controller_list_text(
+                &controllers
+                    .iter()
+                    .map(rc_client_core::signal_client::ActiveControllerSummary::from)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        self.label("BannerSub", &text)
     }
 
     /// 「自适应」码率：流的尺寸或帧率变了，按像素率重算推荐码率并下发（与 macOS 的
@@ -1314,7 +1358,26 @@ impl App {
         }
         if !events.device_events.is_empty() {
             for event in events.device_events {
-                self.online_override.insert(event.device_id, event.online);
+                self.online_override
+                    .insert(event.device_id.clone(), event.online);
+                // 设备掉线后不可能还有人控制着它（服务端在它掉线时清空名单）
+                if !event.online {
+                    self.controlled.remove(&event.device_id);
+                }
+            }
+            self.render_devices()?;
+        }
+        // 同账号设备的「正在被谁控制」变了：更新标记；正要连的设备没人控制了，撤掉接管确认
+        if !events.control_states.is_empty() {
+            for (device_id, controllers) in events.control_states {
+                self.remember_controllers(&device_id, controllers);
+            }
+            if self
+                .takeover_target
+                .as_ref()
+                .is_some_and(|target| !self.controlled.contains_key(target))
+            {
+                self.close_modal()?;
             }
             self.render_devices()?;
         }
@@ -1413,6 +1476,11 @@ impl App {
                 session_running = false;
                 self.host_screen_hint = None;
             }
+            // core 在 `Ended` 之前先给一条结构化的断开说明。被别的设备接管（顶掉）的会话
+            // 不自动重连，重连按钮改成「重新接管」
+            if let SessionUpdate::Disconnected { preempted, .. } = &update {
+                self.session_preempted = *preempted;
+            }
             // 被控端锁屏 / 熄屏 → 采集挂起、没有画面，说明原因而不是让人对着黑屏等
             if let SessionUpdate::HostScreenState {
                 locked,
@@ -1427,9 +1495,18 @@ impl App {
                 self.pending_reconnect_tick = Some(self.tick + 40); // 2s
                 self.set_session_overlay(&format!("{reason}，自动重连中…"), true);
             }
-            // M3.7：异常断开（非用户主动）→ 最多 3 次自动重连，3s 间隔
-            if let SessionUpdate::Ended { reason, .. } = &update {
-                if !self.manual_disconnect && self.reconnect_attempts < 3 {
+            // M3.7：意外断线 → 最多 3 次自动重连，3s 间隔。
+            //
+            // 只重连 core 标了 `recoverable` 的：core 已经替我们排除了连接被别的设备接管、
+            // 目标正被控中、对端正常关闭、不可恢复的错误这几种。对端主动断开（被控端点了
+            // 「断开」）之后还自己连回去，等于不尊重对方的操作，还会在被控端再弹一次审批。
+            if let SessionUpdate::Ended {
+                reason,
+                recoverable,
+                ..
+            } = &update
+            {
+                if *recoverable && !self.manual_disconnect && self.reconnect_attempts < 3 {
                     self.reconnect_target = self.session.as_ref().map(|s| s.target_id.clone());
                     self.pending_reconnect_tick = Some(self.tick + 60); // 3s
                     self.set_session_overlay(
@@ -1606,6 +1683,18 @@ impl App {
                 self.render_history()
             }
             Action::DeviceConnect(code) => self.start_session(&code),
+            Action::DeviceInfo(device_id) => self.open_device_info(&device_id),
+            Action::DeviceDisconnect(device_id) => self.disconnect_device_control(&device_id),
+            Action::TakeoverConfirm => {
+                // 先取出来：`close_modal` 会清掉它
+                let target = self.takeover_target.take();
+                self.close_modal()?;
+                match target {
+                    Some(code) => self.launch_session(&code, true),
+                    None => Ok(()),
+                }
+            }
+            Action::TakeoverCancel => self.close_modal(),
             Action::ConnectSubmit => {
                 let text = self.find::<TextBox>("PeerCodeBox")?.Text()?.to_string();
                 let digits = digit_of(&text);
@@ -1863,11 +1952,8 @@ impl App {
             Action::HostRotateCode => self.on_host_rotate_code(),
             Action::CertRenew => self.on_cert_renew(),
             Action::BannerDisconnect => {
-                self.label(
-                    "AssistError",
-                    "被控链路尚未开放（M5）：当前没有活跃的被控会话。",
-                )?;
-                Ok(())
+                let local = self.local_device_id();
+                self.disconnect_device_control(&local)
             }
         }
     }
@@ -1975,19 +2061,6 @@ pub(crate) fn copy_to_clipboard(text: &str) {
         .SetText(HSTRING::from(text))
         .expect("填充剪贴板文本");
     let _ = Clipboard::SetContent(&package);
-}
-
-/// 活跃控制端在界面上显示的名字：设备名 → 设备码 → 会话 ID。
-fn controller_label(controller: &rc_client_core::host_bridge::ActiveControllerSession) -> String {
-    let by_name = controller.controller_device_name.trim();
-    let by_id = controller.controller_device_id.trim();
-    if !by_name.is_empty() {
-        by_name.to_string()
-    } else if !by_id.is_empty() {
-        by_id.to_string()
-    } else {
-        controller.session_id.clone()
-    }
 }
 
 #[cfg(test)]

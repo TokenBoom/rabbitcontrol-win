@@ -55,8 +55,9 @@ pub fn find_menu_item(root: &FrameworkElement, name: &str) -> Result<MenuFlyoutI
 }
 
 /// 设备行模板。内部命名控件：
-/// `RowName`/`RowCode`/`RowDot`/`RowState`/`RowLocal`/`RowLan`/
-/// `RowConnect`/`RowMore`/`RowFavItem`/`RowRenameItem`/`RowUnbindItem`/`RowWolItem`。
+/// `RowName`/`RowCode`/`RowDot`/`RowState`/`RowLocal`/`RowLan`/`RowControlled`/
+/// `RowConnect`/`RowMore`/`RowInfoItem`/`RowFavItem`/`RowRenameItem`/`RowWolItem`/
+/// `RowDisconnectItem`/`RowUnbindItem`。
 pub const DEVICE_ROW_XAML_STR: &str = r##"<Border
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -82,6 +83,9 @@ pub const DEVICE_ROW_XAML_STR: &str = r##"<Border
         <Border x:Name="RowLan" Background="#E7F8F0" CornerRadius="5" Padding="6,1" Visibility="Collapsed">
           <TextBlock Text="局域网" FontSize="11" Foreground="{ThemeResource SuccessBrush}"/>
         </Border>
+        <Border x:Name="RowControlled" Background="#DCE8FF" CornerRadius="5" Padding="6,1" Visibility="Collapsed">
+          <TextBlock Text="被控中" FontSize="11" Foreground="{ThemeResource AccentStrongBrush}"/>
+        </Border>
       </StackPanel>
       <StackPanel Orientation="Horizontal" Spacing="6">
         <Ellipse x:Name="RowDot" Width="7" Height="7" Fill="{ThemeResource OfflineBrush}" VerticalAlignment="Center"/>
@@ -95,10 +99,12 @@ pub const DEVICE_ROW_XAML_STR: &str = r##"<Border
         <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE712;" FontSize="14"/>
         <Button.Flyout>
           <MenuFlyout>
+            <MenuFlyoutItem x:Name="RowInfoItem" Text="设备信息"/>
             <MenuFlyoutItem x:Name="RowFavItem" Text="收藏 / 取消收藏"/>
             <MenuFlyoutItem x:Name="RowRenameItem" Text="重命名"/>
-            <MenuFlyoutItem x:Name="RowUnbindItem" Text="解除绑定"/>
             <MenuFlyoutItem x:Name="RowWolItem" Text="远程唤醒 (WOL)" Visibility="Collapsed"/>
+            <MenuFlyoutItem x:Name="RowDisconnectItem" Text="断开远程连接" Visibility="Collapsed"/>
+            <MenuFlyoutItem x:Name="RowUnbindItem" Text="解除绑定"/>
           </MenuFlyout>
         </Button.Flyout>
       </Button>

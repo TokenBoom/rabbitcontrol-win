@@ -192,6 +192,8 @@ impl App {
             return Ok(());
         }
         let online = snapshot.error_message.is_none() && snapshot.device_id.is_some();
+        // 要在 `refresh_devices_on_signal` 更新 `signal_online` 之前算：它记的是「上一次」的状态
+        let reconnected = online && !self.signal_online;
         let (dot_hex, state_text) = signal_status_line(snapshot.error_message.as_deref(), online);
         self.label("StatusText", &state_text)?;
         // 错误信息可能很长，状态行只放得下省略后的那截：完整的挂提示里
@@ -203,6 +205,10 @@ impl App {
                 .ctx(|| "设置状态圆点颜色".to_string())?;
         }
         self.refresh_devices_on_signal(online, snapshot.device_id.as_deref())?;
+        // 信令重新连上：断线期间网络环境可能变了（换了主网卡），把远程开机用的地址刷新一下
+        if reconnected {
+            let _ = self.runtime.refresh_wol_address();
+        }
         if let Some(id) = snapshot.device_id.as_deref() {
             self.label("LocalIdText", &server_config::format_device_id(id))?;
             if online && self.online_override.get(id) != Some(&true) {

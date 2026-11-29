@@ -90,6 +90,50 @@ pub fn run(origin: &str, email: &str, password: &str) -> Result<(), String> {
             device.os,
             state,
         );
+        // 这台设备登录时上报的硬件信息（旧版本的客户端不上报，显示「—」）
+        let or_dash = |text: &str| {
+            let text = text.trim();
+            if text.is_empty() {
+                "—".to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        println!(
+            "          版本 {} {} · 系统 {}",
+            or_dash(&device.app_version),
+            or_dash(&device.arch),
+            or_dash(&device.os_version),
+        );
+        println!(
+            "          处理器 {} · 显卡 {} · 内存 {}",
+            or_dash(&device.cpu_model),
+            or_dash(&device.gpu_model),
+            if device.total_memory_mb == 0 {
+                "—".to_string()
+            } else {
+                format!("{} MB", device.total_memory_mb)
+            },
+        );
+        // 网卡地址始终随设备信息上报（远程开机的唤醒地址也是它，不管开关开没开）
+        println!("          网卡 {}", or_dash(&device.mac_address));
+        // 此刻正在控制它的设备（被控端经信令上报；没人在控制时没有这一行）
+        for controller in &device.active_controllers {
+            println!(
+                "          正在被控：{}（{} · {}）",
+                if controller.controller_device_name.trim().is_empty() {
+                    controller.controller_device_id.as_str()
+                } else {
+                    controller.controller_device_name.trim()
+                },
+                if controller.is_owner {
+                    "本账号"
+                } else {
+                    "协助"
+                },
+                controller.mode,
+            );
+        }
     }
 
     println!("L1s 回归通过：探测 / 登录 / 设备列表 全部成功。");

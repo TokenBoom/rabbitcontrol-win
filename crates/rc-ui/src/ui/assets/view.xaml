@@ -791,6 +791,59 @@
               <Button x:Name="NoticeOk" Content="知道了" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right" Width="110"/>
             </StackPanel>
 
+            <!-- 接管确认：要连的设备正被别的设备控制着，接管会把对方断开 -->
+            <StackPanel x:Name="ModalTakeover" Spacing="12" Visibility="Collapsed">
+              <TextBlock x:Name="TakeoverMessage" Text="" FontSize="14" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" MaxWidth="380"/>
+              <TextBlock x:Name="TakeoverNote" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap" MaxWidth="380"/>
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                <Button x:Name="TakeoverCancel" Content="取消" Style="{StaticResource OutlineButton}" Width="96"/>
+                <Button x:Name="TakeoverConfirm" Content="接管设备" Style="{StaticResource PrimaryButton}" Width="110"/>
+              </StackPanel>
+            </StackPanel>
+
+            <!-- 设备信息：这台设备登录时上报的硬件与系统版本，以及此刻正在控制它的设备 -->
+            <StackPanel x:Name="ModalDeviceInfo" Spacing="12" Visibility="Collapsed">
+              <StackPanel Orientation="Horizontal" Spacing="14">
+                <Border Width="48" Height="48" CornerRadius="12" Background="{ThemeResource AccentSoftBrush}">
+                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="18" Foreground="{ThemeResource AccentStrongBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+                <StackPanel VerticalAlignment="Center" Spacing="2">
+                  <TextBlock x:Name="DeviceInfoName" Text="" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="310" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock x:Name="DeviceInfoCode" Text="" FontFamily="Consolas" Style="{StaticResource CaptionText}" MaxWidth="310"/>
+                </StackPanel>
+              </StackPanel>
+              <Border Height="1" Background="{ThemeResource DividerBrush}"/>
+              <TextBlock x:Name="DeviceInfoControllers" Text="" FontSize="13" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" MaxWidth="380" Visibility="Collapsed"/>
+              <Grid ColumnSpacing="16" RowSpacing="8">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="72"/>
+                  <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                  <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <TextBlock Text="处理器" Style="{StaticResource FieldLabel}"/>
+                <TextBlock x:Name="DeviceInfoCpu" Grid.Column="1" Text="" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" TextWrapping="Wrap" MaxWidth="292"/>
+                <TextBlock Text="显卡" Grid.Row="1" Style="{StaticResource FieldLabel}"/>
+                <TextBlock x:Name="DeviceInfoGpu" Grid.Row="1" Grid.Column="1" Text="" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" TextWrapping="Wrap" MaxWidth="292"/>
+                <TextBlock Text="内存" Grid.Row="2" Style="{StaticResource FieldLabel}"/>
+                <TextBlock x:Name="DeviceInfoMemory" Grid.Row="2" Grid.Column="1" Text="" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" TextWrapping="Wrap" MaxWidth="292"/>
+                <TextBlock Text="系统" Grid.Row="3" Style="{StaticResource FieldLabel}"/>
+                <TextBlock x:Name="DeviceInfoOs" Grid.Row="3" Grid.Column="1" Text="" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" TextWrapping="Wrap" MaxWidth="292"/>
+                <TextBlock Text="网卡" Grid.Row="4" Style="{StaticResource FieldLabel}"/>
+                <TextBlock x:Name="DeviceInfoMac" Grid.Row="4" Grid.Column="1" Text="" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" TextWrapping="Wrap" MaxWidth="292"/>
+                <TextBlock Text="版本" Grid.Row="5" Style="{StaticResource FieldLabel}"/>
+                <TextBlock x:Name="DeviceInfoVersion" Grid.Row="5" Grid.Column="1" Text="" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" TextWrapping="Wrap" MaxWidth="292"/>
+              </Grid>
+              <TextBlock Text="硬件信息由这台设备上次登录时上报；旧版本的客户端不上报，显示为「—」" Style="{StaticResource CaptionText}" TextWrapping="Wrap" MaxWidth="380"/>
+              <Button x:Name="DeviceInfoClose" Content="关闭" Style="{StaticResource OutlineButton}" HorizontalAlignment="Right" Width="96"/>
+            </StackPanel>
+
             <!-- 关于 -->
             <StackPanel x:Name="ModalAbout" Spacing="12" Visibility="Collapsed">
               <StackPanel Orientation="Horizontal" Spacing="14">

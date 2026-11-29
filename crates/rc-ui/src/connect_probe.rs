@@ -154,7 +154,8 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
     let _ = runtime.set_wol_enabled(prefs.allow_wol);
     wait_signal_online(&runtime)?;
     eprintln!("[probe] 请求连接 {code} …");
-    let grant = runtime.request_connect(code, sess::CONNECT_TIMEOUT)?;
+    // 探针不带「接管」：目标正被别的设备控制时如实失败，正好用来验证服务端的这层门禁
+    let grant = runtime.request_connect(code, sess::CONNECT_TIMEOUT, false)?;
     // 建连时请求的帧率（默认 60）
     let start_fps: u32 = flag_value(args, "--fps")
         .and_then(|value| value.parse().ok())

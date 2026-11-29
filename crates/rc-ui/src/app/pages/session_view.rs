@@ -82,10 +82,8 @@ impl App {
                 });
             }
             SessionPointerEvent::Wheel { delta } => {
-                handle.send_input(InputEvent::MouseWheel {
-                    delta: sess::wheel_to_lines(delta as i16),
-                    horizontal: false,
-                });
+                // 经 core 的会话级累加器：按行上报，精密触控板的小增量攒够一行才发（见 `wheel_event`）
+                handle.send_ui_input(&sess::wheel_event(delta), video);
             }
         }
         Ok(())
@@ -204,7 +202,33 @@ impl App {
         true
     }
 
+    /// 发起连接（设备行「连接」、设备码框、收藏、自动重连都走这里）。
+    ///
+    /// 目标正被别的设备控制着时先问要不要接管：直接连会被服务端以「目标设备正在被控制」
+    /// 拒绝；接管则把现有的控制端断开。名单过期、没拦住的情况在连接失败后补问
+    /// （见 `Event::SessionLaunched`）。
     pub(crate) fn start_session(&mut self, code: &str) -> Result<()> {
+        if !self.logged_in {
+            self.label("AssistError", "请先登录。")?;
+            return Ok(());
+        }
+        if self.runtime.snapshot().and_then(|s| s.device_id).is_none() {
+            self.label("AssistError", "信令尚未在线，请稍候重试。")?;
+            return Ok(());
+        }
+        let self_id = self.runtime.snapshot().and_then(|s| s.device_id);
+        let controllers = self.controlled.get(code).map(Vec::as_slice).unwrap_or(&[]);
+        if sess::takeover_needed(controllers, self_id.as_deref()) {
+            return self.open_takeover_prompt(code, None);
+        }
+        self.launch_session(code, false)
+    }
+
+    /// 真正发起连接：建会话窗口，后台线程向服务端要连接凭据。
+    ///
+    /// `takeover`：带着「接管」去要凭据（目标正被控制时只有同账号带接管才放行）。
+    pub(crate) fn launch_session(&mut self, code: &str, takeover: bool) -> Result<()> {
+        // 接管确认框开着的时候登录态可能已经变了（登出、被顶下线）
         if !self.logged_in {
             self.label("AssistError", "请先登录。")?;
             return Ok(());
@@ -261,8 +285,16 @@ impl App {
         // M3.6：会话 UI 迁入独立窗口；主窗口留在当前页。
         // 先把会话窗口建出来，再改它里面的元素（顺序反了查找会落空）。
         self.host_screen_hint = None;
+        self.session_preempted = false;
         self.ensure_session_window(&name)?;
-        self.set_session_overlay("正在连接…", true);
+        self.set_session_overlay(
+            if takeover {
+                "正在接管…"
+            } else {
+                "正在连接…"
+            },
+            true,
+        );
         let _ = self.set_visible("SessionReconnect", false);
         // 画面面板的交换链必须在界面线程创建，再随会话交给渲染器。不交的话，解码出来的
         // 画面只会画在一个看不见的离屏表面上，会话窗口一直是黑的。
@@ -273,7 +305,7 @@ impl App {
         let code = code.to_string();
         thread::spawn(move || {
             let result = runtime
-                .request_connect(&code, sess::CONNECT_TIMEOUT)
+                .request_connect(&code, sess::CONNECT_TIMEOUT, takeover)
                 .and_then(|grant| sess::build_session_config(&manager, grant, &params));
             let outcome = match result {
                 Ok(cfg) => Ok(SessionHandle::spawn_with_surface(cfg, Some(surface))),
@@ -284,12 +316,54 @@ impl App {
                     result: outcome,
                     target_id: code,
                     target_name: name,
+                    takeover,
                 }),
                 String::new(),
                 String::new(),
             ));
         });
         Ok(())
+    }
+
+    /// 「接管设备」确认框：`note` 是连接失败时服务端给的说法（连接前拦下的没有）。
+    pub(crate) fn open_takeover_prompt(&mut self, code: &str, note: Option<&str>) -> Result<()> {
+        self.takeover_target = Some(code.to_string());
+        let name = self
+            .devices
+            .iter()
+            .find(|d| d.device_id == code)
+            .map(|d| self.device_name_of(d))
+            .unwrap_or_else(|| code.to_string());
+        self.label(
+            "TakeoverMessage",
+            &format!("{name} 正在被远程控制。接管后，正在控制它的设备会被断开。"),
+        )?;
+        let who = self
+            .controlled
+            .get(code)
+            .map(|controllers| sess::controller_list_text(controllers))
+            .unwrap_or_default();
+        let note = match note {
+            Some(note) if !note.trim().is_empty() => note.to_string(),
+            _ => String::new(),
+        };
+        self.label(
+            "TakeoverNote",
+            &format!(
+                "正在控制它的设备：{}{}",
+                if who.is_empty() { "未知" } else { &who },
+                if note.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{note}）")
+                }
+            ),
+        )?;
+        // 会话窗口先收掉：确认之后会重新建连，留着它只会显示一句「连接失败」
+        if let Some(host) = self.session_host.take() {
+            host.close();
+        }
+        self.open_modal(super::chrome::Modal::Takeover, "接管设备")
     }
 
     pub(crate) fn apply_session_view(&mut self) {
@@ -336,6 +410,16 @@ impl App {
                 let _ = self.set_visible("SessionBackendChip", false);
                 self.set_session_overlay(&format!("连接已断开：{reason}"), false);
                 let _ = self.set_visible("SessionReconnect", true);
+                // 被别的设备接管后不自动重连（core 的约定）：按钮改成「重新接管」，
+                // 点了会先问要不要顶掉对方
+                let _ = self.tooltip(
+                    "SessionReconnect",
+                    if self.session_preempted {
+                        "重新接管"
+                    } else {
+                        "重新连接"
+                    },
+                );
                 let _ = self.set_visible("SessionHudPanel", false);
             }
         }

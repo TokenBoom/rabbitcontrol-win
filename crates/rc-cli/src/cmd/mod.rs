@@ -34,6 +34,9 @@ pub enum Command {
         /// 创建 duplication 后先静置多久再取帧（秒）。
         #[arg(long, default_value_t = 0)]
         settle: u64,
+        /// 采哪块显示器：0 = 主显示器，其余是 `probe` 列出的显示器 ID（多显示器切屏走的就是这条路径）。
+        #[arg(long, default_value_t = 0)]
+        display: u32,
     },
     /// 合成帧 → 编码 → 解码 → 读回校验，单独验证编解码链路（不经过采集）。
     HwLoop {
@@ -138,9 +141,11 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             run_probe();
             Ok(ExitCode::SUCCESS)
         }
-        Command::CaptureProbe { duration, settle } => {
-            capture_probe::run(duration, settle).map(|()| ExitCode::SUCCESS)
-        }
+        Command::CaptureProbe {
+            duration,
+            settle,
+            display,
+        } => capture_probe::run(duration, settle, display).map(|()| ExitCode::SUCCESS),
         Command::HwLoop {
             width,
             height,
@@ -206,7 +211,7 @@ fn run_probe() {
         Err(err) => println!("  探测失败：{err}"),
     }
 
-    println!("== 显示输出 ==");
+    println!("== 显示输出（DXGI；坐标按本进程的 DPI 感知换算，只作参考）==");
     match rc_capture_win::probe::probe_outputs() {
         Ok(outputs) if outputs.is_empty() => println!("  （未发现任何输出）"),
         Ok(outputs) => {
@@ -230,6 +235,61 @@ fn run_probe() {
         }
         Err(err) => println!("  探测失败：{err}"),
     }
+
+    // 被控端真正上报给控制端的两张表：可切换的显示器、主显示器的分辨率档位
+    println!("== 显示器（被控端上报的，物理像素）==");
+    let displays = rc_capture_win::list_online_displays();
+    if displays.is_empty() {
+        println!("  （没有接入桌面的显示器）");
+    }
+    for display in &displays {
+        println!(
+            "  {}{} ID {}：{}×{} @ ({}, {})",
+            display.name,
+            if display.is_main { " [主]" } else { "" },
+            display.id,
+            display.width,
+            display.height,
+            display.origin_x,
+            display.origin_y,
+        );
+    }
+    println!("== 分辨率档位（主显示器，从大到小）==");
+    let modes = rc_capture_win::list_main_display_modes();
+    if modes.is_empty() {
+        println!("  （没查到可用的显示模式）");
+    }
+    for mode in &modes {
+        println!("  {}×{}", mode.width, mode.height);
+    }
+
+    // 与登录 / 信令注册时自动附带给服务端的是同一份
+    println!("== 本机硬件信息（上报给服务端的）==");
+    let info = rc_client_core::platform::device_hardware_info();
+    let or_dash = |text: &str| {
+        if text.is_empty() {
+            "—".to_string()
+        } else {
+            text.to_string()
+        }
+    };
+    println!("  处理器：{}", or_dash(&info.cpu_model));
+    println!(
+        "  内存：{}",
+        if info.total_memory_mb == 0 {
+            "—".to_string()
+        } else {
+            format!("{} MB", info.total_memory_mb)
+        }
+    );
+    println!("  系统版本：{}", or_dash(&info.os_version));
+    println!("  显卡：{}", or_dash(&info.gpu_model));
+    // 主网卡地址：始终上报（远程开机的唤醒地址也是它），找不到可用的物理网卡才是「—」
+    println!("  网卡地址：{}", or_dash(&info.mac_address));
+    println!(
+        "  应用版本：{}",
+        rc_client_core::platform::current_app_version()
+    );
 
     for (title, list, result) in [
         (

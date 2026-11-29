@@ -1,0 +1,474 @@
+//! 显示器枚举与显示模式（FFI 边界模块）。
+//!
+//! 被控端的「多显示器」与「分辨率档位」都从这里取数，主界面 / 后台被控进程 / 诊断
+//! 命令行共用这一份实现：
+//!
+//! - [`list_online_displays`]：当前接入桌面的显示器。core 把它变成 `DisplaysState`
+//!   通告给控制端，控制端画质菜单里「显示器」一组与之对应，主显示器排在最前；
+//! - [`open_output`]：按显示器 ID 打开 DXGI 输出，采集后端在它上面建桌面复制；
+//! - [`list_main_display_modes`]：主显示器的可用显示模式（宽高比与桌面一致、不超过桌面
+//!   尺寸）。core 把每一项直接变成控制端的一个分辨率档位——选了之后采的是缩放后的画面，
+//!   本机显示器的物理模式不变；
+//! - [`main_display_backing_resolution`] / [`main_display_logical_resolution`]：主显示器的
+//!   物理 / 逻辑分辨率。
+//!
+//! # 显示器 ID
+//!
+//! ID 取设备名 `\\.\DISPLAYn` 里的 `n`，`0` 保留给「主显示器」：一次会话内稳定，控制端
+//! 切屏时原样回传。设备名解析不出数字的输出分到一个没被占用的正整数，保证不重号。
+//!
+//! # 坐标与尺寸一律取自显示模式
+//!
+//! 每个显示器的位置与大小都来自它的当前显示模式（`EnumDisplaySettingsW`：`dmPosition`、
+//! `dmPelsWidth`、`dmPelsHeight`），是物理像素、虚拟桌面坐标系，**不随进程的 DPI 感知
+//! 变化**。DXGI 输出描述里的 `DesktopCoordinates` 不能用：系统会按调用进程的 DPI 感知
+//! 虚拟化它（本机 4K + 125% 实测，不带 DPI 清单的进程拿到 3072×1728，显示模式是
+//! 3840×2160）。core 切屏时把这里报的原点与尺寸原样交给输入注入器（`set_screen_bounds`），
+//! 必须与桌面复制出来的帧尺寸、`SendInput` 虚拟屏绝对坐标是同一套单位。
+//!
+//! 安全性：`unsafe` 仅限 windows-rs 投影调用点与 `DEVMODEW` 联合体字段读取，输出参数
+//! 均为栈变量。
+
+#![allow(unsafe_code)]
+
+use windows::core::Interface;
+use windows::Win32::Foundation::POINTL;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+    DXGI_ERROR_NOT_FOUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    ENUM_DISPLAY_SETTINGS_MODE, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+};
+
+use rc_types::{Error, Resolution, Result};
+use rc_win32core::wide_to_string;
+
+/// 分辨率档位里保留的最小模式：再小的是文本模式 / 兼容模式，当成远控分辨率没有意义。
+const MIN_MODE_WIDTH: u32 = 640;
+const MIN_MODE_HEIGHT: u32 = 480;
+/// 宽高比容差（相对）：Windows 会把 4:3、5:4 的老模式一并列出来，在 16:9 的屏上选了
+/// 只会把桌面压变形。缩放后宽高比与桌面差这么多以上的档位不列。
+const ASPECT_TOLERANCE: f64 = 0.02;
+
+/// 接入桌面的一个显示器。
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnlineDisplay {
+    /// 显示器 ID（见模块文档；主显示器是其设备名里的编号，不会是 0）。
+    pub id: u32,
+    /// 展示名（如 `"显示器 1"`）。
+    pub name: String,
+    /// 虚拟桌面坐标系里的原点（物理像素）。
+    pub origin_x: f64,
+    /// 虚拟桌面坐标系里的纵坐标（物理像素）。
+    pub origin_y: f64,
+    /// 宽（物理像素，已含旋转）。
+    pub width: u32,
+    /// 高（物理像素，已含旋转）。
+    pub height: u32,
+    /// 是否主显示器。
+    pub is_main: bool,
+}
+
+/// 某个显示器的当前显示模式里，被控端关心的那几项（物理像素）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CurrentMode {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+/// 接入桌面的 DXGI 输出（枚举的中间结果，[`list_online_displays`] 与 [`open_output`] 共用）。
+struct AttachedOutput {
+    output: IDXGIOutput,
+    device_name: String,
+    is_main: bool,
+}
+
+/// 从设备名（`\\.\DISPLAYn`）里取出显示器编号；不是这个格式时返回 `None`。
+fn display_number(device_name: &str) -> Option<u32> {
+    let (_, number) = device_name.rsplit_once("DISPLAY")?;
+    number.parse().ok().filter(|n| *n > 0)
+}
+
+/// 给一组设备名分配显示器 ID：能解析的用编号，其余的补最小的未占用正整数。
+///
+/// 返回值与入参一一对应。两个输出解析出同一个编号（不该发生）时后到的那个改用补位，
+/// 保证 ID 在一次枚举里唯一。
+fn assign_ids(device_names: &[String]) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(device_names.len());
+    let mut used = std::collections::HashSet::new();
+    for name in device_names {
+        let parsed = display_number(name).filter(|id| used.insert(*id));
+        ids.push(parsed);
+    }
+    for (slot, name) in ids.iter_mut().zip(device_names) {
+        if slot.is_none() {
+            let mut candidate = 1u32;
+            while !used.insert(candidate) {
+                candidate += 1;
+            }
+            eprintln!("[displays] 输出 {name} 的设备名解析不出编号，按 {candidate} 编号");
+            *slot = Some(candidate);
+        }
+    }
+    ids.into_iter()
+        .map(|id| id.expect("上面已保证每个输出都有编号"))
+        .collect()
+}
+
+/// 主显示器的设备名（主显示器的左上角固定在虚拟桌面原点）。
+fn primary_device_name() -> Option<String> {
+    let monitor = unsafe {
+        MonitorFromPoint(
+            windows::Win32::Foundation::POINT { x: 0, y: 0 },
+            MONITOR_DEFAULTTOPRIMARY,
+        )
+    };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+        return None;
+    }
+    let name = wide_to_string(&info.szDevice);
+    (!name.is_empty()).then_some(name)
+}
+
+/// 枚举全部接入桌面的输出（跨适配器），顺带标出主显示器。
+fn enumerate_attached() -> Result<Vec<AttachedOutput>> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
+        .map_err(|e| Error::InvalidConfig(format!("CreateDXGIFactory1 失败：{e}")))?;
+    let primary = primary_device_name();
+    let mut attached = Vec::new();
+    let mut adapter_index = 0u32;
+    loop {
+        let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(adapter_index) } {
+            Ok(adapter) => adapter,
+            Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(err) => {
+                return Err(Error::InvalidConfig(format!(
+                    "EnumAdapters1({adapter_index}) 失败：{err}"
+                )));
+            }
+        };
+        adapter_index += 1;
+        let mut output_index = 0u32;
+        loop {
+            let output = match unsafe { adapter.EnumOutputs(output_index) } {
+                Ok(output) => output,
+                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(err) => {
+                    return Err(Error::InvalidConfig(format!(
+                        "EnumOutputs({output_index}) 失败：{err}"
+                    )));
+                }
+            };
+            output_index += 1;
+            // 未接入桌面的输出不能建桌面复制，也不该出现在可切换的显示器列表里
+            let desc = match unsafe { output.GetDesc() } {
+                Ok(desc) if desc.AttachedToDesktop.as_bool() => desc,
+                Ok(_) => continue,
+                Err(err) => {
+                    return Err(Error::InvalidConfig(format!("输出 GetDesc 失败：{err}")));
+                }
+            };
+            let device_name = wide_to_string(&desc.DeviceName);
+            attached.push(AttachedOutput {
+                output,
+                is_main: primary.as_deref() == Some(device_name.as_str()),
+                device_name,
+            });
+        }
+    }
+    // 主显示器优先
+    attached.sort_by_key(|output| !output.is_main);
+    Ok(attached)
+}
+
+/// 显示器 `device_name` 的当前显示模式（位置与尺寸）。
+fn current_mode(device_name: &str) -> Option<CurrentMode> {
+    let device_name: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let queried = unsafe {
+        EnumDisplaySettingsW(
+            windows::core::PCWSTR(device_name.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+    };
+    if !queried.as_bool() || mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0 {
+        return None;
+    }
+    // SAFETY: `dmPosition` 是 `POINTL`（两个 i32），任何位模式都有效；当前模式一定带位置。
+    let POINTL { x, y } = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
+    Some(CurrentMode {
+        x,
+        y,
+        width: mode.dmPelsWidth,
+        height: mode.dmPelsHeight,
+    })
+}
+
+/// 当前接入桌面的显示器，主显示器排最前。
+pub fn list_online_displays() -> Vec<OnlineDisplay> {
+    let attached = match enumerate_attached() {
+        Ok(attached) => attached,
+        Err(err) => {
+            eprintln!("[displays] 枚举显示器失败：{err}");
+            return Vec::new();
+        }
+    };
+    let names: Vec<String> = attached
+        .iter()
+        .map(|output| output.device_name.clone())
+        .collect();
+    let ids = assign_ids(&names);
+    attached
+        .into_iter()
+        .zip(ids)
+        .filter_map(|(output, id)| {
+            // 查不到当前模式的输出（刚被拔掉、驱动正在重配）先不报
+            let mode = current_mode(&output.device_name)?;
+            Some(OnlineDisplay {
+                id,
+                name: format!("显示器 {id}"),
+                origin_x: f64::from(mode.x),
+                origin_y: f64::from(mode.y),
+                width: mode.width,
+                height: mode.height,
+                is_main: output.is_main,
+            })
+        })
+        .collect()
+}
+
+/// 按显示器 ID 打开 DXGI 输出（[`crate::dxgi`] 在它上面建桌面复制）。
+///
+/// `display` 为 `0` 时取主显示器，否则取 [`list_online_displays`] 里同一 ID 的那个。
+/// 找不到（ID 不存在，或者还没有任何显示器接入桌面）时返回 `Err`。
+pub(crate) fn open_output(display: u32) -> Result<IDXGIOutput1> {
+    let attached = enumerate_attached()?;
+    let ids = assign_ids(
+        &attached
+            .iter()
+            .map(|output| output.device_name.clone())
+            .collect::<Vec<_>>(),
+    );
+    let target = if display == 0 {
+        // 上面已按主显示器优先排好序；一个主显示器都没标出来（不该发生）时取第一个
+        attached
+            .into_iter()
+            .zip(ids)
+            .next()
+            .map(|(output, _)| output)
+    } else {
+        attached
+            .into_iter()
+            .zip(ids)
+            .find(|(_, id)| *id == display)
+            .map(|(output, _)| output)
+    };
+    let Some(target) = target else {
+        return Err(Error::InvalidConfig(format!(
+            "找不到 ID 为 {display} 的显示器"
+        )));
+    };
+    target
+        .output
+        .cast::<IDXGIOutput1>()
+        .map_err(|e| Error::InvalidConfig(format!("输出不支持 duplication：{e}")))
+}
+
+/// 主显示器当前显示模式的位置与尺寸。
+fn primary_mode() -> Option<CurrentMode> {
+    current_mode(&primary_device_name()?)
+}
+
+/// 主显示器物理分辨率。
+pub fn main_display_backing_resolution() -> Option<Resolution> {
+    let mode = primary_mode()?;
+    Some(Resolution::new(mode.width, mode.height))
+}
+
+/// 主显示器逻辑分辨率（当前实现直接返回物理分辨率；HiDPI feature 按需启用）。
+pub fn main_display_logical_resolution() -> Option<Resolution> {
+    // HiDPI feature 未启用：直接取物理分辨率（scale 由调用方按需换算）
+    main_display_backing_resolution()
+}
+
+/// 显示模式预设。
+#[derive(Debug, Clone, Copy)]
+pub struct DisplayModePreset {
+    /// 宽（像素）。
+    pub width: u32,
+    /// 高（像素）。
+    pub height: u32,
+    /// 是否 HiDPI 模式。
+    pub is_hidpi: bool,
+}
+
+/// 枚举主显示器可用的显示模式，作为控制端的分辨率档位（见模块文档）。
+///
+/// 从大到小排列；查不到主显示器时返回空表（core 此时只给控制端原生分辨率一档）。
+pub fn list_main_display_modes() -> Vec<DisplayModePreset> {
+    let Some(device_name) = primary_device_name() else {
+        return Vec::new();
+    };
+    let Some(current) = current_mode(&device_name) else {
+        return Vec::new();
+    };
+    let mut modes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let device_name: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut index = 0u32;
+    loop {
+        let mut mode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let more = unsafe {
+            EnumDisplaySettingsW(
+                windows::core::PCWSTR(device_name.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(index),
+                &mut mode,
+            )
+        };
+        if !more.as_bool() {
+            break;
+        }
+        index += 1;
+        let (width, height) = (mode.dmPelsWidth, mode.dmPelsHeight);
+        if mode.dmBitsPerPel != 32 || !mode_usable(width, height, (current.width, current.height)) {
+            continue;
+        }
+        if seen.insert((width, height)) {
+            modes.push(DisplayModePreset {
+                width,
+                height,
+                // Windows 被控端没有启用 HiDPI 逻辑档位：一律按物理模式上报
+                is_hidpi: false,
+            });
+        }
+    }
+    modes.sort_by_key(|mode| std::cmp::Reverse((mode.height, mode.width)));
+    modes
+}
+
+/// 一个显示模式能不能当成分辨率档位：尺寸在范围内，宽高比与桌面一致。
+fn mode_usable(width: u32, height: u32, desktop: (u32, u32)) -> bool {
+    let Some(aspect) = aspect_ratio(width, height) else {
+        return false;
+    };
+    let Some(desktop_aspect) = aspect_ratio(desktop.0, desktop.1) else {
+        return false;
+    };
+    width >= MIN_MODE_WIDTH
+        && height >= MIN_MODE_HEIGHT
+        && width <= desktop.0
+        && height <= desktop.1
+        && (aspect - desktop_aspect).abs() <= desktop_aspect * ASPECT_TOLERANCE
+}
+
+fn aspect_ratio(width: u32, height: u32) -> Option<f64> {
+    (width > 0 && height > 0).then(|| f64::from(width) / f64::from(height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_number_comes_from_display_name_suffix() {
+        assert_eq!(display_number(r"\\.\DISPLAY1"), Some(1));
+        assert_eq!(display_number(r"\\.\DISPLAY12"), Some(12));
+        assert_eq!(display_number(r"\\.\DISPLAY0"), None);
+        assert_eq!(display_number("DISPLAY7x"), None);
+        assert_eq!(display_number(""), None);
+    }
+
+    #[test]
+    fn ids_follow_device_numbers_and_fill_gaps() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // 正常情况：ID 就是设备名里的编号，与顺序无关
+        assert_eq!(
+            assign_ids(&names(&[r"\\.\DISPLAY2", r"\\.\DISPLAY1"])),
+            [2, 1]
+        );
+        // 解析不出编号的输出补最小的未占用正整数
+        assert_eq!(
+            assign_ids(&names(&[r"\\.\DISPLAY3", "weird", r"\\.\DISPLAY1"])),
+            [3, 2, 1]
+        );
+        // 重号时后到的改用补位
+        assert_eq!(
+            assign_ids(&names(&[r"\\.\DISPLAY4", r"\\.\DISPLAY4"])),
+            [4, 1]
+        );
+    }
+
+    #[test]
+    fn modes_keep_same_aspect_and_drop_tiny_or_oversized_ones() {
+        let desktop = (3840, 2160);
+        // 16:9 的常见档位都保留
+        for (width, height) in [
+            (3840, 2160),
+            (2560, 1440),
+            (1920, 1080),
+            (1280, 720),
+            (1024, 576),
+        ] {
+            assert!(mode_usable(width, height, desktop), "{width}×{height}");
+        }
+        // 4:3 / 5:4 的兼容模式：会把桌面压变形，不列
+        assert!(!mode_usable(1024, 768, desktop));
+        assert!(!mode_usable(1280, 1024, desktop));
+        // 太小、比桌面大、零尺寸
+        assert!(!mode_usable(640, 360, desktop));
+        assert!(!mode_usable(4096, 2304, desktop));
+        assert!(!mode_usable(0, 0, desktop));
+        // 1024×600 这类 16:9.375 的上网本模式：与 16:9 差 4%，不列
+        assert!(!mode_usable(1024, 600, desktop));
+    }
+
+    #[test]
+    fn real_machine_queries_report_physical_pixels() {
+        // 不关心具体值（CI 机器上是哪种拓扑都有可能），只保证查询不卡住、不 panic，
+        // 以及几条在任何拓扑下、任何 DPI 感知下都成立的不变量
+        let started = std::time::Instant::now();
+        let displays = list_online_displays();
+        let backing = main_display_backing_resolution();
+        let modes = list_main_display_modes();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        // 主显示器至多一个；ID 不重号
+        assert!(displays.iter().filter(|d| d.is_main).count() <= 1);
+        let ids: std::collections::HashSet<u32> = displays.iter().map(|d| d.id).collect();
+        assert_eq!(ids.len(), displays.len());
+        // 主显示器排最前，尺寸就是它当前的显示模式（物理像素——本测试进程不带 DPI 清单，
+        // 这里相等说明尺寸没有随 DPI 感知被虚拟化）
+        if let (Some(main), Some(current)) = (displays.first(), backing) {
+            assert!(main.is_main);
+            assert_eq!((main.width, main.height), (current.width, current.height));
+        }
+        // 分辨率档位从大到小，当前分辨率一定在里面
+        if let Some(current) = backing {
+            assert!(modes
+                .iter()
+                .any(|mode| (mode.width, mode.height) == (current.width, current.height)));
+            assert!(modes
+                .windows(2)
+                .all(|pair| pair[0].height >= pair[1].height));
+        }
+    }
+}

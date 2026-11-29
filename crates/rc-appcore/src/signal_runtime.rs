@@ -15,8 +15,8 @@ use rc_client_core::auth_client::AuthSessionManager;
 use rc_client_core::lan_discovery::LanDiscoveryHandle;
 use rc_client_core::server_config::ServerStatusSnapshot;
 use rc_client_core::signal_client::{
-    ConnectGrant, DeviceStatusEvent, RelayIncoming, SignalClientHandle, SignalClientOptions,
-    TokenProvider, TokenRefresher,
+    ActiveControllerSummary, ConnectGrant, DeviceStatusEvent, RelayIncoming, SignalClientHandle,
+    SignalClientOptions, TokenProvider, TokenRefresher,
 };
 
 use crate::auth_text;
@@ -32,6 +32,8 @@ pub struct RuntimeEvents {
     pub kicked_reason: Option<String>,
     /// M5：入站中继会话请求（本端作为被控端），App 决定 offer 给 host 或快速拒绝。
     pub host_incoming: Vec<RelayIncoming>,
+    /// 同账号设备「正在被谁控制」的名单变化（设备码 → 活跃控制端；空名单 = 已无人控制）。
+    pub control_states: Vec<(String, Vec<ActiveControllerSummary>)>,
 }
 
 struct Inner {
@@ -198,6 +200,8 @@ impl SignalRuntime {
             while let Some(incoming) = signal.try_recv_incoming() {
                 events.host_incoming.push(incoming);
             }
+            // 同账号设备的被控名单变化（设备列表据此显示「正在被谁控制」）
+            events.control_states = signal.drain_control_state_events();
         }
         events
     }
@@ -217,37 +221,71 @@ impl SignalRuntime {
 
     /// 实时开关「远程唤醒本机」的上报（Wake-on-LAN）。
     ///
-    /// 开：把主网卡 MAC（由平台钩子按用户偏好决定给不给）和开关一起报给服务端；
-    /// 关：撤回。信令还没连上时发送会失败，但值已经记进客户端，重连后的注册帧
-    /// 会带上——调用方在离线时可以忽略这个错误。
+    /// 网卡地址始终留在信令客户端里（core 建客户端时已经读过一次，这里再读一遍是为了
+    /// 跟上网络环境的变化，比如换了主网卡）；能不能被唤醒只看这个开关——服务端按
+    /// 「开关打开**且**有网卡地址」判定，所以关着的时候地址虽然还在服务端，也不会被唤醒。
+    /// 打开时 core 发出的那一帧同时带着地址和开关，不用再等地址报上去。
+    ///
+    /// 信令还没连上时发送会失败，但两个值都已经记进客户端，重连后的注册帧会带上——
+    /// 调用方在离线时可以忽略这个错误。
     pub fn set_wol_enabled(&self, enabled: bool) -> Result<(), String> {
         let inner = self.inner.lock().expect("信令运行时锁");
         let Some(signal) = inner.signal.as_ref() else {
             return Ok(());
         };
-        // `set_mac_addr(None)` 只清本地缓存、不发帧：所以关的时候顺序是「先清、再报关」
-        let mac = if enabled {
-            rc_client_core::platform::primary_mac_address()
-        } else {
-            None
-        };
-        let _ = signal.set_mac_addr(mac);
+        // 先刷新地址、再报关：两帧都会带着地址，顺序反了的话前一帧是「旧地址 + 新开关」。
+        // 地址取不到或格式不合法时 core 会报错并保留原来的值，不影响后面的开关。
+        let _ = signal.set_mac_addr(rc_client_core::platform::primary_mac_address());
         signal.set_wol_enabled(enabled)
     }
 
+    /// 信令重新连上后刷新「远程开机」用的网卡地址（开关不动）。
+    ///
+    /// 网络环境可能变了（笔记本从有线切到 Wi-Fi、换了网卡），而 core 只在建信令客户端时
+    /// 读一次地址，之后信令重连也不重读——不刷新的话服务端会拿着旧地址去唤醒。
+    /// 发出去的那一帧同时带着当前的开关，所以不会改变「能不能被唤醒」。
+    pub fn refresh_wol_address(&self) -> Result<(), String> {
+        let inner = self.inner.lock().expect("信令运行时锁");
+        let Some(signal) = inner.signal.as_ref() else {
+            return Ok(());
+        };
+        signal.set_mac_addr(rc_client_core::platform::primary_mac_address())
+    }
+
     /// 发起 9 位码连接请求（阻塞，调用方须在工作线程执行）。
-    // M2 会话接线时移除该 allow。
-    #[allow(dead_code)]
+    ///
+    /// `takeover`：目标正在被别的设备控制时，同账号可以接管（现有的控制端会被断开）。
+    /// 不带接管去连一台正被控制的设备，服务端会以「目标设备正在被控制」拒绝——界面据此
+    /// 问用户要不要接管，再带着 `takeover` 重来。
     pub fn request_connect(
         &self,
         target_id: &str,
         timeout: Duration,
+        takeover: bool,
     ) -> Result<ConnectGrant, String> {
         let inner = self.inner.lock().expect("信令运行时锁");
         match inner.signal.as_ref() {
-            Some(signal) => signal.request_connect(target_id, timeout),
+            Some(signal) => signal.request_connect_with_takeover(target_id, timeout, takeover),
             None => Err("信令未运行，请先登录".into()),
         }
+    }
+
+    /// 请求同账号的一台设备断开远程控制（`controller` / `session` 都为 `None` = 断开全部）。
+    ///
+    /// 只负责把请求发出去：结果以服务端随后推送的被控名单为准（那台设备的名单清空）。
+    /// 只能对自己的设备这样做，服务端对跨账号的请求回 `forbidden`。
+    pub fn force_disconnect(
+        &self,
+        target_id: &str,
+        controller: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<(), String> {
+        let inner = self.inner.lock().expect("信令运行时锁");
+        let Some(signal) = inner.signal.as_ref() else {
+            return Err("信令未运行，请先登录".into());
+        };
+        // 失败只可能是本地原因（设备码格式、信令没连上），原因原样返回
+        signal.force_disconnect_device(target_id, controller, session)
     }
 
     /// 向服务端发起远程开机请求（阻塞 ≤ `timeout`，调用方须在工作线程执行）。
@@ -361,6 +399,15 @@ mod tests {
         assert!(events.status.is_none());
         assert!(events.device_events.is_empty());
         assert!(events.kicked_reason.is_none());
+        assert!(events.host_incoming.is_empty());
+        assert!(events.control_states.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn force_disconnect_requires_running_signal() {
+        let (runtime, dir) = test_runtime("force-disconnect");
+        assert!(runtime.force_disconnect("123456789", None, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -377,6 +424,7 @@ mod tests {
         // 信令没起（登录前 / 登出后）：不该报错
         assert!(runtime.set_wol_enabled(true).is_ok());
         assert!(runtime.set_wol_enabled(false).is_ok());
+        assert!(runtime.refresh_wol_address().is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

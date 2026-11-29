@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rc_client_core::auth_client::AuthSessionManager;
-use rc_client_core::host_bridge::{generate_temp_code, HostHandle, HostUpdate, UiHostConfig};
+use rc_client_core::host_bridge::{
+    generate_temp_code, ActiveControllerSession, HostHandle, HostUpdate, UiHostConfig,
+};
 use rc_client_core::relay_transport::SessionMtlsBundle;
 use rc_client_core::signal_client::SignalClientHandle;
 use rc_session::auth::DEFAULT_AUTH_TIMEOUT_US;
@@ -37,6 +39,8 @@ pub struct HostRuntime {
     pub session_active: bool,
     /// 正在控制本机的远端描述。
     pub connected_peer: Option<String>,
+    /// 正在控制本机的会话（core 的权威名单）。新控制端会顶掉旧的，所以同一时刻至多一个。
+    controllers: Vec<ActiveControllerSession>,
 }
 
 /// 启动被控服务的可调项（都来自用户设置；主界面与后台进程共用同一份偏好）。
@@ -57,12 +61,22 @@ pub struct HostOptions {
 impl HostRuntime {
     /// 未启用状态下的被控运行时。
     pub fn new() -> Self {
-        Self {
-            handle: None,
-            temp_code: String::new(),
-            session_active: false,
-            connected_peer: None,
-        }
+        Self::default()
+    }
+
+    /// 正在控制本机的会话（core 的权威名单，当前至多一个）。
+    pub fn controllers(&self) -> &[ActiveControllerSession] {
+        &self.controllers
+    }
+
+    /// 断开正在控制本机的远端：`session_id` 为 `None` 断开全部，否则只断开该会话。
+    ///
+    /// 返回 `true` 表示名单里有匹配的会话、已触发断开。会话真正结束仍以
+    /// [`HostUpdate::ClientDisconnected`] 为准。
+    pub fn disconnect_controller(&self, session_id: Option<&str>) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| handle.disconnect_controller(session_id.map(str::to_string)))
     }
 
     /// 启动被控服务（OwnerTicket 免密自控常开）。
@@ -160,42 +174,55 @@ impl HostRuntime {
 
     /// 排空事件并归纳状态；返回审批请求（0 或 1 条，排队竞态时取最新）。
     pub fn poll(&mut self) -> Vec<HostUpdate> {
-        let Some(handle) = self.handle.as_ref() else {
-            return Vec::new();
-        };
         let mut updates = Vec::new();
-        while let Some(update) = handle.try_recv_update() {
-            match &update {
-                HostUpdate::Listening { .. } => {}
-                HostUpdate::PasswordRotated { password } => {
-                    self.temp_code = password.clone();
-                }
-                HostUpdate::ClientConnected { .. } => {
-                    self.session_active = true;
-                }
-                HostUpdate::OwnerConnected { .. } => {
-                    self.session_active = true;
-                }
-                HostUpdate::ClientDisconnected { .. } => {
+        {
+            let Some(handle) = self.handle.as_ref() else {
+                return updates;
+            };
+            while let Some(update) = handle.try_recv_update() {
+                updates.push(update);
+            }
+        }
+        for update in &updates {
+            self.absorb(update);
+        }
+        updates
+    }
+
+    /// 按一条被控端更新修正本地状态（纯逻辑）。
+    ///
+    /// 「是否有人在控制」只认 core 的活跃控制端名单：core 标明它是权威的（空名单一定没有
+    /// 在途会话，非空一定有），而且 core 的断开接口本来就按会话区分（`disconnect_controller`
+    /// 可以只断其中一个）。连接 / 断开通知只用来收起审批窗、显示对方地址——断开通知说的是
+    /// 「某个会话结束了」，名单空了才是「没人在控制」。core 收尾时先清名单、后报断开。
+    fn absorb(&mut self, update: &HostUpdate) {
+        match update {
+            HostUpdate::Listening { .. } => {}
+            HostUpdate::PasswordRotated { password } => {
+                self.temp_code = password.clone();
+            }
+            HostUpdate::ClientConnected { remote_addr }
+            | HostUpdate::OwnerConnected { remote_addr, .. } => {
+                // 名单事件紧随其后，到之前先按地址显示是谁
+                self.session_active = true;
+                self.connected_peer = Some(remote_addr.clone());
+            }
+            HostUpdate::ClientDisconnected { .. } => {
+                if self.controllers.is_empty() {
                     self.session_active = false;
                     self.connected_peer = None;
                 }
-                // core v0.2.8 的活跃控制端名单（连接 / 断开另有单独的更新，这份是权威的）：
-                // 空名单一定没有在途会话，非空一定有
-                HostUpdate::ActiveControllersChanged { controllers } => {
-                    self.session_active = !controllers.is_empty();
-                    if controllers.is_empty() {
-                        self.connected_peer = None;
-                    }
-                }
-                HostUpdate::Stopped => {
-                    self.session_active = false;
-                }
-                _ => {}
             }
-            updates.push(update);
+            HostUpdate::ActiveControllersChanged { controllers } => {
+                self.controllers = controllers.clone();
+                self.session_active = !controllers.is_empty();
+                self.connected_peer = controllers.first().map(controller_label);
+            }
+            HostUpdate::Stopped => {
+                self.session_active = false;
+            }
+            _ => {}
         }
-        updates
     }
 
     /// 停止被控服务。
@@ -225,6 +252,31 @@ impl HostRuntime {
         self.session_active = false;
         self.temp_code.clear();
         self.connected_peer = None;
+        self.controllers.clear();
+    }
+}
+
+/// 活跃控制端在界面上显示的名字：设备名 → 设备码 → 会话 ID。
+///
+/// 本机被控横幅、托盘状态、后台日志共用这一份。
+pub fn controller_label(controller: &ActiveControllerSession) -> String {
+    let by_name = controller.controller_device_name.trim();
+    let by_id = controller.controller_device_id.trim();
+    if !by_name.is_empty() {
+        by_name.to_string()
+    } else if !by_id.is_empty() {
+        by_id.to_string()
+    } else {
+        controller.session_id.clone()
+    }
+}
+
+/// 控制端的会话模式在界面上的说法。
+pub fn controller_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "watch_only" => "仅观看",
+        "tools" => "仅工具",
+        _ => "远程控制",
     }
 }
 
@@ -306,13 +358,95 @@ pub const APPROVAL_WAIT: Duration = Duration::from_secs(30);
 mod tests {
     use super::*;
 
+    fn controller(name: &str, id: &str, is_owner: bool, mode: &str) -> ActiveControllerSession {
+        ActiveControllerSession {
+            session_id: "s-1".into(),
+            controller_device_id: id.into(),
+            controller_device_name: name.into(),
+            controller_os: "windows".into(),
+            is_owner,
+            mode: mode.into(),
+            connected_at_ms: 0,
+        }
+    }
+
     #[test]
     fn host_runtime_starts_idle() {
         let mut rt = HostRuntime::new();
         assert!(rt.handle.is_none());
         assert!(rt.poll().is_empty());
+        // 没有被控服务时断开是空操作，不 panic
+        assert!(!rt.disconnect_controller(None));
         rt.stop(); // 幂等
         assert!(!rt.session_active);
         assert!(rt.temp_code.is_empty());
+        assert!(rt.controllers().is_empty());
+    }
+
+    #[test]
+    fn session_follows_the_authoritative_controller_list() {
+        let mut rt = HostRuntime::new();
+        // 连上：名单事件还没到，先按地址显示是谁
+        rt.absorb(&HostUpdate::ClientConnected {
+            remote_addr: "10.0.0.9:5000".into(),
+        });
+        assert!(rt.session_active);
+        assert_eq!(rt.connected_peer.as_deref(), Some("10.0.0.9:5000"));
+        // core 的名单：以控制端自己报的身份为准
+        rt.absorb(&HostUpdate::ActiveControllersChanged {
+            controllers: vec![controller("LUOXIAO-LT", "766745052", false, "watch_only")],
+        });
+        assert!(rt.session_active);
+        assert_eq!(rt.controllers().len(), 1);
+        assert_eq!(rt.connected_peer.as_deref(), Some("LUOXIAO-LT"));
+        // 名单里只剩别的会话（按会话断开之后）：还在被控，显示换成剩下的那个
+        rt.absorb(&HostUpdate::ActiveControllersChanged {
+            controllers: vec![controller("OFFICE-PC", "123456789", true, "remote_control")],
+        });
+        assert_eq!(rt.connected_peer.as_deref(), Some("OFFICE-PC"));
+        // core 收尾：先清名单，后报断开
+        rt.absorb(&HostUpdate::ActiveControllersChanged {
+            controllers: Vec::new(),
+        });
+        assert!(!rt.session_active);
+        assert!(rt.connected_peer.is_none());
+        rt.absorb(&HostUpdate::ClientDisconnected {
+            reason: "控制端已断开".into(),
+        });
+        assert!(!rt.session_active);
+    }
+
+    #[test]
+    fn disconnect_notice_does_not_end_a_listed_session() {
+        let mut rt = HostRuntime::new();
+        rt.absorb(&HostUpdate::ActiveControllersChanged {
+            controllers: vec![controller("OFFICE-PC", "123456789", true, "remote_control")],
+        });
+        // 名单没清就来了断开通知：说明结束的是别的会话，还在被控
+        rt.absorb(&HostUpdate::ClientDisconnected {
+            reason: "某个会话结束了".into(),
+        });
+        assert!(rt.session_active);
+        assert_eq!(rt.connected_peer.as_deref(), Some("OFFICE-PC"));
+        // 停止被控服务：名单一并清掉
+        rt.absorb(&HostUpdate::Stopped);
+        assert!(!rt.session_active);
+        rt.reset();
+        assert!(rt.controllers().is_empty());
+    }
+
+    #[test]
+    fn controller_labels_prefer_name_then_id() {
+        let named = controller("  LUOXIAO-LT ", "766745052", true, "remote_control");
+        assert_eq!(controller_label(&named), "LUOXIAO-LT");
+        assert_eq!(controller_mode_label(&named.mode), "远程控制");
+        // 没报设备名：退到设备码
+        let unnamed = controller("", "766745052", false, "watch_only");
+        assert_eq!(controller_label(&unnamed), "766745052");
+        assert_eq!(controller_mode_label(&unnamed.mode), "仅观看");
+        // 都没有：退到会话 ID
+        let anonymous = controller("  ", "", false, "tools");
+        assert_eq!(controller_label(&anonymous), "s-1");
+        assert_eq!(controller_mode_label(&anonymous.mode), "仅工具");
     }
 }

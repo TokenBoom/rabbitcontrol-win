@@ -15,13 +15,13 @@
 pub mod media_caps;
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rc_capture::CaptureBackend;
 use rc_client_core::platform::{
-    ClientPlatformHooks, DisplayModeSessionGuard, HardwareRendererOutput, PlatformDisplayMode,
-    PreallocatedRenderSurface,
+    ClientPlatformHooks, DeviceHardwareInfo, DisplayModeSessionGuard, HardwareRendererOutput,
+    PlatformDisplayInfo, PlatformDisplayMode, PreallocatedRenderSurface,
 };
 use rc_decode::Decoder;
 use rc_encode::Encoder;
@@ -46,7 +46,9 @@ impl PlatformMediaProvider for WinMediaProvider {
         cfg: &PipelineConfig,
     ) -> Result<(Box<dyn CaptureBackend>, &'static str)> {
         let dxgi = rc_capture_win::new_backend(rc_capture_win::DxgiConfig {
-            display: 0,
+            // 目标显示器：core 的 `None` 是主显示器（被控端以 0 表示），`Some(id)` 是控制端
+            // 切过去的副屏，ID 与 `list_displays` 报上去的是同一个
+            display: cfg.display_id.unwrap_or(0),
             fps: cfg.fps,
             resolution: Some(cfg.resolution.to_even()),
             origin_us: cfg.clock_origin_us,
@@ -165,6 +167,26 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
         rc_capture_win::main_display_wallpaper_jpeg(max_width, max_height)
     }
 
+    /// 接入桌面的显示器：被控端据此向控制端通告可切换的屏幕，切屏后 [`Self::create_capture`]
+    /// 按同一个 ID 重建采集。坐标与尺寸都是物理像素（见 `rc_capture_win::displays`），
+    /// core 切屏时原样交给输入注入器。
+    fn list_displays(&self) -> Vec<PlatformDisplayInfo> {
+        rc_capture_win::list_online_displays()
+            .into_iter()
+            .map(|display| PlatformDisplayInfo {
+                id: display.id,
+                name: display.name,
+                width: display.width,
+                height: display.height,
+                origin_x: display.origin_x,
+                origin_y: display.origin_y,
+                is_main: display.is_main,
+                // Windows 被控端不支持创建虚拟显示器
+                is_virtual: false,
+            })
+            .collect()
+    }
+
     fn lock_screen_now(&self) -> bool {
         rc_capture_win::lock_screen_now()
     }
@@ -238,16 +260,44 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
         })
     }
 
-    /// 本机主网卡 MAC（「远程开机」上报用）。
+    /// 本机主网卡 MAC。
     ///
-    /// 只在用户打开了「允许远程唤醒本机」时才给：用户没开，就不该把硬件地址报给服务端。
-    /// core 在建信令客户端时会调一次，所以开关一开、下次重连（或重启）就带上。
+    /// 始终返回，不看「允许远程唤醒本机」开没开：core 建信令客户端时读它一次，之后每次
+    /// 注册帧、以及开关变化时发的那一帧都带着它；这台设备能不能被唤醒由帧里的
+    /// `wol_enabled` 决定（服务端按「开关打开**且**有网卡地址」判定）。所以开关一打开
+    /// 立刻就能被唤醒，不用等网卡地址报上去。设备清单里展示的也是它（`device_hardware_info`）。
     fn primary_mac_address(&self) -> Option<String> {
-        let prefs_path = rc_client_core::app_prefs::default_prefs_path();
-        if !rc_client_core::app_prefs::load_from_path(&prefs_path).allow_wol {
-            return None;
-        }
         rc_win32core::net::primary_mac_address()
+    }
+
+    /// 本机硬件与系统版本（设备清单里展示的处理器 / 内存 / 系统版本 / 显卡）。
+    ///
+    /// 上报不用管：core 在登录、绑定设备、信令注册时自动附带。硬件不会变，进程内取一次。
+    fn device_hardware_info(&self) -> DeviceHardwareInfo {
+        static INFO: OnceLock<DeviceHardwareInfo> = OnceLock::new();
+        INFO.get_or_init(collect_hardware_info).clone()
+    }
+
+    /// 上报的应用版本：本工作区的版本号（登录、信令注册、更新检测都用它）。
+    ///
+    /// core 的默认实现返回的是 `rc-client-core` 自己的版本号，不是本应用的。
+    fn current_app_version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+}
+
+/// 取一遍本机硬件信息；哪一项取不到就留空（服务端对空值保留旧值）。
+fn collect_hardware_info() -> DeviceHardwareInfo {
+    DeviceHardwareInfo {
+        cpu_model: rc_win32core::sysinfo::cpu_model().unwrap_or_default(),
+        // 与「远程开机」用的是同一块网卡
+        mac_address: rc_win32core::net::primary_mac_address().unwrap_or_default(),
+        total_memory_mb: rc_win32core::sysinfo::total_memory_mb().unwrap_or(0),
+        os_version: rc_win32core::sysinfo::os_version().unwrap_or_default(),
+        // 共享设备所在的适配器（渲染 / 编解码用的那块显卡）
+        gpu_model: rc_d3d11::probe::probe_device()
+            .map(|device| device.adapter_description)
+            .unwrap_or_default(),
     }
 }
 

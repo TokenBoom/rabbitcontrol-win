@@ -11,6 +11,7 @@
 //! - [`screen_is_locked`]：当前会话是否处于锁屏（UAC 安全桌面同样算）。
 //!   用 WTS 会话标志而不是 `OpenInputDesktop`：部分 Windows 11 版本在锁屏时
 //!   仍向后者的调用方返回 `Default` 桌面（本机 26300 实测），会误判成未锁。
+//! - [`lock_workstation`]：控制端要求「锁定远端屏幕」时锁定本机桌面。
 //!
 //! 安全性：`unsafe` 仅限 windows-rs 投影调用点。通知线程不持有任何窗口或 COM
 //! 资源，状态经原子变量发布；`REASON_CONTEXT` 引用的理由字符串随
@@ -35,6 +36,7 @@ use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
 };
+use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{
     POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
 };
@@ -259,6 +261,17 @@ pub fn screen_is_locked() -> bool {
         WTSFreeMemory(buffer.0.cast());
         locked
     }
+}
+
+/// 锁定当前会话的桌面（控制端「锁定远端屏幕」）。
+///
+/// `LockWorkStation` 只是把锁屏请求交给系统，立即返回；真正锁上要等 Winlogon 切到
+/// 锁屏桌面，随后 [`screen_is_locked`] 才会变成 `true`（core 每 250 ms 巡检一次，
+/// 据此通知控制端「远端已锁屏，画面已暂停」）。已经在锁屏桌面时再调也成功，
+/// 结果都一样是锁着。只在登录用户的交互会话里有效：服务（Session 0）里调用会失败，
+/// 返回 `false`。
+pub fn lock_workstation() -> bool {
+    unsafe { LockWorkStation().is_ok() }
 }
 
 /// 把电源通知里的状态字节翻译成显示器电源状态（纯逻辑，可单测）。

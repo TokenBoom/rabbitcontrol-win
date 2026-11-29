@@ -1,6 +1,7 @@
 //! 我的设备页：列表渲染、行操作，以及设备列表的刷新时机
 //! （信令重新连上 / 本机设备码变化 / 窗口回到前台且超过冷却时间——与 macOS 端一致）。
 
+use std::sync::Arc;
 use std::thread;
 
 use super::{super::actions::*, super::App};
@@ -8,6 +9,7 @@ use windows::core::Result;
 
 use windows::core::{Interface, HSTRING};
 use windows::UI::Xaml::Controls::Primitives::ButtonBase;
+use windows::UI::Xaml::Controls::ToolTipService;
 use windows::UI::Xaml::RoutedEventHandler;
 use windows::UI::Xaml::{
     Controls::{StackPanel, TextBlock},
@@ -19,6 +21,7 @@ use crate::biz::auth;
 use crate::ui::widgets;
 use rc_client_core::auth_client::MyDeviceInfo;
 use rc_client_core::server_config;
+use rc_client_core::signal_client::ActiveControllerSummary;
 
 /// 回到前台后多久之内不再重复刷新设备列表（tick × 50ms = 30 秒）。
 const DEVICES_FOREGROUND_COOLDOWN_TICKS: u64 = 600;
@@ -28,11 +31,39 @@ impl App {
     pub(crate) fn install_devices(&mut self, mut devices: Vec<MyDeviceInfo>) -> Result<()> {
         devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         devices.dedup_by(|a, b| a.device_id == b.device_id);
+        // 「正在被谁控制」以这份快照为准（拉取那一刻服务端手里的名单）；之后的变更由信令推送
+        self.controlled.clear();
+        for device in &devices {
+            self.remember_controllers(&device.device_id, device.active_controllers.clone());
+        }
         self.devices = devices;
         self.devices_refreshed_tick = Some(self.tick);
         // 不清 online_override：实时事件可能比 REST 快照更新。
         self.render_devices()?;
         self.render_favorites()
+    }
+
+    /// 记下一台设备此刻的活跃控制端（空名单 = 没人在控制，从表里去掉）。
+    pub(crate) fn remember_controllers(
+        &mut self,
+        device_id: &str,
+        controllers: Vec<ActiveControllerSummary>,
+    ) {
+        if controllers.is_empty() {
+            self.controlled.remove(device_id);
+        } else {
+            self.controlled.insert(device_id.to_string(), controllers);
+        }
+    }
+
+    /// 一台设备此刻的活跃控制端（空切片 = 没人在控制）。拉过设备列表的退到列表里的快照。
+    pub(crate) fn controllers_of<'a>(
+        &'a self,
+        device: &'a MyDeviceInfo,
+    ) -> &'a [ActiveControllerSummary] {
+        self.controlled
+            .get(&device.device_id)
+            .unwrap_or(&device.active_controllers)
     }
 
     /// 静默刷新设备列表：不置忙碌、失败不打扰。信令重新连上 / 窗口回到前台时用。
@@ -74,6 +105,34 @@ impl App {
         if (reconnecting || id_changed) && device_id.is_some() {
             self.refresh_devices_silently()?;
         }
+        Ok(())
+    }
+
+    /// 本机的 9 位设备码（登录后由服务端分配、缓存在服务器配置里；没有为空串）。
+    pub(crate) fn local_device_id(&self) -> String {
+        self.auth
+            .server_config()
+            .cached_device_id
+            .unwrap_or_default()
+    }
+
+    /// 断开一台设备上的远程控制（设备行菜单「断开远程连接」、被控横幅的「断开所有远程」）。
+    ///
+    /// 本机由主界面托管着被控服务，直接让被控服务断开；其它同账号设备经服务端转发请求
+    /// （后台线程，结果见 `Event::DeviceDisconnectFinished`）。两处都只断开连接，不改动
+    /// 那台设备的「允许被控」开关。
+    pub(crate) fn disconnect_device_control(&mut self, device_id: &str) -> Result<()> {
+        if device_id == self.local_device_id() && self.host_rt.handle.is_some() {
+            self.host_rt.disconnect_controller(None);
+            return Ok(());
+        }
+        let runtime = Arc::clone(&self.runtime);
+        let events = self.sender();
+        let target = device_id.to_string();
+        thread::spawn(move || {
+            let result = runtime.force_disconnect(&target, None, None);
+            events.send(Event::DeviceDisconnectFinished(target, result));
+        });
         Ok(())
     }
 
@@ -121,6 +180,50 @@ impl App {
                 &device.device_id,
             )))?;
             widgets::set_device_online(&row, online, lan, is_local)?;
+            // 正在被远程控制：名称旁的「被控中」标记 + 菜单里的「断开远程连接」。
+            // 离线的设备不可能有人在控制（服务端在它掉线时清空名单），不显示免得误导
+            let controllers = self.controllers_of(device);
+            let controlled = online && !controllers.is_empty();
+            let badge: windows::UI::Xaml::Controls::Border =
+                row.FindName("RowControlled")?.cast()?;
+            let badge: windows::UI::Xaml::UIElement = badge.cast()?;
+            badge.SetVisibility(if controlled {
+                windows::UI::Xaml::Visibility::Visible
+            } else {
+                windows::UI::Xaml::Visibility::Collapsed
+            })?;
+            if controlled {
+                let who = crate::biz::session::controller_list_text(controllers);
+                ToolTipService::SetToolTip(
+                    &badge,
+                    windows::Foundation::PropertyValue::CreateString(HSTRING::from(format!(
+                        "正在被 {who} 控制"
+                    )))?,
+                )?;
+            }
+            {
+                let sender = self.sender();
+                let item = widgets::find_menu_item(&row, "RowInfoItem")?;
+                let id = device.device_id.clone();
+                item.Click(RoutedEventHandler::new(move |_, _| {
+                    sender.send(Event::Click(Action::DeviceInfo(id.clone())));
+                    Ok(())
+                }))?;
+            }
+            {
+                let sender = self.sender();
+                let item = widgets::find_menu_item(&row, "RowDisconnectItem")?;
+                as_ui_element(&item)?.SetVisibility(if controlled {
+                    windows::UI::Xaml::Visibility::Visible
+                } else {
+                    windows::UI::Xaml::Visibility::Collapsed
+                })?;
+                let id = device.device_id.clone();
+                item.Click(RoutedEventHandler::new(move |_, _| {
+                    sender.send(Event::Click(Action::DeviceDisconnect(id.clone())));
+                    Ok(())
+                }))?;
+            }
             {
                 let sender = self.sender();
                 let button: ButtonBase = row.FindName("RowConnect")?.cast()?;

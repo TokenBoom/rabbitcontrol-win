@@ -61,14 +61,24 @@ fn now_unix_sec() -> u64 {
 }
 
 /// 「允许远程唤醒本机」开关下面那句话。
+///
+/// 网卡地址不管开关开没开都随设备信息上报，开关只决定这台电脑能不能被远程开机——
+/// 所以开没开都说清楚用的是哪块网卡，免得用户以为没开就没报。
 fn wol_caption(on: bool, mac: Option<&str>) -> String {
-    if !on {
-        return "开启后，同一账号下的其它设备可以对这台电脑发起远程开机；需要网卡与固件支持并开启 WoL"
-            .to_string();
-    }
-    match mac {
-        Some(mac) => format!("已上报本机网卡 {mac}；需要网卡与固件支持并开启 WoL"),
-        None => "没有找到可用的物理网卡，远程开机可能无法使用".to_string(),
+    const NEEDS: &str = "需要网卡与固件支持并开启 WoL";
+    match (on, mac) {
+        (false, Some(mac)) => format!(
+            "本机网卡 {mac} 已随设备信息上报；开启后，同一账号下的其它设备就可以对这台电脑发起远程开机（{NEEDS}）"
+        ),
+        (false, None) => format!(
+            "没有找到可用的物理网卡，远程开机可能无法使用；开启后，同一账号下的其它设备就可以对这台电脑发起远程开机（{NEEDS}）"
+        ),
+        (true, Some(mac)) => {
+            format!("已允许远程开机，唤醒的是本机网卡 {mac}（{NEEDS}）")
+        }
+        (true, None) => format!(
+            "已允许远程开机，但没有找到可用的物理网卡，可能无法使用（{NEEDS}）"
+        ),
     }
 }
 
@@ -300,7 +310,8 @@ impl App {
         self.label("ProxyStatus", text)
     }
 
-    /// 「允许远程唤醒本机」开关：落盘后立刻上报 / 撤回（#7 Wake-on-LAN 的被唤醒方）。
+    /// 「允许远程唤醒本机」开关：落盘后立刻把开关报给服务端（#7 Wake-on-LAN 的被唤醒方）。
+    /// 网卡地址始终在服务端，所以打开开关的那一帧就完整生效，不用等地址报上去。
     ///
     /// 开关被程序拨到已保存的值时也会发 `Toggled`：与已保存的值一致就不是用户在操作。
     pub(crate) fn on_wol_toggled(&mut self, on: bool) -> Result<()> {
@@ -327,7 +338,7 @@ impl App {
         self.render_wol_caption()
     }
 
-    /// 开关下面那句话：开着时说明上报的是哪块网卡（找不到就直说）。
+    /// 开关下面那句话：开没开都说明用的是哪块网卡（找不到就直说）。
     fn render_wol_caption(&self) -> Result<()> {
         let on = self.prefs.lock().unwrap().allow_wol;
         let mac = rc_client_core::platform::primary_mac_address();
@@ -520,13 +531,35 @@ mod tests {
     }
 
     #[test]
-    fn wol_caption_names_the_reported_nic_only_when_on() {
+    fn wol_caption_names_the_nic_whether_on_or_off() {
+        // 没开：网卡地址照样上报了，要如实说，但不能说成「已允许」
         let off = wol_caption(false, Some("aa:bb:cc:dd:ee:ff"));
-        assert!(off.starts_with("开启后"), "没开就不提网卡：{off}");
-        assert!(wol_caption(true, Some("aa:bb:cc:dd:ee:ff")).contains("aa:bb:cc:dd:ee:ff"));
+        assert!(
+            off.contains("已随设备信息上报") && off.contains("aa:bb:cc:dd:ee:ff"),
+            "{off}"
+        );
+        assert!(off.contains("开启后"), "{off}");
+        assert!(!off.contains("已允许"), "没开不能说成已允许：{off}");
+        // 开了：说清唤醒的是哪块网卡
+        let on = wol_caption(true, Some("aa:bb:cc:dd:ee:ff"));
+        assert!(
+            on.contains("已允许") && on.contains("aa:bb:cc:dd:ee:ff"),
+            "{on}"
+        );
+        assert!(!on.contains("开启后"), "{on}");
+        // 找不到网卡：开没开都要直说
+        assert!(wol_caption(false, None).contains("没有找到"));
         assert!(
             wol_caption(true, None).contains("没有找到"),
             "开了但找不到网卡要直说"
         );
+        for text in [
+            wol_caption(false, Some("aa:bb:cc:dd:ee:ff")),
+            wol_caption(false, None),
+            wol_caption(true, Some("aa:bb:cc:dd:ee:ff")),
+            wol_caption(true, None),
+        ] {
+            assert!(text.contains("WoL"), "前提条件每句话都要带：{text}");
+        }
     }
 }

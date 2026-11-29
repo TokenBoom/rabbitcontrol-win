@@ -35,6 +35,13 @@ pub(crate) enum Action {
     AdvancedToggle,
     HistoryTabFav(bool),
     DeviceConnect(String),
+    /// 设备行菜单「设备信息」：这台设备上报的硬件、系统版本，以及正在控制它的设备。
+    DeviceInfo(String),
+    /// 设备行菜单「断开远程连接」：本机走被控服务，其它同账号设备经服务端转发。
+    DeviceDisconnect(String),
+    /// 接管确认框：目标设备正被别的设备控制，确认后顶掉对方连上去 / 取消。
+    TakeoverConfirm,
+    TakeoverCancel,
     ConnectSubmit,
     DeviceToggleFav(String),
     DeviceRename(String),
@@ -140,6 +147,8 @@ pub(crate) enum Event {
     /// 静默刷新设备列表的结果（信令重新连上 / 回到前台时触发；不置忙碌，失败不打扰）。
     DevicesRefreshed(std::result::Result<Vec<MyDeviceInfo>, String>),
     DeviceActionFinished(std::result::Result<(), String>),
+    /// 「断开远程连接」请求发出去的结果（后台线程）；失败时带原因。
+    DeviceDisconnectFinished(String, std::result::Result<(), String>),
     SessionLaunched(Box<SessionLaunchOutcome>, String, String),
     SessionPointer(SessionPointerEvent),
     SessionKey(SessionKeyEvent),
@@ -169,6 +178,8 @@ pub(crate) struct SessionLaunchOutcome {
     pub(crate) result: std::result::Result<SessionHandle, String>,
     pub(crate) target_id: String,
     pub(crate) target_name: String,
+    /// 发起这次连接时带没带「接管」。
+    pub(crate) takeover: bool,
 }
 
 /// 会话舞台鼠标事件（纯值）。

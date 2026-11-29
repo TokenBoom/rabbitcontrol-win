@@ -9,16 +9,22 @@ use rc_capture::CaptureBackend;
 use rc_capture_win::{new_backend, DxgiConfig};
 
 /// 运行采集探测。`settle_s`：创建 duplication 之后、开始取帧之前先静置的秒数
-/// （用来验证「首帧是不是只在创建后立刻去取才拿得到」）。
-pub fn run(duration_s: u64, settle_s: u64) -> Result<(), String> {
+/// （用来验证「首帧是不是只在创建后立刻去取才拿得到」）。`display`：显示器 ID
+/// （0 = 主显示器），多显示器切屏后采的就是这个 ID 对应的输出。
+pub fn run(duration_s: u64, settle_s: u64, display: u32) -> Result<(), String> {
     let mut backend = new_backend(DxgiConfig {
-        display: 0,
+        display,
         fps: 60,
         resolution: None,
         origin_us: None,
     })
     .map_err(|err| format!("DXGI 采集初始化失败：{err}"))?;
-    println!("== DXGI 采集探测 ==\n显示器 0 · 时长 {duration_s} s（期间请让屏幕内容有变化）");
+    let which = if display == 0 {
+        "主显示器".to_string()
+    } else {
+        format!("显示器 {display}")
+    };
+    println!("== DXGI 采集探测 ==\n{which} · 时长 {duration_s} s（期间请让屏幕内容有变化）");
     if settle_s > 0 {
         println!("duplication 已创建，静置 {settle_s} s 后再开始取帧 …");
         std::thread::sleep(Duration::from_secs(settle_s));
