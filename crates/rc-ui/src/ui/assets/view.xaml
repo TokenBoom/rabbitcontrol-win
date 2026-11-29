@@ -504,287 +504,258 @@
             <ToggleButton x:Name="TabNetwork" Content="网络" Style="{StaticResource SegmentTabLight}" Margin="0"/>
           </StackPanel>
         </Border>
-        <!-- 设置卡片不要铺满整个内容区（读起来太宽）：外层容器限宽并靠左，滚动区在里面撑满它。
+        <!-- 卡片铺满内容区，与「我的设备」「远程协助」两页同宽（左右各留 24 的内边距）。
              滚动区按内容的期望宽度排列内容、不会把内容拉伸到视口宽：内容宽绑定视口宽度，
              网络面板的卡片（里面没有比例列）才不会缩成最长的一行文字那么宽 -->
-        <Grid Grid.Row="2" MaxWidth="708" HorizontalAlignment="Left">
-        <ScrollViewer x:Name="SettingsScroll" Padding="24,0,24,24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-          <StackPanel Width="{Binding ViewportWidth, ElementName=SettingsScroll}">
+        <ScrollViewer x:Name="SettingsScroll" Grid.Row="2" Padding="24,0,24,24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Width="{Binding ViewportWidth, ElementName=SettingsScroll}">
 
-            <StackPanel x:Name="PanelGeneral">
-        <StackPanel.RenderTransform>
-          <CompositeTransform/>
-        </StackPanel.RenderTransform>
-              <TextBlock Text="画质" Style="{StaticResource CaptionText}" Margin="0,4,0,6"/>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="画质偏好" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="控制远程设备时的码率与帧率档位" Style="{StaticResource CaptionText}"/>
-                  </StackPanel>
-                  <ComboBox x:Name="QualityBox" Grid.Column="1" Width="150" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
-                    <ComboBoxItem Content="自适应"/>
-                    <ComboBoxItem Content="8 Mbps"/>
-                    <ComboBoxItem Content="14 Mbps"/>
-                    <ComboBoxItem Content="30 Mbps"/>
-                    <ComboBoxItem Content="60 Mbps"/>
-                    <ComboBoxItem Content="100 Mbps"/>
-                    <ComboBoxItem Content="150 Mbps"/>
-                  </ComboBox>
-                </Grid>
-              </Border>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="显示性能 HUD" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="会话中显示帧率、码率与延迟" Style="{StaticResource CaptionText}"/>
-                  </StackPanel>
-                  <ToggleSwitch x:Name="HudToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
-                </Grid>
-              </Border>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="开机自动启动（后台服务）" Style="{StaticResource BodyText}"/>
-                    <TextBlock x:Name="AutoStartCaption" Text="注册系统服务实现开机自启与提权代理；开启时弹 UAC 授权" Style="{StaticResource CaptionText}"/>
-                  </StackPanel>
-                  <ToggleSwitch x:Name="AutoStartToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0" IsEnabled="True"/>
-                </Grid>
-              </Border>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="允许远程唤醒本机（Wake-on-LAN）" Style="{StaticResource BodyText}"/>
-                    <TextBlock x:Name="WolCaption" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <ToggleSwitch x:Name="WolToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
-                </Grid>
-              </Border>
-              <TextBlock Text="更新" Style="{StaticResource CaptionText}" Margin="0,8,0,6"/>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock x:Name="UpdateStatus" Text="当前版本" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="启动时自动检查 GitHub Releases 新版本" Style="{StaticResource CaptionText}"/>
-                  </StackPanel>
-                  <Button x:Name="CheckUpdateButton" Grid.Column="1" Content="检查更新" Style="{StaticResource SecondaryButton}" Height="32"/>
-                </Grid>
-              </Border>
-              <TextBlock Text="关于" Style="{StaticResource CaptionText}" Margin="0,8,0,6"/>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="RabbitControl" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="低延迟远程桌面控制系统" Style="{StaticResource CaptionText}"/>
-                  </StackPanel>
-                  <TextBlock x:Name="VersionText" Grid.Column="1" Style="{StaticResource CaptionText}" VerticalAlignment="Center"/>
-                </Grid>
-              </Border>
-            </StackPanel>
-
-            <StackPanel x:Name="PanelSecurity" Visibility="Collapsed">
-        <StackPanel.RenderTransform>
-          <CompositeTransform/>
-        </StackPanel.RenderTransform>
-              <TextBlock Text="会话安全" Style="{StaticResource CaptionText}" Margin="0,4,0,6"/>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="默认开启加密连接 (mTLS)" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="会话建立时优先协商 mTLS 端到端加密；需要本机设备证书" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <ToggleSwitch x:Name="EncryptToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
-                </Grid>
-              </Border>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="允许其他账号发起协助" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="关闭后只有本账号下的设备能控制本机，其他账号的协助请求一律拒绝" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <ToggleSwitch x:Name="AssistToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
-                </Grid>
-              </Border>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="断开后锁定远程屏幕" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="主动断开被控会话时自动锁定对方屏幕" Style="{StaticResource CaptionText}"/>
-                  </StackPanel>
-                  <ToggleSwitch x:Name="LockOnExitToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
-                </Grid>
-              </Border>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <StackPanel Spacing="12">
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="被控验证方式" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="在「远程协助」页的本设备卡片上切换临时验证码 / 自定义密码。临时验证码每次远控结束自动刷新；自定义密码验证通过后自动接受连接" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <StackPanel x:Name="HostVerifyCustomPanel" Orientation="Horizontal" Spacing="6" Visibility="Collapsed">
-                    <PasswordBox x:Name="HostVerifyPassword" Style="{StaticResource SoftPasswordBox}" Width="240" PlaceholderText="自定义访问密码" AutomationProperties.Name="自定义访问密码"/>
-                    <Button x:Name="HostVerifySaveButton" Content="保存密码" Style="{StaticResource SecondaryButton}" Height="36"/>
-                  </StackPanel>
-                  <Button x:Name="HostRotateCodeButton" Content="刷新临时验证码" Style="{StaticResource SecondaryButton}" Height="36" HorizontalAlignment="Left"/>
+          <StackPanel x:Name="PanelGeneral">
+      <StackPanel.RenderTransform>
+        <CompositeTransform/>
+      </StackPanel.RenderTransform>
+            <TextBlock Text="画质" Style="{StaticResource CaptionText}" Margin="0,4,0,6"/>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="画质偏好" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="控制远程设备时的码率与帧率档位" Style="{StaticResource CaptionText}"/>
                 </StackPanel>
-              </Border>
-              <TextBlock Text="客户端安全锁定" Style="{StaticResource CaptionText}" Margin="0,8,0,6"/>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="安全密钥" Style="{StaticResource BodyText}"/>
-                    <TextBlock x:Name="LockKeyStatus" Text="未设置。设置后可以从右上角「更多」一键锁定客户端" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <Button x:Name="LockKeyButton" Grid.Column="1" Content="设置安全密钥" Style="{StaticResource SecondaryButton}" Height="36" VerticalAlignment="Center"/>
-                </Grid>
-              </Border>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="远程协助本设备期间自动锁定" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="有人正在控制这台机器时自动进入锁定，协助结束后自动解锁" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <ToggleSwitch x:Name="LockAutoAssistToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
-                </Grid>
-              </Border>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="启动客户端时自动锁定" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="打开客户端就进入锁定状态，直到输入安全密钥" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <ToggleSwitch x:Name="LockAutoStartToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
-                </Grid>
-              </Border>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="本机 mTLS 设备证书" Style="{StaticResource BodyText}"/>
-                    <TextBlock x:Name="CertStatusText" Text="未签发（请先登录）" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <Button x:Name="CertRenewButton" Grid.Column="1" Content="立即续签" Style="{StaticResource SecondaryButton}" Height="32"/>
-                </Grid>
-              </Border>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <Grid ColumnSpacing="16">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="被远程协助时允许文件互传" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="被控会话中允许对端通过工具通道传输文件" Style="{StaticResource CaptionText}"/>
-                  </StackPanel>
-                  <ToggleSwitch x:Name="FileTransferToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
-                </Grid>
-              </Border>
-              <TextBlock x:Name="SecurityStatus" Style="{StaticResource CaptionText}" TextWrapping="Wrap" Margin="18,2"/>
-            </StackPanel>
-
-            <StackPanel x:Name="PanelNetwork" Visibility="Collapsed">
-        <StackPanel.RenderTransform>
-          <CompositeTransform/>
-        </StackPanel.RenderTransform>
-              <TextBlock Text="服务器" Style="{StaticResource CaptionText}" Margin="0,4,0,6"/>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <StackPanel Spacing="12">
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="服务器地址" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="仅填主机名时使用 HTTPS 与 21118 端口；本机调试支持 http://loopback" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <Grid ColumnSpacing="10">
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="*"/>
-                      <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <TextBox x:Name="NetworkOrigin" Style="{StaticResource SoftTextBox}" Height="36"/>
-                    <Button x:Name="ProbeServer" Grid.Column="1" Content="探测并保存" Style="{StaticResource PrimaryButton}" Height="36"/>
-                  </Grid>
-                  <TextBlock x:Name="NetworkError" Style="{StaticResource CaptionText}" Foreground="{ThemeResource DangerBrush}" TextWrapping="Wrap"/>
+                <ComboBox x:Name="QualityBox" Grid.Column="1" Width="150" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
+                  <ComboBoxItem Content="自适应"/>
+                  <ComboBoxItem Content="8 Mbps"/>
+                  <ComboBoxItem Content="14 Mbps"/>
+                  <ComboBoxItem Content="30 Mbps"/>
+                  <ComboBoxItem Content="60 Mbps"/>
+                  <ComboBoxItem Content="100 Mbps"/>
+                  <ComboBoxItem Content="150 Mbps"/>
+                </ComboBox>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="显示性能 HUD" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="会话中显示帧率、码率与延迟" Style="{StaticResource CaptionText}"/>
                 </StackPanel>
-              </Border>
-              <TextBlock Text="代理设置" Style="{StaticResource CaptionText}" Margin="0,8,0,6"/>
-              <Border Style="{StaticResource SettingRowBorder}">
-                <StackPanel Spacing="12">
-                  <StackPanel Spacing="2">
-                    <TextBlock Text="出站代理" Style="{StaticResource BodyText}"/>
-                    <TextBlock Text="登录、信令、中继三条连接都会走它" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                    <TextBlock x:Name="ProxyModeCaption" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-                  </StackPanel>
-                  <Grid ColumnSpacing="8">
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width="Auto"/>
-                      <ColumnDefinition Width="*"/>
-                      <ColumnDefinition Width="Auto"/>
-                    </Grid.ColumnDefinitions>
-                    <ComboBox x:Name="ProxyModeBox" Width="128" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
-                      <ComboBoxItem Content="不使用代理"/>
-                      <ComboBoxItem Content="手动指定"/>
-                      <ComboBoxItem Content="跟随系统"/>
-                    </ComboBox>
-                    <TextBox x:Name="ProxyUrl" Grid.Column="1" Style="{StaticResource SoftTextBox}" Height="36" FontSize="13"
-                             PlaceholderText="socks5://host:port 或 http://host:port"/>
-                    <Button x:Name="ProxyApplyButton" Grid.Column="2" Content="应用" Style="{StaticResource SecondaryButton}" Height="36"/>
-                  </Grid>
-                  <TextBlock x:Name="ProxyStatus" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                <ToggleSwitch x:Name="HudToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="开机自动启动（后台服务）" Style="{StaticResource BodyText}"/>
+                  <TextBlock x:Name="AutoStartCaption" Text="注册系统服务实现开机自启与提权代理；开启时弹 UAC 授权" Style="{StaticResource CaptionText}"/>
                 </StackPanel>
-              </Border>
-              <TextBlock x:Name="CurrentServerCaption" Style="{StaticResource CaptionText}" Margin="0,2"/>
-            </StackPanel>
+                <ToggleSwitch x:Name="AutoStartToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0" IsEnabled="True"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="允许远程唤醒本机（Wake-on-LAN）" Style="{StaticResource BodyText}"/>
+                  <TextBlock x:Name="WolCaption" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="WolToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <!-- 「检查更新」「关于」只在右上角「更多」里（设置页不再重复一份） -->
           </StackPanel>
+
+          <StackPanel x:Name="PanelSecurity" Visibility="Collapsed">
+      <StackPanel.RenderTransform>
+        <CompositeTransform/>
+      </StackPanel.RenderTransform>
+            <TextBlock Text="会话安全" Style="{StaticResource CaptionText}" Margin="0,4,0,6"/>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="默认开启加密连接 (mTLS)" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="会话建立时优先协商 mTLS 端到端加密；需要本机设备证书" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="EncryptToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="允许其他账号发起协助" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="关闭后只有本账号下的设备能控制本机，其他账号的协助请求一律拒绝" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="AssistToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="断开后锁定远程屏幕" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="主动断开被控会话时自动锁定对方屏幕" Style="{StaticResource CaptionText}"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="LockOnExitToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <StackPanel Spacing="12">
+                <StackPanel Spacing="2">
+                  <TextBlock Text="被控验证方式" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="在「远程协助」页的本设备卡片上切换临时验证码 / 自定义密码。临时验证码每次远控结束自动刷新；自定义密码验证通过后自动接受连接" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <StackPanel x:Name="HostVerifyCustomPanel" Orientation="Horizontal" Spacing="6" Visibility="Collapsed">
+                  <PasswordBox x:Name="HostVerifyPassword" Style="{StaticResource SoftPasswordBox}" Width="240" PlaceholderText="自定义访问密码" AutomationProperties.Name="自定义访问密码"/>
+                  <Button x:Name="HostVerifySaveButton" Content="保存密码" Style="{StaticResource SecondaryButton}" Height="36"/>
+                </StackPanel>
+                <Button x:Name="HostRotateCodeButton" Content="刷新临时验证码" Style="{StaticResource SecondaryButton}" Height="36" HorizontalAlignment="Left"/>
+              </StackPanel>
+            </Border>
+            <TextBlock Text="客户端安全锁定" Style="{StaticResource CaptionText}" Margin="0,8,0,6"/>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="安全密钥" Style="{StaticResource BodyText}"/>
+                  <TextBlock x:Name="LockKeyStatus" Text="未设置。设置后可以从右上角「更多」一键锁定客户端" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <Button x:Name="LockKeyButton" Grid.Column="1" Content="设置安全密钥" Style="{StaticResource SecondaryButton}" Height="36" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="远程协助本设备期间自动锁定" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="有人正在控制这台机器时自动进入锁定，协助结束后自动解锁" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="LockAutoAssistToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="启动客户端时自动锁定" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="打开客户端就进入锁定状态，直到输入安全密钥" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="LockAutoStartToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="本机 mTLS 设备证书" Style="{StaticResource BodyText}"/>
+                  <TextBlock x:Name="CertStatusText" Text="未签发（请先登录）" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <Button x:Name="CertRenewButton" Grid.Column="1" Content="立即续签" Style="{StaticResource SecondaryButton}" Height="32"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="被远程协助时允许文件互传" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="被控会话中允许对端通过工具通道传输文件" Style="{StaticResource CaptionText}"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="FileTransferToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <TextBlock x:Name="SecurityStatus" Style="{StaticResource CaptionText}" TextWrapping="Wrap" Margin="18,2"/>
+          </StackPanel>
+
+          <StackPanel x:Name="PanelNetwork" Visibility="Collapsed">
+      <StackPanel.RenderTransform>
+        <CompositeTransform/>
+      </StackPanel.RenderTransform>
+            <TextBlock Text="服务器" Style="{StaticResource CaptionText}" Margin="0,4,0,6"/>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <StackPanel Spacing="12">
+                <StackPanel Spacing="2">
+                  <TextBlock Text="服务器地址" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="仅填主机名时使用 HTTPS 与 21118 端口；本机调试支持 http://loopback" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <Grid ColumnSpacing="10">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <TextBox x:Name="NetworkOrigin" Style="{StaticResource SoftTextBox}" Height="36"/>
+                  <Button x:Name="ProbeServer" Grid.Column="1" Content="探测并保存" Style="{StaticResource PrimaryButton}" Height="36"/>
+                </Grid>
+                <TextBlock x:Name="NetworkError" Style="{StaticResource CaptionText}" Foreground="{ThemeResource DangerBrush}" TextWrapping="Wrap"/>
+              </StackPanel>
+            </Border>
+            <TextBlock Text="代理设置" Style="{StaticResource CaptionText}" Margin="0,8,0,6"/>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <StackPanel Spacing="12">
+                <StackPanel Spacing="2">
+                  <TextBlock Text="出站代理" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="登录、信令、中继和检查更新都会走它" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                  <TextBlock x:Name="ProxyModeCaption" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <Grid ColumnSpacing="8">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <ComboBox x:Name="ProxyModeBox" Width="128" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
+                    <ComboBoxItem Content="不使用代理"/>
+                    <ComboBoxItem Content="手动指定"/>
+                    <ComboBoxItem Content="跟随系统"/>
+                  </ComboBox>
+                  <TextBox x:Name="ProxyUrl" Grid.Column="1" Style="{StaticResource SoftTextBox}" Height="36" FontSize="13"
+                           PlaceholderText="socks5://host:port 或 http://host:port"/>
+                  <Button x:Name="ProxyApplyButton" Grid.Column="2" Content="应用" Style="{StaticResource SecondaryButton}" Height="36"/>
+                </Grid>
+                <TextBlock x:Name="ProxyStatus" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+              </StackPanel>
+            </Border>
+            <TextBlock x:Name="CurrentServerCaption" Style="{StaticResource CaptionText}" Margin="0,2"/>
+          </StackPanel>
+        </StackPanel>
         </ScrollViewer>
-        </Grid>
       </Grid>
 
       <!-- 会话 UI 已迁移至独立窗口（ui/assets/session_window.xaml，M3.6） -->

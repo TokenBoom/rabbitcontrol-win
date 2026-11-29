@@ -456,14 +456,12 @@ impl App {
             Ok(check) => UpdateView::Message(check.status_text()),
             Err(err) => UpdateView::Failed(err),
         });
-        self.sync_update_status_label()?;
         self.render_update_modal()
     }
 
     /// 启动时的后台检查：有新版本就让右上角的提醒按钮出现。
     pub(crate) fn on_update_available(&mut self, check: UpdateCheck) -> Result<()> {
         self.chrome.update = Some(UpdateView::Found(check));
-        self.sync_update_status_label()?;
         let _ = self.set_visible("TitleUpdate", self.logged_in);
         if self.chrome.modal == Some(Modal::Update) {
             return self.render_update_modal();
@@ -487,19 +485,6 @@ impl App {
             ),
             _ => (None, None),
         }
-    }
-
-    /// 设置页「更新」那一行的状态文字，与弹窗说的是同一件事。
-    fn sync_update_status_label(&self) -> Result<()> {
-        let text = match &self.chrome.update {
-            Some(UpdateView::Found(check)) => check.status_text(),
-            Some(UpdateView::Message(text)) | Some(UpdateView::Failed(text)) => text.clone(),
-            Some(UpdateView::Checking) | None => String::new(),
-        };
-        if text.is_empty() {
-            return Ok(());
-        }
-        self.label("UpdateStatus", &text)
     }
 
     /// 把当前状态摆进更新弹窗（弹窗开着的时候调用）。

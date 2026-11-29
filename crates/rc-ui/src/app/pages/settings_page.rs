@@ -168,15 +168,6 @@ impl App {
             .filter(|password| !password.is_empty());
         self.sync_host_password_box(custom_password.as_deref())?;
         self.show_host_verify_mode(custom_password.is_some())?;
-        let core = rc_client_core::version::core_build_info();
-        self.label(
-            "VersionText",
-            &format!(
-                "版本 {} · core {}",
-                env!("CARGO_PKG_VERSION"),
-                core.core_version
-            ),
-        )?;
         self.refresh_cert_status()
     }
 

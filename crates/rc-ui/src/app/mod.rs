@@ -599,7 +599,6 @@ impl App {
             )?;
         }
         self.click("BackToLogin", Action::BackToLogin)?;
-        self.click("CheckUpdateButton", Action::CheckUpdate)?;
         self.click("HostApprove", Action::HostApprove)?;
         self.click("RenamePromptOk", Action::RenamePromptOk)?;
         self.click("RenamePromptCancel", Action::RenamePromptCancel)?;
@@ -999,7 +998,6 @@ impl App {
             self.explain_lock()?;
         }
         while let Ok(event) = self.inbox.try_recv() {
-            eprintln!("[dispatch] processing event...");
             match event {
                 // 轻量开关类操作在忙碌时也照常生效：它们的控件此刻并未禁用，拦下来只会让
                 // 开关显示的状态和实际对不上。耗时流程的控件已被禁用，不会走到这里。
@@ -1451,7 +1449,6 @@ impl App {
         if !self.logged_in {
             return Ok(());
         }
-        eprintln!("[on_tick] logged_in");
         self.tick += 1;
         self.tick_toast()?;
         // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走（双击标题栏、Win + 方向键、
