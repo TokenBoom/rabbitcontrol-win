@@ -190,8 +190,12 @@ fn probe_encode(codec: rc_encode::Codec, caps: &mut MediaCaps) {
                     latency_tier: LatencyTier::UltraLow,
                 });
                 caps.notes.push(format!(
-                    "{codec:?} 编码·硬件：{} @ {}×{}，上限 {} px/s",
-                    probe.info.mft, size.width, size.height, probe.pixel_rate
+                    "{codec:?} 编码·硬件：{} @ {}×{}，上限 {} px/s；{}",
+                    probe.info.mft,
+                    size.width,
+                    size.height,
+                    probe.pixel_rate,
+                    describe_burst_plan(probe.burst)
                 ));
                 return;
             }
@@ -347,6 +351,17 @@ fn decide_decode(
             latency_tier: LatencyTier::Normal,
         },
     })
+}
+
+/// 突发上限方案的一句话说明（探测明细用；方案怎么量出来的见 `rc_encode_mf::BurstPlan`）。
+fn describe_burst_plan(plan: rc_encode_mf::BurstPlan) -> String {
+    match plan {
+        rc_encode_mf::BurstPlan::Vbv(window_ms) => format!(
+            "突发上限 VBV {window_ms} ms（实测：首帧不缩、单帧在 Pacer 上限内、码率不比默认差）"
+        ),
+        rc_encode_mf::BurstPlan::Default => "突发上限：默认码控（实测设 VBV 没好处）".to_string(),
+        rc_encode_mf::BurstPlan::Unchecked => "突发上限：没测过，默认码控".to_string(),
+    }
 }
 
 /// 把探测结果写成一行一层的说明（诊断命令行打印用）。

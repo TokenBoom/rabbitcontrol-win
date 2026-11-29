@@ -29,13 +29,26 @@
 //! （见 [`detect_keyframe`]），都不行才回退到「本帧请求过 IDR」。首个输出之后编码器
 //! 可能要求更换输出类型（`MF_E_TRANSFORM_STREAM_CHANGE`），按它给的第一种设上再取。
 //!
+//! # 码率、突发上限与时间戳（core v0.2.12 的编码端契约）
+//!
+//! core 的 Pacer 以目标码率的 `2.0×` 排空，队列里积压超过 100 ms 的字节上限就整帧淘汰。
+//! 编码器一口气吐出一个大帧，排空跟不上，后面排队的 P 帧就被挤掉。所以每台硬件编码器
+//! 在能力探测时**实测**一遍突发上限守不守：守得住的会话里设 VBV 缓冲（见 [`BurstPlan`]），
+//! 守不住、或者设了反而坏事（微软的软件编码器就是）的照旧用默认码控。
+//!
+//! 送进编码器的样本时间戳是**单调的 VFR PTS**（[`MonotonicPts`]）：帧间隔取自采集
+//! 时间戳的差值，上限钳在一个帧周期——桌面静止再久，下一帧也只按一个帧周期的预算给。
+//!
+//! 这一套的数值都是在这台开发机（GTX 970 的 NVIDIA H.264 / HEVC 硬编、微软 H.264 / HEVC
+//! 软编）上实测出来的，结论和量法见各类型的文档；别的显卡由探测当场量。
+//!
 //! COM：Media Foundation 要求调用线程初始化过 COM 套间。编码器可能被移交给别的线程
 //! 使用，所以按线程各做一次配对的套间初始化（线程退出时释放）。
 
 #![allow(unsafe_code)] // MF / D3D11 FFI 边界
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rc_capture::CapturedFrame;
@@ -50,16 +63,16 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264PictureType_IDR, eAVEncH265VProfile_Main_420_8,
-    eAVScenarioInfo_DisplayRemoting, CODECAPI_AVEncCommonLowLatency,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
-    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame, CODECAPI_AVLowLatencyMode,
-    CODECAPI_AVScenarioInfo, ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator,
-    IMFMediaType, IMFMediaTypeHandler, IMFSample, IMFTransform, METransformHaveOutput,
-    METransformNeedInput, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-    MFSampleExtension_VideoEncodePictureType, MFVideoFormat_AV1, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    eAVScenarioInfo_DisplayRemoting, CODECAPI_AVEncCommonBufferSize,
+    CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame,
+    CODECAPI_AVLowLatencyMode, CODECAPI_AVScenarioInfo, ICodecAPI, IMFActivate, IMFMediaBuffer,
+    IMFMediaEventGenerator, IMFMediaType, IMFMediaTypeHandler, IMFSample, IMFTransform,
+    METransformHaveOutput, METransformNeedInput, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFSampleExtension_VideoEncodePictureType, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_TYPE,
@@ -139,6 +152,12 @@ pub struct EncoderInfo {
     /// 编码器支持按需强制关键帧（`CODECAPI_AVEncVideoForceKeyFrame`）。不支持的话只能靠
     /// 固定 GOP 定期出关键帧——丢包后的恢复最多要等一个 GOP。
     pub force_keyframe: bool,
+    /// 给这台编码器设的 VBV 缓冲（字节），也就是它的突发上限；`None` = 默认码控、没设
+    /// （为什么没设见 [`BurstPlan`]）。
+    pub vbv_bytes: Option<u32>,
+    /// 设了 VBV 的话编码器接不接受（`CODECAPI_AVEncCommonBufferSize`）。设了也白设的
+    /// 编码器照旧按自己的默认缓冲吐码流。
+    pub vbv_accepted: bool,
 }
 
 impl EncoderInfo {
@@ -222,10 +241,10 @@ pub struct MfEncoder {
     readback: Nv12Readback,
     /// Media Foundation 运行时引用（全进程配对 `MFStartup` / `MFShutdown`）。
     _mf_guard: MfGuard,
-    /// 输入样本时间基（100ns 单位递增，保证单调）。
-    sample_time_100ns: i64,
-    /// 帧时长（100ns），按 fps 推导。
-    frame_duration_100ns: i64,
+    /// 输入样本的时间戳（单调的 VFR PTS）。
+    pts: MonotonicPts,
+    /// 这台编码器的突发上限方案；改码率时 VBV 跟着换算。
+    burst_plan: BurstPlan,
 }
 
 // COM 指针只在一次调用的线程上使用；Send 为满足 Encoder 契约的一次性移交
@@ -268,6 +287,349 @@ impl EncoderTier {
     }
 }
 
+/// 送进编码器的样本时间戳：单调的 VFR PTS（单位微秒）。
+///
+/// 帧间隔取采集时间戳（`CapturedFrame::timestamp`，微秒）的差值，不再每帧加一个固定的
+/// 帧间隔。采集时间戳是 `u32` 微秒，约 71.6 分钟回绕一次，差值按回绕算。
+///
+/// 间隔钳在 **1 ms 到一个帧周期**之间：
+/// - **上限一个帧周期**：码控按「这一帧隔了多久」给它攒预算，静止多久之后来的那一帧
+///   最多只按一个帧周期算。实测里唯一看时间戳的编码器（微软的 HEVC 扩展）正是这样：
+///   稀疏帧（每 200 ms 一帧）带真实间隔，每帧从 20 KiB 涨到 90 KiB 上下，单帧最大 1.5 MB；
+///   NVIDIA 的硬编和微软的 H.264 软编根本不看时间戳，钳不钳都一样。macOS 端的
+///   VideoToolbox 编码器在低延迟码控关着时也是钳到一个帧周期（`MonotonicVfrPts`）。
+/// - **下限 1 ms**：时间戳相同、甚至倒退（合成测试帧、采集重建）时也严格单调，
+///   不给编码器零长度或倒退的帧。
+#[derive(Debug)]
+struct MonotonicPts {
+    /// 单步间隔的上限（微秒）：一个帧周期。
+    max_step_us: u32,
+    /// 上一帧的采集时间戳。
+    last_frame_ts_us: Option<u32>,
+    /// 当前 PTS。
+    pts_us: i64,
+}
+
+/// 单步间隔的下限（微秒）。
+const MIN_PTS_STEP_US: u32 = 1_000;
+
+impl MonotonicPts {
+    /// 按帧率定上限：一个帧周期。
+    fn new(fps: u32) -> Self {
+        Self {
+            max_step_us: (1_000_000 / fps.max(1)).max(MIN_PTS_STEP_US),
+            last_frame_ts_us: None,
+            pts_us: 0,
+        }
+    }
+
+    /// 记下这一帧的采集时间戳，返回它的 PTS 与距上一帧的间隔（微秒）。首帧按一个帧周期算。
+    fn advance(&mut self, frame_ts_us: u32) -> (i64, u32) {
+        let step_us = match self.last_frame_ts_us {
+            None => self.max_step_us,
+            Some(prev) => {
+                // 回绕（prev 接近 u32::MAX、这一帧从 0 附近重新开始）相减仍是小正数；
+                // 真倒退会得到接近 u32::MAX 的数，按「不知道隔了多久」处理，取下限
+                let raw = frame_ts_us.wrapping_sub(prev);
+                if raw > u32::MAX / 2 {
+                    MIN_PTS_STEP_US
+                } else {
+                    raw.clamp(MIN_PTS_STEP_US, self.max_step_us)
+                }
+            }
+        };
+        self.last_frame_ts_us = Some(frame_ts_us);
+        self.pts_us = self.pts_us.saturating_add(i64::from(step_us));
+        (self.pts_us, step_us)
+    }
+}
+
+/// 突发上限：这台编码器的码控怎么设。能力探测时**实测**出来，会话照着用。
+///
+/// core 的 Pacer 以目标码率的 `2.0×` 排空，队列积压超过 100 ms 的字节上限就整帧淘汰
+/// （上限见 [`pacer_byte_cap`]）。编码器按自己的默认缓冲吐码流时动不动就是几百 KiB 的
+/// 大帧：开发机的 NVIDIA H.264 在 1080p / 14 Mbps 下满屏运动出过 408 KiB 的帧，HEVC
+/// 在光标闪烁这种几乎不动的画面上也出过 420 KiB 的，都在那条上限之上。设了 VBV 缓冲，
+/// 一口气的上限就是缓冲本身。
+///
+/// # 实测出来的三条规矩
+///
+/// 1. **码控要在设输入 / 输出类型之前写**。NVIDIA 的编码器在类型设好之后再写
+///    `BufferSize` / 码控模式，一概「收下不办」——返回成功，输出逐字节不变；写到前面
+///    才生效。运行中改平均码率倒是随时认。
+/// 2. **VBV 取多大没有通吃的数**。开发机的 NVIDIA H.264 取 500 ms 首帧不缩，最大帧从
+///    408 KiB 降到 85 KiB；同一个 500 ms 给 NVIDIA HEVC，首帧从 40.4 dB 掉到 27.4 dB
+///    （静止画面没有后续帧，就一直停在这糊掉的首帧上），它要 2 s 才保得住。所以不写死，
+///    探测时从 500 ms 试起，首帧被压扁就放宽到 2 s（[`probe_burst`]）。
+/// 3. **有的编码器设了反而坏事**。微软的 H.264 软编设了小缓冲，满屏运动从目标 14 Mbps
+///    飙到 49 Mbps；HEVC 扩展根本不认（单帧还是 1.5 MB）。测不过就退回默认码控。
+///
+/// 软件档不测，一律默认码控（它只在没有硬编的机器上兜底 1080p）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BurstPlan {
+    /// 没测过（还没探测、或探测没走到这一步）：按默认码控。
+    Unchecked,
+    /// 测过：设 VBV 没好处或有害，按默认码控。
+    Default,
+    /// 测过：设类型之前写码控，VBV 取这么多个毫秒的目标码率。
+    Vbv(u64),
+}
+
+impl BurstPlan {
+    /// 按目标码率算出 VBV 缓冲（字节）；默认码控是 `None`。
+    fn vbv_bytes(self, bitrate_bps: u32) -> Option<u32> {
+        match self {
+            Self::Vbv(window_ms) => Some(vbv_buffer_bytes(bitrate_bps, window_ms)),
+            Self::Unchecked | Self::Default => None,
+        }
+    }
+}
+
+/// 探测时依次试的 VBV 时长（毫秒）：从紧到松，第一个过的留下。
+const BURST_WINDOWS_MS: [u64; 2] = [500, 2_000];
+
+/// VBV 缓冲大小（字节）：目标码率 `window_ms` 毫秒的字节数。
+pub fn vbv_buffer_bytes(bitrate_bps: u32, window_ms: u64) -> u32 {
+    u32::try_from((u64::from(bitrate_bps) * window_ms) / 8_000).unwrap_or(u32::MAX)
+}
+
+/// core Pacer 的队列字节上限：目标码率 100 ms 的字节数，钳在 384 KiB 到 2 MiB 之间
+/// （`rc-net` 的 `Pacer::max_queued_bytes`）。core 改了这里要跟着改。
+pub fn pacer_byte_cap(bitrate_bps: u32) -> usize {
+    let bytes = u64::from(bitrate_bps) / 8 * 100 / 1_000;
+    bytes.clamp(384 * 1024, 2 * 1024 * 1024) as usize
+}
+
+/// 字节数换成 u64 相乘（溢出按最大值算，只会让判断更严）。
+fn wide(bytes: usize) -> u64 {
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// 各台编码器实测出来的突发上限方案，按 codec + MFT 名称记。探测线程写，会话读。
+fn burst_plans() -> &'static Mutex<HashMap<(Codec, String), BurstPlan>> {
+    static PLANS: OnceLock<Mutex<HashMap<(Codec, String), BurstPlan>>> = OnceLock::new();
+    PLANS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 这台编码器的突发上限方案；没测过是 [`BurstPlan::Unchecked`]（按默认码控走）。
+pub fn burst_plan(codec: Codec, mft: &str) -> BurstPlan {
+    burst_plans()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(codec, mft.to_string()))
+        .copied()
+        .unwrap_or(BurstPlan::Unchecked)
+}
+
+/// 一次码控实测量到的数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BurstSample {
+    /// 首帧（关键帧）的字节数。
+    idr_bytes: usize,
+    /// 所有帧里最大的一帧（字节，含首帧）。
+    max_frame_bytes: usize,
+    /// 最费码率的画面下，后续各帧的码率（bps）。
+    bps: u64,
+}
+
+/// 某个 VBV 时长算不算过——三样都得成立。`default` 是同一台编码器按默认码控、同样的
+/// 画面量出来的数，作对照：
+///
+/// - **首帧不缩**：首帧不小于默认码控下的七成。缓冲太小，编码器会把关键帧压扁
+///   （NVIDIA H.264 在 200 ms 下首帧从 51.1 dB 掉到 42.7 dB）；静止画面没有后续帧，
+///   这一糊就一直在；
+/// - **单帧不超 Pacer**：最大一帧不超过 core Pacer 的字节上限（[`pacer_byte_cap`]）；
+/// - **码率不变差**：最费码率的画面下不比默认码控高（留 5% 加 0.5 Mbps 的量测余量），
+///   并且低于目标的 `2.0×`（Pacer 的排空倍率）。
+///
+/// 不直接卡 core 建议的 `1.5×`：缓冲大的方案开头可以把缓冲一次用掉，短窗口里量到的码率
+/// 天然偏高（NVIDIA HEVC 在 2 s 下开头 16 帧是 21.1 Mbps，它的默认码控是 20.5 Mbps）；
+/// 画面压不动时编码器有下限（4K 噪声在 8 Mbps 的目标下实测最低也要 53 Mbps），拿目标
+/// 码率去卡没有意义，只能和默认码控比。
+fn burst_window_passes(sample: &BurstSample, default: &BurstSample, bitrate_bps: u32) -> bool {
+    let idr_kept = wide(sample.idr_bytes) * 10 >= wide(default.idr_bytes) * 7;
+    let frame_ok = sample.max_frame_bytes <= pacer_byte_cap(bitrate_bps);
+    let rate_ok = sample.bps <= default.bps.saturating_mul(105) / 100 + 500_000
+        && sample.bps < u64::from(bitrate_bps) * 2;
+    idr_kept && frame_ok && rate_ok
+}
+
+/// 给一台硬件编码器实测突发上限（能力探测时调，结果记进 [`burst_plan`] 的表）。
+///
+/// 调用方必须已经持有 MFT 建立锁。返回这一次（或之前）量出来的方案。
+pub(crate) fn probe_burst(codec: Codec, mft: &str) -> BurstPlan {
+    let key = (codec, mft.to_string());
+    {
+        let mut plans = burst_plans().lock().unwrap_or_else(|e| e.into_inner());
+        // 测过就不重测；没测过先占个位（中途出错也留下「默认」，不让每次探测都重跑）
+        if let Some(plan) = plans.get(&key) {
+            return *plan;
+        }
+        plans.insert(key.clone(), BurstPlan::Default);
+    }
+    let Some(plan) = measure_burst(codec, mft) else {
+        return BurstPlan::Default;
+    };
+    burst_plans()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, plan);
+    plan
+}
+
+/// [`probe_burst`] 的本体：真建编码器、真编几帧。建不起来或编不出码流返回 `None`。
+///
+/// 在 1080p / 14 Mbps / 60 fps 上量（和定数值时做的实验同一个档）。先按默认码控编一个
+/// 桌面样画面的关键帧，它的大小是基准；再依次试 [`BURST_WINDOWS_MS`] 里的时长：设类型
+/// 之前写码控，编一个关键帧和一串最费码率的画面（整屏噪声），拿量到的数过
+/// [`burst_window_passes`]。第一个过的留下，都不过记 [`BurstPlan::Default`]。
+fn measure_burst(codec: Codec, mft: &str) -> Option<BurstPlan> {
+    const WIDTH: u32 = 1920;
+    const HEIGHT: u32 = 1080;
+    const BITRATE: u32 = 14_000_000;
+    const FPS: u32 = 60;
+    /// 每个方案编多少帧最费码率的画面。
+    const HARD_FRAMES: usize = 16;
+    /// 噪声画面备几张轮着用：生成一张 1080p 噪声在调试构建下要几百毫秒。
+    const NOISE_FRAMES: u8 = 4;
+
+    let shared = SharedDevice::get().ok()?;
+    let source = shared.create_nv12_texture(WIDTH, HEIGHT).ok()?;
+    let resource: ID3D11Resource = source.clone().cast().ok()?;
+    let noise: Vec<Vec<u8>> = (0..NOISE_FRAMES)
+        .map(|index| synthetic_nv12(WIDTH, HEIGHT, 200 + index))
+        .collect();
+    let cfg = EncoderConfig {
+        codec,
+        resolution: Resolution::new(WIDTH, HEIGHT),
+        fps: FPS,
+        bitrate_bps: BITRATE,
+        ..EncoderConfig::default()
+    };
+
+    // 按方案建编码器，编一个关键帧加一串噪声帧，返回量到的数和「VBV 设上了没有」。
+    let run = |plan: BurstPlan| -> Option<(BurstSample, bool)> {
+        upload_nv12(
+            &shared,
+            &resource,
+            WIDTH,
+            HEIGHT,
+            &desktop_nv12(WIDTH, HEIGHT),
+        );
+        let mut encoder =
+            MfEncoder::with_selection_locked(cfg, Selection::Named(mft), Some(plan)).ok()?;
+        let mut frame = CapturedFrame {
+            texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
+            timestamp: Timestamp(1),
+            dirty: None,
+            seq: rc_types::CaptureSeq(1),
+            is_repeat: false,
+            resource_guard: None,
+        };
+        let deadline =
+            |frame: &CapturedFrame| Timestamp(frame.timestamp.0.saturating_add(PROBE_BUDGET_US));
+        let (first, detected) = encoder.encode_frame(&frame, true, deadline(&frame)).ok()?;
+        if detected != Some(true) {
+            return None;
+        }
+        let mut sample = BurstSample {
+            idr_bytes: first.data.len(),
+            max_frame_bytes: first.data.len(),
+            bps: 0,
+        };
+        let accepted = encoder.info().vbv_accepted;
+        let mut ts = SteppingTimestamp::new(FPS);
+        let mut total = 0usize;
+        for index in 0..HARD_FRAMES {
+            frame.timestamp = Timestamp(ts.next());
+            upload_nv12(
+                &shared,
+                &resource,
+                WIDTH,
+                HEIGHT,
+                &noise[index % noise.len()],
+            );
+            let (encoded, _) = encoder.encode_frame(&frame, false, deadline(&frame)).ok()?;
+            total += encoded.data.len();
+            sample.max_frame_bytes = sample.max_frame_bytes.max(encoded.data.len());
+        }
+        sample.bps = total as u64 * 8 * u64::from(FPS) / HARD_FRAMES as u64;
+        Some((sample, accepted))
+    };
+
+    let default = run(BurstPlan::Default)?.0;
+    for window_ms in BURST_WINDOWS_MS {
+        if let Some((sample, true)) = run(BurstPlan::Vbv(window_ms)) {
+            if burst_window_passes(&sample, &default, BITRATE) {
+                tracing::info!(
+                    "[encoder] {mft}（{codec:?}）突发上限实测：VBV {window_ms} ms 可用（首帧 {} / 默认码控 {} 字节，最大帧 {} / {} 字节，噪声画面 {} / {} bps）",
+                    sample.idr_bytes,
+                    default.idr_bytes,
+                    sample.max_frame_bytes,
+                    default.max_frame_bytes,
+                    sample.bps,
+                    default.bps
+                );
+                return Some(BurstPlan::Vbv(window_ms));
+            }
+            tracing::info!(
+                "[encoder] {mft}（{codec:?}）突发上限实测：VBV {window_ms} ms 不行（首帧 {} / 默认码控 {} 字节，最大帧 {} / {} 字节，噪声画面 {} / {} bps）",
+                sample.idr_bytes,
+                default.idr_bytes,
+                sample.max_frame_bytes,
+                default.max_frame_bytes,
+                sample.bps,
+                default.bps
+            );
+        }
+    }
+    tracing::info!("[encoder] {mft}（{codec:?}）突发上限实测：设 VBV 没好处，按默认码控");
+    Some(BurstPlan::Default)
+}
+
+/// 建编码器时在候选里挑哪一个。
+#[derive(Debug, Clone, Copy)]
+enum Selection<'a> {
+    /// 按档位（硬件在前、软件兜底，或只要一档）。
+    Tier(EncoderTier),
+    /// 只要这个名字的 MFT（码控实测用：结论按 MFT 记，机器上同时有独显和核显时不能串）。
+    Named(&'a str),
+}
+
+impl Selection<'_> {
+    /// 这个候选要不要跳过。
+    fn skips(self, info: &MftInfo) -> bool {
+        match self {
+            Self::Tier(tier) => tier.skips(info.hardware),
+            Self::Named(wanted) => info.friendly_name != wanted,
+        }
+    }
+}
+
+/// 码控写进编码器后，哪些键被接受了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateControlApplied {
+    /// VBV 缓冲（没要求设时恒为 `false`）。
+    vbv: bool,
+    /// 平均码率。
+    mean_bitrate: bool,
+}
+
+/// 写码控：恒定码率、可选的 VBV 缓冲、平均码率。缓冲先于平均码率写（微软的软件编码器
+/// 按「缓冲 + 平均」一起建码控，写晚了不认）。不认的键跳过，不让建立失败。
+fn apply_cbr(codec: &ICodecAPI, vbv_bytes: Option<u32>, bitrate_bps: u32) -> RateControlApplied {
+    let _ = set_u32(
+        codec,
+        &CODECAPI_AVEncCommonRateControlMode,
+        eAVEncCommonRateControlMode_CBR.0 as u32,
+    );
+    // 写完读回来核对：有的编码器返回成功却没存下（NVIDIA 在类型设好之后就是这样）
+    let vbv = vbv_bytes
+        .is_some_and(|bytes| set_u32_checked(codec, &CODECAPI_AVEncCommonBufferSize, bytes));
+    let mean_bitrate = set_u32(codec, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps).is_ok();
+    RateControlApplied { vbv, mean_bitrate }
+}
+
 impl MfEncoder {
     /// 构造编码器（硬件在前、软件兜底）。违反延迟红线（E1/E2）的配置在构造期被拒绝。
     pub fn new(cfg: EncoderConfig) -> Result<Self> {
@@ -286,6 +648,18 @@ impl MfEncoder {
 
     /// [`MfEncoder::with_tier`] 的本体，调用方必须已经持有 MFT 建立锁（探测全程持锁时用）。
     pub(crate) fn with_tier_locked(cfg: EncoderConfig, tier: EncoderTier) -> Result<Self> {
+        Self::with_selection_locked(cfg, Selection::Tier(tier), None)
+    }
+
+    /// 本体：候选里挑哪一个由 `selection` 定，码控方案由 `plan` 定。
+    ///
+    /// `plan` 为 `None` 时按探测的结论走（[`burst_plan`]）：软件档、还没测过的 MFT 按默认
+    /// 码控。码控实测自己调它时把方案明说出来。
+    fn with_selection_locked(
+        cfg: EncoderConfig,
+        selection: Selection<'_>,
+        plan: Option<BurstPlan>,
+    ) -> Result<Self> {
         cfg.validate()?;
         ensure_com();
         let shared = SharedDevice::get().ok();
@@ -304,12 +678,14 @@ impl MfEncoder {
         );
         let mut last_error = Error::InvalidConfig(format!("未找到 {:?} 编码 MFT", cfg.codec));
         for (info, activate) in candidates {
-            if tier.skips(info.hardware) {
+            if selection.skips(&info) {
                 continue;
             }
             // 软件编码器只在 1080p 以内兜底：再大 CPU 扛不动，宁可在这里报错让上层降分辨率 /
             // 换 codec，也别硬撑着出幻灯片。明确只要软件档（探测、诊断）时不受这条限制。
-            if !info.hardware && tier == EncoderTier::Auto && !software_tier_accepts(cfg.resolution)
+            if matches!(selection, Selection::Tier(EncoderTier::Auto))
+                && !info.hardware
+                && !software_tier_accepts(cfg.resolution)
             {
                 tracing::debug!(
                     "[encoder] 不拿软件编码器 {} 扛 {}×{}：超出软件档（1080p）",
@@ -327,7 +703,14 @@ impl MfEncoder {
                 }
             };
             let name = mft.info.friendly_name.clone();
-            match Self::build(mft, &cfg, shared.clone()) {
+            let plan = plan.unwrap_or_else(|| {
+                if info.hardware {
+                    burst_plan(cfg.codec, &info.friendly_name)
+                } else {
+                    BurstPlan::Default
+                }
+            });
+            match Self::build(mft, &cfg, shared.clone(), plan) {
                 Ok(encoder) => {
                     tracing::info!(
                         "[encoder] 选用编码 MFT：{}（{} · {}）",
@@ -359,6 +742,7 @@ impl MfEncoder {
         mft: rc_win32core::mf::ActivatedMft,
         cfg: &EncoderConfig,
         shared: Option<Arc<SharedDevice>>,
+        plan: BurstPlan,
     ) -> Result<Self> {
         // 配不起来直接 `?` 返回：`mft` 被丢弃，硬件会话随之收回
         let transform = mft.transform();
@@ -421,6 +805,20 @@ impl MfEncoder {
                 }
             }
 
+            // 设类型之前就拿到 ICodecAPI：突发上限方案要求把码控写在设类型之前（见
+            // [`BurstPlan`] 的规矩一）。默认码控的不在这里写，照旧写到类型之后。
+            let codec: ICodecAPI = transform.cast().map_err(mf_err("获取 ICodecAPI 失败"))?;
+            let vbv_bytes = plan.vbv_bytes(cfg.bitrate_bps);
+            let early_rate_control = vbv_bytes.map(|bytes| {
+                let applied = apply_cbr(&codec, Some(bytes), cfg.bitrate_bps);
+                tracing::info!(
+                    "[encoder] 码控（设类型之前）：CBR，平均 {} bps，VBV {bytes} 字节；写入结果 {:?}",
+                    cfg.bitrate_bps,
+                    applied
+                );
+                applied
+            });
+
             // 输出类型：按 codec 的子类型 + 码率 + 逐行（系统自带的软件编码器认死理，缺
             // MF_MT_INTERLACE_MODE 直接拒）；HEVC 指定 Main 档，其余让编码器取默认
             let out_type = MFCreateMediaType().map_err(mf_err("创建输出类型失败"))?;
@@ -472,15 +870,18 @@ impl MfEncoder {
                 .SetInputType(0, &in_type, 0)
                 .map_err(mf_err("设置输入类型失败"))?;
 
-            // 编码参数：CBR + 低延迟 + 单参考帧 + 无 B 帧 + GOP——不支持的键跳过
-            // （部分驱动 / 软件编码器只实现 ICodecAPI 的子集，拒绝属常态）
-            let codec: ICodecAPI = transform.cast().map_err(mf_err("获取 ICodecAPI 失败"))?;
-            let _ = set_u32(
-                &codec,
-                &CODECAPI_AVEncCommonRateControlMode,
-                eAVEncCommonRateControlMode_CBR.0 as u32,
-            );
-            let _ = set_u32(&codec, &CODECAPI_AVEncCommonMeanBitRate, cfg.bitrate_bps);
+            // 编码参数：码控 + 低延迟 + 单参考帧 + 无 B 帧 + GOP——不支持的键跳过
+            // （部分驱动 / 软件编码器只实现 ICodecAPI 的子集，拒绝属常态）。默认码控在这里
+            // 写（类型之后）；设了 VBV 的已经在类型之前写完。
+            let applied = early_rate_control.unwrap_or_else(|| {
+                let applied = apply_cbr(&codec, None, cfg.bitrate_bps);
+                tracing::info!(
+                    "[encoder] 码控：默认（CBR，编码器自己的缓冲），平均 {} bps；写入结果 {:?}",
+                    cfg.bitrate_bps,
+                    applied
+                );
+                applied
+            });
             let _ = set_bool(&codec, &CODECAPI_AVEncCommonLowLatency);
             let _ = set_bool(&codec, &CODECAPI_AVLowLatencyMode);
             let _ = set_u32(&codec, &CODECAPI_AVEncVideoMaxNumRefFrame, 1);
@@ -533,6 +934,8 @@ impl MfEncoder {
                     hardware: mft.info.hardware,
                     reported_pixel_rate,
                     force_keyframe,
+                    vbv_bytes,
+                    vbv_accepted: applied.vbv,
                 },
                 event_gen,
                 codec,
@@ -545,8 +948,8 @@ impl MfEncoder {
                 shared,
                 readback: Nv12Readback::default(),
                 _mf_guard: mf_guard,
-                sample_time_100ns: 0,
-                frame_duration_100ns: 10_000_000 / cfg.fps.max(1) as i64,
+                pts: MonotonicPts::new(cfg.fps),
+                burst_plan: plan,
             })
         }
     }
@@ -786,12 +1189,13 @@ impl MfEncoder {
             sample
                 .AddBuffer(&buffer)
                 .map_err(mf_err("样本加缓冲失败"))?;
-            self.sample_time_100ns += self.frame_duration_100ns;
+            // MF 的时间单位是 100 ns
+            let (pts_us, step_us) = self.pts.advance(frame.timestamp.0);
             sample
-                .SetSampleTime(self.sample_time_100ns)
+                .SetSampleTime(pts_us.saturating_mul(10))
                 .map_err(mf_err("设置样本时间失败"))?;
             sample
-                .SetSampleDuration(self.frame_duration_100ns)
+                .SetSampleDuration(i64::from(step_us) * 10)
                 .map_err(mf_err("设置样本时长失败"))?;
         }
         Ok(sample)
@@ -897,6 +1301,30 @@ impl MfEncoder {
     }
 }
 
+/// 新码率相对建编码器时的码率是不是翻了一倍以上（升或降）。
+fn bitrate_outgrown(new_bps: u32, built_bps: u32) -> bool {
+    u64::from(new_bps) >= u64::from(built_bps) * 2 || u64::from(built_bps) >= u64::from(new_bps) * 2
+}
+
+impl MfEncoder {
+    /// 按新码率重建编码器（[`MfEncoder::set_bitrate`] 用）：同一个 MFT、同一个突发上限方案，
+    /// 缓冲按新码率重新算。旧编码器随赋值释放，显卡上的编码会话收回；新编码器的第一帧
+    /// 是关键帧，解码端据此刻意重新对齐。
+    fn rebuild_for_bitrate(&mut self, bps: u32) -> Result<()> {
+        let mut cfg = self.cfg;
+        cfg.bitrate_bps = bps;
+        let mft = self.info.mft.clone();
+        let plan = self.burst_plan;
+        let _setup = rc_win32core::mf::lock_transform_setup();
+        let fresh = MfEncoder::with_selection_locked(cfg, Selection::Named(&mft), Some(plan))?;
+        let old_bps = self.cfg.bitrate_bps;
+        *self = fresh;
+        self.idr_pending = true;
+        tracing::info!("[encoder] 码率 {old_bps} → {bps} bps 超过两倍，按新码率重建了编码器");
+        Ok(())
+    }
+}
+
 impl Encoder for MfEncoder {
     fn encode(
         &mut self,
@@ -925,6 +1353,16 @@ impl Encoder for MfEncoder {
     fn set_bitrate(&mut self, bps: u32) -> Result<()> {
         if bps == 0 {
             return Err(Error::InvalidConfig("bitrate must be > 0".into()));
+        }
+        // 设了 VBV 的编码器运行中改不了缓冲（NVIDIA 实测：怎么写都是「收下不办」）。码率翻
+        // 了一倍以上，缓冲相对新码率就明显偏紧或偏松：偏紧压关键帧、达不到目标（4K60 从
+        // 14 Mbps 升到 80 Mbps 实测只有 58 Mbps），偏松兜不住突发。这时按新码率重建编码器；
+        // 重建不了就留着旧编码器，至少把平均码率改过去。
+        if self.info.vbv_bytes.is_some()
+            && bitrate_outgrown(bps, self.cfg.bitrate_bps)
+            && self.rebuild_for_bitrate(bps).is_ok()
+        {
+            return Ok(());
         }
         if set_u32(&self.codec, &CODECAPI_AVEncCommonMeanBitRate, bps).is_err() {
             tracing::warn!(
@@ -1066,6 +1504,26 @@ fn set_bool(codec: &ICodecAPI, key: &GUID) -> Result<()> {
     let variant = windows::core::VARIANT::from(true);
     unsafe { codec.SetValue(key, &variant) }
         .map_err(|e| Error::InvalidConfig(format!("设置编码参数失败：{e}")))
+}
+
+/// 尽力设一个 U32 键：编码器自己声明不支持就不设、也不告警（`false`）；声明支持才写，
+/// 写失败了照 [`set_u32`] 的规矩告警。用来探「这台编码器认不认 VBV 缓冲」。
+fn try_set_u32(codec: &ICodecAPI, key: &GUID, value: u32) -> bool {
+    if unsafe { codec.IsSupported(key) }.is_err() {
+        return false;
+    }
+    set_u32(codec, key, value).is_ok()
+}
+
+/// 设一个 U32 键并读回来核对：编码器「收下不办」（返回成功却没存下）时返回 `false`。
+fn set_u32_checked(codec: &ICodecAPI, key: &GUID, value: u32) -> bool {
+    if !try_set_u32(codec, key, value) {
+        return false;
+    }
+    let stored = unsafe { codec.GetValue(key) }
+        .ok()
+        .and_then(|variant| u32::try_from(&variant).ok());
+    stored == Some(value)
 }
 
 /// 驱动自报的吞吐上限（px/s）：输出类型上的 `MF_VIDEO_MAX_MB_PER_SEC` × 256；没报为 `None`。
@@ -1231,6 +1689,8 @@ pub struct EncoderProbe {
     /// 推荐吞吐上限（px/s）：硬件档取驱动自报与保守值的较小者；软件档按实测中位耗时折算，
     /// 再压到保守上限以内。
     pub pixel_rate: u64,
+    /// 这台编码器实测出来的突发上限方案（软件档不测，恒为默认）。
+    pub burst: BurstPlan,
 }
 
 /// 软件档量吞吐时编的帧数（首帧之后）。
@@ -1242,7 +1702,8 @@ const PROBE_BUDGET_US: u32 = 2_000_000;
 ///
 /// 三件事都成立才算过：建得起来、吐得出码流、吐出来的关键帧认得出来（认不出关键帧的
 /// 编码器不能用——解码端会一直等关键帧）。软件档再编十几帧量一下中位耗时，用来定它的
-/// 吞吐上限。探测用合成纹理，不经过采集，锁屏 / 熄屏时也能跑。
+/// 吞吐上限。硬件档过完自测，顺便把它的突发上限量出来（[`probe_burst`]，每台只量一次）。
+/// 探测用合成纹理，不经过采集，锁屏 / 熄屏时也能跑。
 pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderProbe> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
         .map_err(Error::InvalidConfig)?;
@@ -1267,7 +1728,7 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
     );
 
     let mut encoder = MfEncoder::with_tier_locked(cfg, tier)?;
-    let frame = CapturedFrame {
+    let mut frame = CapturedFrame {
         texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
         timestamp: Timestamp(1),
         dirty: None,
@@ -1275,6 +1736,8 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
         is_repeat: false,
         resource_guard: None,
     };
+    // 帧时间戳按帧率等间隔推进：码控按帧间隔分预算，每帧都得按正常帧率的预算编
+    let mut frame_ts_us = SteppingTimestamp::new(cfg.fps);
     let deadline = Timestamp(1 + PROBE_BUDGET_US);
     let (first, detected) = encoder.encode_frame(&frame, true, deadline)?;
     if first.data.is_empty() {
@@ -1291,8 +1754,12 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
     }
     let info = encoder.info().clone();
     if info.hardware {
+        // 自测过了：把会话让出来，再量这台编码器的突发上限（要再建几个编码器）
+        drop(encoder);
+        let burst = probe_burst(cfg.codec, &info.mft);
         return Ok(EncoderProbe {
             pixel_rate: info.pixel_rate(),
+            burst,
             info,
         });
     }
@@ -1308,6 +1775,8 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
             height,
             &synthetic_nv12(width, height, index),
         );
+        let deadline = Timestamp(frame_ts_us.next().saturating_add(PROBE_BUDGET_US));
+        frame.timestamp = Timestamp(frame_ts_us.current());
         let started = Instant::now();
         let (encoded, _) = encoder.encode_frame(&frame, false, deadline)?;
         micros.push(started.elapsed().as_micros());
@@ -1322,6 +1791,7 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
     let median = micros[micros.len() / 2];
     Ok(EncoderProbe {
         pixel_rate: software_pixel_rate(width, height, u64::try_from(median).unwrap_or(u64::MAX)),
+        burst: BurstPlan::Default,
         info,
     })
 }
@@ -1365,7 +1835,7 @@ pub fn encode_test_stream(
         },
         EncoderTier::Auto,
     )?;
-    let frame = CapturedFrame {
+    let mut frame = CapturedFrame {
         texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
         timestamp: Timestamp(1),
         dirty: None,
@@ -1373,10 +1843,12 @@ pub fn encode_test_stream(
         is_repeat: false,
         resource_guard: None,
     };
-    let deadline = Timestamp(1 + PROBE_BUDGET_US);
+    // 帧时间戳按帧率等间隔推进：码控按帧间隔分预算，测试码流得是正常帧率下编出来的
+    let mut frame_ts_us = SteppingTimestamp::new(30);
     let mut stream = Vec::with_capacity(usize::from(frames));
     for index in 0..frames {
         if index > 0 {
+            frame.timestamp = Timestamp(frame_ts_us.next());
             upload_nv12(
                 &shared,
                 &resource,
@@ -1385,6 +1857,7 @@ pub fn encode_test_stream(
                 &synthetic_nv12(width, height, index),
             );
         }
+        let deadline = Timestamp(frame.timestamp.0.saturating_add(PROBE_BUDGET_US));
         let (encoded, _) = encoder.encode_frame(&frame, index == 0, deadline)?;
         if encoded.data.is_empty() {
             return Err(Error::InvalidConfig(format!(
@@ -1411,6 +1884,35 @@ fn software_pixel_rate(width: u32, height: u32, median_encode_us: u64) -> u64 {
     }
     let measured = u64::from(width) * u64::from(height) * 1_000_000 * 4 / (median_encode_us * 5);
     measured.min(SW_PIXEL_RATE)
+}
+
+/// 合成帧的时间戳：从 1 µs 起、按帧率的帧间隔逐帧推进（真采集的帧间隔由采集端给）。
+///
+/// 编码器的样本时间取自帧时间戳的差值（见 [`MonotonicPts`]），合成帧不能全都给同一个
+/// 时间戳——那样码控以为帧与帧只隔 1 ms，每帧只分到正常预算的几十分之一。
+struct SteppingTimestamp {
+    interval_us: u32,
+    current_us: u32,
+}
+
+impl SteppingTimestamp {
+    fn new(fps: u32) -> Self {
+        Self {
+            interval_us: (1_000_000 / fps.max(1)).max(1),
+            current_us: 1,
+        }
+    }
+
+    /// 当前帧的时间戳（微秒）。
+    fn current(&self) -> u32 {
+        self.current_us
+    }
+
+    /// 推进到下一帧，返回它的时间戳（微秒）。
+    fn next(&mut self) -> u32 {
+        self.current_us = self.current_us.saturating_add(self.interval_us);
+        self.current_us
+    }
 }
 
 /// 把紧密排布的 NV12 上传到纹理（探测用）。
@@ -1454,6 +1956,61 @@ fn mix32(mut z: u32) -> u32 {
     z = (z ^ 0x9e37_79b9).wrapping_mul(0x21f0_aaad);
     z = (z ^ (z >> 15)).wrapping_mul(0x735a_2d97);
     z ^ (z >> 15)
+}
+
+/// 像桌面的合成画面（NV12，只写亮度平面）：灰底、一个白底文档窗口、一个深色代码窗口、
+/// 一条任务栏。大片平色加细小的「文字」，是远程桌面最常见的画面——码控实测拿它编关键帧。
+fn desktop_nv12(width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut pixels = vec![0xC8u8; w * h * 3 / 2];
+    pixels[w * h..].fill(0x80);
+    let y_plane = &mut pixels[..w * h];
+    let fill = |y_plane: &mut [u8], x0: usize, y0: usize, x1: usize, y1: usize, value: u8| {
+        for row in y0..y1.min(h) {
+            y_plane[row * w + x0..row * w + x1.min(w)].fill(value);
+        }
+    };
+    // 文档窗口 + 标题栏
+    fill(y_plane, 120, 80, 1100, 860, 0xF6);
+    fill(y_plane, 120, 80, 1100, 124, 0x2E);
+    // 代码窗口（深色）
+    fill(y_plane, 1160, 200, 1800, 1000, 0x1E);
+    // 任务栏
+    fill(y_plane, 0, h - 48, w, h, 0xE6);
+    // 「文字」：6×14 的小方块，按散列决定留空与颜色
+    let mut glyph = |x0: usize, y0: usize, seed: u32, tones: [u8; 3], blank_rate: u32| {
+        let bits = mix32(seed);
+        if bits % 100 < blank_rate {
+            return;
+        }
+        let tone = tones[(bits >> 8) as usize % tones.len()];
+        fill(y_plane, x0, y0, x0 + 6, y0 + 14, tone);
+    };
+    for line in 0..30 {
+        let columns = 50 + mix32(line) % 40;
+        for column in 0..columns {
+            glyph(
+                160 + column as usize * 10,
+                150 + line as usize * 22,
+                line << 16 | column,
+                [0x22, 0x44, 0x33],
+                12,
+            );
+        }
+    }
+    for line in 0..35 {
+        let columns = 20 + mix32(line * 7 + 3) % 38;
+        for column in 0..columns {
+            glyph(
+                1190 + column as usize * 10,
+                240 + line as usize * 22,
+                (line + 100) << 16 | column,
+                [0xD8, 0x8C, 0x6A],
+                14,
+            );
+        }
+    }
+    pixels
 }
 
 #[cfg(test)]
@@ -1583,6 +2140,8 @@ mod tests {
             hardware: true,
             reported_pixel_rate: Some(400_000_000),
             force_keyframe: true,
+            vbv_bytes: None,
+            vbv_accepted: false,
         };
         // 驱动报得比保守值低：信驱动的（弱显卡扛不动就是扛不动）
         assert_eq!(nvidia.pixel_rate(), 400_000_000);
@@ -1902,12 +2461,388 @@ mod tests {
                     eprintln!(
                         "{codec:?} {tier:?} {}: 逐帧关键帧判定 {keyframes:?}；{}",
                         encoder.info().mft,
-                        if encoder.info().force_keyframe {
+                        if encoder.info.force_keyframe {
                             "强制关键帧有效"
                         } else {
                             "已改走固定 GOP"
                         }
                     );
+                }
+            }
+        }
+    }
+
+    /// 读编码器当前的一个 U32 码控参数（`VT_UI4`）。
+    fn read_rate_u32(codec: &super::ICodecAPI, key: &super::GUID) -> Option<u32> {
+        let value = unsafe { codec.GetValue(key) }.ok()?;
+        u32::try_from(&value).ok()
+    }
+
+    /// 给实机测试换画面：光标闪一下（2×16 的小竖条，几乎不动的画面），或整屏换成
+    /// 新噪声（最费码率的画面）。
+    #[derive(Clone, Copy)]
+    enum Edit {
+        /// 光标闪一下。
+        Cursor(usize),
+        /// 整屏换成新噪声。
+        Full(usize),
+    }
+
+    /// 1080p 的满屏噪声帧，备几张轮着用：生成一张在调试构建下要几百毫秒。
+    fn noise_frames() -> &'static [Vec<u8>] {
+        static NOISE: super::OnceLock<Vec<Vec<u8>>> = super::OnceLock::new();
+        NOISE.get_or_init(|| {
+            (0..4)
+                .map(|index| synthetic_nv12(1920, 1080, 40 + index))
+                .collect()
+        })
+    }
+
+    fn apply_edit(pixels: &mut [u8], width: u32, height: u32, edit: Edit) {
+        let (w, h) = (width as usize, height as usize);
+        match edit {
+            Edit::Cursor(index) => {
+                let value = if index % 2 == 0 { 0xD8 } else { 0x1E };
+                for row in 600..616 {
+                    pixels[row * w + 1500..row * w + 1502].fill(value);
+                }
+            }
+            Edit::Full(index) => {
+                debug_assert_eq!((width, height), (1920, 1080), "噪声帧只备了 1080p");
+                let noise = &noise_frames()[index % noise_frames().len()];
+                pixels[..w * h].copy_from_slice(&noise[..w * h]);
+            }
+        }
+    }
+
+    /// 读回一张 NV12 纹理左上角 `width`×`height` 的亮度平面。
+    unsafe fn luma_of(
+        shared: &super::SharedDevice,
+        raw: *mut core::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) -> Vec<u8> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+            D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+        let texture = ID3D11Texture2D::from_raw_borrowed(&raw).expect("解码纹理");
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        let mut staging = None;
+        shared
+            .device()
+            .CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                },
+                None,
+                Some(&mut staging),
+            )
+            .expect("暂存纹理");
+        let staging = staging.expect("暂存纹理");
+        let source: ID3D11Resource = texture.clone().cast().expect("资源");
+        let target: ID3D11Resource = staging.clone().cast().expect("资源");
+        shared.context().CopyResource(&target, &source);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        shared
+            .context()
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .expect("Map");
+        let pitch = mapped.RowPitch as usize;
+        let rows =
+            std::slice::from_raw_parts(mapped.pData as *const u8, pitch * desc.Height as usize);
+        let mut luma = vec![0u8; (width * height) as usize];
+        for row in 0..height as usize {
+            let at = row * width as usize;
+            luma[at..at + width as usize]
+                .copy_from_slice(&rows[row * pitch..row * pitch + width as usize]);
+        }
+        shared.context().Unmap(&staging, 0);
+        luma
+    }
+
+    /// 亮度平面的峰值信噪比（dB）。
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let mse = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| {
+                let d = i32::from(*x) - i32::from(*y);
+                (d * d) as f64
+            })
+            .sum::<f64>()
+            / a.len().max(1) as f64;
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }
+    }
+
+    #[test]
+    fn pts_steps_follow_capture_timestamps_capped_at_one_frame_period() {
+        let period = 1_000_000u32 / 60;
+        let mut pts = super::MonotonicPts::new(60);
+        // 首帧按一个帧周期算
+        assert_eq!(pts.advance(5_000), (i64::from(period), period));
+        // 真实间隔：不到一个帧周期的照实（VFR）
+        assert_eq!(pts.advance(11_000), (i64::from(period) + 6_000, 6_000));
+        // 超过一个帧周期的钳回去：静止 10 秒之后来的那一帧也只算一个帧周期
+        assert_eq!(
+            pts.advance(10_011_000),
+            (i64::from(period) * 2 + 6_000, period)
+        );
+        // 时间戳相同：下限 1 ms，严格单调
+        assert_eq!(pts.advance(10_011_000).1, 1_000);
+        // 倒退：同样取下限
+        assert_eq!(pts.advance(1_000).1, 1_000);
+        // 回绕：上一帧接近 u32::MAX、这一帧从 0 附近重新开始，差值按回绕算（5000 + 1 + 7000）
+        let mut pts = super::MonotonicPts::new(60);
+        let _ = pts.advance(u32::MAX - 5_000);
+        assert_eq!(pts.advance(7_000).1, 12_001);
+        // 帧率越高帧周期越短；帧率为 0 不除零，按 1 秒
+        assert_eq!(super::MonotonicPts::new(120).advance(0).1, 8_333);
+        assert_eq!(super::MonotonicPts::new(0).advance(0).1, 1_000_000);
+    }
+
+    #[test]
+    fn vbv_size_and_pacer_cap_follow_core() {
+        assert_eq!(super::vbv_buffer_bytes(14_000_000, 500), 875_000);
+        assert_eq!(super::vbv_buffer_bytes(14_000_000, 2_000), 3_500_000);
+        // core 的 Pacer::max_queued_bytes：100 ms 的字节数，钳在 384 KiB 与 2 MiB 之间
+        assert_eq!(super::pacer_byte_cap(8_000_000), 384 * 1024);
+        assert_eq!(super::pacer_byte_cap(28_000_000), 384 * 1024);
+        assert_eq!(super::pacer_byte_cap(40_000_000), 500_000);
+        assert_eq!(super::pacer_byte_cap(200_000_000), 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn burst_window_needs_an_intact_first_frame_small_frames_and_no_worse_rate() {
+        use super::{BurstPlan, BurstSample};
+        let sample = |idr_bytes: usize, max_frame_bytes: usize, bps: u64| BurstSample {
+            idr_bytes,
+            max_frame_bytes,
+            bps,
+        };
+        let passes = |tuned: BurstSample, default: BurstSample| {
+            super::burst_window_passes(&tuned, &default, 14_000_000)
+        };
+        // 开发机 NVIDIA H.264 的探测实测：VBV 500 ms 下首帧没缩、最大帧 88 KiB、
+        // 噪声画面 16.6 Mbps；默认码控同一串画面是 20.3 Mbps
+        assert!(passes(
+            sample(45_622, 88_511, 16_626_240),
+            sample(45_622, 779 * 1024, 20_290_000)
+        ));
+        // NVIDIA HEVC 的探测实测：VBV 2 s 下首帧保住 96%、最大帧就是首帧、噪声画面 21.1 Mbps，
+        // 默认码控 20.5 Mbps——不到目标的 1.5 倍但和默认码控持平，算过
+        assert!(passes(
+            sample(218_213, 218_213, 21_096_090),
+            sample(226_369, 667 * 1024, 20_450_000)
+        ));
+        // 首帧被压扁（HEVC 在 500 ms 下只有默认的四成多）
+        assert!(!passes(
+            sample(98_376, 98_376, 15_472_890),
+            sample(226_369, 667 * 1024, 20_450_000)
+        ));
+        // 刚好七成算过，差一点不过
+        assert!(passes(sample(70, 0, 0), sample(100, 0, u64::MAX)));
+        assert!(!passes(sample(69, 0, 0), sample(100, 0, u64::MAX)));
+        // 单帧超过 Pacer 的字节上限（微软 HEVC 扩展的 1.5 MB）
+        assert!(!passes(
+            sample(226_369, 1_524 * 1024, 0),
+            sample(226_369, 1_524 * 1024, u64::MAX)
+        ));
+        // 码率比默认码控还高：微软 H.264 软编设了缓冲后 49.55 Mbps，默认是 33.5 Mbps
+        assert!(!passes(
+            sample(82 * 1024, 100 * 1024, 49_550_000),
+            sample(82 * 1024, 641 * 1024, 33_520_000)
+        ));
+        // 比默认码控高一点点在余量之内（5% + 0.5 Mbps），过了余量不行
+        assert!(passes(sample(1, 1, 21_970_000), sample(1, 1, 20_450_000)));
+        assert!(!passes(sample(1, 1, 21_980_000), sample(1, 1, 20_450_000)));
+        // 默认码控自己就超了目标的 2 倍（Pacer 的排空倍率）：设了缓冲也没压下来就不过
+        assert!(!passes(sample(1, 1, 28_000_000), sample(1, 1, u64::MAX)));
+        // 目标码率高时 Pacer 的上限跟着放宽
+        assert!(super::burst_window_passes(
+            &sample(500 * 1024, 600 * 1024, 80_000_000),
+            &sample(500 * 1024, 3_544 * 1024, 114_830_000),
+            80_000_000
+        ));
+        // 码率翻倍（升或降）才重建编码器；自适应码率的微调不触发
+        assert!(!super::bitrate_outgrown(27_999_997, 14_000_000));
+        assert!(super::bitrate_outgrown(28_000_000, 14_000_000));
+        assert!(super::bitrate_outgrown(80_000_000, 14_000_000));
+        assert!(super::bitrate_outgrown(7_000_000, 14_000_000));
+        assert!(!super::bitrate_outgrown(7_000_001, 14_000_000));
+        assert!(!super::bitrate_outgrown(15_750_000, 14_000_000));
+
+        // 方案决定 VBV 大小；没测过、测不过的都不设
+        assert_eq!(BurstPlan::Vbv(500).vbv_bytes(14_000_000), Some(875_000));
+        assert_eq!(BurstPlan::Vbv(2_000).vbv_bytes(14_000_000), Some(3_500_000));
+        assert_eq!(BurstPlan::Default.vbv_bytes(14_000_000), None);
+        assert_eq!(BurstPlan::Unchecked.vbv_bytes(14_000_000), None);
+        assert_eq!(
+            super::burst_plan(Codec::H264, "没有这台编码器"),
+            BurstPlan::Unchecked
+        );
+    }
+
+    /// 实机：突发上限的探测结论，和按结论建出来的编码器的实际表现。
+    ///
+    /// 先把 H.264 / HEVC 的硬件档各探测一遍（会顺带量出突发上限），再按量出来的方案建
+    /// 编码器，打出来：首帧的大小和解码后的 PSNR（对照默认码控）、光标闪烁与满屏运动下的
+    /// 最大帧、运行中改码率之后 VBV 跟没跟。设了 VBV 的，最大帧必须不超过 Pacer 的字节上限。
+    /// `cargo test -p rc-encode-mf hardware_rate_control -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn hardware_rate_control() {
+        use super::*;
+        use super::{pacer_byte_cap, BurstPlan};
+        use rc_decode::Decoder as _;
+        use windows::Win32::Media::MediaFoundation::CODECAPI_AVEncCommonBufferSize;
+
+        const WIDTH: u32 = 1920;
+        const HEIGHT: u32 = 1080;
+        const BITRATE: u32 = 14_000_000;
+        // 把编码器的日志打出来：探测的结论是怎么量出来的都在里面
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .try_init();
+        let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
+            .expect("COM");
+        let shared = SharedDevice::get().expect("D3D11");
+        let base = desktop_nv12(WIDTH, HEIGHT);
+        let source = shared.create_nv12_texture(WIDTH, HEIGHT).unwrap();
+        let resource: ID3D11Resource = source.clone().cast().unwrap();
+
+        for codec in [Codec::H264, Codec::Hevc] {
+            let config = EncoderConfig {
+                codec,
+                resolution: Resolution::new(WIDTH, HEIGHT),
+                fps: 60,
+                bitrate_bps: BITRATE,
+                ..EncoderConfig::default()
+            };
+            // probe_encoder 自己拿 MFT 建立锁（不可重入），外面不能再拿
+            let probe = super::probe_encoder(config, EncoderTier::Hardware);
+            let Ok(probe) = probe else {
+                eprintln!("{codec:?}: 没有硬件编码档");
+                continue;
+            };
+            eprintln!(
+                "{codec:?} {}：探测出的突发上限 {:?}",
+                probe.info.mft, probe.burst
+            );
+            for (name, plan) in [
+                ("默认码控", BurstPlan::Default),
+                ("按探测结论", probe.burst),
+            ] {
+                let mut decoder = None;
+                let mut encoder = {
+                    let _setup = rc_win32core::mf::lock_transform_setup();
+                    MfEncoder::with_selection_locked(
+                        config,
+                        Selection::Named(&probe.info.mft),
+                        Some(plan),
+                    )
+                }
+                .expect("建编码器");
+                let vbv_after_build = encoder.info().vbv_bytes;
+                for (scenario, edit, frames) in [
+                    ("光标闪烁", Edit::Cursor as fn(usize) -> Edit, 240usize),
+                    ("满屏运动", Edit::Full, 120),
+                ] {
+                    upload_nv12(&shared, &resource, WIDTH, HEIGHT, &base);
+                    let mut pixels = base.clone();
+                    let (mut idr, mut idr_psnr) = (0usize, 0.0);
+                    let (mut count, mut total, mut max) = (0usize, 0usize, 0usize);
+                    for index in 0..frames {
+                        let ts = index as u32 * 16_667 + 1;
+                        if index > 0 {
+                            apply_edit(&mut pixels, WIDTH, HEIGHT, edit(index));
+                            upload_nv12(&shared, &resource, WIDTH, HEIGHT, &pixels);
+                        }
+                        let frame = CapturedFrame {
+                            texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
+                            timestamp: Timestamp(ts),
+                            dirty: None,
+                            seq: rc_types::CaptureSeq(index as u64 + 1),
+                            is_repeat: false,
+                            resource_guard: None,
+                        };
+                        let (encoded, _) = encoder
+                            .encode_frame(&frame, index == 0, Timestamp(ts + PROBE_BUDGET_US))
+                            .expect("编码");
+                        if index == 0 {
+                            idr = encoded.data.len();
+                            let decoder = decoder.get_or_insert_with(|| {
+                                rc_decode_mf::new_decoder(rc_decode_mf::MfDecoderConfig {
+                                    codec,
+                                    frame_size: Resolution::new(WIDTH, HEIGHT),
+                                    ..Default::default()
+                                })
+                                .expect("解码器")
+                            });
+                            if let Ok(rc_decode::DecodeOutput::Frame(decoded)) =
+                                decoder.decode(&encoded.data, FrameKind::Idr, Timestamp(ts))
+                            {
+                                if let rc_capture::FrameTexture::D3D11(raw) = decoded.texture {
+                                    let luma = unsafe { luma_of(&shared, raw, WIDTH, HEIGHT) };
+                                    idr_psnr = psnr(&luma, &pixels[..(WIDTH * HEIGHT) as usize]);
+                                }
+                            }
+                        } else {
+                            count += 1;
+                            total += encoded.data.len();
+                            max = max.max(encoded.data.len());
+                        }
+                    }
+                    eprintln!(
+                        "  {name:<6} {scenario}：首帧 {:>4} KiB / PSNR {:>5.1} dB | 其余 {:>3} 帧 均值 {:>3} KiB 最大 {:>4} KiB = {:>5.2} Mbps",
+                        idr / 1024,
+                        idr_psnr,
+                        count,
+                        total / count / 1024,
+                        max / 1024,
+                        total as f64 * 8.0 / (count as f64 * 16_667.0 / 1e6) / 1e6,
+                    );
+                    if vbv_after_build.is_some() {
+                        assert!(
+                            max <= pacer_byte_cap(BITRATE),
+                            "设了 VBV 的最大帧 {} 字节超过了 Pacer 的上限 {} 字节",
+                            max,
+                            pacer_byte_cap(BITRATE)
+                        );
+                    }
+                }
+                // 运行中改码率：小幅调整（自适应码率那种）只改平均码率、缓冲不动；升或降
+                // 超过两倍就按新码率重建，缓冲跟着重新算
+                let before = read_rate_u32(&encoder.codec, &CODECAPI_AVEncCommonBufferSize);
+                let _ = encoder.set_bitrate(12_000_000);
+                let small = read_rate_u32(&encoder.codec, &CODECAPI_AVEncCommonBufferSize);
+                let _ = encoder.set_bitrate(3_000_000);
+                let rebuilt = read_rate_u32(&encoder.codec, &CODECAPI_AVEncCommonBufferSize);
+                eprintln!(
+                    "  {name:<6} 运行中改成 12 Mbps：缓冲读回 {before:?} → {small:?}；再降到 3 Mbps（超过两倍，重建）→ {rebuilt:?}（方案 {plan:?}）"
+                );
+                if let Some(bytes) = plan.vbv_bytes(3_000_000) {
+                    assert_eq!(rebuilt, Some(bytes), "重建后缓冲要按新码率重新算");
                 }
             }
         }

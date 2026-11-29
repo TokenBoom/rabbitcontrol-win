@@ -169,7 +169,8 @@ pub const BITRATE_STEPS_BPS: [u32; 7] = [
     150_000_000,
 ];
 
-/// 自适应档建连时的起步码率：还不知道流尺寸，先给 core 的默认码率（30 Mbps）。
+/// 自适应档建连时的起步码率：还不知道流尺寸，先给 core 的默认码率（v0.2.12 起是 14 Mbps，
+/// 以前是 30 Mbps）。拿到流的分辨率与帧率后再按 [`recommended_auto_bitrate`] 重算。
 pub fn auto_start_bitrate_bps() -> u32 {
     app_prefs::DEFAULT_BITRATE_BPS
 }
@@ -939,10 +940,11 @@ mod tests {
         assert_eq!(bitrate_preset_to_bps("60m"), 60_000_000);
         assert_eq!(bitrate_preset_to_bps("100m"), 100_000_000);
         assert_eq!(bitrate_preset_to_bps("150m"), 150_000_000);
-        // 自适应与不认识的档位：起步码率 ≥ 30 Mbps
+        // 自适应与不认识的档位：起步码率就是 core 的默认码率。core v0.2.12 把它从 30 Mbps
+        // 回调到 14 Mbps（配合编码端的真实时间戳与 1.5× 突发上限），这里跟着 core 走、不另写死
         assert_eq!(bitrate_preset_to_bps("auto"), auto_start_bitrate_bps());
         assert_eq!(bitrate_preset_to_bps("unknown"), auto_start_bitrate_bps());
-        assert!(auto_start_bitrate_bps() >= 30_000_000);
+        assert_eq!(auto_start_bitrate_bps(), 14_000_000);
     }
 
     #[test]

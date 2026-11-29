@@ -44,6 +44,8 @@ pub fn run(
     codec: super::hw_loop::CodecArg,
 ) -> Result<(), String> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)?;
+    // 先把能力探测跑一遍：真实会话在探测之后才建编码器，突发上限方案已经量出来了
+    let _ = rc_platform_win::media_caps::probed_or_probe();
     let duration = Duration::from_secs(duration_s);
     let trace_cap = (duration_s as usize + 4) * fps as usize * 2;
     // 会话时钟与真实会话同一套：主机时钟减去建管线前记下的零点，采集时间戳也在这个域里

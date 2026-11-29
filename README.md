@@ -1,6 +1,6 @@
 # RabbitControl Windows（`TokenBoom/rabbitcontrol-win`）
 
-RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbitcontrol-core`](https://github.com/TokenBoom/rabbitcontrol-core) v0.2.11 构建：原生低延迟硬件后端、XAML Islands 桌面应用、被控端服务与用户会话代理。
+RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbitcontrol-core`](https://github.com/TokenBoom/rabbitcontrol-core) v0.2.12 构建：原生低延迟硬件后端、XAML Islands 桌面应用、被控端服务与用户会话代理。
 
 ## 功能概览
 
@@ -32,10 +32,10 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 
 - **信令接入**：UPnP 端口映射、中继/LAN 双路直入、同账号 OwnerTicket 免密自控
 - **审批**：结构化审批弹窗（对端地址/分辨率/密码状态），超时自动拒绝
-- **采集**：DXGI Desktop Duplication（静态帧零输出、分辨率变化自动重建）；**多显示器**：接入桌面的每块屏都能被选（控制端画质菜单「显示器」一组），切屏后采集换到目标屏、输入坐标跟着换
+- **采集**：DXGI Desktop Duplication（静态帧零输出、分辨率变化自动重建）；每一帧都把桌面复制的元数据读出来报给 core——这一帧**哪些地方变了**（`dirty` 给外接矩形、`last_dirty_rects` 逐个给，换算到编码输入尺寸；刚重建的首帧和读不出元数据的按全屏报）。**多显示器**：接入桌面的每块屏都能被选（控制端画质菜单「显示器」一组），切屏后采集换到目标屏、输入坐标跟着换
 - **分辨率档位**：主显示器可用的显示模式（宽高比与桌面一致、不超过桌面尺寸）都报给控制端；选了之后变的是画面尺寸（采集后缩放再编码），本机显示器的物理模式不变
 - **锁定远端屏幕**：控制端「锁定远端屏幕」/「断开后锁定远程屏幕」在被控端真的锁屏（`LockWorkStation`）；锁上后 core 的锁屏巡检告知控制端「远端已锁屏，画面已暂停」
-- **编码**：Media Foundation，H.264 / HEVC / AV1 按本机实际有的 MFT 分档——显卡驱动的硬件编码器在前（零拷贝 NV12 纹理入、CBR + 低延迟 + 按需 IDR），系统自带的软件编码器在 1080p 以内兜底；每一档都真建起来编一帧验证过才上报。**AV1 备注**：开发机（GTX 970）没有 AV1 硬件，本机也没有 AV1 编码 MFT，`rc-cli probe` 如实报「不可用」；AV1 的代码路径已按同一套逻辑写好，但还没在真实的 AV1 硬件上验证过，见下方「待实现 / 待验证」
+- **编码**：Media Foundation，H.264 / HEVC / AV1 按本机实际有的 MFT 分档——显卡驱动的硬件编码器在前（零拷贝 NV12 纹理入、CBR + 低延迟 + 按需 IDR），系统自带的软件编码器在 1080p 以内兜底；每一档都真建起来编一帧验证过才上报。**突发上限**跟着 core v0.2.12：每台硬件编码器在能力探测时实测一遍 VBV 缓冲守不守，守得住的会话里设上（开发机 NVIDIA H.264 取 500 ms、HEVC 取 2 s，满屏运动的最大帧从 779 / 667 KiB 降到 94 / 175 KiB）；守不住、或者设了反而坏事的照旧默认码控。样本时间戳改成了取自采集时间戳的单调 VFR PTS。**AV1 备注**：开发机（GTX 970）没有 AV1 硬件，本机也没有 AV1 编码 MFT，`rc-cli probe` 如实报「不可用」；AV1 的代码路径已按同一套逻辑写好，但还没在真实的 AV1 硬件上验证过，见下方「待实现 / 待验证」
 - **注入**：SendInput（虚拟屏多屏映射、E0 前缀扫描码）
 - **音频**：WASAPI 环回采集（float32→i16、20ms 块）
 - **后台被控进程 `rc-host-agent`**：主界面关掉以后仍保持在线、可被控；托盘图标显示状态——**左键单击或双击打开主界面，右键弹菜单**（菜单提供 复制设备码 / 临时验证码 / 打开主界面 / 开关被控 / 断开连接 / 退出）；被控时托盘状态写明是谁在控制（设备名，没报设备名的退到设备码）；有人请求控制时弹出独立的审批小窗（主界面没开也能审批）
@@ -45,10 +45,10 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 
 ### 工具与诊断
 
-- `rc-cli probe`：硬件能力探测（D3D11/DXGI/MF/WASAPI），外加「真建真试」出来的编解码能力表——每种 codec 有没有硬件档 / 软件档、最大到什么分辨率、探测明细里写了每一档为什么这样定；还有被控端报给控制端的**显示器列表**与**分辨率档位**、登录时**上报的硬件信息**（处理器 / 内存 / 系统 / 显卡 / 网卡地址 / 应用版本）
-- `rc-cli loopback`：进程内全链路回环（采集→编码→打包→解包→解码→呈现，Windows 真实后端）；`--source dxgi` 采真实桌面、`--source synthetic` 用合成动画帧（锁屏 / 熄屏时也能跑）、默认 auto；`--codec h264|hevc|av1` 指定码流
-- `rc-cli hw-loop`：合成帧→编码→解码→读回校验，单独验证编解码链路；`--codec h264|hevc|av1`、`--tier auto|hardware|software`（编码档）、`--texture`（每帧换相的棋盘纹理，编解码都有活干）。跑到一半会向编码器要一个关键帧，验证「按需 IDR」真的生效；报线程 CPU 时间和墙钟时间——CPU 时间远小于墙钟的就是真在显卡上跑
-- `rc-cli capture-probe`：DXGI 桌面复制能否出帧（不经过会话管线）；`--display N` 指定显示器（0 = 主显示器，其余是 `probe` 列出的显示器 ID）——多显示器切屏走的就是这条路径
+- `rc-cli probe`：硬件能力探测（D3D11/DXGI/MF/WASAPI），外加「真建真试」出来的编解码能力表——每种 codec 有没有硬件档 / 软件档、最大到什么分辨率、探测明细里写了每一档为什么这样定（硬件编码器那一行还写了实测出来的**突发上限**：取多长的 VBV，或者为什么退回默认码控）；还有被控端报给控制端的**显示器列表**与**分辨率档位**、登录时**上报的硬件信息**（处理器 / 内存 / 系统 / 显卡 / 网卡地址 / 应用版本）
+- `rc-cli loopback`：进程内全链路回环（采集→编码→打包→解包→解码→呈现，Windows 真实后端）；`--source dxgi` 采真实桌面、`--source synthetic` 用合成动画帧（锁屏 / 熄屏时也能跑）、默认 auto；`--codec h264|hevc|av1` 指定码流。它和 `hw-loop` 开头都会先把能力探测跑一遍——会话里的编码器是按探测出来的突发上限方案建的
+- `rc-cli hw-loop`：合成帧→编码→解码→读回校验，单独验证编解码链路；`--codec h264|hevc|av1`、`--tier auto|hardware|software`（编码档）、`--texture`（每帧换相的棋盘纹理，编解码都有活干）。「编码：」那一行写着这台编码器实际设上的突发上限（VBV 多少字节，或者默认码控）。跑到一半会向编码器要一个关键帧，验证「按需 IDR」真的生效；报线程 CPU 时间和墙钟时间——CPU 时间远小于墙钟的就是真在显卡上跑
+- `rc-cli capture-probe`：DXGI 桌面复制能否出帧（不经过会话管线），并打出每一帧的变化区域——前 12 帧逐个列（未知 / 全屏、外接矩形多大在哪儿、占画面多少），最后汇总三类各多少帧。它是被动观测：只读屏幕自己发生的变化，不发任何输入；`--display N` 指定显示器（0 = 主显示器，其余是 `probe` 列出的显示器 ID）——多显示器切屏走的就是这条路径
 - `rc-cli power-probe`：显示器熄屏通知、熄屏唤醒、锁屏查询
 - `rc-cli relay-check`：桌面采集的跨设备中转链路自检（不依赖桌面内容）
 - `rc-cli conv-bench`：BGRA→NV12 转换的 GPU 耗时
@@ -82,6 +82,8 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 - **控 macOS Retina 被控端——没有在真机上验证过**。按 core v0.2.9 的契约实现了：菜单的勾按被控端报的逻辑档位（`display_width / display_height / display_hidpi`）去匹配预设，只切帧率时宽高发 0，HUD 同时显示逻辑档位与物理流。这些逻辑有单元测试（用 14" MacBook Pro 的 `1512×982 (HiDPI)` + `3024×1964` 做夹具），下发的内容也在本机自连的真实会话里核对过；但开发机上没有 Mac，「控 Retina 被控端时画面不发糊、切帧率后 HiDPI 不掉」这件事本身需要有人拿 Mac 实测。
 - **4K 下选 30 fps 不满帧（开发机 GTX 970 实测，原因待查）**。同一台机器做被控端、4K 桌面：60 fps 档实测 58–60 fps、端到端约 25 ms；一开始就按 30 fps 协商、或连上后切到 30 fps，实测只有约 20–25 fps、端到端约 120 ms。与切换方式无关（两种进来方式结果一样）。已知的线索：Windows 的 Media Foundation 编码器是同步的（采集和编码不重叠），30 fps 档每帧多等一个采集周期——这是推测，没有定位到具体环节。
 - **AV1 在「能解不能编」的机器上验证不了解码**。解码能力靠「本机编一段测试码流、真解一遍」来实测；没有 AV1 编码器的机器（Intel 11 代核显、RTX 30 这类只有 AV1 解码的）编不出测试码流，只能报软件档，于是 Windows 控制端实际上不会用 AV1。要解决得内置一小段 AV1 测试码流（往仓库加二进制资产），待定。
+- **突发上限（VBV）只在开发机的 NVIDIA 编码器上验证过——Intel / AMD 的显卡请帮忙看一眼探测结论**。数值不是写死的：每台硬件编码器在 `rc-cli probe` 时当场量（1080p / 14 Mbps：首帧会不会被压扁、最大一帧在不在 Pacer 的上限内、码率有没有比默认码控差），量得过才用。开发机的结论是 NVIDIA H.264 取 500 ms、HEVC 取 2 s（原因和量法在根目录 `AGENTS.md` §4）。实测过的范围：`cargo test -p rc-encode-mf hardware_rate_control -- --ignored --nocapture`（探测结论、光标闪烁 / 满屏运动下的最大帧、首帧解码后的 PSNR、运行中改码率时缓冲跟不跟），以及 4K60 / 80 Mbps 下「一开始就按 80 Mbps 建」是 477 KiB / 80.0 Mbps、默认码控是 3544 KiB / 114.8 Mbps。**没有在真实会话里跑过**（本机正在运行的后台被控进程还是旧构建）。别的显卡上请：① `rc-cli probe`——看编码·硬件那一行的突发上限是「VBV … ms」还是「默认码控」；② `rc-cli hw-loop --codec h264 --texture` 和 `--codec hevc`——编解码通不通、像素不符是不是 0；③ `rc-cli loopback --source synthetic`——全链路；把输出贴到 issue 里。「默认码控」不等于有问题，只说明这台编码器设了 VBV 没好处，行为和以前一样。
+- **按块静止补帧在 Windows 被控端还没启用**。采集端已经把每一帧的变化区域报给 core 了（上一条 `capture-probe` 能看到），但 core 要看平台的 `refinement_capability` 才会启用补帧，Windows 这边还没实现这个钩子。所以现在的实际作用是：core 拿到准确的脏区信息，画面上还看不出区别。
 
 ## 架构设计要点
 
@@ -157,7 +159,7 @@ python scripts/make-icon.py   # 需要 Pillow
 
 ## 依赖
 
-- core `v0.2.11`（git tag 锁定；升级 = 改根 `Cargo.toml` 里 18 个 `rc-*` 的 tag）
+- core `v0.2.12`（git tag 锁定；升级 = 改根 `Cargo.toml` 里 18 个 `rc-*` 的 tag）
 - Rust stable（MSVC），Windows 10 1903+
 - VS 2022 Build Tools「使用 C++ 的桌面开发」工作负载
 - rc-ui 额外依赖 windows-rs 0.37（XAML Islands 投影）+ 0.58（DXGI/WASAPI），通过 `windows58` 别名共存

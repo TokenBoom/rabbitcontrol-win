@@ -2,6 +2,9 @@
 //!
 //! 会话里「没有画面」时用它区分两种情况：采集本身就不出帧（这里帧数为 0），还是采集正常、
 //! 问题出在管线 / 编码 / 传输。
+//!
+//! 顺带把每一帧的变化区域（桌面复制的元数据）打出来：未知 / 全屏、已知、明确零变化各多少帧。
+//! 这是被动观测——它只读屏幕自己发生的变化，不发任何输入；探测期间请像平时一样用电脑。
 
 use std::time::{Duration, Instant};
 
@@ -31,14 +34,50 @@ pub fn run(duration_s: u64, settle_s: u64, display: u32) -> Result<(), String> {
     }
     let deadline = Instant::now() + Duration::from_secs(duration_s);
     let (mut frames, mut idle, mut first_frame_ms) = (0u32, 0u32, 0u32);
+    // 变化区域的统计：未知 / 全屏、已知（记最大的一帧占画面的比例）、明确零变化
+    let (mut unknown, mut known, mut zero) = (0u32, 0u32, 0u32);
+    let mut largest_ratio: f64 = 0.0;
+    let (width, height) = {
+        let resolution = backend.display_info().resolution;
+        (u64::from(resolution.width), u64::from(resolution.height))
+    };
     let started = Instant::now();
     while Instant::now() < deadline {
         match backend.next_frame(Duration::from_millis(100)) {
-            Ok(Some(_)) => {
+            Ok(Some(frame)) => {
                 if frames == 0 {
                     first_frame_ms = started.elapsed().as_millis() as u32;
                 }
                 frames += 1;
+                let rects = backend.last_dirty_rects();
+                match frame.dirty {
+                    None => unknown += 1,
+                    Some(rect) if rect.is_empty() => zero += 1,
+                    Some(rect) => {
+                        known += 1;
+                        largest_ratio =
+                            largest_ratio.max(rect.area() as f64 / (width * height).max(1) as f64);
+                    }
+                }
+                if frames <= 12 {
+                    let note = match frame.dirty {
+                        None => "未知 / 全屏".to_string(),
+                        Some(rect) if rect.is_empty() => "明确零变化".to_string(),
+                        Some(rect) => format!(
+                            "外接 {:>4}×{:<4} 在 ({:>4},{:>4})，占画面 {:>5.2}%",
+                            rect.width,
+                            rect.height,
+                            rect.x,
+                            rect.y,
+                            rect.area() as f64 / (width * height).max(1) as f64 * 100.0
+                        ),
+                    };
+                    println!(
+                        "  帧 {:>3}：{note}，逐个矩形 {} 个",
+                        frame.seq.0,
+                        rects.len()
+                    );
+                }
             }
             Ok(None) => idle += 1,
             Err(err) => return Err(format!("采集出错：{err}")),
@@ -48,6 +87,10 @@ pub fn run(duration_s: u64, settle_s: u64, display: u32) -> Result<(), String> {
         }
     }
     println!("帧数：{frames}（空转 {idle} 次，首帧在 {first_frame_ms} ms）");
+    println!(
+        "变化区域：未知 / 全屏 {unknown} 帧，已知 {known} 帧（最大的占画面 {:.2}%），明确零变化 {zero} 帧",
+        largest_ratio * 100.0
+    );
     if frames == 0 {
         return Err("探测期间没有采到任何画面更新".to_string());
     }

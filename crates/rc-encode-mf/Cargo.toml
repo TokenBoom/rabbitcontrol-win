@@ -16,3 +16,13 @@ rc-types.workspace = true
 rc-d3d11 = { path = "../rc-d3d11" }
 rc-win32core = { path = "../rc-win32core" }
 windows.workspace = true
+
+# 实机测试要把编码器的日志打出来（探测的结论是怎么量出来的），见 tests 里的 hardware_rate_control
+[dev-dependencies]
+rc-decode.workspace = true
+rc-decode-mf = { path = "../rc-decode-mf" }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "env-filter",
+    "fmt",
+    "std",
+] }

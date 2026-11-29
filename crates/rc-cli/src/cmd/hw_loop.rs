@@ -90,6 +90,8 @@ pub fn run(
 ) -> Result<(), String> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)?;
     rc_platform_win::register_all();
+    // 先把能力探测跑一遍：会话里的编码器按探测出来的突发上限方案建，回环也要用同一套
+    let _ = rc_platform_win::media_caps::probed_or_probe();
     let shared =
         rc_d3d11::SharedDevice::get().map_err(|err| format!("共享 D3D11 设备不可用：{err}"))?;
     let frames = (fps * seconds as u32).clamp(2, 600);
@@ -122,7 +124,7 @@ pub fn run(
     .map_err(|err| format!("解码器创建失败：{err}"))?;
     let encoder_info = encoder.info().clone();
     println!(
-        "编码：{}（{}，{}按需关键帧）",
+        "编码：{}（{}，{}按需关键帧，{}）",
         encoder_info.mft,
         if encoder_info.hardware {
             "硬件"
@@ -133,6 +135,10 @@ pub fn run(
             "支持"
         } else {
             "不支持"
+        },
+        match encoder_info.vbv_bytes {
+            Some(bytes) => format!("突发上限 VBV {bytes} 字节"),
+            None => "默认码控".to_string(),
         }
     );
     println!(

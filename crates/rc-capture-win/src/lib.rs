@@ -27,6 +27,8 @@ pub mod displays;
 pub mod dxgi;
 pub mod probe;
 
+mod dirty;
+
 pub use displays::{
     list_main_display_modes, list_online_displays, main_display_backing_resolution,
     main_display_logical_resolution, DisplayModePreset, OnlineDisplay,

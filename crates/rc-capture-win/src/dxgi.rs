@@ -36,11 +36,19 @@
 //! 重建管线，把目标显示器的 ID 放进 `PipelineConfig.display_id` 交给平台层。可切换的
 //! 显示器列表、ID 的规则在 [`crate::displays`]。
 //!
+//! # 变化区域
+//!
+//! 桌面复制每一帧都带元数据：相对上一帧，哪些地方重画过（脏矩形）、哪些画面搬了位置
+//! （移动矩形）。后端在释放这一帧之前把元数据读出来，经 [`crate::dirty`] 归并后从两个
+//! 口子报给 core：[`CapturedFrame::dirty`]（外接矩形，给编码器看变了多少）与
+//! [`CaptureBackend::last_dirty_rects`]（逐个矩形，换算到编码输入尺寸）。三种语义
+//! （未知 / 全屏、已知、明确零变化）见 [`crate::dirty`] 的模块文档；简单说：拿不准就按
+//! 全屏报，报少了比报多了贵。
+//!
 //! # 已知限制（v1）
 //!
 //! - 屏幕旋转未做坐标补偿；
-//! - 光标不并入帧内容（鼠标-only 更新按无内容帧丢弃，由控制端叠加）；
-//! - 脏区上报为全帧（`dirty: None`），上层按全帧处理。
+//! - 光标不并入帧内容（鼠标-only 更新按无内容帧丢弃，由控制端叠加）。
 
 #![allow(unsafe_code)] // DXGI / D3D11 FFI 边界
 
@@ -49,8 +57,9 @@ use std::time::Duration;
 
 use rc_capture::{CaptureBackend, CapturedFrame, DisplayInfo, FrameTexture, InvalidationReason};
 use rc_d3d11::SharedDevice;
-use rc_types::{DisplayId, Error, Resolution, Result};
+use rc_types::{DisplayId, Error, Rect, Resolution, Result};
 use windows::core::Interface;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Resource, ID3D11Texture2D,
     ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
@@ -69,9 +78,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
 };
 
+use crate::dirty::{self, Change, RawMove, RawRect};
 use crate::DxgiConfig;
 
 /// 重复帧判定阈值：AccumulatedFrames == 0 视为无内容更新。
@@ -175,6 +185,17 @@ struct DuplicationSource {
     relay: Option<Relay>,
     /// 用来等本设备 GPU 工作做完的事件查询。
     done_query: ID3D11Query,
+    /// 变化区域的元数据缓冲（脏矩形 / 移动矩形），逐帧复用。
+    dirty_meta: Vec<RECT>,
+    move_meta: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    /// 自上次（重）建 duplication 以来交出去的帧数：第一帧的变化区域按全屏算。
+    frames_served: u64,
+}
+
+/// 取到的一帧：桌面尺寸与变化区域（桌面像素坐标）。
+struct AcquiredFrame {
+    size: (u32, u32),
+    change: Change,
 }
 
 impl DuplicationSource {
@@ -219,6 +240,9 @@ impl DuplicationSource {
             desc,
             relay: None,
             done_query,
+            dirty_meta: Vec::new(),
+            move_meta: Vec::new(),
+            frames_served: 0,
         })
     }
 
@@ -248,14 +272,14 @@ impl DuplicationSource {
             .ok_or_else(|| Error::InvalidConfig("中转纹理尚未创建".into()))
     }
 
-    /// 等到下一帧桌面更新并搬进中转纹理。返回桌面尺寸。
+    /// 等到下一帧桌面更新并搬进中转纹理。返回桌面尺寸与这一帧的变化区域。
     ///
     /// `Ok(None)`：超时、无内容更新（鼠标-only），或访问丢失（此时置 `invalidation`）。
     fn acquire_into_relay(
         &mut self,
         timeout: Duration,
         invalidation: &mut Option<InvalidationReason>,
-    ) -> Result<Option<(u32, u32)>> {
+    ) -> Result<Option<AcquiredFrame>> {
         let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
@@ -280,6 +304,8 @@ impl DuplicationSource {
             return Err(recoverable(format!("DXGI AcquireNextFrame 失败：{err}")));
         }
 
+        // 变化区域的元数据只在这一帧释放之前读得到
+        let change = self.read_change(&info);
         // 铁律 2：无内容更新（鼠标-only）不产帧
         let copied = self.copy_to_relay(resource.as_ref(), &info);
         // duplication 帧必须立即释放（契约：句柄仅到下一次采集）
@@ -288,7 +314,71 @@ impl DuplicationSource {
             return Ok(None);
         };
         self.wait_gpu();
-        Ok(Some(size))
+        self.frames_served += 1;
+        // 显示模式刚变过：这一帧照常交出去（上层随后重建），但元数据对的是另一个尺寸，按全屏算
+        let change = if size == (self.desc.ModeDesc.Width, self.desc.ModeDesc.Height) {
+            change
+        } else {
+            Change::Unknown
+        };
+        Ok(Some(AcquiredFrame { size, change }))
+    }
+
+    /// 读这一帧的变化区域（必须在 `ReleaseFrame` 之前）。读不出来按全屏算。
+    fn read_change(&mut self, info: &DXGI_OUTDUPL_FRAME_INFO) -> Change {
+        // 刚（重）建之后的第一帧：整屏都是新的，不用读
+        if self.frames_served == 0 {
+            return Change::Unknown;
+        }
+        // TotalMetadataBufferSize 是这一帧全部元数据（移动矩形 + 脏矩形 + 指针形状）的字节数，
+        // 两次读各给它这么大一定够（微软示例的做法）
+        let capacity = info.TotalMetadataBufferSize;
+        // SAFETY: 缓冲按 capacity 字节分配，两次读都不超过它；duplication 活着且正持有这一帧
+        let (moved, dirty_count) = unsafe {
+            (
+                read_meta(
+                    &self.duplication,
+                    capacity,
+                    &mut self.move_meta,
+                    IDXGIOutputDuplication::GetFrameMoveRects,
+                ),
+                read_meta(
+                    &self.duplication,
+                    capacity,
+                    &mut self.dirty_meta,
+                    IDXGIOutputDuplication::GetFrameDirtyRects,
+                ),
+            )
+        };
+        let (Some(moved), Some(dirty_count)) = (moved, dirty_count) else {
+            return Change::Unknown;
+        };
+        let moved: Vec<RawMove> = self.move_meta[..moved]
+            .iter()
+            .map(|mv| RawMove {
+                source: (mv.SourcePoint.x, mv.SourcePoint.y),
+                destination: RawRect {
+                    left: mv.DestinationRect.left,
+                    top: mv.DestinationRect.top,
+                    right: mv.DestinationRect.right,
+                    bottom: mv.DestinationRect.bottom,
+                },
+            })
+            .collect();
+        let dirty: Vec<RawRect> = self.dirty_meta[..dirty_count]
+            .iter()
+            .map(|rect| RawRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            })
+            .collect();
+        dirty::classify(
+            false,
+            (self.desc.ModeDesc.Width, self.desc.ModeDesc.Height),
+            Some((&dirty, &moved)),
+        )
     }
 
     /// 把 duplication 交出的桌面帧拷进中转纹理，返回桌面尺寸；无内容更新返回 `Ok(None)`。
@@ -340,6 +430,8 @@ impl DuplicationSource {
 
     /// 丢弃旧 duplication 重新建立；独立设备不可用时整个源一起重建（幂等，契约 C5）。
     fn rebuild(&mut self) -> Result<()> {
+        // 新的 duplication：下一帧的变化区域又按全屏算（两条重建路径都要）
+        self.frames_served = 0;
         match unsafe { self.output.DuplicateOutput(&self.device) } {
             Ok(duplication) => {
                 // 赋值时旧的 duplication 随之释放
@@ -354,6 +446,29 @@ impl DuplicationSource {
             }
         }
     }
+}
+
+/// 把这一帧的一类变化元数据（移动矩形或脏矩形）读进 `buffer`，返回读到的条数。
+///
+/// `capacity` 是缓冲能装的字节数：调用方给 `TotalMetadataBufferSize`，一定够。读不到
+/// 返回 `None`，调用方按全屏算。
+///
+/// 安全性：`buffer` 的容量不小于 `capacity` 字节，`read` 写入不超过它；调用方保证
+/// duplication 活着、并且正持有这一帧（在 `ReleaseFrame` 之前）。
+unsafe fn read_meta<T: Clone + Default>(
+    duplication: &IDXGIOutputDuplication,
+    capacity: u32,
+    buffer: &mut Vec<T>,
+    read: unsafe fn(&IDXGIOutputDuplication, u32, *mut T, *mut u32) -> windows::core::Result<()>,
+) -> Option<usize> {
+    let item = size_of::<T>() as u32;
+    let count = capacity.div_ceil(item) as usize;
+    if buffer.len() < count {
+        buffer.resize(count, T::default());
+    }
+    let mut bytes = capacity;
+    read(duplication, bytes, buffer.as_mut_ptr(), &mut bytes).ok()?;
+    Some((bytes / item) as usize)
 }
 
 /// BGRA → NV12 视频处理器（输入为桌面尺寸，输出为协商分辨率；任一变化即重建）。
@@ -391,6 +506,11 @@ pub struct DxgiBackend {
     state_checked_at_us: Option<u64>,
     /// 自上次（重）建 duplication 以来是否还没出过帧（首帧日志用）。
     awaiting_first_frame: bool,
+    /// 最近一帧交出去时报的变化区域（编码输入尺寸的像素坐标），见 [`CaptureBackend::last_dirty_rects`]。
+    last_dirty_rects: Vec<Rect>,
+    /// 变化区域的链条还连着：上一帧取出来之后成功交出去了，所以这一帧的变化区域接得上。
+    /// 中途有一帧取了没交出去，下一帧的元数据是相对那一帧的，就不能信。
+    change_chain_ok: bool,
 }
 
 impl DxgiBackend {
@@ -419,6 +539,8 @@ impl DxgiBackend {
             invalidation: None,
             state_checked_at_us: None,
             awaiting_first_frame: true,
+            last_dirty_rects: Vec::new(),
+            change_chain_ok: false,
         };
         backend.refresh_suspension();
         Ok(backend)
@@ -430,6 +552,12 @@ impl DxgiBackend {
         self.nv12_ring.clear();
         self.ring_next = 0;
         self.bgra_copy = None;
+    }
+
+    /// 清掉变化区域（duplication 重建之后调用）：旧帧的脏区不能留给重建后的首帧。
+    fn forget_changes(&mut self) {
+        self.last_dirty_rects.clear();
+        self.change_chain_ok = false;
     }
 
     /// 确保 BGRA 拷贝纹理 / NV12 帧纹理环 / 视频处理器与当前桌面尺寸一致。
@@ -639,9 +767,16 @@ impl CaptureBackend for DxgiBackend {
         if let Some(reason) = access_lost {
             self.invalidation = Some(reason);
         }
-        let Some((width, height)) = acquired? else {
+        let Some(AcquiredFrame {
+            size: (width, height),
+            change,
+        }) = acquired?
+        else {
             return Ok(None);
         };
+        // 这一帧已经从 duplication 取出来了：成功交出去之前先当链条断了
+        let change_chain_ok = self.change_chain_ok;
+        self.change_chain_ok = false;
         let relay = self.source.relay_reader()?;
 
         // 分辨率变化：这一帧照常交出去，下一次采集前上层 rebuild
@@ -653,18 +788,31 @@ impl CaptureBackend for DxgiBackend {
 
         let nv12 = self.convert_to_nv12(relay, width, height)?;
         self.seq += 1;
+        let (out_width, out_height) = output_size(self.cfg.resolution, width, height);
         if self.awaiting_first_frame {
             self.awaiting_first_frame = false;
-            let (out_width, out_height) = output_size(self.cfg.resolution, width, height);
             tracing::info!("[capture] 首帧 {width}x{height} → 编码输入 {out_width}x{out_height}");
         }
+        // 变化区域换算到编码输入尺寸。上一帧没交出去的话这一帧的元数据接不上，按全屏算
+        let change = dirty::to_output(
+            &if change_chain_ok {
+                change
+            } else {
+                Change::Unknown
+            },
+            (width, height),
+            (out_width, out_height),
+        );
+        self.last_dirty_rects.clear();
+        self.last_dirty_rects.extend_from_slice(change.rects());
+        self.change_chain_ok = true;
         let now_us = rc_win32core::host_time_us();
         let origin = self.cfg.origin_us.unwrap_or(0);
         let ts = now_us.saturating_sub(origin.min(now_us)) as u32;
         Ok(Some(CapturedFrame {
             texture: FrameTexture::D3D11(Interface::as_raw(&nv12)),
             timestamp: rc_types::Timestamp(ts),
-            dirty: None, // v1：全帧处理
+            dirty: change.frame_dirty(),
             seq: rc_types::CaptureSeq(self.seq),
             is_repeat: false,
             resource_guard: Some(Arc::new(Nv12Guard { _texture: nv12 })),
@@ -684,6 +832,7 @@ impl CaptureBackend for DxgiBackend {
         }
         let resuming = self.invalidation == Some(InvalidationReason::SessionLocked);
         self.drop_frame_resources();
+        self.forget_changes();
         self.invalidation = None;
         if let Err(err) = self.source.rebuild() {
             // 重建失败：失效持续上报，管线按退避重试
@@ -701,6 +850,10 @@ impl CaptureBackend for DxgiBackend {
 
     fn display_info(&self) -> DisplayInfo {
         self.display
+    }
+
+    fn last_dirty_rects(&self) -> &[Rect] {
+        &self.last_dirty_rects
     }
 }
 
