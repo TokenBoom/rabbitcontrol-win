@@ -1,10 +1,21 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <!--
-    RabbitControl 设计 tokens（全应用唯一来源；会话窗口复用同一字典）。
-    版式：Caption 12 / Body 14 / Subtitle 16 / Title 20 / Display 28。
-    圆角：8（按钮 / 输入）/ 10（行式条目）/ 12（卡片）。
-    交互：按钮默认不带边框线，靠底色分层；悬停渐亮、按下轻微缩放（不靠生硬的描边变化）。
+    RabbitControl 设计 tokens（全应用唯一来源；主窗口与会话窗口共用同一字典）。
+
+    尺寸
+      按钮：32（列表行内、卡片标题行里的轻量操作）/ 36（标准）/ 42（整宽的大号主操作，登录页用）
+      输入框：36（标准）/ 42（大号）
+      圆角：6（徽标、标签、分段开关的格子）/ 8（按钮、输入框、菜单里的项、卡片里的行）
+            / 10（菜单、轻提示这类浮层）/ 12（卡片、弹窗）
+    字号：12 说明 / 13 紧凑正文 / 14 正文 / 16 小标题 / 18 弹窗标题 / 20 标题 / 28 页面大标题 / 30 设备 ID
+    间距：4 的倍数（4 / 8 / 12 / 16 / 20 / 24）
+
+    交互
+      按钮不带边框线，靠底色分层；悬停渐亮（约 0.1s），按下缩到 97%（0.06s），松开回弹（0.16s）。
+      列表行悬停是底色与描边的渐变，标题栏按钮悬停是底色的渐变——全应用没有瞬间切换的状态。
+      实心按钮禁用时换成中性灰底 + 灰字，不用「淡化的主色」（淡蓝底上的白字几乎看不清）。
+
     两套表面：浅色（主窗口）/ 深色（会话窗口，Dark* 前缀）。
     浅色的层次对齐 UU 远程：标题栏与侧栏是同一块灰底，内容区更浅；卡片白底细描边。
   -->
@@ -12,13 +23,15 @@
   <!-- ========== 浅色（主窗口） ========== -->
   <SolidColorBrush x:Key="PrimaryBrush" Color="#346CFF"/>
   <SolidColorBrush x:Key="PrimaryHoverBrush" Color="#5B86FF"/>
-  <SolidColorBrush x:Key="PrimaryPressedBrush" Color="#2A5BE6"/>
   <!-- 「软」主按钮：浅蓝底 + 品牌蓝字，列表行里比实心蓝块轻，悬停略深 -->
   <SolidColorBrush x:Key="AccentSoftBrush" Color="#EEF3FF"/>
   <SolidColorBrush x:Key="AccentSoftHoverBrush" Color="#DEE9FF"/>
   <SolidColorBrush x:Key="AccentStrongBrush" Color="#2A5BE6"/>
-  <!-- 幽灵按钮悬停时的底色 -->
-  <SolidColorBrush x:Key="HoverTintBrush" Color="#F0F3F8"/>
+  <!-- 幽灵按钮（图标按钮 / 文字按钮）悬停时的底色：模板从控件的 Background 取这个颜色。
+       要在白色卡片上看得出来，比页面底色的悬停档略深一点 -->
+  <SolidColorBrush x:Key="HoverTintBrush" Color="#E9EDF3"/>
+  <!-- 填充式控件（输入框 / 分段开关的凹槽）悬停时略深 -->
+  <SolidColorBrush x:Key="FieldFillHoverBrush" Color="#E6EBF2"/>
   <SolidColorBrush x:Key="TextPrimaryBrush" Color="#1D2129"/>
   <SolidColorBrush x:Key="TextSecondaryBrush" Color="#4E5969"/>
   <SolidColorBrush x:Key="TextTertiaryBrush" Color="#86909C"/>
@@ -27,7 +40,6 @@
   <SolidColorBrush x:Key="PageBackgroundBrush" Color="#F8FAFC"/>
   <SolidColorBrush x:Key="CardBackgroundBrush" Color="#FFFFFF"/>
   <SolidColorBrush x:Key="CardBorderBrush" Color="#E5E6EB"/>
-  <SolidColorBrush x:Key="CardHoverTintBrush" Color="#F5F8FF"/>
   <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#F0F4F8"/>
   <!-- 导航项：悬停浅灰；选中 = 灰底 + 紧贴窗口左缘的蓝色竖条（竖条在 NavTemplate 里） -->
   <SolidColorBrush x:Key="NavHoverBrush" Color="#DFE5EB"/>
@@ -38,21 +50,25 @@
   <SolidColorBrush x:Key="SuccessBrush" Color="#12A150"/>
   <SolidColorBrush x:Key="OnlineBrush" Color="#22B573"/>
   <SolidColorBrush x:Key="OfflineBrush" Color="#C2CBD9"/>
-  <SolidColorBrush x:Key="FieldBorderBrush" Color="#DCE3EE"/>
   <!-- 输入框填充色：画刷和「聚焦 / 悬停底色」的覆盖都从这一个颜色取，三处不会走样 -->
   <Color x:Key="FieldFillColor">#F4F6FA</Color>
   <SolidColorBrush x:Key="FieldFillBrush" Color="{StaticResource FieldFillColor}"/>
   <!-- 中性填充（次要按钮 / 下拉的底）：悬停加深一档 -->
   <SolidColorBrush x:Key="NeutralFillBrush" Color="#EEF1F6"/>
   <SolidColorBrush x:Key="NeutralFillHoverBrush" Color="#E2E8F1"/>
+  <!-- 实心按钮禁用时的底 / 字（会话窗口在它自己的根 Resources 里换成深色版） -->
+  <SolidColorBrush x:Key="ButtonDisabledBackground" Color="#EEF1F6"/>
+  <SolidColorBrush x:Key="ButtonDisabledForeground" Color="#A9B1BD"/>
+  <!-- 弹窗后面的遮罩 -->
+  <SolidColorBrush x:Key="ScrimBrush" Color="#66000000"/>
   <LinearGradientBrush x:Key="BannerGradient" StartPoint="0,0" EndPoint="1,1">
     <GradientStop Color="#3B7BFF" Offset="0"/>
     <GradientStop Color="#2E63E6" Offset="1"/>
   </LinearGradientBrush>
-  <LinearGradientBrush x:Key="LoginBackdrop" StartPoint="0,0" EndPoint="1,0.4">
-    <GradientStop Color="#D7F3FF" Offset="0"/>
-    <GradientStop Color="#E0EEFF" Offset="0.52"/>
-    <GradientStop Color="#E9E4FF" Offset="1"/>
+  <LinearGradientBrush x:Key="LoginBackdrop" StartPoint="0,0" EndPoint="1,1">
+    <GradientStop Color="#EAF4FF" Offset="0"/>
+    <GradientStop Color="#F0F2FF" Offset="0.55"/>
+    <GradientStop Color="#F5F0FF" Offset="1"/>
   </LinearGradientBrush>
 
   <!-- ========== 深色（会话窗口） ========== -->
@@ -80,9 +96,10 @@
   <SolidColorBrush x:Key="DarkDangerHoverBrush" Color="#2EFF5D5D"/>
   <SolidColorBrush x:Key="DarkOnlineBrush" Color="#3FB950"/>
   <SolidColorBrush x:Key="DarkPendingBrush" Color="#F0B429"/>
-  <SolidColorBrush x:Key="DarkOfflineBrush" Color="#6C7A90"/>
   <SolidColorBrush x:Key="DarkScrimBrush" Color="#B3070A0E"/>
   <SolidColorBrush x:Key="DarkGlassBrush" Color="#D9111A26"/>
+  <SolidColorBrush x:Key="DarkCaptionHoverBrush" Color="#1AFFFFFF"/>
+  <SolidColorBrush x:Key="DarkCaptionCloseBrush" Color="#C42B2B2B"/>
 
   <!-- ========== 输入框的悬停 / 聚焦状态 ==========
        TextControl* 是系统文本框模板的 PointerOver / Focused 状态引用的键：
@@ -115,14 +132,67 @@
   <SolidColorBrush x:Key="MenuFlyoutSeparatorBackground" Color="#ECEDEF"/>
   <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForeground" Color="#86909C"/>
 
+  <!-- ========== 开关（设置行、协助页「允许他人远程协助」） ==========
+       ToggleSwitch* 是系统开关模板引用的键。系统默认的关闭态是白底 + 一圈深灰边 + 深灰圆点，
+       压在浅色卡片上很重；换成「灰色轨道 + 白色圆点 / 品牌色轨道 + 白色圆点」，悬停和按下各深一档。
+       模板没有阴影，白色圆点要靠轨道的灰度才立得住，所以关闭态的轨道不能调得太浅。 -->
+  <SolidColorBrush x:Key="ToggleSwitchStrokeOff" Color="Transparent"/>
+  <SolidColorBrush x:Key="ToggleSwitchFillOff" Color="#C9D0DB"/>
+  <SolidColorBrush x:Key="ToggleSwitchKnobFillOff" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="ToggleSwitchStrokeOffPointerOver" Color="Transparent"/>
+  <SolidColorBrush x:Key="ToggleSwitchFillOffPointerOver" Color="#BDC5D2"/>
+  <SolidColorBrush x:Key="ToggleSwitchKnobFillOffPointerOver" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="ToggleSwitchStrokeOffPressed" Color="Transparent"/>
+  <SolidColorBrush x:Key="ToggleSwitchFillOffPressed" Color="#B1BAC8"/>
+  <SolidColorBrush x:Key="ToggleSwitchKnobFillOffPressed" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="ToggleSwitchStrokeOn" Color="Transparent"/>
+  <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#346CFF"/>
+  <SolidColorBrush x:Key="ToggleSwitchKnobFillOn" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="ToggleSwitchStrokeOnPointerOver" Color="Transparent"/>
+  <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#2A5DE6"/>
+  <SolidColorBrush x:Key="ToggleSwitchKnobFillOnPointerOver" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="ToggleSwitchStrokeOnPressed" Color="Transparent"/>
+  <SolidColorBrush x:Key="ToggleSwitchFillOnPressed" Color="#1F4FD9"/>
+  <SolidColorBrush x:Key="ToggleSwitchKnobFillOnPressed" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="ToggleSwitchStrokeOffDisabled" Color="Transparent"/>
+  <SolidColorBrush x:Key="ToggleSwitchFillOffDisabled" Color="#E6EAF0"/>
+  <SolidColorBrush x:Key="ToggleSwitchKnobFillOffDisabled" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="ToggleSwitchStrokeOnDisabled" Color="Transparent"/>
+  <SolidColorBrush x:Key="ToggleSwitchFillOnDisabled" Color="#AFC3F7"/>
+  <SolidColorBrush x:Key="ToggleSwitchKnobFillOnDisabled" Color="#FFFFFF"/>
+
+  <!-- ========== 滚动条 ==========
+       ScrollBar* 是系统滚动条模板引用的键。系统默认的滑块是一根发深的灰条，展开时又粗，
+       压在浅色的页面和卡片上很重；换成更浅、更淡的一组。会话窗口在它自己的根 Resources 里
+       给出深色版。 -->
+  <SolidColorBrush x:Key="ScrollBarBackground" Color="Transparent"/>
+  <SolidColorBrush x:Key="ScrollBarBackgroundPointerOver" Color="Transparent"/>
+  <SolidColorBrush x:Key="ScrollBarBackgroundDisabled" Color="Transparent"/>
+  <SolidColorBrush x:Key="ScrollBarThumbFill" Color="#CDD3DC"/>
+  <SolidColorBrush x:Key="ScrollBarThumbFillPointerOver" Color="#B4BCC8"/>
+  <SolidColorBrush x:Key="ScrollBarThumbFillPressed" Color="#9AA4B2"/>
+  <SolidColorBrush x:Key="ScrollBarThumbFillDisabled" Color="#E5E6EB"/>
+  <SolidColorBrush x:Key="ScrollBarButtonBackground" Color="Transparent"/>
+  <SolidColorBrush x:Key="ScrollBarButtonBackgroundPointerOver" Color="#F0F3F8"/>
+  <SolidColorBrush x:Key="ScrollBarButtonBackgroundPressed" Color="#E2E8F1"/>
+  <SolidColorBrush x:Key="ScrollBarButtonBorderBrush" Color="Transparent"/>
+  <SolidColorBrush x:Key="ScrollBarButtonForeground" Color="#86909C"/>
+  <SolidColorBrush x:Key="ScrollBarButtonForegroundPointerOver" Color="#4E5969"/>
+  <SolidColorBrush x:Key="ScrollBarButtonForegroundPressed" Color="#1D2129"/>
+  <SolidColorBrush x:Key="ScrollBarButtonArrowForeground" Color="#86909C"/>
+
   <!-- ========== 字阶 ========== -->
   <Style x:Key="CaptionText" TargetType="TextBlock">
     <Setter Property="FontSize" Value="12"/>
     <Setter Property="Foreground" Value="{ThemeResource TextTertiaryBrush}"/>
+    <Setter Property="LineHeight" Value="18"/>
+    <Setter Property="LineStackingStrategy" Value="BlockLineHeight"/>
   </Style>
   <Style x:Key="BodyText" TargetType="TextBlock">
     <Setter Property="FontSize" Value="14"/>
     <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
+    <Setter Property="LineHeight" Value="22"/>
+    <Setter Property="LineStackingStrategy" Value="BlockLineHeight"/>
   </Style>
   <Style x:Key="SubtitleText" TargetType="TextBlock">
     <Setter Property="FontSize" Value="16"/>
@@ -139,15 +209,17 @@
     <Setter Property="FontWeight" Value="Bold"/>
     <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
   </Style>
+  <!-- 表单字段的标签：字重常规、次要文字色——标签是用来读的，不是用来抢眼的 -->
   <Style x:Key="FieldLabel" TargetType="TextBlock">
     <Setter Property="FontSize" Value="13"/>
-    <Setter Property="FontWeight" Value="SemiBold"/>
     <Setter Property="Foreground" Value="{ThemeResource TextSecondaryBrush}"/>
   </Style>
   <!-- 深色会话窗口里的字阶 -->
   <Style x:Key="DarkCaptionText" TargetType="TextBlock">
     <Setter Property="FontSize" Value="12"/>
     <Setter Property="Foreground" Value="{ThemeResource DarkText3Brush}"/>
+    <Setter Property="LineHeight" Value="18"/>
+    <Setter Property="LineStackingStrategy" Value="BlockLineHeight"/>
   </Style>
   <Style x:Key="DarkBodyText" TargetType="TextBlock">
     <Setter Property="FontSize" Value="13"/>
@@ -159,10 +231,12 @@
     <Setter Property="Foreground" Value="{ThemeResource DarkTextBrush}"/>
   </Style>
 
-  <!-- ========== 交互模板 ========== -->
+  <!-- ========== 交互模板 ==========
+       每个模板的四个状态都把自己动过的属性写全：按下时缩到 97%，松开鼠标回到悬停态时要把缩放
+       动画回 1——只在「平时」状态里归位的话，按完按钮指针还停在它上面，它会一直停在缩小状态。 -->
   <!--
-    幽灵按钮模板：三层——底色（平时透明 / 选中态的薄雾）、悬停薄雾（透明度 0 → 1 渐变）、内容。
-    按下时整体缩到 92%。颜色全部来自控件的 Background，所以同一套模板靠样式换色即可。
+    幽灵按钮模板（图标按钮 / 文字按钮 / 面板开关的基础）：三层——悬停薄雾（透明度 0 → 1）、内容。
+    按下时整体缩到 97%。悬停的颜色来自控件的 Background，所以同一套模板靠样式换色即可。
   -->
   <ControlTemplate x:Key="GhostButtonTemplate" TargetType="Button">
     <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
@@ -173,28 +247,40 @@
               <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14">
                 <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
               </DoubleAnimation>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.12"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.12"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="PointerOver">
             <Storyboard>
-              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09">
+              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08">
                 <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
               </DoubleAnimation>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="Pressed">
             <Storyboard>
               <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.04"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="0.92" Duration="0:0:0.06"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="0.92" Duration="0:0:0.06"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="0.97" Duration="0:0:0.06"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="0.97" Duration="0:0:0.06"/>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="Disabled">
             <Storyboard>
               <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0"/>
-              <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="Opacity" To="0.32" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="Opacity" To="0.35" Duration="0"/>
             </Storyboard>
           </VisualState>
         </VisualStateGroup>
@@ -207,61 +293,35 @@
     </Grid>
   </ControlTemplate>
 
-  <!-- 实心按钮模板：底色常显，悬停时上面再叠一层略亮的同色系薄雾 -->
+  <!-- 实心按钮模板：底色常显，悬停时上面再叠一层略亮的同色系薄雾；禁用时换成中性灰底 + 灰字 -->
   <ControlTemplate x:Key="SolidButtonTemplate" TargetType="Button">
     <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
       <VisualStateManager.VisualStateGroups>
         <VisualStateGroup x:Name="CommonStates">
           <VisualState x:Name="Normal">
             <Storyboard>
-              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.12"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.12"/>
+              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="PointerOver">
             <Storyboard>
-              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.1"/>
-            </Storyboard>
-          </VisualState>
-          <VisualState x:Name="Pressed">
-            <Storyboard>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="0.97" Duration="0:0:0.06"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="0.97" Duration="0:0:0.06"/>
-            </Storyboard>
-          </VisualState>
-          <VisualState x:Name="Disabled">
-            <Storyboard>
-              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0"/>
-              <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="Opacity" To="0.4" Duration="0"/>
-            </Storyboard>
-          </VisualState>
-        </VisualStateGroup>
-      </VisualStateManager.VisualStateGroups>
-      <Grid.RenderTransform>
-        <ScaleTransform x:Name="Scale"/>
-      </Grid.RenderTransform>
-      <Border x:Name="Bg" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}"/>
-      <Border x:Name="Hover" Background="{TemplateBinding BorderBrush}" CornerRadius="{TemplateBinding CornerRadius}" Opacity="0"/>
-      <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
-    </Grid>
-  </ControlTemplate>
-
-  <!-- 描边按钮模板（UU 的「复制并分享」这种）：白底 + 一圈细线，悬停时线内填一层浅灰 -->
-  <ControlTemplate x:Key="OutlineButtonTemplate" TargetType="Button">
-    <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
-      <VisualStateManager.VisualStateGroups>
-        <VisualStateGroup x:Name="CommonStates">
-          <VisualState x:Name="Normal">
-            <Storyboard>
-              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.12"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.12"/>
-            </Storyboard>
-          </VisualState>
-          <VisualState x:Name="PointerOver">
-            <Storyboard>
-              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.1"/>
+              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="Pressed">
@@ -274,6 +334,72 @@
           <VisualState x:Name="Disabled">
             <Storyboard>
               <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0"/>
+              <!-- 禁用：灰底灰字。状态里的动画必须写明目标元素——省略目标名不会落到控件自己身上，
+                   框架会报「Animation target not specified」并让进程直接退出 -->
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Bg" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource ButtonDisabledBackground}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Label" Storyboard.TargetProperty="Foreground" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource ButtonDisabledForeground}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+        </VisualStateGroup>
+      </VisualStateManager.VisualStateGroups>
+      <Grid.RenderTransform>
+        <ScaleTransform x:Name="Scale"/>
+      </Grid.RenderTransform>
+      <Border x:Name="Bg" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}"/>
+      <Border x:Name="Hover" Background="{TemplateBinding BorderBrush}" CornerRadius="{TemplateBinding CornerRadius}" Opacity="0"/>
+      <ContentPresenter x:Name="Label" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+    </Grid>
+  </ControlTemplate>
+
+  <!-- 描边按钮模板：白底 + 一圈细线，悬停时线内填一层浅灰 -->
+  <ControlTemplate x:Key="OutlineButtonTemplate" TargetType="Button">
+    <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
+      <VisualStateManager.VisualStateGroups>
+        <VisualStateGroup x:Name="CommonStates">
+          <VisualState x:Name="Normal">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="PointerOver">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Pressed">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.04"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="0.97" Duration="0:0:0.06"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="0.97" Duration="0:0:0.06"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Disabled">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0"/>
               <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="Opacity" To="0.45" Duration="0"/>
             </Storyboard>
           </VisualState>
@@ -319,8 +445,8 @@
           <VisualState x:Name="Checked">
             <Storyboard>
               <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"/>
-              <DoubleAnimation Storyboard.TargetName="Active" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12"/>
-              <DoubleAnimation Storyboard.TargetName="Bar" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12"/>
+              <DoubleAnimation Storyboard.TargetName="Active" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"/>
+              <DoubleAnimation Storyboard.TargetName="Bar" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"/>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="CheckedPointerOver">
@@ -368,7 +494,7 @@
       <Border x:Name="Active" Background="{TemplateBinding BorderBrush}" CornerRadius="{TemplateBinding CornerRadius}" Opacity="0"/>
       <Border x:Name="Hover" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}" Opacity="0"/>
       <!-- 竖条画在导航项自己的范围之外、紧贴窗口左缘（导航项的左外边距就是给它留的） -->
-      <Border x:Name="Bar" Width="4" Height="16" CornerRadius="2" HorizontalAlignment="Left" Margin="-8,0,0,0" Background="{ThemeResource PrimaryBrush}" Opacity="0"/>
+      <Border x:Name="Bar" Width="4" Height="18" CornerRadius="2" HorizontalAlignment="Left" Margin="-8,0,0,0" Background="{ThemeResource PrimaryBrush}" Opacity="0"/>
       <Border x:Name="Focus" BorderBrush="{ThemeResource PrimaryBrush}" BorderThickness="2" CornerRadius="{TemplateBinding CornerRadius}" Opacity="0"/>
       <ContentPresenter HorizontalAlignment="Left" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
     </Grid>
@@ -382,46 +508,71 @@
           <VisualState x:Name="Normal">
             <Storyboard>
               <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.12"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.12"/>
+              <DoubleAnimation Storyboard.TargetName="Active" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="PointerOver">
             <Storyboard>
-              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09"/>
+              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="Pressed">
             <Storyboard>
               <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.04"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="0.94" Duration="0:0:0.06"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="0.94" Duration="0:0:0.06"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="0.97" Duration="0:0:0.06"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="0.97" Duration="0:0:0.06"/>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="Disabled">
             <Storyboard>
               <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0"/>
-              <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="Opacity" To="0.32" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="Opacity" To="0.35" Duration="0"/>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="Checked">
             <Storyboard>
               <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"/>
               <DoubleAnimation Storyboard.TargetName="Active" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.14"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="CheckedPointerOver">
             <Storyboard>
-              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09"/>
-              <DoubleAnimation Storyboard.TargetName="Active" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.09"/>
+              <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08"/>
+              <DoubleAnimation Storyboard.TargetName="Active" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="1" Duration="0:0:0.16">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="3"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="CheckedPressed">
             <Storyboard>
               <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.04"/>
               <DoubleAnimation Storyboard.TargetName="Active" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.04"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="0.94" Duration="0:0:0.06"/>
-              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="0.94" Duration="0:0:0.06"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleX" To="0.97" Duration="0:0:0.06"/>
+              <DoubleAnimation Storyboard.TargetName="Scale" Storyboard.TargetProperty="ScaleY" To="0.97" Duration="0:0:0.06"/>
             </Storyboard>
           </VisualState>
           <VisualState x:Name="CheckedDisabled">
@@ -445,26 +596,27 @@
   <!-- ========== 按钮 ========== -->
   <!-- 主按钮：自定义模板锁定品牌色（内置模板 PointerOver 会用系统灰覆盖背景） -->
   <Style x:Key="PrimaryButton" TargetType="Button">
-    <Setter Property="Height" Value="40"/>
+    <Setter Property="Height" Value="36"/>
     <Setter Property="Padding" Value="20,0"/>
-    <Setter Property="CornerRadius" Value="10"/>
+    <Setter Property="CornerRadius" Value="8"/>
     <Setter Property="Background" Value="{ThemeResource PrimaryBrush}"/>
     <Setter Property="Foreground" Value="{ThemeResource TextOnPrimaryBrush}"/>
     <Setter Property="BorderBrush" Value="{ThemeResource PrimaryHoverBrush}"/>
     <Setter Property="BorderThickness" Value="0"/>
+    <Setter Property="FontSize" Value="14"/>
     <Setter Property="FontWeight" Value="SemiBold"/>
     <Setter Property="Template" Value="{StaticResource SolidButtonTemplate}"/>
   </Style>
-  <!-- 次按钮：中性填充、无描边（「选项」「应用」「取消」），悬停加深一档 -->
+  <!-- 次按钮：中性填充、无描边（「取消」「应用」），悬停加深一档 -->
   <Style x:Key="SecondaryButton" TargetType="Button">
     <Setter Property="Height" Value="36"/>
-    <Setter Property="Padding" Value="16,0"/>
+    <Setter Property="Padding" Value="18,0"/>
     <Setter Property="CornerRadius" Value="8"/>
     <Setter Property="Background" Value="{ThemeResource NeutralFillBrush}"/>
     <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
     <Setter Property="BorderBrush" Value="{ThemeResource NeutralFillHoverBrush}"/>
     <Setter Property="BorderThickness" Value="0"/>
-    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="FontSize" Value="14"/>
     <Setter Property="Template" Value="{StaticResource SolidButtonTemplate}"/>
   </Style>
   <!-- 软主按钮：浅蓝底 + 品牌蓝字（设备行的「连接」），悬停略深 -->
@@ -480,9 +632,9 @@
     <Setter Property="FontWeight" Value="SemiBold"/>
     <Setter Property="Template" Value="{StaticResource SolidButtonTemplate}"/>
   </Style>
-  <!-- 描边按钮（「复制并分享」「立即解锁」）：白底 + 一圈细线 -->
+  <!-- 描边按钮（「复制并分享」「立即解锁」「接管确认框的取消」）：白底 + 一圈细线 -->
   <Style x:Key="OutlineButton" TargetType="Button">
-    <Setter Property="Height" Value="40"/>
+    <Setter Property="Height" Value="36"/>
     <Setter Property="Padding" Value="20,0"/>
     <Setter Property="CornerRadius" Value="8"/>
     <Setter Property="Background" Value="{ThemeResource CardBackgroundBrush}"/>
@@ -492,38 +644,40 @@
     <Setter Property="FontSize" Value="14"/>
     <Setter Property="Template" Value="{StaticResource OutlineButtonTemplate}"/>
   </Style>
-  <!-- 文字按钮（「退出」「服务器设置」）：平时只有字，悬停出一层浅底 -->
+  <!-- 文字按钮（「高级选项」「服务器设置」「开源仓库」）：平时只有字，悬停出一层浅底 -->
   <Style x:Key="LinkButton" TargetType="Button">
-    <Setter Property="Background" Value="Transparent"/>
-    <Setter Property="BorderBrush" Value="{ThemeResource HoverTintBrush}"/>
+    <Setter Property="Background" Value="{ThemeResource HoverTintBrush}"/>
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="CornerRadius" Value="6"/>
     <Setter Property="Foreground" Value="{ThemeResource AccentStrongBrush}"/>
-    <Setter Property="Padding" Value="8,4"/>
+    <Setter Property="Padding" Value="10,5"/>
     <Setter Property="FontSize" Value="13"/>
-    <Setter Property="Template" Value="{StaticResource SolidButtonTemplate}"/>
+    <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="Template" Value="{StaticResource GhostButtonTemplate}"/>
   </Style>
 
   <!-- ========== 输入 ========== -->
   <!-- 填充式、无描边；悬停 / 聚焦的底色与描边由上面覆盖的 TextControl* 主题资源接管 -->
+  <!-- 输入框：填充式、无可见边框。边框厚度留 1（透明）而不是 0——系统模板聚焦 / 悬停时只是把描边换成
+       对应的颜色，厚度为 0 的话这圈描边画不出来，点进输入框就没有任何「焦点在这」的反馈 -->
   <Style x:Key="SoftTextBox" TargetType="TextBox">
     <Setter Property="Background" Value="{ThemeResource FieldFillBrush}"/>
     <Setter Property="BorderBrush" Value="Transparent"/>
-    <Setter Property="BorderThickness" Value="0"/>
+    <Setter Property="BorderThickness" Value="1"/>
     <Setter Property="CornerRadius" Value="8"/>
-    <Setter Property="Padding" Value="12,6"/>
+    <Setter Property="Padding" Value="11,6"/>
     <Setter Property="MinHeight" Value="36"/>
-    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="FontSize" Value="14"/>
     <Setter Property="VerticalContentAlignment" Value="Center"/>
   </Style>
   <Style x:Key="SoftPasswordBox" TargetType="PasswordBox">
     <Setter Property="Background" Value="{ThemeResource FieldFillBrush}"/>
     <Setter Property="BorderBrush" Value="Transparent"/>
-    <Setter Property="BorderThickness" Value="0"/>
+    <Setter Property="BorderThickness" Value="1"/>
     <Setter Property="CornerRadius" Value="8"/>
-    <Setter Property="Padding" Value="12,6"/>
+    <Setter Property="Padding" Value="11,6"/>
     <Setter Property="MinHeight" Value="36"/>
-    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="FontSize" Value="14"/>
     <Setter Property="VerticalContentAlignment" Value="Center"/>
   </Style>
   <Style x:Key="SoftComboBox" TargetType="ComboBox">
@@ -531,9 +685,9 @@
     <Setter Property="BorderBrush" Value="Transparent"/>
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="CornerRadius" Value="8"/>
-    <Setter Property="Padding" Value="12,6"/>
+    <Setter Property="Padding" Value="14,6"/>
     <Setter Property="MinHeight" Value="36"/>
-    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="FontSize" Value="14"/>
   </Style>
   <!-- 幽灵图标按钮（深色会话窗口）：32×32、无边框，悬停出薄雾 -->
   <Style x:Key="GhostIconButton" TargetType="Button">
@@ -581,17 +735,18 @@
     <Setter Property="HorizontalContentAlignment" Value="Center"/>
     <Setter Property="Template" Value="{StaticResource GhostToggleTemplate}"/>
   </Style>
-  <!-- 分段开关的浅色版（主窗口的「最近连接 / 收藏」）：凹槽浅灰，选中项白底浮起 -->
+  <!-- 分段开关的浅色版（主窗口的「最近连接 / 收藏」和设置页的选项卡）：凹槽浅灰，选中项白底浮起；
+       悬停是比凹槽略深的一层灰（不用白色，否则未选中的项悬停时和选中项分不清） -->
   <Style x:Key="SegmentTabLight" TargetType="ToggleButton">
     <Setter Property="Height" Value="28"/>
     <Setter Property="Padding" Value="12,0"/>
     <Setter Property="Margin" Value="0,0,2,0"/>
     <Setter Property="CornerRadius" Value="6"/>
-    <Setter Property="Background" Value="{ThemeResource CardBackgroundBrush}"/>
+    <Setter Property="Background" Value="{ThemeResource FieldFillHoverBrush}"/>
     <Setter Property="Foreground" Value="{ThemeResource TextSecondaryBrush}"/>
     <Setter Property="BorderBrush" Value="{ThemeResource CardBackgroundBrush}"/>
     <Setter Property="BorderThickness" Value="0"/>
-    <Setter Property="FontSize" Value="12"/>
+    <Setter Property="FontSize" Value="13"/>
     <Setter Property="FontWeight" Value="SemiBold"/>
     <Setter Property="HorizontalContentAlignment" Value="Center"/>
     <Setter Property="Template" Value="{StaticResource GhostToggleTemplate}"/>
@@ -608,6 +763,20 @@
     <Setter Property="FontSize" Value="13"/>
     <Setter Property="FontWeight" Value="SemiBold"/>
     <Setter Property="Template" Value="{StaticResource SolidButtonTemplate}"/>
+  </Style>
+  <!-- 会话窗口状态条右端的窗口按钮：和主窗口标题栏同一种模板，换成深色的悬停底 -->
+  <Style x:Key="DarkCaptionButton" TargetType="Button" BasedOn="{StaticResource CaptionButton}">
+    <Setter Property="Background" Value="{ThemeResource DarkCaptionHoverBrush}"/>
+    <Setter Property="Foreground" Value="{ThemeResource DarkText2Brush}"/>
+  </Style>
+  <Style x:Key="DarkCaptionCloseButton" TargetType="Button" BasedOn="{StaticResource CaptionCloseButton}">
+    <Setter Property="Background" Value="{ThemeResource DarkCaptionCloseBrush}"/>
+    <Setter Property="Foreground" Value="{ThemeResource DarkTextBrush}"/>
+  </Style>
+  <!-- 红色的实心按钮（确认断开）：危险但常用的动作，红底白字、悬停再深一档 -->
+  <Style x:Key="DarkDangerSolidButton" TargetType="Button" BasedOn="{StaticResource DarkPrimaryButton}">
+    <Setter Property="Background" Value="#D94A4A"/>
+    <Setter Property="BorderBrush" Value="#C23B3B"/>
   </Style>
   <Style x:Key="DarkSoftButton" TargetType="Button">
     <Setter Property="Height" Value="32"/>
@@ -626,7 +795,7 @@
     <Setter Property="Height" Value="28"/>
     <Setter Property="FontSize" Value="14"/>
   </Style>
-  <!-- 浅色幽灵图标（主窗口的刷新 / 更多） -->
+  <!-- 浅色幽灵图标（主窗口的刷新 / 更多 / 弹窗的关闭） -->
   <Style x:Key="LightGhostIconButton" TargetType="Button" BasedOn="{StaticResource GhostIconButton}">
     <Setter Property="Background" Value="{ThemeResource HoverTintBrush}"/>
     <Setter Property="Foreground" Value="{ThemeResource TextSecondaryBrush}"/>
@@ -642,61 +811,78 @@
     <Setter Property="Foreground" Value="{ThemeResource DangerBrush}"/>
     <Setter Property="BorderBrush" Value="#FBECEC"/>
   </Style>
-  <!-- 标题栏按钮：46×36（贴合 40px 标题行；48 高会被行裁剪而不可见） -->
+  <!-- 标题栏的最小化 / 关闭：46×36（贴合 40px 的标题行；再高会被行裁掉）。
+       悬停是一层底的渐显（0.08s），不是瞬间换色 -->
   <Style x:Key="CaptionButton" TargetType="Button">
     <Setter Property="Width" Value="46"/>
     <Setter Property="Height" Value="36"/>
-    <Setter Property="Foreground" Value="#45252C"/>
+    <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
     <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
     <Setter Property="FontSize" Value="10"/>
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="Padding" Value="0"/>
+    <Setter Property="Background" Value="#14000000"/>
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="Button">
-          <Grid>
+          <Grid x:Name="Root">
             <VisualStateManager.VisualStateGroups>
               <VisualStateGroup x:Name="CommonStates">
-                <VisualState x:Name="Normal"/>
+                <VisualState x:Name="Normal">
+                  <Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14">
+                      <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+                    </DoubleAnimation>
+                  </Storyboard>
+                </VisualState>
                 <VisualState x:Name="PointerOver">
                   <Storyboard>
-                    <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Bg" Storyboard.TargetProperty="Background">
-                      <DiscreteObjectKeyFrame KeyTime="0" Value="#14000000"/>
-                    </ObjectAnimationUsingKeyFrames>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08">
+                      <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+                    </DoubleAnimation>
                   </Storyboard>
                 </VisualState>
                 <VisualState x:Name="Pressed">
                   <Storyboard>
-                    <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Bg" Storyboard.TargetProperty="Background">
-                      <DiscreteObjectKeyFrame KeyTime="0" Value="#22000000"/>
-                    </ObjectAnimationUsingKeyFrames>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.04"/>
+                  </Storyboard>
+                </VisualState>
+                <VisualState x:Name="Disabled">
+                  <Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="Opacity" To="0.35" Duration="0"/>
                   </Storyboard>
                 </VisualState>
               </VisualStateGroup>
             </VisualStateManager.VisualStateGroups>
-            <Border x:Name="Bg" Background="Transparent" CornerRadius="6">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
+            <Border x:Name="Hover" Background="{TemplateBinding Background}" CornerRadius="6" Opacity="0"/>
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
           </Grid>
         </ControlTemplate>
       </Setter.Value>
     </Setter>
   </Style>
 
-  <!-- 关闭键：悬停红底白字（系统惯例） -->
+  <!-- 关闭键：悬停红底白字（系统惯例）。红底渐显的同时把图标换成白色 -->
   <Style x:Key="CaptionCloseButton" TargetType="Button" BasedOn="{StaticResource CaptionButton}">
+    <Setter Property="Background" Value="#E81123"/>
     <Setter Property="Template">
       <Setter.Value>
         <ControlTemplate TargetType="Button">
-          <Grid>
+          <Grid x:Name="Root">
             <VisualStateManager.VisualStateGroups>
               <VisualStateGroup x:Name="CommonStates">
-                <VisualState x:Name="Normal"/>
+                <VisualState x:Name="Normal">
+                  <Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14">
+                      <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+                    </DoubleAnimation>
+                  </Storyboard>
+                </VisualState>
                 <VisualState x:Name="PointerOver">
                   <Storyboard>
-                    <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Bg" Storyboard.TargetProperty="Background">
-                      <DiscreteObjectKeyFrame KeyTime="0" Value="#E81123"/>
-                    </ObjectAnimationUsingKeyFrames>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08">
+                      <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+                    </DoubleAnimation>
                     <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Caption" Storyboard.TargetProperty="Foreground">
                       <DiscreteObjectKeyFrame KeyTime="0" Value="White"/>
                     </ObjectAnimationUsingKeyFrames>
@@ -704,19 +890,21 @@
                 </VisualState>
                 <VisualState x:Name="Pressed">
                   <Storyboard>
-                    <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Bg" Storyboard.TargetProperty="Background">
-                      <DiscreteObjectKeyFrame KeyTime="0" Value="#B5101D"/>
-                    </ObjectAnimationUsingKeyFrames>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.04"/>
                     <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Caption" Storyboard.TargetProperty="Foreground">
                       <DiscreteObjectKeyFrame KeyTime="0" Value="White"/>
                     </ObjectAnimationUsingKeyFrames>
                   </Storyboard>
                 </VisualState>
+                <VisualState x:Name="Disabled">
+                  <Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="Opacity" To="0.35" Duration="0"/>
+                  </Storyboard>
+                </VisualState>
               </VisualStateGroup>
             </VisualStateManager.VisualStateGroups>
-            <Border x:Name="Bg" Background="Transparent" CornerRadius="6">
-              <ContentPresenter x:Name="Caption" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
+            <Border x:Name="Hover" Background="{TemplateBinding Background}" CornerRadius="6" Opacity="0"/>
+            <ContentPresenter x:Name="Caption" HorizontalAlignment="Center" VerticalAlignment="Center"/>
           </Grid>
         </ControlTemplate>
       </Setter.Value>
@@ -728,7 +916,7 @@
     <Setter Property="Height" Value="40"/>
     <Setter Property="Margin" Value="10,2,6,2"/>
     <Setter Property="Padding" Value="12,0"/>
-    <Setter Property="CornerRadius" Value="6"/>
+    <Setter Property="CornerRadius" Value="8"/>
     <Setter Property="Background" Value="{ThemeResource NavHoverBrush}"/>
     <Setter Property="BorderBrush" Value="{ThemeResource NavActiveBrush}"/>
     <Setter Property="BorderThickness" Value="0"/>
@@ -740,7 +928,7 @@
     <Setter Property="Template" Value="{StaticResource NavTemplate}"/>
   </Style>
 
-  <!-- 卡片 -->
+  <!-- ========== 卡片 ========== -->
   <Style x:Key="CardBorder" TargetType="Border">
     <Setter Property="Background" Value="{ThemeResource CardBackgroundBrush}"/>
     <Setter Property="BorderBrush" Value="{ThemeResource CardBorderBrush}"/>
@@ -753,7 +941,7 @@
     <Setter Property="Background" Value="{ThemeResource CardBackgroundBrush}"/>
     <Setter Property="BorderBrush" Value="{ThemeResource CardBorderBrush}"/>
     <Setter Property="BorderThickness" Value="1"/>
-    <Setter Property="CornerRadius" Value="10"/>
+    <Setter Property="CornerRadius" Value="12"/>
     <Setter Property="Padding" Value="0"/>
   </Style>
   <!-- 深色卡片（会话窗口里的表单 / 弹层） -->
@@ -765,19 +953,48 @@
     <Setter Property="Padding" Value="16"/>
   </Style>
 
-  <!-- 行式设置条目容器（UU 设置页形态） -->
+  <!-- 行式设置条目容器：标题 + 说明在左，开关 / 下拉 / 按钮在右（间距 12） -->
   <Style x:Key="SettingRowBorder" TargetType="Border">
     <Setter Property="Background" Value="{ThemeResource CardBackgroundBrush}"/>
     <Setter Property="BorderBrush" Value="{ThemeResource CardBorderBrush}"/>
     <Setter Property="BorderThickness" Value="1"/>
-    <Setter Property="CornerRadius" Value="10"/>
-    <Setter Property="Padding" Value="16,14"/>
-    <Setter Property="Margin" Value="0,0,0,10"/>
+    <Setter Property="CornerRadius" Value="12"/>
+    <Setter Property="Padding" Value="18,14"/>
+    <Setter Property="Margin" Value="0,0,0,12"/>
   </Style>
 
-  <!-- 徽章（在线态/标签 chip） -->
-  <Style x:Key="BadgeBorder" TargetType="Border">
-    <Setter Property="CornerRadius" Value="6"/>
-    <Setter Property="Padding" Value="6,2"/>
+  <!-- ========== 菜单 ========== -->
+  <!-- 菜单面板：宽度、内边距、圆角统一（标题栏的「更多」与设备行的「⋯」共用） -->
+  <Style x:Key="AppMenuPresenter" TargetType="MenuFlyoutPresenter">
+    <Setter Property="MinWidth" Value="188"/>
+    <Setter Property="Padding" Value="6,4"/>
+    <Setter Property="CornerRadius" Value="10"/>
+  </Style>
+  <!-- 菜单项：高度 36、字号 14、图标与文字的间距，和界面其它地方一个节奏 -->
+  <Style TargetType="MenuFlyoutItem">
+    <Setter Property="Height" Value="36"/>
+    <Setter Property="Padding" Value="12,0"/>
+    <Setter Property="FontSize" Value="14"/>
+    <Setter Property="Foreground" Value="{ThemeResource MenuFlyoutItemForeground}"/>
+  </Style>
+  <Style TargetType="MenuFlyoutSubItem">
+    <Setter Property="Height" Value="36"/>
+    <Setter Property="Padding" Value="12,0"/>
+    <Setter Property="FontSize" Value="14"/>
+    <Setter Property="Foreground" Value="{ThemeResource MenuFlyoutSubItemForeground}"/>
+  </Style>
+  <Style TargetType="MenuFlyoutSeparator">
+    <Setter Property="Height" Value="1"/>
+    <Setter Property="Margin" Value="8,4"/>
+    <Setter Property="Background" Value="{ThemeResource MenuFlyoutSeparatorBackground}"/>
+  </Style>
+
+  <!-- ========== 空状态 ========== -->
+  <!-- 空状态的图标：圆角软色块里一个线性图标（两个页面的空态共用） -->
+  <Style x:Key="EmptyStateIcon" TargetType="Border">
+    <Setter Property="Width" Value="56"/>
+    <Setter Property="Height" Value="56"/>
+    <Setter Property="CornerRadius" Value="16"/>
+    <Setter Property="Background" Value="{ThemeResource AccentSoftBrush}"/>
   </Style>
 </ResourceDictionary>

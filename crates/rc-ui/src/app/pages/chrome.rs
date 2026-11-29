@@ -10,7 +10,7 @@ use windows::core::{Interface, Result};
 
 use windows::UI::Xaml::Controls::{IconElement, Image, MenuFlyoutItem, PasswordBox};
 use windows::UI::Xaml::Media::Animation::Storyboard;
-use windows::UI::Xaml::{FrameworkElement, RoutedEventHandler};
+use windows::UI::Xaml::RoutedEventHandler;
 
 use rc_client_core::ui_error::{ErrorPresentation, UiError};
 
@@ -89,6 +89,10 @@ pub(crate) struct Chrome {
     pub modal: Option<Modal>,
     /// 轻提示到点收起的 tick。
     pub toast_until: Option<u64>,
+    /// 轻提示正在淡出：淡完由完成事件收起；期间来了新的提示就重新落下。
+    pub toast_fading: bool,
+    /// 设置页上一次显示的选项卡（选项卡真的换了才播入场动效）。
+    pub settings_tab: std::cell::Cell<Option<u8>>,
     /// 主界面自己的偏好（自动检查更新等）。
     pub local_prefs: crate::biz::local_prefs::LocalPrefs,
     /// 最近一次更新检查的结果：有新版本时提醒按钮常驻，弹窗二次打开直接用它。
@@ -151,14 +155,19 @@ impl App {
 
     // ===== 模态框 =====
 
-    /// 打开模态框并切到指定面板。
+    /// 打开模态框并切到指定面板。模态框本来没开时带一段入场（遮罩淡入、卡片放大到位）。
     pub(crate) fn open_modal(&mut self, modal: Modal, title: &str) -> Result<()> {
+        let was_open = self.chrome.modal.is_some();
         self.chrome.modal = Some(modal);
         self.label("ModalTitle", title)?;
         for (name, panel) in MODAL_PANELS {
             self.set_visible(name, panel == modal)?;
         }
-        self.set_visible("ModalOverlay", true)
+        self.set_visible("ModalOverlay", true)?;
+        if !was_open {
+            self.play_named("ModalIn");
+        }
+        Ok(())
     }
 
     pub(crate) fn close_modal(&mut self) -> Result<()> {
@@ -264,23 +273,19 @@ impl App {
         }
     }
 
-    /// 顶部轻提示：一句话的反馈，3 秒后自动消失。
+    /// 底部轻提示：一句话的反馈，从下面轻轻升起，3 秒后淡出。
+    /// 位置（底部居中、状态栏之上）写在 `view.xaml` 里，这里不再动它的边距——
+    /// 以前按锁定状态把提示条从顶部往下挪，是为了避开同样贴在顶部的锁定横幅；改到底部后两者不打架。
     pub(crate) fn show_toast(&mut self, text: &str) -> Result<()> {
         self.chrome.toast_until = Some(self.tick + TOAST_TICKS);
+        self.chrome.toast_fading = false;
         self.label("ToastText", text)?;
-        // 锁定横幅也贴着顶上：锁着的时候提示条往下挪，别压在横幅上
-        let top = if self.client_lock.locked { 116.0 } else { 52.0 };
-        self.find::<FrameworkElement>("Toast")?
-            .SetMargin(windows::UI::Xaml::Thickness {
-                Left: 0.0,
-                Top: top,
-                Right: 0.0,
-                Bottom: 0.0,
-            })?;
-        self.set_visible("Toast", true)
+        self.set_visible("Toast", true)?;
+        self.play_named("ToastIn");
+        Ok(())
     }
 
-    /// 到点收起轻提示（每个 tick 调一次）。
+    /// 到点让轻提示淡出（每个 tick 调一次）；淡完由完成事件收起。
     pub(crate) fn tick_toast(&mut self) -> Result<()> {
         if self
             .chrome
@@ -288,7 +293,11 @@ impl App {
             .is_some_and(|until| self.tick >= until)
         {
             self.chrome.toast_until = None;
-            return self.set_visible("Toast", false);
+            self.chrome.toast_fading = true;
+            if !self.play_named("ToastOut") {
+                self.chrome.toast_fading = false;
+                return self.set_visible("Toast", false);
+            }
         }
         Ok(())
     }

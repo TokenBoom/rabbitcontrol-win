@@ -7,46 +7,83 @@
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Xaml::{
     Controls::Primitives::{ButtonBase, RangeBase},
-    Controls::{
-        Border, FontIcon, IconElement, MenuFlyoutItem, ProgressBar, TextBlock, ToolTipService,
-    },
+    Controls::{FontIcon, IconElement, MenuFlyoutItem, ProgressBar, TextBlock, ToolTipService},
     FrameworkElement,
     Input::PointerEventHandler,
     Markup::XamlReader,
+    Media::Animation::Storyboard,
     Media::{Brush, SolidColorBrush},
     Shapes::Ellipse,
     UIElement, Visibility,
 };
 
-/// 卡片行平时的底色 / 描边，与设计令牌 `CardBackgroundBrush` / `CardBorderBrush` 一致；悬停时换成略亮的一对。
-const CARD_FILL: &str = "#FFFFFF";
-const CARD_STROKE: &str = "#EDF1F7";
-const CARD_HOVER_FILL: &str = "#F5F8FF";
-const CARD_HOVER_STROKE: &str = "#CFDDFF";
+/// 列表行描边的平时色 / 悬停色，平时与设计令牌 `CardBorderBrush` 同一个值；悬停时描边亮一点、底色微蓝。
+macro_rules! row_hover_storyboards {
+    ($radius:literal) => {
+        concat!(
+            r###"
+  <Border.Resources>
+    <Storyboard x:Name="RowHoverIn">
+      <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.1">
+        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+      </DoubleAnimation>
+      <ColorAnimation Storyboard.TargetName="Stroke" Storyboard.TargetProperty="Color" To="#CFDDFF" Duration="0:0:0.1"/>
+    </Storyboard>
+    <Storyboard x:Name="RowHoverOut">
+      <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.18">
+        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+      </DoubleAnimation>
+      <ColorAnimation Storyboard.TargetName="Stroke" Storyboard.TargetProperty="Color" To="#E5E6EB" Duration="0:0:0.18"/>
+    </Storyboard>
+  </Border.Resources>
+  <Border.BorderBrush><SolidColorBrush x:Name="Stroke" Color="#E5E6EB"/></Border.BorderBrush>
+  <Grid>
+    <Border x:Name="Hover" Background="#F5F8FF" CornerRadius=""###,
+            $radius,
+            r###"" Opacity="0" IsHitTestVisible="False"/>"###
+        )
+    };
+}
 
 /// 装配一个设备行，返回行根元素；内容由调用方 `FindName` 填充。
 ///
-/// 悬停时卡片底色微蓝、描边亮一点——列表行的手感都从这里来，所以装好就接上。
+/// 悬停时底色微蓝、描边亮一点（带 0.1s 的渐变）——列表行的手感从这里来，所以装好就接上。
 pub fn load_device_row() -> Result<FrameworkElement> {
     let row: FrameworkElement = XamlReader::Load(DEVICE_ROW_XAML_STR)?.cast()?;
-    let card: Border = row.clone().cast()?;
-    let pointer: UIElement = card.clone().cast()?;
-    let hovered = card.clone();
-    pointer.PointerEntered(PointerEventHandler::new(move |_, _| {
-        hovered.SetBackground(&solid_brush(CARD_HOVER_FILL)?)?;
-        hovered.SetBorderBrush(&solid_brush(CARD_HOVER_STROKE)?)
-    }))?;
-    let left = card;
-    pointer.PointerExited(PointerEventHandler::new(move |_, _| {
-        left.SetBackground(&solid_brush(CARD_FILL)?)?;
-        left.SetBorderBrush(&solid_brush(CARD_STROKE)?)
-    }))?;
+    bind_row_hover(&row)?;
     Ok(row)
 }
 
-/// 装配一个最近/收藏行。
+/// 装配一个最近/收藏行（悬停与设备行同一种手感）。
 pub fn load_recent_row() -> Result<FrameworkElement> {
-    XamlReader::Load(RECENT_ROW_XAML_STR)?.cast()
+    let row: FrameworkElement = XamlReader::Load(RECENT_ROW_XAML_STR)?.cast()?;
+    bind_row_hover(&row)?;
+    Ok(row)
+}
+
+/// 给列表行接上悬停动效：指针进入渐显、离开渐隐。
+fn bind_row_hover(row: &FrameworkElement) -> Result<()> {
+    let pointer: UIElement = row.clone().cast()?;
+    let entered = row.clone();
+    pointer.PointerEntered(PointerEventHandler::new(move |_, _| {
+        set_row_hover(&entered, true)
+    }))?;
+    let left = row.clone();
+    pointer.PointerExited(PointerEventHandler::new(move |_, _| {
+        set_row_hover(&left, false)
+    }))?;
+    Ok(())
+}
+
+/// 让一个列表行进入 / 离开悬停态（带过渡）。指针进出时由 [`load_device_row`] 接的事件调用；
+/// 模板里没有悬停动效的行什么都不做。
+pub fn set_row_hover(row: &FrameworkElement, hovered: bool) -> Result<()> {
+    let storyboard = match row.FindName(if hovered { "RowHoverIn" } else { "RowHoverOut" }) {
+        Ok(found) => found,
+        Err(_) => return Ok(()),
+    };
+    let storyboard: Storyboard = storyboard.cast()?;
+    storyboard.Begin()
 }
 
 /// 从已解析的行根元素中按名取菜单项。
@@ -58,13 +95,18 @@ pub fn find_menu_item(root: &FrameworkElement, name: &str) -> Result<MenuFlyoutI
 /// `RowName`/`RowCode`/`RowDot`/`RowState`/`RowLocal`/`RowLan`/`RowControlled`/
 /// `RowConnect`/`RowMore`/`RowInfoItem`/`RowFavItem`/`RowRenameItem`/`RowWolItem`/
 /// `RowDisconnectItem`/`RowUnbindItem`。
-pub const DEVICE_ROW_XAML_STR: &str = r##"<Border
+///
+/// 结构：白底细描边的卡片，内容下面压着一层悬停底色（平时透明）；描边是行自己的一支画刷，
+/// 悬停时它的颜色才能做动画（主题资源里的画刷是共享的，动不了）。
+pub const DEVICE_ROW_XAML_STR: &str = concat!(
+    r##"<Border
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Background="{ThemeResource CardBackgroundBrush}"
-    BorderBrush="{ThemeResource CardBorderBrush}" BorderThickness="1"
-    CornerRadius="12" Padding="16,12">
-  <Grid ColumnSpacing="12">
+    Background="{ThemeResource CardBackgroundBrush}" BorderThickness="1"
+    CornerRadius="12" Padding="16,12">"##,
+    row_hover_storyboards!(11),
+    r##"
+    <Grid ColumnSpacing="12">
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="Auto"/>
       <ColumnDefinition Width="*"/>
@@ -98,29 +140,46 @@ pub const DEVICE_ROW_XAML_STR: &str = r##"<Border
       <Button x:Name="RowMore" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="更多操作" ToolTipService.ToolTip="更多">
         <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE712;" FontSize="14"/>
         <Button.Flyout>
-          <MenuFlyout>
-            <MenuFlyoutItem x:Name="RowInfoItem" Text="设备信息"/>
-            <MenuFlyoutItem x:Name="RowFavItem" Text="收藏 / 取消收藏"/>
-            <MenuFlyoutItem x:Name="RowRenameItem" Text="重命名"/>
-            <MenuFlyoutItem x:Name="RowWolItem" Text="远程唤醒 (WOL)" Visibility="Collapsed"/>
-            <MenuFlyoutItem x:Name="RowDisconnectItem" Text="断开远程连接" Visibility="Collapsed"/>
-            <MenuFlyoutItem x:Name="RowUnbindItem" Text="解除绑定"/>
+          <MenuFlyout Placement="BottomEdgeAlignedRight" MenuFlyoutPresenterStyle="{StaticResource AppMenuPresenter}">
+            <MenuFlyoutItem x:Name="RowInfoItem" Text="设备信息">
+              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE946;"/></MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
+            <MenuFlyoutItem x:Name="RowFavItem" Text="收藏">
+              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE735;"/></MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
+            <MenuFlyoutItem x:Name="RowRenameItem" Text="重命名">
+              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE70F;"/></MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
+            <MenuFlyoutItem x:Name="RowWolItem" Text="远程唤醒 (WOL)" Visibility="Collapsed">
+              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE706;"/></MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
+            <MenuFlyoutItem x:Name="RowDisconnectItem" Text="断开远程连接" Visibility="Collapsed">
+              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7E8;"/></MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
+            <MenuFlyoutSeparator/>
+            <MenuFlyoutItem x:Name="RowUnbindItem" Text="解除绑定">
+              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE77A;"/></MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
           </MenuFlyout>
         </Button.Flyout>
       </Button>
     </StackPanel>
+    </Grid>
   </Grid>
-</Border>"##;
+</Border>"##
+);
 
-/// 最近/收藏连接行模板。内部命名控件：
+/// 最近/收藏连接行模板（比设备行紧凑一档，放在卡片里面）。内部命名控件：
 /// `RowName`/`RowCode`/`RowWhen`/`RowConnect`/`RowDelete`。
-pub const RECENT_ROW_XAML_STR: &str = r##"<Border
+pub const RECENT_ROW_XAML_STR: &str = concat!(
+    r##"<Border
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Background="{ThemeResource CardBackgroundBrush}"
-    BorderBrush="{ThemeResource CardBorderBrush}" BorderThickness="1"
-    CornerRadius="10" Padding="14,10">
-  <Grid ColumnSpacing="12">
+    Background="{ThemeResource CardBackgroundBrush}" BorderThickness="1"
+    CornerRadius="10" Padding="14,10">"##,
+    row_hover_storyboards!(9),
+    r##"
+    <Grid ColumnSpacing="12">
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="Auto"/>
       <ColumnDefinition Width="*"/>
@@ -143,8 +202,10 @@ pub const RECENT_ROW_XAML_STR: &str = r##"<Border
         <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74D;" FontSize="14"/>
       </Button>
     </StackPanel>
+    </Grid>
   </Grid>
-</Border>"##;
+</Border>"##
+);
 
 /// 设置设备行的在线态呈现。
 pub fn set_device_online(

@@ -1,0 +1,121 @@
+//! 调试构建专用的视觉状态预览（命令格式与环境变量见 `crate::ui::debug_hooks`）。
+//!
+//! 这套界面框架不受理投递的鼠标消息，走查时又不能动真实的指针，所以悬停、按下这些状态
+//! 只能让控件直接进入对应的视觉状态——看到的就是真实悬停时的样子（同一个状态、同一份模板），
+//! 只是触发方式不同。只在调试构建里编译进去。
+
+use windows::UI::Xaml::{
+    Controls::Primitives::ToggleButton,
+    Controls::{Control, StackPanel},
+    FrameworkElement,
+};
+
+use windows::core::Interface;
+
+use super::App;
+
+impl App {
+    /// 每个 tick 看一眼命令文件（只是查一下修改时间），变了就按新内容重放一遍。
+    /// 登录页上也要能用，所以不看 `App::tick`（没登录时它不走）。
+    pub(crate) fn pump_preview(&mut self) {
+        let Some(path) = crate::ui::debug_hooks::preview_file() else {
+            return;
+        };
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return;
+        };
+        let stamp = metadata.modified().ok();
+        if stamp == self.preview_stamp {
+            return;
+        }
+        self.preview_stamp = stamp;
+        self.reset_preview();
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        // PowerShell 5.1 写的 UTF-8 文件带 BOM：不剥掉的话第一个命令名前面多一个看不见的字符
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Err(err) = self.run_preview(line) {
+                eprintln!("[preview] {line} 失败：{err}");
+            }
+        }
+    }
+
+    fn run_preview(&mut self, line: &str) -> windows::core::Result<()> {
+        let mut words = line.split_whitespace();
+        let command = words.next().unwrap_or("");
+        match command {
+            "state" | "state!" => {
+                let (Some(id), Some(state)) = (words.next(), words.next()) else {
+                    return Ok(());
+                };
+                let control: Control = self.find(id)?;
+                // 记下它原来的样子，reset 的时候照着恢复
+                let checked = control.cast::<ToggleButton>().ok().and_then(|toggle| {
+                    toggle
+                        .IsChecked()
+                        .ok()
+                        .and_then(|checked| checked.Value().ok())
+                });
+                if !Self::preview_state(&control, state, command == "state!") {
+                    eprintln!("[preview] {id} 没有名为 {state} 的视觉状态");
+                }
+                self.preview_states
+                    .push((id.to_string(), control.IsEnabled()?, checked));
+            }
+            "row" => {
+                let index: usize = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+                let hovered = words.next() != Some("normal");
+                let row = self.preview_row(index)?;
+                crate::ui::widgets::set_row_hover(&row, hovered)?;
+                self.preview_rows.push(index);
+            }
+            "reset" => self.reset_preview(),
+            // 按名字播一段动效（走查用：核对动效播出来是什么样）
+            "sb" => {
+                if let Some(name) = words.next() {
+                    self.play_named(name);
+                }
+            }
+            _ => eprintln!("[preview] 不认识的命令：{line}"),
+        }
+        Ok(())
+    }
+
+    fn preview_row(&self, index: usize) -> windows::core::Result<FrameworkElement> {
+        let host: StackPanel = self.find("DeviceListHost")?;
+        let children = super::panel_children(&host)?;
+        children.GetAt(index as u32)?.cast()
+    }
+
+    /// 把预览改过的控件和列表行恢复成真实状态。
+    fn reset_preview(&mut self) {
+        for (id, enabled, checked) in std::mem::take(&mut self.preview_states) {
+            let Some(control) = self.find_opt::<Control>(&id) else {
+                continue;
+            };
+            let state = match (!enabled, checked) {
+                (true, _) => "Disabled",
+                (false, Some(true)) => "Checked",
+                _ => "Normal",
+            };
+            Self::preview_state(&control, state, false);
+        }
+        let rows: Vec<usize> = std::mem::take(&mut self.preview_rows);
+        if let Some(host) = self.find_opt::<StackPanel>("DeviceListHost") {
+            for index in rows {
+                if let Ok(children) = super::panel_children(&host) {
+                    if let Ok(row) = children.GetAt(index as u32) {
+                        if let Ok(row) = row.cast::<FrameworkElement>() {
+                            let _ = crate::ui::widgets::set_row_hover(&row, false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

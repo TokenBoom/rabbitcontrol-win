@@ -38,6 +38,14 @@ impl App {
         if page == Page::Settings {
             self.settings_tab_current()?;
         }
+        // 切到哪个页面，哪个页面淡入
+        let root = match page {
+            Page::Devices => "DevicesPage",
+            Page::Assist => "AssistPage",
+            Page::Favorites => "FavoritesPage",
+            Page::Settings => "SettingsPage",
+        };
+        self.play_enter(root);
         Ok(())
     }
 

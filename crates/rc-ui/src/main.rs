@@ -106,7 +106,17 @@ fn run() -> Result<(), Box<dyn Error>> {
             eprintln!("[demo-terminal] {err}");
         }
     }
-    let _ = shell.show_and_run(|| app.dispatch());
+    // 消息循环以错误结束（比如某一轮事件处理失败）时必须留下一行日志：以前直接丢掉，
+    // 表现是界面一闪就退、控制台里什么都没有
+    if let Err(err) = shell.show_and_run(|| app.dispatch()) {
+        eprintln!("[ui] 消息循环异常退出：{err}");
+    }
+    // 消息循环结束、任何界面对象析构之前：会话窗口是独立的顶层窗口，主窗口关了它不会自己消失。
+    // 不先收掉它，界面框架关闭时它的输入站点还在，进程会在系统的输入组件里快速失败退出
+    // （事件日志里是 InputHost.dll、0xc0000409）。
+    if let Err(err) = app.shutdown() {
+        eprintln!("[ui] 退出收尾出错：{err}");
+    }
     Ok(())
 }
 

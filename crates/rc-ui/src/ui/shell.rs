@@ -123,9 +123,11 @@ impl Shell {
         })
     }
 
-    pub fn set_content(&self, root: &FrameworkElement) -> Result<()> {
-        attach_caption(root, self.hwnd)?;
-        self.source.SetContent(root)
+    /// `content` 是真正显示的根；`names` 是按名字找标题栏拖动区与窗口按钮的范围
+    /// （显示的根可以是一个把界面根包起来的外层容器）。
+    pub fn set_content(&self, content: &FrameworkElement, names: &FrameworkElement) -> Result<()> {
+        attach_caption(names, self.hwnd)?;
+        self.source.SetContent(content)
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -248,7 +250,17 @@ fn attach_caption(root: &FrameworkElement, hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-fn bind_drag_region(root: &FrameworkElement, name: &str, hwnd: HWND) -> Result<()> {
+/// 把一个元素做成拖动区：按住左键移动窗口（指针捕获 + 屏幕坐标直移）。返回这个元素，
+/// 调用方可以再往上挂双击之类的事件。
+///
+/// 用指针捕获与屏幕坐标直移，不用系统的模态移动循环，避免与 XAML Island 消息泵冲突导致卡顿或失效。
+/// 窗口最大化着的时候，拖动超过几像素会先还原成普通窗口再跟着指针走（指针在窗口宽度上的相对位置不变），
+/// 和系统标题栏的手感一致；主窗口不能最大化，走不到这一支。
+pub(crate) fn bind_drag_region(
+    root: &FrameworkElement,
+    name: &str,
+    hwnd: HWND,
+) -> Result<UIElement> {
     let drag: UIElement = root.FindName(name)?.cast()?;
     let drag_state: Arc<std::sync::Mutex<Option<DragState>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -298,6 +310,42 @@ fn bind_drag_region(root: &FrameworkElement, name: &str, hwnd: HWND) -> Result<(
             if !unsafe { GetCursorPos(&mut cur).as_bool() } {
                 return Ok(());
             }
+            unsafe {
+                // 最大化的窗口：等指针真的挪开了再还原（单击 / 双击标题栏不该把窗口拽下来）
+                if IsZoomed(hwnd).as_bool()
+                    && (cur.x - state.start_cursor.x).abs() + (cur.y - state.start_cursor.y).abs()
+                        > 4
+                {
+                    let mut rect = RECT::default();
+                    if GetWindowRect(hwnd, &mut rect).as_bool() && rect.right > rect.left {
+                        // 指针在窗口宽度上的相对位置、离窗口顶部的距离：还原后保持不变
+                        let ratio =
+                            f64::from(cur.x - rect.left) / f64::from(rect.right - rect.left);
+                        let offset_y = cur.y - rect.top;
+                        ShowWindow(hwnd, SW_RESTORE);
+                        if GetWindowRect(hwnd, &mut rect).as_bool() {
+                            let new_x =
+                                cur.x - (f64::from(rect.right - rect.left) * ratio).round() as i32;
+                            let new_y = cur.y - offset_y;
+                            SetWindowPos(
+                                hwnd,
+                                None,
+                                new_x,
+                                new_y,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            *guard = Some(DragState {
+                                start_cursor: cur,
+                                start_window: (new_x, new_y),
+                                last_pos: (new_x, new_y),
+                            });
+                        }
+                    }
+                    return Ok(());
+                }
+            }
             let new_x = state.start_window.0 + (cur.x - state.start_cursor.x);
             let new_y = state.start_window.1 + (cur.y - state.start_cursor.y);
             if (new_x, new_y) != state.last_pos {
@@ -335,7 +383,7 @@ fn bind_drag_region(root: &FrameworkElement, name: &str, hwnd: HWND) -> Result<(
         *lost_state.lock().unwrap() = None;
         Ok(())
     }))?;
-    Ok(())
+    Ok(drag)
 }
 
 struct Window(HWND);
@@ -424,9 +472,9 @@ impl Window {
     }
 }
 
-/// 按 设计基准 × DPI 设置窗口物理尺寸并居中到当前工作区。
+/// 按「设计逻辑尺寸 × DPI × 小屏适配系数」设置窗口物理尺寸并居中到当前工作区。
 unsafe fn resize_to_design(hwnd: HWND, dpi: u32) {
-    let scale = dpi as f64 / 96.0;
+    let scale = dpi as f64 / 96.0 * small_screen_fit(hwnd, dpi);
     let width = (DESIGN_WIDTH * scale).round() as i32;
     let height = (DESIGN_HEIGHT * scale).round() as i32;
     let (x, y) = centered_origin(width, height);
@@ -441,8 +489,29 @@ unsafe fn resize_to_design(hwnd: HWND, dpi: u32) {
     );
 }
 
+/// 小屏适配系数：把工作区换算成逻辑尺寸后装不下设计尺寸（1000×660）时，窗口和内容
+/// 一起等比缩小；放得下就是 1.0。
+///
+/// 工作区是物理像素，要先除以缩放比例再和逻辑尺寸比——直接拿物理像素去除 1000×660，
+/// 在 1366×768 @125% 这类「逻辑工作区比窗口矮」的机器上会算成「放得下」，实际窗口底部
+/// 被挤出屏幕，而主窗口又不能拖大缩小，下面那截内容根本够不着。
+pub fn small_screen_fit(hwnd: HWND, real_dpi: u32) -> f64 {
+    let Some((left, top, right, bottom)) = work_area(hwnd) else {
+        return 1.0;
+    };
+    let dpi = crate::ui::debug_hooks::fake_dpi()
+        .unwrap_or(real_dpi)
+        .max(96) as f64;
+    let work_w = (right - left) as f64 * 96.0 / dpi;
+    let work_h = (bottom - top) as f64 * 96.0 / dpi;
+    (work_w / DESIGN_WIDTH).min(work_h / DESIGN_HEIGHT).min(1.0)
+}
+
 /// 当前显示器工作区（物理像素）。
 pub fn work_area(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    if let Some(fake) = crate::ui::debug_hooks::fake_work_area() {
+        return Some(fake);
+    }
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()

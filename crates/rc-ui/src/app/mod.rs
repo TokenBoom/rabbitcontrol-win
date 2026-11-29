@@ -29,6 +29,7 @@ use windows::{
 };
 
 use rc_client_core::session_bridge::{SessionHandle, SessionUpdate};
+use windows::Win32::UI::WindowsAndMessaging::{SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE};
 use windows::UI::Xaml::Controls::{SwapChainPanel, ToolTipService};
 use windows::UI::Xaml::Input::PointerEventHandler;
 
@@ -62,9 +63,13 @@ struct ActiveSession {
 }
 
 pub struct App {
+    /// 界面的最外层容器：底色与侧栏相同。小屏上内容等比缩小时，缩出来的地方露出的是它。
+    canvas: windows::UI::Xaml::Controls::Grid,
     root: FrameworkElement,
     hwnd: windows::Win32::Foundation::HWND,
     last_dpi: u32,
+    /// 小屏适配系数（1.0 = 按设计尺寸原样显示）：工作区装不下 1000×660 时窗口和内容一起等比缩小。
+    fit: f64,
     events: Events,
     inbox: Receiver<Event>,
     auth: AuthRuntime,
@@ -120,6 +125,10 @@ pub struct App {
     session_host: Option<crate::ui::session_window::SessionWindow>,
     /// 会话窗口是否处于全屏（Esc 退出用）。
     fullscreen: bool,
+    /// 会话窗口的「关闭确认」卡片开着：期间按键不发远端，Esc = 继续连接。
+    session_close_prompt: bool,
+    /// 状态条上一次同步时的（是否最大化，是否全屏）：变了才去改图标和可用状态。
+    session_window_state: (bool, bool),
     /// M4 工具面板状态。
     tool_panel_visible: bool,
     tool_tab: u8,
@@ -176,6 +185,13 @@ pub struct App {
     pressed_keys: Vec<u16>,
     pressed_buttons: Vec<u8>,
     pressed_modifiers: u8,
+    /// 走查用的视觉状态预览（仅调试构建，见 `preview.rs`）：命令文件上一次的修改时间。
+    #[cfg(debug_assertions)]
+    preview_stamp: Option<std::time::SystemTime>,
+    #[cfg(debug_assertions)]
+    preview_states: Vec<(String, bool, Option<bool>)>,
+    #[cfg(debug_assertions)]
+    preview_rows: Vec<usize>,
 }
 
 /// 给 XAML 调用的错误补上「在哪个元素上做了什么」。
@@ -203,9 +219,12 @@ impl<T> WithContext<T> for windows::core::Result<T> {
 }
 
 mod actions;
+mod motion;
 #[cfg(test)]
 mod names_test;
 mod pages;
+#[cfg(debug_assertions)]
+mod preview;
 #[cfg(test)]
 mod types_test;
 
@@ -226,7 +245,27 @@ use crate::ui::{shell, Shell, DESIGN_HEIGHT, DESIGN_WIDTH};
 impl App {
     pub fn new(shell: &Shell) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         install_styles()?;
-        let root = XamlReader::Load(include_str!("../ui/assets/view.xaml"))?.cast()?;
+        let root: FrameworkElement =
+            XamlReader::Load(include_str!("../ui/assets/view.xaml"))?.cast()?;
+        // 最外层容器：底色与侧栏相同。小屏上内容等比缩小时，缩出来的地方露出的是它
+        let canvas = {
+            use windows::UI::Xaml::Controls::Panel;
+            use windows::UI::Xaml::Media::SolidColorBrush;
+            let grid = windows::UI::Xaml::Controls::Grid::new()?;
+            let brush = SolidColorBrush::new()?;
+            brush.SetColor(windows::UI::Color {
+                A: 255,
+                R: 0xF0,
+                G: 0xF4,
+                B: 0xF8,
+            })?;
+            // 0.37 投影不把基类方法挂到派生类型上：底色、子元素集合都在 Panel 上
+            let panel: Panel = grid.clone().cast()?;
+            panel.SetBackground(&brush)?;
+            let root_element: UIElement = root.clone().cast()?;
+            panel.Children()?.Append(&root_element)?;
+            grid
+        };
         let (tx, inbox) = mpsc::channel();
         let notifier = shell.notifier();
         let auth = AuthRuntime::new().map_err(std::io::Error::other)?;
@@ -239,9 +278,11 @@ impl App {
         let local_prefs = local_prefs::LocalPrefs::load_from(&local_prefs::LocalPrefs::path());
         let history_store = TargetHistory::load_from(&history::default_history_path());
         let mut app = Self {
+            canvas,
             root,
             hwnd: shell.hwnd(),
             last_dpi: unsafe { GetDpiForWindow(shell.hwnd()) },
+            fit: 1.0,
             events: Events { tx, notifier },
             inbox,
             auth,
@@ -279,6 +320,8 @@ impl App {
             session_preempted: false,
             session_host: None,
             fullscreen: false,
+            session_close_prompt: false,
+            session_window_state: (false, false),
             tool_panel_visible: false,
             tool_tab: 0,
             tool_perms: rc_session::proto::ToolPermissions::default(),
@@ -321,6 +364,12 @@ impl App {
             pressed_keys: Vec::new(),
             pressed_buttons: Vec::new(),
             pressed_modifiers: 0,
+            #[cfg(debug_assertions)]
+            preview_stamp: None,
+            #[cfg(debug_assertions)]
+            preview_states: Vec::new(),
+            #[cfg(debug_assertions)]
+            preview_rows: Vec::new(),
         };
         eprintln!("[App::new] pre-wire");
         app.terminal_view.metrics = pages::terminal_view::measure_metrics();
@@ -369,7 +418,8 @@ impl App {
             });
         }
         eprintln!("[App::new] pre-set_content");
-        shell.set_content(&app.root).map_err(|e| {
+        let canvas_root: FrameworkElement = app.canvas.clone().cast()?;
+        shell.set_content(&canvas_root, &app.root).map_err(|e| {
             eprintln!("[App::new] set_content FAIL: {e}");
             e
         })?;
@@ -381,7 +431,37 @@ impl App {
         self.events.clone()
     }
 
+    /// 界面框架的未处理异常：不接的话进程直接退出、什么都留不下（没有 panic、没有错误日志，
+    /// 只在系统事件日志里留一条 `0xc000027b`）。这里只把原因写到 stderr，不改变它的结果；
+    /// 调试构建里设 `RC_XAML_HANDLE=1` 可以把它拦下来，让进程接着跑好继续排查。
+    fn hook_unhandled_xaml(&self) {
+        use windows::UI::Xaml::{UnhandledExceptionEventArgs, UnhandledExceptionEventHandler};
+        let Ok(app) = Application::Current() else {
+            return;
+        };
+        let swallow = cfg!(debug_assertions)
+            && std::env::var_os("RC_XAML_HANDLE").is_some_and(|v| !v.is_empty());
+        let hooked = app.UnhandledException(UnhandledExceptionEventHandler::new(
+            move |_, e: &Option<UnhandledExceptionEventArgs>| {
+                let Some(e) = e else { return Ok(()) };
+                let message = e.Message().map(|m| m.to_string()).unwrap_or_default();
+                eprintln!(
+                    "[ui] 界面框架未处理异常：{message}（HRESULT {:08X}）",
+                    e.Exception().unwrap_or(windows::core::HRESULT(0)).0 as u32
+                );
+                if swallow {
+                    e.SetHandled(true)?;
+                }
+                Ok(())
+            },
+        ));
+        if let Err(err) = hooked {
+            eprintln!("[ui] 未处理异常钩子没挂上：{err}");
+        }
+    }
+
     fn wire(&mut self) -> Result<()> {
+        self.hook_unhandled_xaml();
         // 导航
         for (name, page) in [
             ("NavDevices", Page::Devices),
@@ -526,7 +606,8 @@ impl App {
         self.click("HostReject", Action::HostReject)?;
         self.click("ProbeServer", Action::ProbeServer)?;
         self.click("BannerDisconnect", Action::BannerDisconnect)?;
-        self.wire_chrome()
+        self.wire_chrome()?;
+        self.wire_motion()
     }
 
     /// M3.6：会话窗口创建后的专属接线（元素全部位于会话窗口根；
@@ -542,6 +623,24 @@ impl App {
         self.click("SessionDisconnect", Action::SessionDisconnect)?;
         self.click("SessionReconnect", Action::SessionReconnect)?;
         self.click("SessionFullscreen", Action::SessionFullscreen)?;
+        // 状态条就是标题栏（窗口没有系统标题栏）：整条可拖、双击最大化；右端是最小化 / 最大化 · 还原 / 关闭
+        {
+            let root = self
+                .session_host
+                .as_ref()
+                .map(|host| host.root.clone())
+                .ok_or_else(windows::core::Error::from_win32)?;
+            self.session_host
+                .as_ref()
+                .ok_or_else(windows::core::Error::from_win32)?
+                .bind_title_bar(&root, "SessionDragRegion")?;
+        }
+        self.click("SessionMinimize", Action::SessionMinimize)?;
+        self.click("SessionMaximize", Action::SessionToggleMaximize)?;
+        self.click("SessionClose", Action::SessionCloseRequested)?;
+        self.click("SessionCloseCancel", Action::SessionCloseCancel)?;
+        self.click("SessionCloseConfirm", Action::SessionCloseConfirm)?;
+        self.sync_session_window_buttons()?;
         // M4 工具面板
         self.click("ToolToggle", Action::ToolToggle)?;
         for (name, tab) in [
@@ -824,6 +923,15 @@ impl App {
             .ctx(|| format!("设置文本 {name}"))
     }
 
+    /// 显示出来时带一段入场的元素 → 它的动效叫什么。两个横幅走「淡入 + 上移」；连接审批 /
+    /// 重命名只播在卡片上（整层遮罩跟着缩放的话，边缘会露底）。
+    const ENTER_ON_SHOW: [(&str, &str); 4] = [
+        ("LockBanner", "LockBannerIn"),
+        ("HostBanner", "HostBannerIn"),
+        ("HostApprovalOverlay", "ApprovalCardIn"),
+        ("RenamePromptOverlay", "RenameCardIn"),
+    ];
+
     fn set_visible(&self, name: &str, visible: bool) -> Result<()> {
         let element: UIElement = self.find(name)?;
         element
@@ -832,7 +940,13 @@ impl App {
             } else {
                 Visibility::Collapsed
             })
-            .ctx(|| format!("设置 {name} {}", if visible { "可见" } else { "折叠" }))
+            .ctx(|| format!("设置 {name} {}", if visible { "可见" } else { "折叠" }))?;
+        if visible {
+            if let Some((_, animation)) = Self::ENTER_ON_SHOW.iter().find(|(n, _)| *n == name) {
+                self.play_named(animation);
+            }
+        }
+        Ok(())
     }
 
     /// 给元素挂悬停提示：给会省略的文字（长邮箱、长错误信息）留一个看全的地方。
@@ -1035,6 +1149,7 @@ impl App {
                 Event::Terminal(event) => self.on_terminal_event(event)?,
                 Event::ClipboardRead(result) => self.on_clipboard_read(result)?,
                 Event::ToolSplitter(delta) => self.on_tool_splitter(delta)?,
+                Event::ToastFaded => self.on_toast_faded()?,
                 Event::CertRenewFinished(result) => self.on_cert_renew_finished(result)?,
                 Event::WolFinished(target, result) => {
                     let name = self
@@ -1312,7 +1427,12 @@ impl App {
         // M5：被控端事件泵
         self.poll_host()?;
         // M3.6：会话窗口关闭确认 → 释放输入 + 断开 + 销毁窗口
+        // 用户点了会话窗口的关闭：弹应用内的确认卡片（不再用系统对话框）
+        if crate::ui::session_window::take_close_prompt() {
+            self.show_session_close_prompt()?;
+        }
         if crate::ui::session_window::take_close_request() {
+            self.session_close_prompt = false;
             self.release_pressed_input();
             self.manual_disconnect = true;
             self.pending_reconnect_tick = None;
@@ -1324,13 +1444,19 @@ impl App {
             }
         }
         #[cfg(debug_assertions)]
-        self.pump_terminal_demo()?;
+        {
+            self.pump_terminal_demo()?;
+            self.pump_preview();
+        }
         if !self.logged_in {
             return Ok(());
         }
         eprintln!("[on_tick] logged_in");
         self.tick += 1;
         self.tick_toast()?;
+        // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走（双击标题栏、Win + 方向键、
+        // 拖到屏幕边缘都能改它，没有事件可接，每个 tick 看一眼，变了才动界面）
+        self.sync_session_window_buttons()?;
         // 工具面板开着时每半秒按窗口的可用范围重夹一次面板宽度（窗口拉大 / 缩小后跟上）
         if self.tool_panel_visible && self.tick % 10 == 0 {
             self.apply_tool_width()?;
@@ -1680,7 +1806,10 @@ impl App {
             }
             Action::HistoryTabFav(fav) => {
                 self.history_tab_fav = fav;
-                self.render_history()
+                self.render_history()?;
+                // 列表内容换了：新的那一组淡入
+                self.play_enter("HistoryListHost");
+                Ok(())
             }
             Action::DeviceConnect(code) => self.start_session(&code),
             Action::DeviceInfo(device_id) => self.open_device_info(&device_id),
@@ -1773,6 +1902,26 @@ impl App {
                 if let Some(host) = self.session_host.as_ref() {
                     self.fullscreen = host.toggle_fullscreen();
                 }
+                self.sync_session_window_buttons()
+            }
+            Action::SessionMinimize => self.session_window_command(SC_MINIMIZE as usize),
+            Action::SessionToggleMaximize => {
+                // 按窗口此刻的真实状态二选一：用户也可能是双击标题栏、Win + 方向键改的
+                let maximized = self
+                    .session_host
+                    .as_ref()
+                    .is_some_and(|host| host.is_maximized());
+                self.session_window_command(if maximized {
+                    SC_RESTORE as usize
+                } else {
+                    SC_MAXIMIZE as usize
+                })
+            }
+            Action::SessionCloseRequested => self.show_session_close_prompt(),
+            Action::SessionCloseCancel => self.hide_session_close_prompt(),
+            Action::SessionCloseConfirm => {
+                self.hide_session_close_prompt()?;
+                crate::ui::session_window::confirm_close();
                 Ok(())
             }
             Action::StageRectChanged(width, height) => {
@@ -1965,13 +2114,12 @@ impl App {
             .is_some_and(|v| v == Visibility::Visible)
     }
 
-    /// 标题栏 + 登录页使用仓库 `app.ico` 的真实 logo（解码失败时保留占位）。
-    /// 标题栏 + 登录页使用 `app.ico` 的真实 logo：按实际显示倍率挑一张
+    /// 标题栏 + 登录页使用仓库 `app.ico` 的真实 logo：按实际显示倍率挑一张
     /// 「不小于目标的最小帧」，各 DPI 下都是清晰的原始像素。
     fn apply_brand(&self) {
-        // 根 Grid 带 RenderTransform 缩放，实际显示倍率 = DPI 倍率 × 小屏适配系数
+        // 根布局带小屏适配的缩放，实际显示倍率 = DPI 倍率 × 适配系数
         let dpi = f64::from(unsafe { GetDpiForWindow(self.hwnd) }.max(96));
-        let scale = dpi / 96.0 * work_area_fit(self.hwnd);
+        let scale = dpi / 96.0 * self.fit;
         // 母版四周留白约占 10%，Image 框等比放大后可见图形保持原定尺寸
         for (name, dip) in [("TitleLogo", 22.0), ("BrandLogo", 80.0)] {
             let Some(bitmap) = crate::ui::brand::icon_bitmap((dip * scale).round() as u32) else {
@@ -1986,10 +2134,37 @@ impl App {
         }
     }
 
-    /// DPI 缩放由 XAML Islands 框架原生处理（Island 按系统 DPI 比例渲染 DIP），
-    /// 不需要 RenderTransform 双重缩放（双重缩放导致内容溢出 + 偏移）。
+    /// 高分屏适配。
+    ///
+    /// 缩放比例本身由 XAML Islands 框架原生处理（界面按系统 DPI 渲染逻辑像素），这里绝不能
+    /// 再按 DPI 叠一层 `ScaleTransform`——那样会双重缩放，内容溢出窗口。
+    ///
+    /// 这里只管「小屏适配」：显示器的逻辑工作区装不下 1000×660 时（1366×768 @125%、
+    /// 1280×720 @125%、1920×1080 @175% 这类组合），窗口尺寸已经按同一个系数缩小
+    /// （见 `shell::resize_to_design`），界面这边把根布局钉在设计尺寸上、左上对齐、整体
+    /// 等比缩小同一个系数。布局仍按 1000×660 排，所以任何屏幕下都不会错位；放得下时
+    /// 根布局不设固定尺寸、不设变换，与原来完全一样。
     fn apply_scale(&mut self) -> Result<()> {
         self.last_dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        self.fit = shell::small_screen_fit(self.hwnd, self.last_dpi);
+        let root: FrameworkElement = self.root.clone().cast()?;
+        if self.fit < 0.999 {
+            root.SetWidth(DESIGN_WIDTH)?;
+            root.SetHeight(DESIGN_HEIGHT)?;
+            root.SetHorizontalAlignment(windows::UI::Xaml::HorizontalAlignment::Left)?;
+            root.SetVerticalAlignment(windows::UI::Xaml::VerticalAlignment::Top)?;
+            let transform = windows::UI::Xaml::Media::CompositeTransform::new()?;
+            transform.SetScaleX(self.fit)?;
+            transform.SetScaleY(self.fit)?;
+            let element: UIElement = root.clone().cast()?;
+            element.SetRenderTransform(&transform)?;
+        } else {
+            root.SetWidth(f64::NAN)?;
+            root.SetHeight(f64::NAN)?;
+            let element: UIElement = root.clone().cast()?;
+            element.SetRenderTransform(None::<windows::UI::Xaml::Media::Transform>)?;
+        }
+        self.apply_brand();
         Ok(())
     }
 }
@@ -2015,15 +2190,6 @@ fn panel_children(panel: &StackPanel) -> Result<windows::UI::Xaml::Controls::UIE
 
 fn as_ui_element<T: Interface>(element: &T) -> Result<UIElement> {
     element.cast()
-}
-
-fn work_area_fit(hwnd: windows::Win32::Foundation::HWND) -> f64 {
-    let Some((left, top, right, bottom)) = shell::work_area(hwnd) else {
-        return 1.0;
-    };
-    let work_w = (right - left) as f64;
-    let work_h = (bottom - top) as f64;
-    (work_w / DESIGN_WIDTH).min(work_h / DESIGN_HEIGHT).min(1.0)
 }
 
 fn install_styles() -> Result<()> {

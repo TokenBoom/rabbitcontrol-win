@@ -30,6 +30,30 @@
     <SolidColorBrush x:Key="MenuFlyoutSubItemChevronForeground" Color="#6C7A90"/>
     <SolidColorBrush x:Key="MenuFlyoutSeparatorBackground" Color="#1E2530"/>
     <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForeground" Color="#6C7A90"/>
+    <!-- 实心按钮禁用时的底 / 字（应用级字典里是浅色版） -->
+    <SolidColorBrush x:Key="ButtonDisabledBackground" Color="#262C36"/>
+    <SolidColorBrush x:Key="ButtonDisabledForeground" Color="#5C6676"/>
+    <!-- 滚动条的深色版（应用级字典里是浅色版：浅灰的滑块压在深色面板上很扎眼） -->
+    <SolidColorBrush x:Key="ScrollBarThumbFill" Color="#3A4454"/>
+    <SolidColorBrush x:Key="ScrollBarThumbFillPointerOver" Color="#4A5668"/>
+    <SolidColorBrush x:Key="ScrollBarThumbFillPressed" Color="#5A6880"/>
+    <SolidColorBrush x:Key="ScrollBarThumbFillDisabled" Color="#262D38"/>
+    <SolidColorBrush x:Key="ScrollBarButtonBackgroundPointerOver" Color="#222A37"/>
+    <SolidColorBrush x:Key="ScrollBarButtonBackgroundPressed" Color="#2B3442"/>
+    <SolidColorBrush x:Key="ScrollBarButtonForeground" Color="#6C7A90"/>
+    <SolidColorBrush x:Key="ScrollBarButtonForegroundPointerOver" Color="#A9B4C4"/>
+    <SolidColorBrush x:Key="ScrollBarButtonForegroundPressed" Color="#E7ECF4"/>
+    <SolidColorBrush x:Key="ScrollBarButtonArrowForeground" Color="#6C7A90"/>
+    <!-- 关闭确认：遮罩淡入，卡片从 96% 放大到位 -->
+    <Storyboard x:Name="SessionCloseCardIn">
+      <DoubleAnimation Storyboard.TargetName="SessionCloseCard" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.14"/>
+      <DoubleAnimation Storyboard.TargetName="SessionCloseCard" Storyboard.TargetProperty="(UIElement.RenderTransform).(CompositeTransform.ScaleX)" From="0.96" To="1" Duration="0:0:0.2">
+        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
+      </DoubleAnimation>
+      <DoubleAnimation Storyboard.TargetName="SessionCloseCard" Storyboard.TargetProperty="(UIElement.RenderTransform).(CompositeTransform.ScaleY)" From="0.96" To="1" Duration="0:0:0.2">
+        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
+      </DoubleAnimation>
+    </Storyboard>
     <!-- 工具面板滑入 -->
     <Storyboard x:Name="PanelIn">
       <DoubleAnimation Storyboard.TargetName="ToolPanelContent" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.18">
@@ -75,9 +99,11 @@
     <RowDefinition Height="*"/>
   </Grid.RowDefinitions>
 
-  <!-- ===== 顶部状态条：状态点 + 设备名 + 连接信息；右侧全是图标 ===== -->
+  <!-- ===== 顶部状态条 = 标题栏：状态点 + 设备名 + 连接信息；右侧先是会话的图标，再是窗口按钮 =====
+       窗口没有系统标题栏（见 session_window.rs），整条都能拖动（SessionDragRegion），双击最大化；
+       上面的按钮自己处理按下，不会当成拖动。 -->
   <Border Background="{ThemeResource DarkChromeBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="0,0,0,1">
-    <Grid Margin="12,0,8,0">
+    <Grid x:Name="SessionDragRegion" Margin="12,0,0,0">
       <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
         <Ellipse x:Name="SessionDot" Width="8" Height="8" Fill="{ThemeResource DarkPendingBrush}" VerticalAlignment="Center"/>
         <TextBlock x:Name="SessionStatus" Text="正在连接…" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"
@@ -107,6 +133,13 @@
         <Button x:Name="SessionDisconnect" Style="{StaticResource GhostDangerButton}" AutomationProperties.Name="断开连接" ToolTipService.ToolTip="断开连接">
           <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7E8;" FontSize="16"/>
         </Button>
+        <!-- 会话操作和窗口操作之间一条细线；窗口按钮与主窗口标题栏同一种（深色版），最右一个贴着窗口边缘 -->
+        <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="8,0,6,0"/>
+        <Button x:Name="SessionMinimize" AutomationProperties.Name="最小化" Content="&#xE921;" Style="{StaticResource DarkCaptionButton}"/>
+        <Button x:Name="SessionMaximize" AutomationProperties.Name="最大化" Style="{StaticResource DarkCaptionButton}">
+          <FontIcon x:Name="SessionMaximizeGlyph" FontFamily="Segoe MDL2 Assets" FontSize="10" Glyph="&#xE922;"/>
+        </Button>
+        <Button x:Name="SessionClose" AutomationProperties.Name="关闭" Content="&#xE8BB;" Style="{StaticResource DarkCaptionCloseButton}"/>
       </StackPanel>
     </Grid>
   </Border>
@@ -312,6 +345,36 @@
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
           <Button x:Name="PromptCancel" Content="取消" Style="{StaticResource DarkSoftButton}"/>
           <Button x:Name="PromptOk" Content="确定" Style="{StaticResource DarkPrimaryButton}" Width="90"/>
+        </StackPanel>
+      </StackPanel>
+    </Border>
+  </Grid>
+
+  <!-- 关闭会话窗口的确认（窗口的关闭按钮 / Alt+F4 / 任务栏里的关闭）：系统对话框和深色界面不搭，自己做一张卡片。
+       按 Esc 或点「继续连接」收起；「断开连接」才真的关 -->
+  <Grid x:Name="SessionCloseOverlay" Grid.RowSpan="2" Visibility="Collapsed" Background="{ThemeResource DarkScrimBrush}">
+    <Border x:Name="SessionCloseCard" Width="400" Style="{StaticResource DarkCardBorder}" Padding="24" RenderTransformOrigin="0.5,0.5"
+            HorizontalAlignment="Center" VerticalAlignment="Center">
+      <Border.RenderTransform>
+        <CompositeTransform/>
+      </Border.RenderTransform>
+      <StackPanel>
+        <StackPanel Orientation="Horizontal" Spacing="14">
+          <Border Width="44" Height="44" CornerRadius="12" Background="#26FF6B6B" VerticalAlignment="Top">
+            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7E8;" FontSize="18" Foreground="{ThemeResource DarkDangerBrush}"/>
+          </Border>
+          <StackPanel Spacing="6" VerticalAlignment="Center" MaxWidth="294">
+            <TextBlock Text="断开这次远程连接？" FontSize="17" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"/>
+            <TextBlock FontSize="12.5" LineHeight="19" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap">
+              <Run Text="关闭窗口会结束远程控制。"/><LineBreak/><Run Text="远端正在运行的程序不受影响。"/>
+            </TextBlock>
+            <TextBlock x:Name="SessionCloseLockNote" Text="按你的设置，断开时会锁定远程屏幕。" FontSize="12.5" LineHeight="19"
+                       Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+          </StackPanel>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,22,0,0">
+          <Button x:Name="SessionCloseCancel" Content="继续连接" Style="{StaticResource DarkSoftButton}" MinWidth="92"/>
+          <Button x:Name="SessionCloseConfirm" Content="断开连接" Style="{StaticResource DarkDangerSolidButton}" MinWidth="92"/>
         </StackPanel>
       </StackPanel>
     </Border>

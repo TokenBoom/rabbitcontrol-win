@@ -90,6 +90,13 @@ impl App {
     }
 
     pub(crate) fn on_session_key(&mut self, event: SessionKeyEvent) -> Result<()> {
+        // 关闭确认卡片开着：按键不发远端（否则想按 Esc 收卡片，却把远端的窗口关了），Esc = 继续连接
+        if self.session_close_prompt {
+            if event.pressed && event.key == VirtualKey::Escape {
+                self.hide_session_close_prompt()?;
+            }
+            return Ok(());
+        }
         // Esc：全屏态下本地消费（退出全屏，不注入远端）
         if event.pressed && event.key == VirtualKey::Escape && self.exit_fullscreen_if_active() {
             return Ok(());
@@ -200,6 +207,84 @@ impl App {
             self.fullscreen = host.toggle_fullscreen();
         }
         true
+    }
+
+    /// 给会话窗口发一条系统命令（最小化 / 最大化 / 还原）：走系统，和点系统标题栏的效果一样。
+    pub(crate) fn session_window_command(&self, command: usize) -> Result<()> {
+        use windows::Win32::Foundation::WPARAM;
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_SYSCOMMAND};
+        if let Some(host) = self.session_host.as_ref() {
+            unsafe {
+                let _ = PostMessageW(host.hwnd(), WM_SYSCOMMAND, WPARAM(command), None);
+            }
+        }
+        Ok(())
+    }
+
+    /// 状态条右端的窗口按钮跟着窗口的真实状态走：「最大化 / 还原」图标二选一；全屏时它没有意义，禁用。
+    /// 每个 tick 调一次，状态没变就什么都不做。
+    pub(crate) fn sync_session_window_buttons(&mut self) -> Result<()> {
+        let Some(host) = self.session_host.as_ref() else {
+            return Ok(());
+        };
+        let state = (host.is_maximized(), self.fullscreen);
+        if state == self.session_window_state {
+            return Ok(());
+        }
+        self.session_window_state = state;
+        let (maximized, fullscreen) = state;
+        let button: Control = self.find("SessionMaximize")?;
+        button.SetIsEnabled(!fullscreen)?;
+        // 放大 ↔ 还原两个字形（Segoe MDL2），名字也跟着换，读屏软件才说得对
+        let glyph: windows::UI::Xaml::Controls::FontIcon = self.find("SessionMaximizeGlyph")?;
+        glyph.SetGlyph(HSTRING::from(if maximized {
+            "\u{E923}"
+        } else {
+            "\u{E922}"
+        }))?;
+        let name = HSTRING::from(if maximized { "还原" } else { "最大化" });
+        windows::UI::Xaml::Automation::AutomationProperties::SetName(&button, name)?;
+        Ok(())
+    }
+
+    /// 用户点了会话窗口的关闭（窗口按钮 / Alt+F4 / 任务栏）：弹应用内的确认卡片。
+    /// 卡片已经开着（比如连按两次 Alt+F4）就不再重放入场动效。
+    pub(crate) fn show_session_close_prompt(&mut self) -> Result<()> {
+        if self.session_host.is_none() || self.session_close_prompt {
+            return Ok(());
+        }
+        self.session_close_prompt = true;
+        // 「断开后锁定远程屏幕」开着的话提前说一声，免得用户以为是自己把远端锁了
+        let lock_on_exit = self.prefs.lock().unwrap().lock_on_exit;
+        self.set_visible("SessionCloseLockNote", lock_on_exit)?;
+        self.set_visible("SessionCloseOverlay", true)?;
+        self.play_named("SessionCloseCardIn");
+        Ok(())
+    }
+
+    /// 收起关闭确认卡片（「继续连接」或 Esc）。
+    pub(crate) fn hide_session_close_prompt(&mut self) -> Result<()> {
+        if !self.session_close_prompt {
+            return Ok(());
+        }
+        self.session_close_prompt = false;
+        crate::ui::session_window::cancel_close_prompt();
+        self.set_visible("SessionCloseOverlay", false)
+    }
+
+    /// 退出前的收尾（主窗口的消息循环结束之后调用）：断开会话、销毁会话窗口。
+    /// 会话窗口是独立的顶层窗口，必须在界面框架关闭之前自己销毁，否则进程会在系统的输入组件里
+    /// 快速失败退出。
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.release_pressed_input();
+        if let Some(active) = self.session.take() {
+            sess::disconnect(&active.handle);
+        }
+        if let Some(host) = self.session_host.take() {
+            host.close();
+        }
+        self.session_close_prompt = false;
+        Ok(())
     }
 
     /// 发起连接（设备行「连接」、设备码框、收藏、自动重连都走这里）。

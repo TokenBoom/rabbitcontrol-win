@@ -1,10 +1,17 @@
 //! 独立会话窗口（M3.6）：第二 HWND + 第二 XAML Island，同 UI 线程宿主。
 //!
-//! - 唯一允许自由缩放的窗口（`WS_OVERLAPPEDWINDOW`，min 640×400 逻辑尺寸）；
-//! - 标题显示对端设备名；WM_CLOSE → 确认框 → 经主窗口 UI_EVENT 唤醒 App
+//! - 唯一允许自由缩放的窗口（最小 640×400 逻辑尺寸），默认 1280×800 逻辑且不超出工作区；
+//! - **没有系统标题栏**（不带 `WS_CAPTION`）：顶部那条状态条自己就是标题栏（拖动 / 双击最大化 /
+//!   最小化 · 最大化 · 关闭）。系统的缩放边框（`WS_THICKFRAME`）和最小化 / 最大化样式都留着，
+//!   边缘缩放、贴边分屏、Win + 方向键、任务栏菜单里的「最大化 / 还原」都是系统的原生行为；
+//! - **不要**为了让界面铺到窗口边缘去接管非客户区（`WM_NCCALCSIZE`）：那之后边缘的命中测试发生在
+//!   XAML 的输入站点子窗口上，顶层窗口收不到；2026-11-29 试过把输入站点的窗口过程替换掉来替它回答，
+//!   结果系统的输入组件（InputHost.dll）会在进程退出时快速失败（0xc0000409）。现在的做法是保留系统边框、
+//!   把边框线设成透明，视觉上一样是「界面到边」；
+//! - 标题显示对端设备名；WM_CLOSE → 经主窗口 UI_EVENT 唤醒 App 弹应用内的确认卡片 → 确认后
 //!   释放输入并断开会话；
-//! - 全屏：切换 `WS_OVERLAPPEDWINDOW` ↔ 无边框铺满当前显示器；Esc 退出由
-//!   会话键盘处理器经 Action 触发；
+//! - 全屏：去掉缩放边框与最小化 / 最大化样式、铺满当前显示器，Esc 退出；退出后回到全屏前的
+//!   位置与最大化状态；
 //! - 消息泵复用主窗口循环（GetMessageW 全线程分发，本窗口消息走默认处理）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +21,11 @@ use windows::{
     core::{Error, Interface, Result, HSTRING, PCWSTR},
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
+        Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+            DWM_WINDOW_CORNER_PREFERENCE,
+        },
         Graphics::Gdi::{
             GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
@@ -24,34 +35,66 @@ use windows::{
     UI::Xaml::{FrameworkElement, Hosting::DesktopWindowXamlSource, Markup::XamlReader},
 };
 
+use crate::ui::shell::UI_EVENT;
+
+/// 最小逻辑尺寸（WM_GETMINMAXINFO 按 DPI 换算物理值）。
+const MIN_LOGICAL_W: i32 = 640;
+const MIN_LOGICAL_H: i32 = 400;
+/// 默认逻辑尺寸：一台 1080p 的远端按 1:1 放进画面区还有余量放状态条。
+const DEFAULT_LOGICAL_W: i32 = 1280;
+const DEFAULT_LOGICAL_H: i32 = 800;
+
 /// 主窗口句柄（Shell::new 时登记；跨窗口通知路由用）。
 static MAIN_HWND: OnceLock<isize> = OnceLock::new();
-/// 关闭请求标志：session wndproc WM_CLOSE 确认后置位，App dispatch 消费。
+/// 「关闭会话窗口」已确认：App dispatch 每轮取走，释放输入、断开、销毁窗口。
 static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// 全屏前的还原几何。
+/// 用户点了关闭（窗口按钮 / Alt+F4 / 任务栏），等 App 弹确认卡片。
+static CLOSE_PROMPT: AtomicBool = AtomicBool::new(false);
+
+/// 全屏前的窗口几何与是否最大化。
 #[derive(Clone, Copy)]
 struct RestoreRect {
     left: i32,
     top: i32,
     width: i32,
     height: i32,
+    maximized: bool,
 }
 static RESTORE_RECT: OnceLock<RestoreRect> = OnceLock::new();
-
-use crate::ui::shell::UI_EVENT;
-
-/// 最小逻辑尺寸（WM_GETMINMAXINFO 按 DPI 换算物理值）。
-const MIN_LOGICAL_W: i32 = 640;
-const MIN_LOGICAL_H: i32 = 400;
 
 /// 登记主窗口句柄（App 通知路由）。
 pub fn set_main_hwnd(hwnd: HWND) {
     let _ = MAIN_HWND.set(hwnd.0);
 }
 
-/// 取出并清除关闭请求（App dispatch 每轮调用）。
+/// 取出并清除「关闭已确认」（App dispatch 每轮调用）。
 pub fn take_close_request() -> bool {
     CLOSE_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// 取出并清除「用户点了关闭，等确认」（App dispatch 每轮调用；拿到就弹确认卡片）。
+pub fn take_close_prompt() -> bool {
+    CLOSE_PROMPT.swap(false, Ordering::SeqCst)
+}
+
+/// 用户在确认卡片上点了「断开连接」：走原来的收尾流程。
+pub fn confirm_close() {
+    CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+    wake_main(2);
+}
+
+/// 用户取消了关闭：把「等确认」清掉（App 那边顺手调一下，免得别的路径又把它弹出来）。
+pub fn cancel_close_prompt() {
+    CLOSE_PROMPT.store(false, Ordering::SeqCst);
+}
+
+/// 唤醒主窗口的 UI 线程（`reason` 只是给日志看的）。
+fn wake_main(reason: usize) {
+    if let Some(main) = MAIN_HWND.get() {
+        unsafe {
+            let _ = PostMessageW(HWND(*main as _), UI_EVENT, WPARAM(reason), None);
+        }
+    }
 }
 
 /// 会话窗口宿主。
@@ -78,18 +121,28 @@ impl SessionWindow {
                 ..Default::default()
             };
             if RegisterClassW(&class) == 0 {
-                // 同一进程里重复注册会失败（类已存在）；这里只会创建一次，失败即是真问题
-                return Err(Error::from_win32()).ctx(|| "会话窗口：注册窗口类".to_string());
+                let err = Error::from_win32();
+                // 同一进程里只该注册一次；「类已存在」说明之前注册过、可以直接用，不算失败
+                if err.code() != windows::core::HRESULT(0x8007_0582u32 as i32) {
+                    return Err(err).ctx(|| "会话窗口：注册窗口类".to_string());
+                }
             }
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 class.lpszClassName,
                 "RabbitControl 远程",
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                // 没有系统标题栏（WS_CAPTION），但保留系统的缩放边框与最小化 / 最大化：
+                // 标题栏的活由界面顶部的状态条来干（见文件头的说明）
+                WS_POPUP
+                    | WS_THICKFRAME
+                    | WS_SYSMENU
+                    | WS_MINIMIZEBOX
+                    | WS_MAXIMIZEBOX
+                    | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                1024,
-                640,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
                 None,
                 None,
                 instance,
@@ -98,6 +151,52 @@ impl SessionWindow {
             if hwnd.0 == 0 {
                 return Err(Error::from_win32()).ctx(|| "会话窗口：CreateWindowExW".to_string());
             }
+            // 任务栏 / Alt+Tab 的图标：build.rs 嵌入的 exe 资源（ID 1）
+            if let Ok(big) = LoadImageW(
+                instance,
+                PCWSTR(1 as _),
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXICON),
+                GetSystemMetrics(SM_CYICON),
+                LR_DEFAULTSIZE | LR_SHARED,
+            ) {
+                SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big.0));
+            }
+            if let Ok(small) = LoadImageW(
+                instance,
+                PCWSTR(1 as _),
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTSIZE | LR_SHARED,
+            ) {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_SMALL as usize),
+                    LPARAM(small.0),
+                );
+            }
+            // 缩放边框留给系统画，但别让它抢眼：Win10 上让边框跟着内容走深色，Win11 上干脆把边框线设成透明
+            // （只留看不见的缩放区域和阴影）。Win11 的圆角也显式要一下（它只默认给带标题栏的窗口）。
+            let dark_mode: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &(dark_mode) as *const i32 as *mut _,
+                std::mem::size_of::<i32>() as u32,
+            );
+            // DWMWA_COLOR_NONE（Win11 才认，Win10 上调用失败、无妨）
+            let no_border: u32 = 0xFFFF_FFFE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &(no_border) as *const u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            set_corner_rounding(hwnd, true);
+            resize_default(hwnd);
+
             let source =
                 DesktopWindowXamlSource::new().ctx(|| "会话窗口：创建 XAML Island".to_string())?;
             let native: windows::Win32::System::WinRT::Xaml::IDesktopWindowXamlSourceNative2 =
@@ -109,14 +208,6 @@ impl SessionWindow {
                 .WindowHandle()
                 .ctx(|| "会话窗口：取 Island 子窗口".to_string())?;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, island.0);
-            // 系统标题栏跟着内容走深色（Win10 1809+ / Win11）：浅色标题栏压在深色界面上很突兀
-            let dark_mode: i32 = 1;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark_mode as *const i32 as *mut _,
-                std::mem::size_of::<i32>() as u32,
-            );
             fit_island(hwnd, island);
             let content = XamlReader::Load(include_str!("assets/session_window.xaml"))
                 .ctx(|| "会话窗口：解析 XAML".to_string())?;
@@ -139,6 +230,11 @@ impl SessionWindow {
         self.hwnd
     }
 
+    /// 是否处于最大化。
+    pub fn is_maximized(&self) -> bool {
+        unsafe { IsZoomed(self.hwnd).as_bool() }
+    }
+
     /// 客户区宽度（逻辑像素，即 XAML 的单位）。
     pub fn client_width(&self) -> f64 {
         unsafe {
@@ -150,12 +246,32 @@ impl SessionWindow {
         }
     }
 
-    /// 设置标题（对端设备名）。
+    /// 设置标题（对端设备名；显示在任务栏和 Alt+Tab 里，窗口顶部的状态条显示的是界面里的名字）。
     pub fn set_title(&self, title: &str) {
         unsafe {
             let wide = HSTRING::from(title);
             let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_wide().as_ptr()));
         }
+    }
+
+    /// 把界面里的一个元素当成标题栏：按住拖动、双击最大化 / 还原。
+    pub fn bind_title_bar(&self, root: &FrameworkElement, name: &str) -> Result<()> {
+        let bar = crate::ui::shell::bind_drag_region(root, name, self.hwnd)?;
+        let hwnd = self.hwnd;
+        bar.DoubleTapped(windows::UI::Xaml::Input::DoubleTappedEventHandler::new(
+            move |_, _| {
+                unsafe {
+                    let command = if IsZoomed(hwnd).as_bool() {
+                        SC_RESTORE
+                    } else {
+                        SC_MAXIMIZE
+                    };
+                    PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(command as usize), None);
+                }
+                Ok(())
+            },
+        ))?;
+        Ok(())
     }
 
     /// 显示并前置。
@@ -183,13 +299,17 @@ impl SessionWindow {
         }
     }
 
-    /// 切换全屏（无边框铺满当前显示器 ↔ 还原）。返回切换后是否处于全屏。
+    /// 切换全屏（去掉边框铺满当前显示器 ↔ 还原）。返回切换后是否处于全屏。
     pub fn toggle_fullscreen(&self) -> bool {
         unsafe {
-            let style = GetWindowLongW(self.hwnd, GWL_STYLE);
-            let caption_bits = (WS_CAPTION.0 | WS_THICKFRAME.0) as i32;
-            if (style & caption_bits) != 0 {
-                // 进入全屏：记住还原几何，无边框铺满最近显示器
+            let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+            let frame_bits = WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+            if style & frame_bits != 0 {
+                // 进入全屏：记下现在的样子；最大化的窗口先还原（不然系统会把它按「最大化」处理）
+                let maximized = IsZoomed(self.hwnd).as_bool();
+                if maximized {
+                    ShowWindow(self.hwnd, SW_RESTORE);
+                }
                 let mut rect = RECT::default();
                 if GetWindowRect(self.hwnd, &mut rect).as_bool() {
                     let _ = RESTORE_RECT.set(RestoreRect {
@@ -197,9 +317,11 @@ impl SessionWindow {
                         top: rect.top,
                         width: rect.right - rect.left,
                         height: rect.bottom - rect.top,
+                        maximized,
                     });
                 }
-                SetWindowLongW(self.hwnd, GWL_STYLE, style & !caption_bits);
+                SetWindowLongW(self.hwnd, GWL_STYLE, (style & !frame_bits) as i32);
+                set_corner_rounding(self.hwnd, false);
                 let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
                 let mut info = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -218,8 +340,9 @@ impl SessionWindow {
                 }
                 true
             } else {
-                // 退出全屏
-                SetWindowLongW(self.hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW.0 as i32);
+                // 退出全屏：先把边框样式放回去，再回到全屏前的位置（之前是最大化的就重新最大化）
+                SetWindowLongW(self.hwnd, GWL_STYLE, (style | frame_bits) as i32);
+                set_corner_rounding(self.hwnd, true);
                 if let Some(r) = RESTORE_RECT.get() {
                     SetWindowPos(
                         self.hwnd,
@@ -230,6 +353,9 @@ impl SessionWindow {
                         r.height,
                         SWP_NOZORDER | SWP_FRAMECHANGED,
                     );
+                    if r.maximized {
+                        ShowWindow(self.hwnd, SW_MAXIMIZE);
+                    }
                 }
                 false
             }
@@ -237,7 +363,49 @@ impl SessionWindow {
     }
 }
 
-/// 最小尺寸约束 + Island 跟随 + 关闭确认。
+/// 默认尺寸：1280×800 逻辑，按缩放换算；工作区装不下时缩到工作区的 92%，再居中。
+unsafe fn resize_default(hwnd: HWND) {
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let scale = f64::from(dpi) / 96.0;
+    let Some((left, top, right, bottom)) = crate::ui::shell::work_area(hwnd) else {
+        return;
+    };
+    let (work_w, work_h) = (right - left, bottom - top);
+    let min_w = MIN_LOGICAL_W * dpi as i32 / 96;
+    let min_h = MIN_LOGICAL_H * dpi as i32 / 96;
+    let width = ((f64::from(DEFAULT_LOGICAL_W) * scale).round() as i32)
+        .min(work_w * 92 / 100)
+        .max(min_w);
+    let height = ((f64::from(DEFAULT_LOGICAL_H) * scale).round() as i32)
+        .min(work_h * 92 / 100)
+        .max(min_h);
+    SetWindowPos(
+        hwnd,
+        None,
+        left + (work_w - width) / 2,
+        top + (work_h - height) / 2,
+        width,
+        height,
+        SWP_NOACTIVATE | SWP_NOZORDER,
+    );
+}
+
+/// Win11 的窗口圆角：平时要，全屏铺满显示器时不要（否则四角会露出桌面）。
+unsafe fn set_corner_rounding(hwnd: HWND, round: bool) {
+    let pref = DWM_WINDOW_CORNER_PREFERENCE(if round {
+        DWMWCP_ROUND.0
+    } else {
+        DWMWCP_DONOTROUND.0
+    });
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &pref as *const _ as *mut _,
+        std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    );
+}
+
+/// Island 跟随客户区。
 unsafe fn fit_island(parent: HWND, island: HWND) {
     let mut rect = RECT::default();
     if GetClientRect(parent, &mut rect).as_bool() {
@@ -267,7 +435,7 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             result
         }
         WM_SIZE => {
-            let island = HWND(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+            let island = HWND(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as _);
             if island.0 != 0 {
                 fit_island(hwnd, island);
             }
@@ -290,22 +458,10 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             DefWindowProcW(hwnd, msg, w, l)
         }
         WM_CLOSE => {
-            // 确认框（模态自跑消息循环）；确认后经主窗口 UI_EVENT 唤醒 App 收尾
-            let text = HSTRING::from("断开连接并关闭远程窗口？");
-            let caption = HSTRING::from("RabbitControl");
-            let ok = MessageBoxW(
-                hwnd,
-                PCWSTR(text.as_wide().as_ptr()),
-                PCWSTR(caption.as_wide().as_ptr()),
-                MB_YESNO | MB_ICONQUESTION,
-            );
-            if ok == IDYES {
-                CLOSE_REQUESTED.store(true, Ordering::SeqCst);
-                if let Some(main) = MAIN_HWND.get() {
-                    let _ = PostMessageW(HWND(*main as _), UI_EVENT, WPARAM(2), None);
-                }
-            }
-            LRESULT(0) // App 决定何时 DestroyWindow
+            // 不弹系统对话框：告诉 App，由它在会话窗口里弹自己的确认卡片。App 决定何时 DestroyWindow。
+            CLOSE_PROMPT.store(true, Ordering::SeqCst);
+            wake_main(3);
+            LRESULT(0)
         }
         WM_DESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

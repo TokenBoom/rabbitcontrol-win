@@ -96,6 +96,16 @@ impl App {
         self.set_visible("PanelGeneral", index == 0)?;
         self.set_visible("PanelSecurity", index == 1)?;
         self.set_visible("PanelNetwork", index == 2)?;
+        // 选项卡真的换了才让新面板淡入（进设置页时 `settings_tab_current` 也会调到这里，那时页面整体已经在淡入）
+        if self.chrome.settings_tab.get() != Some(index) {
+            self.chrome.settings_tab.set(Some(index));
+            let panel = match index {
+                1 => "PanelSecurity",
+                2 => "PanelNetwork",
+                _ => "PanelGeneral",
+            };
+            self.play_enter(panel);
+        }
         if index == 1 {
             self.refresh_cert_status()?;
         }

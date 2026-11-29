@@ -61,6 +61,13 @@ pub(crate) enum Action {
     /// 会话窗口「显示与画质」菜单里选了一项（哪一组、第几个选项）。
     StreamSettingPicked(StreamSetting, usize),
     SessionFullscreen,
+    /// 会话窗口的状态条就是标题栏：最小化 / 最大化 · 还原（按窗口当前的状态二选一）。
+    SessionMinimize,
+    SessionToggleMaximize,
+    /// 用户点了会话窗口的关闭：弹应用内的确认卡片（Alt+F4 / 任务栏里的关闭走同一条路）。
+    SessionCloseRequested,
+    SessionCloseCancel,
+    SessionCloseConfirm,
     ToolToggle,
     ToolTab(u8),
     /// 点了已经选中的工具 tab（ToggleButton 把它取消了选中）。
@@ -171,6 +178,8 @@ pub(crate) enum Event {
     ClipboardRead(std::result::Result<String, String>),
     /// 工具面板分隔条：按下 / 拖动（相对按下点的横向位移，逻辑像素）/ 松开。
     ToolSplitter(Option<f64>),
+    /// 轻提示淡出完了，可以收起来（见 `motion.rs`）。
+    ToastFaded,
 }
 
 /// 会话启动结果（Box 降低 Event 枚举整体尺寸）。
