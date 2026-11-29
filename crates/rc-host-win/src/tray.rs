@@ -5,9 +5,23 @@
 //! 两样东西——设备码和临时验证码，点一下即复制，另有「复制并分享」把它们拼成一段话。
 //! 其余菜单项：打开主界面、开关被控、断开连接、整体退出。
 //!
-//! 使用 `NOTIFYICON_VERSION_4` 消息语义：回调以 `WM_COMMAND` 形式到达
-//! （`wParam` 低 16 位为图标 ID，高 16 位为事件）。资源管理器重启后会广播
-//! `TaskbarCreated`，收到时需要重新挂图标。
+//! # 鼠标怎么点
+//!
+//! 按 Windows 的习惯：**右键 = 菜单，左键单击或双击 = 打开主界面**，点了气泡也打开主界面。
+//! 资源管理器重启后会广播 `TaskbarCreated`，收到时需要重新挂图标。
+//!
+//! # 回调消息的参数布局（踩过坑，别改回去）
+//!
+//! 图标用的是**经典布局**（不调 `NIM_SETVERSION`）：`wParam` 是图标 ID，`lParam` 的低 16 位
+//! 是鼠标消息（`WM_RBUTTONUP` / `WM_LBUTTONUP` / `WM_LBUTTONDBLCLK` …）或气泡事件
+//! （`NIN_BALLOONUSERCLICK` …），坐标一律现取鼠标位置。
+//!
+//! 原先启用过 `NOTIFYICON_VERSION_4`，却按「`wParam` 低 16 位是图标 ID、高 16 位是事件、
+//! `lParam` 是坐标」去解——正好反了。按微软文档，那个版本里事件在 `lParam` 低 16 位、图标 ID
+//! 在 `lParam` 高 16 位、坐标在 `wParam`（且 `WM_CONTEXTMENU` 时 `wParam` 未定义）。结果代码
+//! 拿鼠标的 x 坐标去比图标 ID，真实点击全被当成「不是我的图标」丢掉，托盘怎么点都没反应；
+//! 而调试开关 `--demo-tray-menu` 绕过解码直接弹菜单，所以一直没发现。解码见 [`decode`]，
+//! 单测把各种布局都钉住了。
 
 use rc_appcore::share_code::group_device_id;
 
@@ -15,21 +29,24 @@ use windows::core::{Error, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4, NOTIFY_ICON_DATA_FLAGS,
+    NIM_MODIFY, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, RegisterWindowMessageW,
-    SetForegroundWindow, TrackPopupMenu, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
+    RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
 };
 
 use crate::engine::TrayView;
-use crate::win::{exe_instance, wide, x_param, y_param};
+use crate::win::{exe_instance, wide};
 
-/// 托盘回调消息 ID（`WM_COMMAND` 形式，见模块说明）。
+/// 托盘回调消息 ID。
 pub const TRAY_CALLBACK_MSG: u32 = WM_APP + 1;
-/// 左键单击 / 键盘选中（`NIN_SELECT`）。
-const NIN_SELECT: u32 = 1024;
+/// 键盘选中图标（`WM_USER + 1`；windows-rs 没给出这个常量）。
+const NIN_KEYSELECT: u32 = 1025;
+/// 托盘图标的 ID（`uID`；回调里靠它区分是不是这个图标）。
+const ICON_ID: u32 = 1;
 /// 托盘图标在 exe 资源里的 ID（与主界面同一个图标）。
 const ICON_RESOURCE_ID: u16 = 1;
 /// 常规图标标志（不含只在弹气泡那一次使用的 `NIF_INFO`）。
@@ -135,7 +152,7 @@ impl TrayIcon {
         let mut data = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
-            uID: 1,
+            uID: ICON_ID,
             uFlags: base_flags(),
             uCallbackMessage: TRAY_CALLBACK_MSG,
             hIcon: icon,
@@ -145,10 +162,7 @@ impl TrayIcon {
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
             return Err(Error::from_win32());
         }
-        data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
-        }
+        // 不调 NIM_SETVERSION：用经典布局收回调（见模块说明）
         Ok(Self { data })
     }
 
@@ -177,7 +191,6 @@ impl TrayIcon {
     pub fn re_add(&mut self) {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &self.data);
-            let _ = Shell_NotifyIconW(NIM_SETVERSION, &self.data);
         }
     }
 }
@@ -199,21 +212,33 @@ pub fn taskbar_created_msg() -> u32 {
     })
 }
 
-/// 托盘回调是否要求弹出菜单；是则返回菜单应出现的屏幕坐标。
-pub fn menu_anchor(wparam: WPARAM, lparam: LPARAM) -> Option<(i32, i32)> {
-    let w = wparam.0 as u32;
-    let (id, event) = (w & 0xffff, w >> 16);
-    if id != 1 {
-        return None;
+/// 托盘图标上发生的事，由回调消息解出来。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEvent {
+    /// 该弹菜单了（右键松开）。
+    Menu,
+    /// 该打开主界面了（左键单击 / 双击、键盘选中、点了气泡）。
+    Open,
+    /// 别的事（移过图标、按下、气泡显示 / 消失……），不用理会。
+    Ignore,
+}
+
+/// 解开托盘回调消息：该干什么。
+///
+/// 经典布局下 `wParam` 是图标 ID、`lParam` 低 16 位是鼠标消息或气泡事件（见模块说明）。
+/// 图标 ID 也接受出现在 `lParam` 高 16 位（`NOTIFYICON_VERSION_4` 的位置）——万一哪天又有人
+/// 启用那个版本，右键的 `WM_CONTEXTMENU` 和左键的 `NIN_SELECT` 落在低 16 位上照样认得出来。
+pub fn decode(wparam: WPARAM, lparam: LPARAM) -> TrayEvent {
+    let l = lparam.0 as u32;
+    if wparam.0 as u32 != ICON_ID && l >> 16 != ICON_ID {
+        return TrayEvent::Ignore;
     }
-    match event {
-        WM_CONTEXTMENU => Some((x_param(lparam), y_param(lparam))),
-        NIN_SELECT => {
-            let mut point = POINT::default();
-            unsafe { GetCursorPos(&mut point) }.ok()?;
-            Some((point.x, point.y))
+    match l & 0xffff {
+        WM_RBUTTONUP | WM_CONTEXTMENU => TrayEvent::Menu,
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => {
+            TrayEvent::Open
         }
-        _ => None,
+        _ => TrayEvent::Ignore,
     }
 }
 
@@ -238,7 +263,9 @@ fn append(
 }
 
 /// 弹出托盘菜单并返回所选命令（直接关闭菜单返回 `None`）。
-pub fn show_menu(hwnd: HWND, at: (i32, i32), state: &MenuState) -> Option<TrayCommand> {
+///
+/// `at` 是菜单左上角的屏幕坐标；`None` 取当前鼠标位置（真实的右键点击）。
+pub fn show_menu(hwnd: HWND, at: Option<(i32, i32)>, state: &MenuState) -> Option<TrayCommand> {
     const CMD_OPEN_GUI: usize = 1;
     const CMD_TOGGLE_HOST: usize = 2;
     const CMD_DISCONNECT: usize = 3;
@@ -301,7 +328,13 @@ pub fn show_menu(hwnd: HWND, at: (i32, i32), state: &MenuState) -> Option<TrayCo
     );
     append(menu, MF_SEPARATOR, 0, "");
     append(menu, MF_STRING, CMD_QUIT, "退出 RabbitControl");
-    // 菜单需要一个前台窗口配合，点击别处时才会自动关闭
+    // 菜单需要一个前台窗口配合，点击别处时才会自动关闭；弹完补发一个空消息是微软给的
+    // 标准写法，不然下一次右键可能弹不出来
+    let at = at.or_else(|| {
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) }.ok()?;
+        Some((point.x, point.y))
+    })?;
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let chosen = TrackPopupMenu(
@@ -315,6 +348,7 @@ pub fn show_menu(hwnd: HWND, at: (i32, i32), state: &MenuState) -> Option<TrayCo
         )
         .0 as usize;
         let _ = DestroyMenu(menu);
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         match chosen {
             CMD_OPEN_GUI => Some(TrayCommand::OpenGui),
             CMD_COPY_DEVICE if rows.device.1 => Some(TrayCommand::CopyDeviceCode),
@@ -331,6 +365,68 @@ pub fn show_menu(hwnd: HWND, at: (i32, i32), state: &MenuState) -> Option<TrayCo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::Shell::{
+        NIN_BALLOONHIDE, NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT, NIN_POPUPOPEN,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN};
+
+    /// 按回调消息的原始参数解一遍。
+    fn decode_raw(wparam: usize, lparam: usize) -> TrayEvent {
+        decode(WPARAM(wparam), LPARAM(lparam as isize))
+    }
+
+    #[test]
+    fn right_click_opens_the_menu_and_left_click_opens_the_main_window() {
+        // 经典布局：wParam 是图标 ID，lParam 低 16 位是鼠标消息
+        assert_eq!(decode_raw(1, WM_RBUTTONUP as usize), TrayEvent::Menu);
+        assert_eq!(decode_raw(1, WM_CONTEXTMENU as usize), TrayEvent::Menu);
+        assert_eq!(decode_raw(1, WM_LBUTTONUP as usize), TrayEvent::Open);
+        assert_eq!(decode_raw(1, WM_LBUTTONDBLCLK as usize), TrayEvent::Open);
+        // 键盘选中、点气泡：也打开主界面
+        assert_eq!(decode_raw(1, NIN_SELECT as usize), TrayEvent::Open);
+        assert_eq!(decode_raw(1, NIN_KEYSELECT as usize), TrayEvent::Open);
+        assert_eq!(
+            decode_raw(1, NIN_BALLOONUSERCLICK as usize),
+            TrayEvent::Open
+        );
+    }
+
+    #[test]
+    fn hovering_pressing_and_balloon_lifecycle_are_ignored() {
+        for event in [
+            WM_MOUSEMOVE,
+            WM_LBUTTONDOWN,
+            WM_RBUTTONDOWN,
+            NIN_POPUPOPEN,
+            NIN_BALLOONSHOW,
+            NIN_BALLOONHIDE,
+            NIN_BALLOONTIMEOUT,
+        ] {
+            assert_eq!(decode_raw(1, event as usize), TrayEvent::Ignore);
+        }
+    }
+
+    #[test]
+    fn clicks_on_another_icon_are_ignored() {
+        assert_eq!(decode_raw(2, WM_RBUTTONUP as usize), TrayEvent::Ignore);
+        assert_eq!(decode_raw(0, WM_LBUTTONUP as usize), TrayEvent::Ignore);
+    }
+
+    #[test]
+    fn the_version_4_layout_is_recognised_too() {
+        // NOTIFYICON_VERSION_4：事件在 lParam 低 16 位、图标 ID 在高 16 位、wParam 是坐标
+        //（右键时未定义）。真回到那个版本，右键和左键也认得出来
+        let right = (1usize << 16) | WM_CONTEXTMENU as usize;
+        assert_eq!(decode_raw(0, right), TrayEvent::Menu);
+        assert_eq!(decode_raw(3812, right), TrayEvent::Menu);
+        let left = (1usize << 16) | NIN_SELECT as usize;
+        assert_eq!(decode_raw(0x0852_0E4C, left), TrayEvent::Open);
+        // 别的图标：高 16 位不是 1，wParam 也不是 1
+        assert_eq!(
+            decode_raw(0, (2usize << 16) | WM_CONTEXTMENU as usize),
+            TrayEvent::Ignore
+        );
+    }
 
     #[test]
     fn device_id_is_grouped_only_when_it_is_nine_digits() {}

@@ -30,7 +30,7 @@ use crate::diag_log;
 use crate::engine::{Engine, EngineEvent, TrayView};
 use crate::gui_probe;
 use crate::ipc_server::{self, EventSink, Hooks as IpcHooks};
-use crate::tray::{self, MenuState, TrayCommand, TrayIcon};
+use crate::tray::{self, MenuState, TrayCommand, TrayEvent, TrayIcon};
 use crate::win;
 
 /// 后台进程主窗口类名（单实例判定也用它）。
@@ -62,8 +62,8 @@ enum Command {
 
 /// 进程级动作（由 `main` 注入）。
 pub struct Hooks {
-    /// 打开或激活主界面。
-    pub open_gui: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
+    /// 打开或激活主界面；参数是后台进程自己的隐藏窗口（拉起主界面时要它配合前台）。
+    pub open_gui: Box<dyn Fn(HWND) -> Result<(), String> + Send + Sync>,
     /// 用户主动退出后的收尾（例如请守护服务暂不拉起）。会话结束导致的退出不调用。
     pub after_user_quit: Box<dyn Fn() + Send + Sync>,
     /// 启动后弹一个演示审批窗（仅调试构建配合 `--demo-approval`）。
@@ -170,8 +170,10 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
     };
     let queue = Arc::new(UiQueue::new(hwnd, view, snapshot));
     let (sender, receiver) = mpsc::channel::<Command>();
+    // HWND 不是 Send：以裸值带进闭包，调用时再还原
+    let hwnd_raw = hwnd.0 as isize;
     let open_gui: Arc<dyn Fn() -> Result<(), String> + Send + Sync> = Arc::new(move || {
-        let result = (hooks.open_gui)();
+        let result = (hooks.open_gui)(HWND(hwnd_raw as *mut core::ffi::c_void));
         if let Err(ref err) = result {
             diag_log!("打开主界面：{err}");
         }
@@ -373,9 +375,7 @@ unsafe extern "system" fn agent_wndproc(
             LRESULT(0)
         }
         tray::TRAY_CALLBACK_MSG => {
-            if let Some(at) = tray::menu_anchor(wparam, lparam) {
-                on_tray_menu(state, hwnd, at);
-            }
+            on_tray_event(state, hwnd, wparam, lparam);
             LRESULT(0)
         }
         approval_window::RESULT_MSG => {
@@ -398,7 +398,7 @@ unsafe extern "system" fn agent_wndproc(
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                 {
-                    on_tray_menu(state, hwnd, at);
+                    on_tray_menu(state, hwnd, Some(at));
                 }
                 return LRESULT(0);
             }
@@ -463,7 +463,33 @@ fn balloon(title: &str, text: &str) {
     }
 }
 
-fn on_tray_menu(state: &UiState, hwnd: HWND, at: (i32, i32)) {
+/// 托盘图标上的一次点击：右键弹菜单，左键（单击 / 双击 / 键盘选中）和点气泡打开主界面
+/// （怎么分见 [`tray::decode`]）。原始参数一并记进日志，下次再对不上时手里有据可查。
+fn on_tray_event(state: &UiState, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    match tray::decode(wparam, lparam) {
+        TrayEvent::Menu => {
+            diag_log!(
+                "托盘：弹菜单（wparam={:#x} lparam={:#x}）",
+                wparam.0,
+                lparam.0
+            );
+            on_tray_menu(state, hwnd, None);
+        }
+        TrayEvent::Open => {
+            diag_log!(
+                "托盘：打开主界面（wparam={:#x} lparam={:#x}）",
+                wparam.0,
+                lparam.0
+            );
+            let _ = (state.open_gui)();
+        }
+        TrayEvent::Ignore => {}
+    }
+}
+
+/// 弹托盘菜单并执行选中的命令。`at` 给定菜单左上角（调试开关 `--demo-tray-menu` 用），
+/// `None` 取当前鼠标位置。
+fn on_tray_menu(state: &UiState, hwnd: HWND, at: Option<(i32, i32)>) {
     let (view, snapshot) = state.queue.menu_state();
     let command = tray::show_menu(
         hwnd,

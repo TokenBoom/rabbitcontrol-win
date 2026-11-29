@@ -10,10 +10,16 @@
 
 #![deny(missing_docs)]
 
-use std::process::Command;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 
 /// 仓库标识（GitHub `owner/repo`）。
 const REPO: &str = "TokenBoom/rabbitcontrol-win";
+/// 起子进程时不开控制台窗口（`CREATE_NO_WINDOW`）。
+///
+/// 主界面自己没有控制台时（被托盘拉起、发布版），不加这个标志 Windows 会给 PowerShell 新开一个
+/// 黑色命令行窗口，请求跑完才消失——每次检查更新都闪一下。
+const CREATE_NO_WINDOW: u32 = 0x0800;
 /// 当前版本（Cargo 包版本）。
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 问题反馈页面（「提交反馈」打开的地址）。
@@ -101,6 +107,8 @@ pub fn check() -> Result<UpdateCheck, String> {
         .replace("__TIMEOUT__", &REQUEST_TIMEOUT_SECS.to_string());
     let output = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|err| format!("无法启动更新检查：{err}"))?;
     if !output.status.success() {

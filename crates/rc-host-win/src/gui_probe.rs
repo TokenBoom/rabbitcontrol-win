@@ -12,9 +12,11 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow,
+    SW_RESTORE,
 };
 
+use crate::diag_log;
 use crate::engine::GuiProbe;
 use crate::win::wide;
 
@@ -69,13 +71,36 @@ pub fn process_probe(pid: u32) -> GuiProbe {
     })
 }
 
-/// 打开或激活主界面。
-pub fn open_main_gui() -> Result<(), String> {
+/// 最近一次拉起的主界面进程。它还在——启动中，或者已经开着但窗口还没建出来——就不重复拉：
+/// 左键双击是「单击 + 双击」两条通知，主界面的单实例检查看的又是窗口，不拦会开出两个。
+static LAUNCHED: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+/// 正在启动 / 运行中的那一个主界面进程（上一条通知拉起的）；没有返回 `None`。
+fn launch_in_flight() -> Option<u32> {
+    let mut launched = LAUNCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let child = launched.as_mut()?;
+    match child.try_wait() {
+        Ok(None) => Some(child.id()),
+        // 已经退出了（用户关掉了，或者它自己没起来）：下一次可以重新拉
+        Ok(Some(_)) | Err(_) => {
+            *launched = None;
+            None
+        }
+    }
+}
+
+/// 打开或激活主界面。`owner` 是后台进程自己的隐藏窗口，拉起主界面时要它配合前台（见下）。
+pub fn open_main_gui(owner: HWND) -> Result<(), String> {
     if let Some(hwnd) = find_gui_window() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+            let foreground = SetForegroundWindow(hwnd).as_bool();
+            diag_log!("打开主界面：主界面已开着，激活（到前台={foreground}）");
         }
+        return Ok(());
+    }
+    if let Some(pid) = launch_in_flight() {
+        diag_log!("打开主界面：主界面正在启动（pid {pid}），不重复拉");
         return Ok(());
     }
     let exe = std::env::current_exe()
@@ -85,15 +110,38 @@ pub fn open_main_gui() -> Result<(), String> {
     if !exe.exists() {
         return Err(format!("主界面程序不存在：{}", exe.display()));
     }
-    // 后台进程没有控制台：让主界面独立于本进程的生存期与标准句柄
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    // 后台进程没有控制台：让主界面独立于本进程的生存期与标准句柄。用 CREATE_NO_WINDOW 而不是
+    // DETACHED_PROCESS——主界面是控制台程序，前者让它自带一个看不见的控制台，core 每次心跳
+    // 起的 ipconfig 有控制台可继承；后者让它完全没有控制台，那些 ipconfig 会各弹一个黑框。
+    const CREATE_NO_WINDOW: u32 = 0x0000_0800;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let mut command = std::process::Command::new(&exe);
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("启动主界面失败：{err}"))
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    // 先把前台让给自己的隐藏窗口：紧接着被拉起的主界面才算「前台进程启动的」，窗口才能
+    // 直接到最前面，而不是只在任务栏闪。没拉起来就把前台还回去。
+    let mut previous_foreground = HWND(std::ptr::null_mut());
+    if !owner.0.is_null() {
+        previous_foreground = unsafe { GetForegroundWindow() };
+        unsafe {
+            let _ = SetForegroundWindow(owner);
+        }
+    }
+    match command.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            *LAUNCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+            diag_log!("打开主界面：已拉起主界面（pid {pid}）");
+            Ok(())
+        }
+        Err(err) => {
+            if !previous_foreground.0.is_null() {
+                unsafe {
+                    let _ = SetForegroundWindow(previous_foreground);
+                }
+            }
+            Err(format!("启动主界面失败：{err}"))
+        }
+    }
 }
 
 #[cfg(test)]
