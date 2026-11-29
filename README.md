@@ -117,6 +117,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --test-threads=1
 
 cargo run -p rc-ui          # 桌面端（调试构建带控制台：日志同时打到控制台和 logs\gui.log）
+cargo run -p rc-ui --bin rabbitcontrol   # 无窗口启动器：发布包里给用户双击的那个，见下文「启动方式」
 cargo run -p rc-cli -- probe
 cargo run -p rc-cli -- loopback --duration 10                 # 全链路回环（桌面锁屏时自动改用合成帧）
 cargo run -p rc-cli -- loopback --source dxgi --strict        # 必须采真实桌面
@@ -131,6 +132,14 @@ powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1
 ```
 
 `v*` tag push 触发 GitHub Actions 自动构建并上传 Release（`.github/workflows/release.yml`）。
+
+### 启动方式（发布包）
+
+发布包里有四个可执行文件，**用户双击 `rabbitcontrol.exe`**（不带 `-win` 的那个）：它是一个没有窗口的启动器，只负责用「看不见的控制台」拉起同目录的 `rabbitcontrol-win.exe`，然后自己退出。
+
+原因：主程序是控制台程序，而且得是——core 的信令心跳会起 `ipconfig` 这类命令行程序，进程里有控制台它们就不另开窗口。直接双击主程序会带出一个黑色控制台窗口；经启动器拉起就没有。实测（Windows 11，默认终端是 Windows Terminal）：启动器用 `CREATE_NEW_CONSOLE` + `SW_HIDE` 给主程序一个从一开始就隐藏的控制台，全程 0 个可见窗口；如果用 `CREATE_NO_WINDOW`，主程序启动的瞬间 Windows Terminal 会闪一下（约 200 毫秒）；不用启动器直接起，每次 `ipconfig` 闪一个。
+
+调试或用命令行参数（`--connect-probe`、`--version`）时直接跑 `rabbitcontrol-win.exe`，控制台正好用来看输出。
 
 ## 图标
 

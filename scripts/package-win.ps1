@@ -18,9 +18,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "release 构建失败" }
 
     $exe = Join-Path $repoRoot "target\release\rabbitcontrol-win.exe"
+    $launcher = Join-Path $repoRoot "target\release\rabbitcontrol.exe"
     $daemon = Join-Path $repoRoot "target\release\rc-daemon.exe"
     $agent = Join-Path $repoRoot "target\release\rc-host-agent.exe"
     if (-not (Test-Path $exe)) { throw "未找到产物 $exe" }
+    if (-not (Test-Path $launcher)) { throw "未找到产物 $launcher（给用户双击的启动器）" }
     if (-not (Test-Path $daemon)) { throw "未找到产物 $daemon（开机自启服务）" }
     if (-not (Test-Path $agent)) { throw "未找到产物 $agent（后台被控进程）" }
 
@@ -30,7 +32,10 @@ try {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-    # 三个可执行文件必须放在同一目录：主界面按自身位置找后台进程，守护服务同理
+    # 四个可执行文件必须放在同一目录：启动器按自身位置找主程序，主界面按自身位置找后台进程，
+    # 守护服务同理。用户双击的是 rabbitcontrol.exe（启动器）：它用 CREATE_NO_WINDOW 拉起主程序，
+    # 主程序是控制台程序却不会带出黑色控制台窗口（原因见 rc-ui/src/bin/rabbitcontrol.rs）
+    Copy-Item $launcher $stage
     Copy-Item $exe $stage
     Copy-Item $daemon $stage
     Copy-Item $agent $stage

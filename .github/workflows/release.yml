@@ -29,7 +29,8 @@ jobs:
           $tag = "${{ github.ref_name }}"
           $stage = "rabbitcontrol-win-$tag"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          foreach ($exe in @("rabbitcontrol-win.exe", "rc-host-agent.exe", "rc-daemon.exe")) {
+          # rabbitcontrol.exe 是给用户双击的启动器（无窗口地拉起主程序），要和主程序放在一起
+          foreach ($exe in @("rabbitcontrol.exe", "rabbitcontrol-win.exe", "rc-host-agent.exe", "rc-daemon.exe")) {
             if (-not (Test-Path "target/release/$exe")) { throw "missing $exe" }
             Copy-Item "target/release/$exe" $stage
           }
