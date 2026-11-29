@@ -443,9 +443,9 @@ struct BurstSample {
 ///   并且低于目标的 `2.0×`（Pacer 的排空倍率）。
 ///
 /// 不直接卡 core 建议的 `1.5×`：缓冲大的方案开头可以把缓冲一次用掉，短窗口里量到的码率
-/// 天然偏高（NVIDIA HEVC 在 2 s 下开头 16 帧是 21.1 Mbps，它的默认码控是 20.5 Mbps）；
-/// 画面压不动时编码器有下限（4K 噪声在 8 Mbps 的目标下实测最低也要 53 Mbps），拿目标
-/// 码率去卡没有意义，只能和默认码控比。
+/// 天然偏高（NVIDIA HEVC 在 2 s 下开头 16 帧是 21.1 Mbps，默认码控同样这 16 帧是
+/// 24.1 Mbps）；画面压不动时编码器有下限（4K 噪声在 8 Mbps 的目标下实测最低也要
+/// 53 Mbps）。拿目标码率去卡没有意义，只能和默认码控比。
 fn burst_window_passes(sample: &BurstSample, default: &BurstSample, bitrate_bps: u32) -> bool {
     let idr_kept = wide(sample.idr_bytes) * 10 >= wide(default.idr_bytes) * 7;
     let frame_ok = sample.max_frame_bytes <= pacer_byte_cap(bitrate_bps);
@@ -2643,21 +2643,21 @@ mod tests {
             super::burst_window_passes(&tuned, &default, 14_000_000)
         };
         // 开发机 NVIDIA H.264 的探测实测：VBV 500 ms 下首帧没缩、最大帧 88 KiB、
-        // 噪声画面 16.6 Mbps；默认码控同一串画面是 20.3 Mbps
+        // 噪声画面 16.6 Mbps；默认码控同样这 16 帧是 32.7 Mbps、最大帧 418 KiB
         assert!(passes(
             sample(45_622, 88_511, 16_626_240),
-            sample(45_622, 779 * 1024, 20_290_000)
+            sample(45_622, 417_766, 32_729_250)
         ));
         // NVIDIA HEVC 的探测实测：VBV 2 s 下首帧保住 96%、最大帧就是首帧、噪声画面 21.1 Mbps，
-        // 默认码控 20.5 Mbps——不到目标的 1.5 倍但和默认码控持平，算过
+        // 默认码控同样这 16 帧是 24.1 Mbps——不到目标的 1.5 倍，也不比默认码控差，算过
         assert!(passes(
             sample(218_213, 218_213, 21_096_090),
-            sample(226_369, 667 * 1024, 20_450_000)
+            sample(226_369, 226_369, 24_134_760)
         ));
         // 首帧被压扁（HEVC 在 500 ms 下只有默认的四成多）
         assert!(!passes(
             sample(98_376, 98_376, 15_472_890),
-            sample(226_369, 667 * 1024, 20_450_000)
+            sample(226_369, 226_369, 24_134_760)
         ));
         // 刚好七成算过，差一点不过
         assert!(passes(sample(70, 0, 0), sample(100, 0, u64::MAX)));
@@ -2672,15 +2672,17 @@ mod tests {
             sample(82 * 1024, 100 * 1024, 49_550_000),
             sample(82 * 1024, 641 * 1024, 33_520_000)
         ));
-        // 比默认码控高一点点在余量之内（5% + 0.5 Mbps），过了余量不行
+        // 比默认码控高一点点在余量之内（5% + 0.5 Mbps），过了余量不行（这两个数是编的边界值）
         assert!(passes(sample(1, 1, 21_970_000), sample(1, 1, 20_450_000)));
         assert!(!passes(sample(1, 1, 21_980_000), sample(1, 1, 20_450_000)));
         // 默认码控自己就超了目标的 2 倍（Pacer 的排空倍率）：设了缓冲也没压下来就不过
         assert!(!passes(sample(1, 1, 28_000_000), sample(1, 1, u64::MAX)));
-        // 目标码率高时 Pacer 的上限跟着放宽
+        // 目标码率高时 Pacer 的上限跟着放宽。4K60 / 80 Mbps 的实测：VBV 500 ms（5 MB）下
+        // 首帧 55 KiB 没缩、最大帧 477 KiB（上限 1,000,000 字节以内）、80.04 Mbps；默认码控是
+        // 3544 KiB 的单帧、114.83 Mbps
         assert!(super::burst_window_passes(
-            &sample(500 * 1024, 600 * 1024, 80_000_000),
-            &sample(500 * 1024, 3_544 * 1024, 114_830_000),
+            &sample(55 * 1024, 477 * 1024, 80_040_000),
+            &sample(55 * 1024, 3_544 * 1024, 114_830_000),
             80_000_000
         ));
         // 码率翻倍（升或降）才重建编码器；自适应码率的微调不触发
