@@ -104,16 +104,14 @@ impl App {
 
     pub(crate) fn load_prefs_into_ui(&mut self) -> Result<()> {
         let prefs = self.prefs.lock().unwrap().clone();
-        let index = match prefs.bitrate_preset.as_str() {
-            "auto" => 0,
-            "8m" => 1,
-            "14m" => 2,
-            "30m" => 3,
-            _ => 1,
-        };
+        // 与会话窗口的码率菜单同一份档位表（顺序即下拉框顺序）；不认识的档位按自适应
+        let index = crate::biz::session::BITRATE_PRESETS
+            .iter()
+            .position(|preset| *preset == prefs.bitrate_preset.as_str())
+            .unwrap_or(0);
         if let Some(combo) = self.find_opt::<ComboBox>("QualityBox") {
             let selector: Selector = combo.cast()?;
-            selector.SetSelectedIndex(index)?;
+            selector.SetSelectedIndex(index as i32)?;
         }
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("HudToggle") {
             toggle.SetIsOn(prefs.show_hud)?;

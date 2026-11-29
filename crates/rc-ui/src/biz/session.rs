@@ -1,13 +1,23 @@
 //! 会话编排（GUI-free）：信令连接请求 → [`UiSessionConfig`] 组装 →
-//! [`SessionHandle`] 启动，以及给 UI 消费的输入归一化辅助。
+//! [`SessionHandle`] 启动，以及给 UI 消费的画质菜单 / HUD 纯逻辑。
 //!
 //! 阻塞式 `request_connect` 必须由调用方放在后台线程执行（见
 //! `app.rs` 的线程模型）；本模块只提供纯组装与轮询语义，不引用
 //! windows 类型，可单测。
+//!
+//! # Retina 的两套尺寸（core v0.2.9）
+//!
+//! 控 macOS Retina 被控端时，`presets` 是显示器的**逻辑档位**（如 `1512×982 (HiDPI)`），
+//! 而 `width×height` 是实际视频流的**物理像素**（如 `3024×1964`）。被控端用
+//! `display_width / display_height / display_hidpi` 告诉控制端当前生效的是哪个逻辑档位
+//! （旧被控端不上报，为 0）。所以：菜单的勾按逻辑档位去匹配预设；只切帧率时宽高发 0，
+//! 绝不能把逻辑分辨率发回去——那会关掉被控端的自动物理直出。语义与 macOS v0.2.8+ 一致。
 
 use std::time::Duration;
 
+use rc_client_core::app_prefs;
 use rc_client_core::auth_client::AuthSessionManager;
+use rc_client_core::display_ctrl::DisplayPreset;
 use rc_client_core::input_bridge;
 use rc_client_core::relay_transport::SessionMtlsBundle;
 use rc_client_core::session_bridge::{SessionHandle, SessionUpdate, UiSessionConfig};
@@ -31,6 +41,11 @@ pub struct ConnectParams {
     pub signal_client: Option<std::sync::Arc<SignalClientHandle>>,
     /// 是否开启端到端 mTLS / E2EE 加密（设置页「默认开启加密连接」）。
     pub encrypt_connection: bool,
+    /// 本端作为控制端的身份（core v0.2.8：被控端展示「谁在控制」）：设备码与设备名。
+    /// 没拿到设备码（信令还没连上）时为 `None`，不上报。
+    pub self_device_id: Option<String>,
+    /// 本端设备名（计算机名）。
+    pub self_device_name: Option<String>,
 }
 
 /// `request_connect` 阻塞上限。
@@ -112,18 +127,72 @@ pub fn build_session_config(
             .as_deref()
             .and_then(|addr| addr.parse().ok()),
         force_relay: false,
+        self_device_id: params.self_device_id.clone(),
+        self_device_name: params.self_device_name.clone(),
+        // `None` 时 core 默认填 `std::env::consts::OS`（即 "windows"）
+        self_os: None,
     })
 }
 
-/// 比特率档位字符串 → bps（与设置页 QualityBox 一致）。
+/// 本端设备名（计算机名）：被控端展示「谁在控制」用。取不到时为 `None`，不上报。
+pub fn local_device_name() -> Option<String> {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// 码率档位（设置页「画质偏好」与会话窗口「码率」共用，顺序即菜单顺序）。
+///
+/// 自适应 / 8M / 14M / 30M / 60M / 100M / 150M——后三档是 core v0.2.9 为 Retina 2× 流
+/// （`3024×1964@90` 要 80 Mbps）加的，名字与 core `AppPrefs::bitrate_preset` 认的一致。
+pub const BITRATE_PRESETS: [&str; 7] = ["auto", "8m", "14m", "30m", "60m", "100m", "150m"];
+/// 各档位在菜单上的文案。
+pub const BITRATE_LABELS: [&str; 7] = [
+    "自适应",
+    "8 Mbps",
+    "14 Mbps",
+    "30 Mbps",
+    "60 Mbps",
+    "100 Mbps",
+    "150 Mbps",
+];
+/// 各档位下发的码率；自适应是 0（不下发固定值，按分辨率与帧率动态调，见
+/// [`recommended_auto_bitrate`]）。
+pub const BITRATE_STEPS_BPS: [u32; 7] = [
+    0,
+    8_000_000,
+    14_000_000,
+    30_000_000,
+    60_000_000,
+    100_000_000,
+    150_000_000,
+];
+
+/// 自适应档建连时的起步码率：还不知道流尺寸，先给 core 的默认码率（30 Mbps）。
+pub fn auto_start_bitrate_bps() -> u32 {
+    app_prefs::DEFAULT_BITRATE_BPS
+}
+
+/// 码率档位 → bps；自适应与不认识的档位按起步码率（固定档位认不出时不能给 0）。
 pub fn bitrate_preset_to_bps(preset: &str) -> u32 {
-    match preset {
-        "8m" => 8_000_000,
-        "14m" => 14_000_000,
-        "30m" => 30_000_000,
-        // auto：以均衡档起步，会话内码控自适应。
-        _ => 14_000_000,
+    let fixed = BITRATE_PRESETS
+        .iter()
+        .zip(BITRATE_STEPS_BPS)
+        .find(|(name, _)| **name == preset)
+        .map_or(0, |(_, bps)| bps);
+    if fixed == 0 {
+        auto_start_bitrate_bps()
+    } else {
+        fixed
     }
+}
+
+/// 自适应档按流像素与帧率的推荐码率（core 的单一真源，与 macOS 同一张表）：
+/// 像素率 ≥ 700M → 120 Mbps、≥ 450M → 80、≥ 250M → 50、≥ 150M → 30、其余 14。
+/// 例如 `3024×1964@60` → 50 Mbps、`@90` → 80 Mbps、`@120` → 120 Mbps，`1080p60` → 14 Mbps。
+pub fn recommended_auto_bitrate(width: u32, height: u32, fps: u32) -> u32 {
+    app_prefs::recommended_auto_bitrate_bps(width, height, fps)
 }
 
 /// UI 侧会话状态快照（由 [`SessionUpdate`] 归纳，纯值便于跨线程）。
@@ -211,17 +280,25 @@ pub fn view_state_of(update: &SessionUpdate, current: &SessionView) -> SessionVi
 /// 会话画质状态（由 `SessionUpdate::DisplayConfig` 归纳；被控端权威数据）。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct QualityState {
-    /// 被控端预设列表 `(宽, 高, 标签)`，严格原生宽高比、由高到低。
-    pub presets: Vec<(u32, u32, String)>,
-    /// 当前生效流宽（像素）。
+    /// 被控端预设列表，由高到低（逻辑档位，带「原生 / HiDPI」标记）。
+    pub presets: Vec<DisplayPreset>,
+    /// 当前生效的视频流宽（物理像素）。
     pub width: u32,
-    /// 当前生效流高（像素）。
+    /// 当前生效的视频流高（物理像素）。
     pub height: u32,
     /// 当前生效帧率。
     pub fps: u32,
     /// 被控端允许的最高帧率。
     pub max_fps: u32,
-    /// 当前编码器（`"h264"` / `"hevc"`；旧版被控端未上报时 `None`）。
+    /// 被控端主显示器的原生逻辑宽 / 高（v0.2.9；旧被控端为 0）。
+    pub native_width: u32,
+    pub native_height: u32,
+    /// 当前生效的显示器逻辑宽 / 高（v0.2.9 Retina 分离；旧被控端为 0，此时与流尺寸同义）。
+    pub display_width: u32,
+    pub display_height: u32,
+    /// 当前显示器档位是 HiDPI / Retina 缩放（物理像素多于逻辑像素）。
+    pub display_hidpi: bool,
+    /// 当前编码器（`"h264"` / `"hevc"` / `"av1"`；旧版被控端未上报时 `None`）。
     pub codec: Option<String>,
     /// 被控端支持编码器列表（如 `["hevc", "h264"]`）。
     pub supported_codecs: Vec<String>,
@@ -242,9 +319,98 @@ pub const MOUSE_MODES: [(&str, &str); 3] = [
     ("local", "本地光标"),
 ];
 
+/// 两个尺寸是否是同一档位（都非零，且宽高各差不超过 2 像素——偶数对齐会差 1–2）。
+fn size_matches(a_width: u32, a_height: u32, b_width: u32, b_height: u32) -> bool {
+    a_width > 0
+        && a_height > 0
+        && b_width > 0
+        && b_height > 0
+        && a_width.abs_diff(b_width) <= 2
+        && a_height.abs_diff(b_height) <= 2
+}
+
+impl QualityState {
+    /// 匹配预设、判断「当前档位」用的是哪一套尺寸：被控端报了逻辑档位就用逻辑档位
+    /// （预设是逻辑档位，流是物理像素，拿流去比永远对不上）；否则退回流尺寸。
+    fn current_size(&self) -> (u32, u32) {
+        let by_display =
+            !self.presets.is_empty() && self.display_width > 0 && self.display_height > 0;
+        if by_display {
+            (self.display_width, self.display_height)
+        } else {
+            (self.width, self.height)
+        }
+    }
+
+    /// 当前档位在 `presets` 里的下标；对不上返回 `None`（与 macOS `isPresetActive` 同一规则：
+    /// 尺寸差不超过 2 像素；同一尺寸另有 HiDPI 标记相反的档时，标记也得对得上）。
+    fn current_preset_index_in(&self, presets: &[DisplayPreset]) -> Option<usize> {
+        let (width, height) = self.current_size();
+        if width == 0 || height == 0 {
+            return None;
+        }
+        // 按逻辑档位匹配时才比较 HiDPI 标记（旧被控端不报这个标记）
+        let by_display =
+            !self.presets.is_empty() && self.display_width > 0 && self.display_height > 0;
+        presets.iter().position(|preset| {
+            if !size_matches(preset.width, preset.height, width, height) {
+                return false;
+            }
+            if !by_display {
+                return true;
+            }
+            let has_opposite_hidpi = presets.iter().any(|other| {
+                other.is_hidpi != preset.is_hidpi
+                    && size_matches(other.width, other.height, width, height)
+            });
+            !has_opposite_hidpi || preset.is_hidpi == self.display_hidpi
+        })
+    }
+
+    /// 当前档位在被控端给的 `presets` 里的下标；对不上返回 `None`。
+    fn matched_preset_index(&self) -> Option<usize> {
+        self.current_preset_index_in(&self.presets)
+    }
+}
+
+/// 分辨率菜单里的预设：被控端给的，加上（当前档位不在其中时）最前面补一项当前档位——
+/// 这样当前档位永远有勾，切走了也切得回来（与 macOS 一致）。
+fn menu_presets(quality: &QualityState) -> Vec<DisplayPreset> {
+    let mut list = quality.presets.clone();
+    if quality.matched_preset_index().is_some() {
+        return list;
+    }
+    let by_display = !list.is_empty() && quality.display_width > 0 && quality.display_height > 0;
+    let (width, height, hidpi) = if by_display {
+        (
+            quality.display_width,
+            quality.display_height,
+            quality.display_hidpi,
+        )
+    } else {
+        (quality.width, quality.height, false)
+    };
+    if width == 0 || height == 0 {
+        return list;
+    }
+    let matches_native = size_matches(width, height, quality.native_width, quality.native_height);
+    list.insert(
+        0,
+        DisplayPreset {
+            width,
+            height,
+            label: format!("{width} × {height}{}", if hidpi { " (HiDPI)" } else { "" }),
+            is_native: matches_native,
+            is_hidpi: hidpi,
+        },
+    );
+    list
+}
+
 /// 预钳制流参数请求（ios 踩坑：越界请求被控端静默无流）。
 ///
-/// 规则：`0` = 保持当前；尺寸必须等于当前值或命中 presets；fps ≤ max_fps。
+/// 规则：`0` = 保持当前；尺寸必须等于当前档位（被控端报了逻辑档位就是逻辑档位，否则是流
+/// 尺寸）或命中预设——Retina 的物理流尺寸不是合法请求（菜单里也没有它）；fps ≤ max_fps。
 /// 返回 `None` 表示请求非法，调用方不得下发。
 pub fn clamp_stream_request(
     width: u32,
@@ -252,12 +418,13 @@ pub fn clamp_stream_request(
     fps: u32,
     state: &QualityState,
 ) -> Option<(u32, u32, u32)> {
+    let (current_width, current_height) = state.current_size();
     let size_ok = (width == 0 && height == 0)
-        || (width == state.width && height == state.height)
+        || size_matches(width, height, current_width, current_height)
         || state
             .presets
             .iter()
-            .any(|(w, h, _)| *w == width && *h == height);
+            .any(|preset| size_matches(preset.width, preset.height, width, height));
     if !size_ok {
         return None;
     }
@@ -267,18 +434,13 @@ pub fn clamp_stream_request(
     Some((width, height, fps))
 }
 
-/// 按被控端 max_fps 生成帧率候选（30/60/120/144/240 过滤）。
+/// 按被控端 max_fps 生成帧率候选（30 / 60 / 90 / 120 / 144 / 240 过滤）。
 pub fn fps_candidates(max_fps: u32) -> Vec<u32> {
-    [30u32, 60, 120, 144, 240]
+    [30u32, 60, 90, 120, 144, 240]
         .into_iter()
         .filter(|v| max_fps == 0 || *v <= max_fps)
         .collect()
 }
-
-/// 码率档位（与设置页的「画质偏好」共用）：自适应 / 8M / 14M / 30M。
-pub const BITRATE_PRESETS: [&str; 4] = ["auto", "8m", "14m", "30m"];
-/// 各码率档位下发的比特率；`0` = 自适应，不下发。
-pub const BITRATE_STEPS_BPS: [u32; 4] = [0, 8_000_000, 14_000_000, 30_000_000];
 
 /// 会话窗口「显示与画质」菜单里的哪一组。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,12 +504,12 @@ pub fn setting_groups(
     fps_options: &[u32],
     bitrate_preset: &str,
 ) -> Vec<SettingGroup> {
+    // 勾的下标按菜单里实际列出的预设算（当前档位不在被控端预设里时，菜单最前面补了一项）
+    let presets = menu_presets(quality);
     let mut resolutions = vec!["跟随当前".to_string()];
-    resolutions.extend(quality.presets.iter().map(|(_, _, label)| label.clone()));
+    resolutions.extend(presets.iter().map(|preset| preset.label.clone()));
     let current_resolution = quality
-        .presets
-        .iter()
-        .position(|(w, h, _)| *w == quality.width && *h == quality.height)
+        .current_preset_index_in(&presets)
         .map_or(0, |index| index + 1);
 
     let mut frame_rates = vec!["跟随当前".to_string()];
@@ -403,7 +565,7 @@ pub fn setting_groups(
                 .iter()
                 .position(|preset| *preset == bitrate_preset)
                 .unwrap_or(0),
-            options: ["自适应", "8 Mbps", "14 Mbps", "30 Mbps"]
+            options: BITRATE_LABELS
                 .iter()
                 .map(|label| label.to_string())
                 .collect(),
@@ -443,33 +605,35 @@ fn codec_label(codec: &str) -> String {
     match codec {
         "hevc" => "HEVC".to_string(),
         "h264" => "H.264".to_string(),
+        "av1" => "AV1".to_string(),
         other => other.to_uppercase(),
     }
 }
 
-/// 分辨率、帧率两组的选中下标 → 流参数请求（下标 0 = 保持当前）。
-pub fn stream_request(
-    resolution: usize,
-    fps: usize,
-    quality: &QualityState,
-    fps_options: &[u32],
-) -> (u32, u32, u32) {
-    let (width, height) = resolution
-        .checked_sub(1)
-        .and_then(|index| quality.presets.get(index))
-        .map_or((0, 0), |(width, height, _)| (*width, *height));
-    let fps = fps
-        .checked_sub(1)
-        .and_then(|index| fps_options.get(index).copied())
-        .unwrap_or(0);
-    (width, height, fps)
+/// 分辨率菜单选了一项（下标 0 = 保持当前，返回 `None`）：下发目标档位与**当前帧率**。
+///
+/// 帧率照带当前值（与 macOS 一致）：被控端按「显式档位」处理，不会误当成只切帧率。
+pub fn resolution_request(index: usize, quality: &QualityState) -> Option<(u32, u32, u32)> {
+    let presets = menu_presets(quality);
+    let preset = presets.get(index.checked_sub(1)?)?;
+    Some((preset.width, preset.height, quality.fps))
+}
+
+/// 帧率菜单选了一项（下标 0 = 保持当前，返回 `None`）：只切帧率，宽高一并发 0。
+///
+/// 绝不能把当前逻辑分辨率一并发回去（core v0.2.9）：那会关掉被控端 Retina 的自动物理直出
+/// （`auto_hidpi_active`），画面退回 1× 逻辑分辨率发糊。
+pub fn fps_request(index: usize, fps_options: &[u32]) -> Option<(u32, u32, u32)> {
+    Some((0, 0, fps_options.get(index.checked_sub(1)?)?.to_owned()))
 }
 
 /// 请求与当前生效值一致：不用下发（菜单回填触发的、或用户选了同一项）。
 pub fn stream_request_unchanged(request: (u32, u32, u32), quality: &QualityState) -> bool {
     let (width, height, fps) = request;
-    let size_same = width == 0 || (width == quality.width && height == quality.height);
-    let fps_same = fps == 0 || fps == quality.fps;
+    let (current_width, current_height) = quality.current_size();
+    let size_same =
+        (width == 0 && height == 0) || size_matches(width, height, current_width, current_height);
+    let fps_same = fps == 0 || (quality.fps != 0 && fps == quality.fps);
     size_same && fps_same
 }
 
@@ -505,8 +669,11 @@ pub fn session_summary(
 /// HUD 快照 → 两行等宽文本（纯函数可单测；core 契约：UI 只格式化）。
 ///
 /// 形如：
-/// `00:11:05 · UDP LAN · 1920×1080`
+/// `00:11:05 · UDP LAN · 1920x1080`
 /// `60.0 fps · 14.2 Mbps · RTT 4.5 ms · 帧 12.3 ms · 丢包 0.1%`
+///
+/// 分辨率用 core 给的 `resolution_label`（v0.2.11）：控 Retina 被控端时显示成
+/// `1512×982 HiDPI (3024x1964)`，逻辑档位和实际流像素都在；旧 core 没有这个字段时退回 `resolution`。
 pub fn format_hud(s: &rc_client_core::hud::HudSnapshot) -> String {
     let rate = if s.bitrate_kbps >= 1000.0 {
         format!("{:.1} Mbps", s.bitrate_kbps / 1000.0)
@@ -519,9 +686,17 @@ pub fn format_hud(s: &rc_client_core::hud::HudSnapshot) -> String {
     let frame = s
         .frame_ms
         .map_or_else(|| "—".into(), |v| format!("{v:.1} ms"));
+    let resolution = {
+        let label = s.resolution_label.trim();
+        if label.is_empty() {
+            s.resolution.as_str()
+        } else {
+            label
+        }
+    };
     format!(
         "{} · {} · {}\n{:.1} fps · {} · RTT {} · 帧 {} · 丢包 {:.1}%",
-        s.elapsed, s.transport, s.resolution, s.fps, rate, rtt, frame, s.loss_pct
+        s.elapsed, s.transport, resolution, s.fps, rate, rtt, frame, s.loss_pct
     )
 }
 
@@ -590,6 +765,16 @@ pub fn join_session(handle: SessionHandle) {
 mod tests {
     use super::*;
 
+    fn preset(width: u32, height: u32, label: &str) -> DisplayPreset {
+        DisplayPreset {
+            width,
+            height,
+            label: label.to_string(),
+            is_native: false,
+            is_hidpi: false,
+        }
+    }
+
     #[test]
     fn host_screen_hint_only_when_capture_is_suspended() {
         assert_eq!(
@@ -609,8 +794,8 @@ mod tests {
     fn stream_request_clamping() {
         let state = QualityState {
             presets: vec![
-                (1920, 1080, "1920×1080".into()),
-                (1280, 720, "1280×720".into()),
+                preset(1920, 1080, "1920×1080"),
+                preset(1280, 720, "1280×720"),
             ],
             width: 1920,
             height: 1080,
@@ -640,9 +825,9 @@ mod tests {
 
     #[test]
     fn fps_candidates_filter_by_max() {
-        assert_eq!(fps_candidates(240), vec![30, 60, 120, 144, 240]);
+        assert_eq!(fps_candidates(240), vec![30, 60, 90, 120, 144, 240]);
         assert_eq!(fps_candidates(60), vec![30, 60]);
-        assert_eq!(fps_candidates(0), vec![30, 60, 120, 144, 240]); // 未上报 → 全量
+        assert_eq!(fps_candidates(0), vec![30, 60, 90, 120, 144, 240]); // 未上报 → 全量
     }
 
     #[test]
@@ -650,16 +835,34 @@ mod tests {
         assert_eq!(bitrate_preset_to_bps("8m"), 8_000_000);
         assert_eq!(bitrate_preset_to_bps("14m"), 14_000_000);
         assert_eq!(bitrate_preset_to_bps("30m"), 30_000_000);
-        assert_eq!(bitrate_preset_to_bps("auto"), 14_000_000);
-        assert_eq!(bitrate_preset_to_bps("unknown"), 14_000_000);
+        assert_eq!(bitrate_preset_to_bps("60m"), 60_000_000);
+        assert_eq!(bitrate_preset_to_bps("100m"), 100_000_000);
+        assert_eq!(bitrate_preset_to_bps("150m"), 150_000_000);
+        // 自适应与不认识的档位：起步码率 ≥ 30 Mbps
+        assert_eq!(bitrate_preset_to_bps("auto"), auto_start_bitrate_bps());
+        assert_eq!(bitrate_preset_to_bps("unknown"), auto_start_bitrate_bps());
+        assert!(auto_start_bitrate_bps() >= 30_000_000);
+    }
+
+    #[test]
+    fn auto_bitrate_follows_stream_pixels_and_frame_rate() {
+        // Retina 2× 流
+        assert_eq!(recommended_auto_bitrate(3024, 1964, 60), 50_000_000);
+        assert_eq!(recommended_auto_bitrate(3024, 1964, 90), 80_000_000);
+        assert_eq!(recommended_auto_bitrate(3024, 1964, 120), 120_000_000);
+        // 4K60 落在 450M–700M 档
+        assert_eq!(recommended_auto_bitrate(3840, 2160, 60), 80_000_000);
+        // 1080p60 不够 150M：14 Mbps；1440p60（221M）落在 150M–250M 档：30 Mbps
+        assert_eq!(recommended_auto_bitrate(1920, 1080, 60), 14_000_000);
+        assert_eq!(recommended_auto_bitrate(2560, 1440, 60), 30_000_000);
+        // 1080p120 是 249M，差一点不到 250M：30 Mbps；1080p144（299M）：50 Mbps
+        assert_eq!(recommended_auto_bitrate(1920, 1080, 120), 30_000_000);
+        assert_eq!(recommended_auto_bitrate(1920, 1080, 144), 50_000_000);
     }
 
     fn sample_quality() -> QualityState {
         QualityState {
-            presets: vec![
-                (3840, 2160, "4K".to_string()),
-                (1920, 1080, "1080P".to_string()),
-            ],
+            presets: vec![preset(3840, 2160, "4K"), preset(1920, 1080, "1080P")],
             width: 1920,
             height: 1080,
             fps: 60,
@@ -669,6 +872,39 @@ mod tests {
             mouse_mode: Some("remote".to_string()),
             displays: vec![(1, "显示器 1".to_string()), (2, "显示器 2".to_string())],
             active_display_id: 2,
+            ..Default::default()
+        }
+    }
+
+    /// 14" MacBook Pro：逻辑 `1512×982 (HiDPI)`，视频流物理 `3024×1964@60`。
+    fn retina_quality() -> QualityState {
+        QualityState {
+            presets: vec![
+                DisplayPreset {
+                    width: 1512,
+                    height: 982,
+                    label: "1512×982 (HiDPI)".into(),
+                    is_native: true,
+                    is_hidpi: true,
+                },
+                DisplayPreset {
+                    width: 1512,
+                    height: 982,
+                    label: "1512×982".into(),
+                    is_native: false,
+                    is_hidpi: false,
+                },
+                preset(1280, 832, "1280×832"),
+            ],
+            width: 3024,
+            height: 1964,
+            fps: 60,
+            max_fps: 120,
+            native_width: 1512,
+            native_height: 982,
+            display_width: 1512,
+            display_height: 982,
+            display_hidpi: true,
             ..Default::default()
         }
     }
@@ -694,7 +930,15 @@ mod tests {
         assert_eq!(group(StreamSetting::Fps).selected, 2);
         assert_eq!(
             group(StreamSetting::Bitrate).options,
-            ["自适应", "8 Mbps", "14 Mbps", "30 Mbps"]
+            [
+                "自适应",
+                "8 Mbps",
+                "14 Mbps",
+                "30 Mbps",
+                "60 Mbps",
+                "100 Mbps",
+                "150 Mbps"
+            ]
         );
         assert_eq!(group(StreamSetting::Bitrate).selected, 2);
         assert_eq!(
@@ -726,18 +970,84 @@ mod tests {
     }
 
     #[test]
+    fn retina_menu_highlights_the_logical_hidpi_preset_not_the_stream_pixels() {
+        // 预设是逻辑档位、流是物理像素：拿流去比永远对不上，必须按 display_* 匹配
+        let quality = retina_quality();
+        let groups = setting_groups(&quality, &[30, 60, 120], "auto");
+        let resolution = groups
+            .iter()
+            .find(|g| g.setting == StreamSetting::Resolution)
+            .expect("分辨率组");
+        // 同一尺寸有 HiDPI 与非 HiDPI 两档：勾在 HiDPI 那一档，且不补「当前档位」
+        assert_eq!(resolution.options.len(), 4, "{:?}", resolution.options);
+        assert_eq!(resolution.selected, 1);
+        // 旧被控端（不报逻辑档位）：退回流尺寸匹配
+        let legacy = QualityState {
+            presets: vec![preset(1920, 1080, "1920×1080")],
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        };
+        assert_eq!(legacy.matched_preset_index(), Some(0));
+        // 旧被控端 + HiDPI 标记为假：同尺寸两档时勾普通档
+        let plain = QualityState {
+            display_hidpi: false,
+            ..retina_quality()
+        };
+        assert_eq!(plain.matched_preset_index(), Some(1));
+    }
+
+    #[test]
+    fn current_mode_is_added_to_the_menu_when_no_preset_matches() {
+        // 切到一个预设之外的档位（比如被控端自动选的）：补一项当前档位在最前面
+        let quality = QualityState {
+            display_width: 1728,
+            display_height: 1117,
+            width: 3456,
+            height: 2234,
+            ..retina_quality()
+        };
+        let groups = setting_groups(&quality, &[30, 60], "auto");
+        let resolution = groups
+            .iter()
+            .find(|g| g.setting == StreamSetting::Resolution)
+            .expect("分辨率组");
+        assert_eq!(
+            resolution.options,
+            [
+                "跟随当前",
+                "1728 × 1117 (HiDPI)",
+                "1512×982 (HiDPI)",
+                "1512×982",
+                "1280×832"
+            ]
+        );
+        assert_eq!(resolution.selected, 1);
+    }
+
+    #[test]
     fn stream_requests_follow_menu_indexes() {
         let state = sample_quality();
         let options = [30u32, 60, 120];
-        assert_eq!(stream_request(1, 3, &state, &options), (3840, 2160, 120));
-        assert_eq!(stream_request(2, 1, &state, &options), (1920, 1080, 30));
-        assert_eq!(stream_request(0, 0, &state, &options), (0, 0, 0));
+        // 分辨率：目标档位 + 当前帧率
+        assert_eq!(resolution_request(1, &state), Some((3840, 2160, 60)));
+        assert_eq!(resolution_request(2, &state), Some((1920, 1080, 60)));
+        assert_eq!(resolution_request(0, &state), None);
+        // 帧率：只切帧率，宽高必须是 0（否则会关掉 Retina 自动物理直出）
+        assert_eq!(fps_request(3, &options), Some((0, 0, 120)));
+        assert_eq!(fps_request(0, &options), None);
         // 与生效值一致 → 不下发
         assert!(stream_request_unchanged((0, 0, 0), &state));
         assert!(stream_request_unchanged((1920, 1080, 0), &state));
         assert!(stream_request_unchanged((1920, 1080, 60), &state));
         assert!(!stream_request_unchanged((3840, 2160, 0), &state));
-        assert!(!stream_request_unchanged((1920, 1080, 120), &state));
+        assert!(!stream_request_unchanged((0, 0, 120), &state));
+        // Retina：切回 HiDPI 档（逻辑 1512×982）与当前一致；物理像素不是合法请求
+        let retina = retina_quality();
+        assert_eq!(resolution_request(1, &retina), Some((1512, 982, 60)));
+        assert!(stream_request_unchanged((1512, 982, 60), &retina));
+        assert!(stream_request_unchanged((0, 0, 60), &retina));
+        assert!(clamp_stream_request(3024, 1964, 60, &retina).is_none());
     }
 
     #[test]
@@ -804,6 +1114,10 @@ mod tests {
             frame_ms: Some(12.34),
             loss_pct: 0.12,
             resolution: "1920x1080".into(),
+            display_width: 0,
+            display_height: 0,
+            display_hidpi: false,
+            resolution_label: String::new(),
         };
         let text = format_hud(&s);
         let (l1, l2) = text.split_once('\n').expect("两行");
@@ -812,6 +1126,12 @@ mod tests {
             l2,
             "60.0 fps · 14.2 Mbps · RTT 4.5 ms · 帧 12.3 ms · 丢包 0.1%"
         );
+        // Retina：core 给的 resolution_label 同时写出逻辑档位与流像素
+        let retina = HudSnapshot {
+            resolution_label: "1512×982 HiDPI (3024x1964)".into(),
+            ..s.clone()
+        };
+        assert!(format_hud(&retina).contains("1512×982 HiDPI (3024x1964)"));
         // 低码率走 kbps；无样本字段显示占位符
         let empty = HudSnapshot {
             bitrate_kbps: 850.0,

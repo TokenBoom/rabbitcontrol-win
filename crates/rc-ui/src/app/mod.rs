@@ -57,6 +57,8 @@ struct ActiveSession {
     watch_only: bool,
     target_name: String,
     target_id: String,
+    /// 「自适应」码率最近一次下发的值（0 = 这次会话还没下发过）：和推荐值一样就不重复下发。
+    auto_bitrate_sent_bps: u32,
 }
 
 pub struct App {
@@ -968,6 +970,7 @@ impl App {
                                 watch_only,
                                 target_name,
                                 target_id,
+                                auto_bitrate_sent_bps: 0,
                             });
                             self.tool_perms = tool_perms;
                             self.session_view = SessionView::Idle;
@@ -1107,6 +1110,25 @@ impl App {
                     self.set_visible("HostBanner", false)?;
                     self.on_host_assist_active(false)?;
                 }
+                rc_client_core::host_bridge::HostUpdate::ActiveControllersChanged {
+                    controllers,
+                } => {
+                    // core v0.2.8 多主控：连接 / 断开另有单独的更新，这份是权威名单，拿来对账——
+                    // 名单空了却还显示「被控中」就收横幅；名单里有人却没显示就补上
+                    match controllers.first() {
+                        None if self.host_rt.session_active => {
+                            self.set_visible("HostBanner", false)?;
+                            self.on_host_assist_active(false)?;
+                        }
+                        Some(controller) if !self.host_rt.session_active => {
+                            self.host_session_start_tick = self.tick;
+                            self.host_rt.connected_peer = Some(controller_label(controller));
+                            self.set_visible("HostBanner", true)?;
+                            self.on_host_assist_active(true)?;
+                        }
+                        _ => {}
+                    }
+                }
                 rc_client_core::host_bridge::HostUpdate::Error { message, ui_error } => {
                     // 被控服务报的错（DXGI 输出重置、证书、超时…）：按错误目录建议的形式显示，
                     // 本设备卡片下面同时留一行具体原因
@@ -1138,6 +1160,32 @@ impl App {
                 ),
             );
         }
+        Ok(())
+    }
+
+    /// 「自适应」码率：流的尺寸或帧率变了，按像素率重算推荐码率并下发（与 macOS 的
+    /// `maybeSyncAutoBitrate` 同一语义，用的是 core 里同一张表）。固定档位不动。
+    fn sync_auto_bitrate(&mut self) -> Result<()> {
+        let preset = self.prefs.lock().unwrap().bitrate_preset.clone();
+        let Some(active) = self.session.as_mut() else {
+            return Ok(());
+        };
+        if preset != "auto" || active.watch_only {
+            return Ok(());
+        }
+        let (width, height, fps) = (self.quality.width, self.quality.height, self.quality.fps);
+        if width == 0 || height == 0 || fps == 0 {
+            return Ok(());
+        }
+        let bps = sess::recommended_auto_bitrate(width, height, fps);
+        if bps == active.auto_bitrate_sent_bps {
+            return Ok(());
+        }
+        active.auto_bitrate_sent_bps = bps;
+        eprintln!("[session] 自适应码率：{width}×{height}@{fps} → SetBitrate {{ bps: {bps} }}");
+        active
+            .handle
+            .send(rc_client_core::session_bridge::SessionCommand::SetBitrate { bps });
         Ok(())
     }
 
@@ -1296,23 +1344,31 @@ impl App {
                 width,
                 height,
                 fps,
+                native_width,
+                native_height,
                 max_fps,
                 presets,
                 codec,
                 supported_codecs,
                 client_supports_hevc,
+                display_width,
+                display_height,
+                display_hidpi,
                 ..
             } = &update
             {
                 self.quality = sess::QualityState {
-                    presets: presets
-                        .iter()
-                        .map(|p| (p.width, p.height, p.label.clone()))
-                        .collect(),
+                    presets: presets.clone(),
                     width: *width,
                     height: *height,
                     fps: *fps,
                     max_fps: *max_fps,
+                    native_width: *native_width,
+                    native_height: *native_height,
+                    // v0.2.9 Retina：预设是逻辑档位、流是物理像素；旧被控端这几项是 0
+                    display_width: *display_width,
+                    display_height: *display_height,
+                    display_hidpi: *display_hidpi,
                     codec: codec.clone(),
                     supported_codecs: supported_codecs.clone(),
                     client_supports_hevc: *client_supports_hevc,
@@ -1323,6 +1379,8 @@ impl App {
                 };
                 self.quality_fps_options = sess::fps_candidates(*max_fps);
                 self.sync_quality_menu()?;
+                // 流尺寸 / 帧率变了：自适应码率跟着重算
+                self.sync_auto_bitrate()?;
             }
             // M3.3：鼠标模式回传 → 工具条选中态
             if let SessionUpdate::MouseModeState { mode } = &update {
@@ -1754,7 +1812,8 @@ impl App {
                 let selector: windows::UI::Xaml::Controls::Primitives::Selector =
                     self.find::<ComboBox>("QualityBox")?.cast()?;
                 let index = selector.SelectedIndex()?;
-                let preset = ["auto", "8m", "14m", "30m"][index.max(0) as usize % 4];
+                let preset =
+                    sess::BITRATE_PRESETS[index.max(0) as usize % sess::BITRATE_PRESETS.len()];
                 self.save_prefs_patch(|prefs| {
                     prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
                         bitrate_preset: Some(preset.to_string()),
@@ -1916,6 +1975,19 @@ pub(crate) fn copy_to_clipboard(text: &str) {
         .SetText(HSTRING::from(text))
         .expect("填充剪贴板文本");
     let _ = Clipboard::SetContent(&package);
+}
+
+/// 活跃控制端在界面上显示的名字：设备名 → 设备码 → 会话 ID。
+fn controller_label(controller: &rc_client_core::host_bridge::ActiveControllerSession) -> String {
+    let by_name = controller.controller_device_name.trim();
+    let by_id = controller.controller_device_id.trim();
+    if !by_name.is_empty() {
+        by_name.to_string()
+    } else if !by_id.is_empty() {
+        by_id.to_string()
+    } else {
+        controller.session_id.clone()
+    }
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ use windows::UI::Xaml::{
 
 use crate::biz::terminal::{Cursor, Frame, Op, ScrollRange, Terminal, TextStyle};
 use crate::biz::terminal_keys::{encode_key, KeyAction, Modifiers};
+use rc_client_core::display_ctrl::DisplayPreset;
 use rc_client_core::session_bridge::SessionUpdate;
 
 use super::super::actions::{Event, Events, TerminalEvent, TerminalPointer};
@@ -511,6 +512,12 @@ impl App {
             height: 1080,
             fps: 60,
             max_fps: 120,
+            native_width: 1920,
+            native_height: 1080,
+            // 演示不区分逻辑档位与流尺寸（被控端是 Windows 时就是 0）
+            display_width: 0,
+            display_height: 0,
+            display_hidpi: false,
             codec: Some("h264".to_string()),
             supported_codecs: vec!["h264".to_string(), "hevc".to_string()],
             client_supports_hevc: true,
@@ -567,14 +574,20 @@ impl App {
 
 /// 演示窗口的分辨率预设（被控端通常会上报的那几档，由高到低）。
 #[cfg(debug_assertions)]
-fn demo_presets() -> Vec<(u32, u32, String)> {
+fn demo_presets() -> Vec<DisplayPreset> {
     [
         (2560, 1440, "2K"),
         (1920, 1080, "1080p"),
         (1280, 720, "720p"),
     ]
     .into_iter()
-    .map(|(width, height, label)| (width, height, label.to_string()))
+    .map(|(width, height, label)| DisplayPreset {
+        width,
+        height,
+        label: label.to_string(),
+        is_native: width == 1920,
+        is_hidpi: false,
+    })
     .collect()
 }
 

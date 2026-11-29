@@ -248,6 +248,9 @@ impl App {
                 .map(|p| p.addr.clone()),
             signal_client: self.runtime.signal_client(),
             encrypt_connection,
+            // core v0.2.8：告诉被控端是谁在控制（设备码 + 计算机名）
+            self_device_id: self.runtime.snapshot().and_then(|s| s.device_id),
+            self_device_name: sess::local_device_name(),
         };
         let name = self
             .devices
@@ -465,27 +468,26 @@ impl App {
         let demo = self.in_terminal_demo();
         #[cfg(not(debug_assertions))]
         let demo = false;
-        let group = |setting| {
-            self.quality_menu
-                .iter()
-                .find(|group| group.setting == setting)
-        };
-        let selected = |setting| group(setting).map_or(0, |group| group.selected);
-        if let Some(active) = self.session.as_ref().filter(|_| !demo) {
+        // 这次选择要不要跟着重算自适应码率（流尺寸 / 帧率变了）
+        let mut stream_changed = false;
+        // 自适应档这次下发的码率：记进偏好（0 = 固定档或没动）
+        let mut auto_bps = 0;
+        // 固定档位下发的码率
+        let mut fixed_bps = 0;
+        if let Some(active) = self.session.as_mut().filter(|_| !demo) {
             let handle = &active.handle;
             match setting {
                 StreamSetting::Resolution | StreamSetting::Fps => {
-                    let (resolution, fps) = if setting == StreamSetting::Resolution {
-                        (index, selected(StreamSetting::Fps))
+                    // 分辨率：目标档位 + 当前帧率；帧率：宽高发 0——绝不能把当前逻辑分辨率
+                    // 一并发回去，那会关掉被控端 Retina 的自动物理直出（core v0.2.9）
+                    let request = if setting == StreamSetting::Resolution {
+                        sess::resolution_request(index, &self.quality)
                     } else {
-                        (selected(StreamSetting::Resolution), index)
+                        sess::fps_request(index, &self.quality_fps_options)
                     };
-                    let (width, height, fps) = sess::stream_request(
-                        resolution,
-                        fps,
-                        &self.quality,
-                        &self.quality_fps_options,
-                    );
+                    let Some((width, height, fps)) = request else {
+                        return Ok(());
+                    };
                     if sess::stream_request_unchanged((width, height, fps), &self.quality) {
                         return Ok(());
                     }
@@ -495,15 +497,52 @@ impl App {
                     else {
                         return Ok(());
                     };
+                    // 帧率档宽高必须是 0（见 fps_request）：诊断时靠这一行核对真实下发的内容
+                    eprintln!(
+                        "[session] 画质菜单 {setting:?} → SetStreamParams {{ width: {width}, height: {height}, fps: {fps} }}"
+                    );
                     handle.send(SessionCommand::SetStreamParams { width, height, fps });
+                    // 本地先按目标记（与 macOS 一致）：被控端回传权威值之前，菜单的勾
+                    // 跟着用户选的走；对端真的切了会再推一次 DisplayConfig 盖掉
+                    if width > 0 && height > 0 {
+                        self.quality.width = width;
+                        self.quality.height = height;
+                        self.quality.display_width = 0;
+                        self.quality.display_height = 0;
+                        self.quality.display_hidpi = false;
+                    }
+                    if fps > 0 {
+                        self.quality.fps = fps;
+                    }
+                    stream_changed = true;
                 }
-                // 码率：自适应（0）不下发
+                // 码率：自适应按流尺寸与帧率现算（还不知道尺寸就先给起步值），固定档直接下发
                 StreamSetting::Bitrate => {
                     let Some(bps) = sess::BITRATE_STEPS_BPS.get(index).copied() else {
                         return Ok(());
                     };
-                    if bps != 0 {
-                        handle.send(SessionCommand::SetBitrate { bps });
+                    let bps = if bps == 0 {
+                        let (width, height, fps) =
+                            (self.quality.width, self.quality.height, self.quality.fps);
+                        if width > 0 && height > 0 && fps > 0 {
+                            sess::recommended_auto_bitrate(width, height, fps)
+                        } else {
+                            sess::auto_start_bitrate_bps()
+                        }
+                    } else {
+                        bps
+                    };
+                    eprintln!(
+                        "[session] 画质菜单 → 码率 {}：SetBitrate {{ bps: {bps} }}",
+                        sess::BITRATE_PRESETS[index]
+                    );
+                    handle.send(SessionCommand::SetBitrate { bps });
+                    // 自适应：记住这次下发的值，流变了只补发差值；固定档：清掉，切回自适应时重发
+                    active.auto_bitrate_sent_bps = if index == 0 { bps } else { 0 };
+                    auto_bps = if index == 0 { bps } else { 0 };
+                    // 固定档位的 bps 也记进偏好（下次连接沿用）
+                    if index != 0 {
+                        fixed_bps = bps;
                     }
                 }
                 // 编解码：跟随当前（0）不下发
@@ -513,12 +552,10 @@ impl App {
                         .supported_codecs
                         .get(index.saturating_sub(1))
                         .filter(|_| index > 0)
+                        .and_then(|codec| {
+                            rc_client_core::display_ctrl::StreamCodec::parse_lossy(codec)
+                        })
                     {
-                        let codec = if codec == "hevc" {
-                            rc_client_core::display_ctrl::StreamCodec::Hevc
-                        } else {
-                            rc_client_core::display_ctrl::StreamCodec::H264
-                        };
                         handle.send(SessionCommand::SetCodec { codec });
                     }
                 }
@@ -550,12 +587,23 @@ impl App {
         if setting == StreamSetting::Bitrate && !demo {
             // 码率档位记进偏好：下次连接沿用，菜单的勾也以它为准
             let preset = sess::BITRATE_PRESETS[index.min(sess::BITRATE_PRESETS.len() - 1)];
+            let bitrate_bps = if auto_bps > 0 {
+                Some(auto_bps)
+            } else if fixed_bps > 0 {
+                Some(fixed_bps)
+            } else {
+                None
+            };
             self.save_prefs_patch(|prefs| {
                 prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
                     bitrate_preset: Some(preset.to_string()),
+                    bitrate_bps,
                     ..Default::default()
                 })
             })?;
+        }
+        if stream_changed {
+            self.sync_auto_bitrate()?;
         }
         if let Some(group) = self.quality_menu.iter_mut().find(|g| g.setting == setting) {
             group.selected = index;

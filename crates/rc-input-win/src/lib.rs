@@ -152,6 +152,20 @@ impl InputInjector for InputBridge {
                     };
                     vec![mouse_input(flag, data, 0, 0)]
                 }
+                // 像素级平滑滚轮（触控板）：Windows 的滚轮增量本来就是 1/120 格为单位的整数，
+                // 精密触控板在本机大约就是 1 像素对 1 个单位——现代应用按比例平滑滚动，
+                // 老应用自己攒满 120 才滚一格。方向按 core 的约定换算：dy 向上为正（与
+                // Windows 垂直滚轮一致），dx 向左为正（Windows 水平滚轮向右为正，要取反）。
+                InputEvent::MouseWheelPixel { dx, dy } => {
+                    let mut inputs = Vec::with_capacity(2);
+                    if *dy != 0 {
+                        inputs.push(mouse_input(MOUSEEVENTF_WHEEL.0, i32::from(*dy), 0, 0));
+                    }
+                    if *dx != 0 {
+                        inputs.push(mouse_input(MOUSEEVENTF_HWHEEL.0, -i32::from(*dx), 0, 0));
+                    }
+                    inputs
+                }
                 InputEvent::Key {
                     scancode,
                     pressed,

@@ -180,6 +180,14 @@ impl HostRuntime {
                     self.session_active = false;
                     self.connected_peer = None;
                 }
+                // core v0.2.8 的活跃控制端名单（连接 / 断开另有单独的更新，这份是权威的）：
+                // 空名单一定没有在途会话，非空一定有
+                HostUpdate::ActiveControllersChanged { controllers } => {
+                    self.session_active = !controllers.is_empty();
+                    if controllers.is_empty() {
+                        self.connected_peer = None;
+                    }
+                }
                 HostUpdate::Stopped => {
                     self.session_active = false;
                 }

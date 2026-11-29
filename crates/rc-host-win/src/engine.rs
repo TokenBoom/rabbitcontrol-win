@@ -24,7 +24,7 @@ use rc_appcore::signal_runtime::SignalRuntime;
 use rc_client_core::app_prefs::{self, AppPrefs};
 use rc_client_core::auth_client::{self, AuthMaintainerHandle, AuthSessionManager};
 use rc_client_core::cert_manager::CertManager;
-use rc_client_core::host_bridge::{HostApprovalPrompt, HostUpdate};
+use rc_client_core::host_bridge::{ActiveControllerSession, HostApprovalPrompt, HostUpdate};
 use rc_client_core::server_config::{self, ServerConnectionState};
 use rc_session::proto::ByeReason;
 
@@ -456,13 +456,40 @@ impl Engine {
                     events.push(EngineEvent::SessionStarted { peer: remote_addr });
                 }
                 HostUpdate::ClientDisconnected { .. } => {
-                    diag_log!(
-                        "远端已断开：{}",
-                        self.connected_peer.clone().unwrap_or_default()
-                    );
-                    self.connected_peer = None;
-                    events.push(EngineEvent::SessionEnded);
+                    // 会话收尾时 core 先清活跃控制端名单、后报断开：名单对账那一支
+                    // 可能已经报过「远端已断开」，这里不重复报
+                    if let Some(peer) = self.connected_peer.take() {
+                        diag_log!("远端已断开：{peer}");
+                        events.push(EngineEvent::SessionEnded);
+                    }
                 }
+                // core v0.2.8 的活跃控制端名单（连接 / 断开另有单独的更新，这份是权威的）
+                HostUpdate::ActiveControllersChanged { controllers } => match controllers.first() {
+                    None => {
+                        if self.connected_peer.take().is_some() {
+                            diag_log!("远端已断开：活跃控制端名单已清空");
+                            events.push(EngineEvent::SessionEnded);
+                        }
+                    }
+                    Some(controller) => {
+                        // 谁在控制本机（控制端上报的身份，core v0.2.8；模式变化时会再报一次）
+                        diag_log!(
+                            "活跃控制端：{}（设备 {} · {} · {}）",
+                            controller_label(controller),
+                            controller.controller_device_id,
+                            controller.controller_os,
+                            controller.mode
+                        );
+                        if self.connected_peer.is_none() {
+                            let peer = controller_label(controller);
+                            self.pending_approval = None;
+                            self.connected_peer = Some(peer.clone());
+                            events.push(EngineEvent::ApprovalResolved);
+                            diag_log!("远端已连接：{peer}");
+                            events.push(EngineEvent::SessionStarted { peer });
+                        }
+                    }
+                },
                 HostUpdate::Stopped => host_stopped = true,
                 HostUpdate::Error { message, .. } => self.last_error = Some(message),
             }
@@ -697,6 +724,19 @@ impl Engine {
             last_check: now,
         };
         vec![EngineEvent::StateChanged]
+    }
+}
+
+/// 活跃控制端在托盘 / 日志里显示的名字：设备名 → 设备码 → 会话 ID。
+fn controller_label(controller: &ActiveControllerSession) -> String {
+    let by_name = controller.controller_device_name.trim();
+    let by_id = controller.controller_device_id.trim();
+    if !by_name.is_empty() {
+        by_name.to_string()
+    } else if !by_id.is_empty() {
+        by_id.to_string()
+    } else {
+        controller.session_id.clone()
     }
 }
 

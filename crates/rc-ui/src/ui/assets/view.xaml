@@ -375,11 +375,14 @@
                     <TextBlock Text="画质偏好" Style="{StaticResource BodyText}"/>
                     <TextBlock Text="控制远程设备时的码率与帧率档位" Style="{StaticResource CaptionText}"/>
                   </StackPanel>
-                  <ComboBox x:Name="QualityBox" Grid.Column="1" Width="150" SelectedIndex="1" Style="{StaticResource SoftComboBox}">
-                    <ComboBoxItem Content="智能码率"/>
-                    <ComboBoxItem Content="流畅 8 Mbps"/>
-                    <ComboBoxItem Content="均衡 14 Mbps"/>
-                    <ComboBoxItem Content="高清 30 Mbps"/>
+                  <ComboBox x:Name="QualityBox" Grid.Column="1" Width="150" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
+                    <ComboBoxItem Content="自适应"/>
+                    <ComboBoxItem Content="8 Mbps"/>
+                    <ComboBoxItem Content="14 Mbps"/>
+                    <ComboBoxItem Content="30 Mbps"/>
+                    <ComboBoxItem Content="60 Mbps"/>
+                    <ComboBoxItem Content="100 Mbps"/>
+                    <ComboBoxItem Content="150 Mbps"/>
                   </ComboBox>
                 </Grid>
               </Border>

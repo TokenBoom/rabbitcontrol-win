@@ -10,6 +10,10 @@
 //! rabbitcontrol-win --connect-probe 419450905 --origin https://host:21118 --email a@b.c --seconds 20
 //! ```
 //!
+//! `--switch-fps 30`：画面起来后做一次「只切帧率」（`SetStreamParams { width: 0, height: 0, fps }`，
+//! 与会话窗口画质菜单同一条路），看被控端是否照办且分辨率不变；`--auto-bitrate`：每次收到
+//! 显示能力就按流像素与帧率下发自适应码率（同样与主界面一致）。
+//!
 //! 不渲染到窗口（解码、呈现走平台默认的离屏表面），所以锁屏时也能跑。退出码：0 = 协商成功
 //! 且收到了画面；1 = 失败（原因在 stderr）；2 = 参数错误。
 
@@ -19,7 +23,7 @@ use std::time::{Duration, Instant};
 use rc_appcore::signal_runtime::SignalRuntime;
 use rc_client_core::auth_client::AuthSessionManager;
 use rc_client_core::server_config::{self, ServerConnectionState};
-use rc_client_core::session_bridge::{SessionHandle, SessionUpdate};
+use rc_client_core::session_bridge::{SessionCommand, SessionHandle, SessionUpdate};
 
 use crate::biz::{auth, session as sess};
 
@@ -151,15 +155,21 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
     wait_signal_online(&runtime)?;
     eprintln!("[probe] 请求连接 {code} …");
     let grant = runtime.request_connect(code, sess::CONNECT_TIMEOUT)?;
+    // 建连时请求的帧率（默认 60）
+    let start_fps: u32 = flag_value(args, "--fps")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(60);
     let params = sess::ConnectParams {
         password: None,
         watch_only: false,
         bitrate_bps: sess::bitrate_preset_to_bps("14m"),
-        fps: 60,
+        fps: start_fps,
         lan_direct: None,
         signal_client: runtime.signal_client(),
         // 探针自己登录签了设备证书：按默认设置走端到端加密
         encrypt_connection: true,
+        self_device_id: runtime.snapshot().and_then(|s| s.device_id),
+        self_device_name: sess::local_device_name(),
     };
     let cfg = sess::build_session_config(&auth_runtime.manager(), grant, &params)?;
     let handle = SessionHandle::spawn(cfg);
@@ -171,6 +181,13 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
     let mut ended: Option<String> = None;
     // 被控端最近一次上报的（锁屏，采集挂起）
     let mut host_screen: Option<(bool, bool)> = None;
+    // 与会话窗口画质菜单同一条路的两项操作（见模块文档）：被控端能力、下发时刻、是否生效
+    let switch_fps = flag_value(args, "--switch-fps").and_then(|value| value.parse::<u32>().ok());
+    let auto_bitrate = args.iter().any(|arg| arg == "--auto-bitrate");
+    let mut quality = sess::QualityState::default();
+    let mut switch_sent_at: Option<Instant> = None;
+    let mut switch_confirmed = false;
+    let mut auto_sent_bps = 0u32;
     while Instant::now() < deadline && ended.is_none() {
         while let Some(update) = handle.try_recv_update() {
             match update {
@@ -203,14 +220,87 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
                         frames_seen += 1;
                     }
                     eprintln!(
-                        "[probe] HUD {}：{:.1} fps · {:.0} kbps · 往返 {:?} ms · 丢包 {:.2}% · {}",
+                        "[probe] HUD {}：{:.1} fps · {:.0} kbps · 往返 {:?} ms · 端到端 {:?} ms · 丢包 {:.2}% · {}",
                         hud.elapsed,
                         hud.fps,
                         hud.bitrate_kbps,
                         hud.rtt_ms,
+                        hud.frame_ms,
                         hud.loss_pct,
-                        hud.resolution
+                        hud.resolution_label
                     );
+                    // 画面稳定了几次统计之后再切帧率
+                    if let (Some(target), None) = (switch_fps, switch_sent_at) {
+                        if frames_seen >= 3 {
+                            match sess::clamp_stream_request(0, 0, target, &quality) {
+                                Some((width, height, fps)) => {
+                                    eprintln!(
+                                        "[probe] 下发只切帧率：SetStreamParams {{ width: {width}, height: {height}, fps: {fps} }}"
+                                    );
+                                    handle.send(SessionCommand::SetStreamParams { width, height, fps });
+                                    switch_sent_at = Some(Instant::now());
+                                }
+                                None => eprintln!(
+                                    "[probe] 只切帧率 {target} fps 被预钳制拒绝（被控端最高 {} fps）",
+                                    quality.max_fps
+                                ),
+                            }
+                        }
+                    }
+                }
+                SessionUpdate::DisplayConfig {
+                    width,
+                    height,
+                    fps,
+                    native_width,
+                    native_height,
+                    max_fps,
+                    presets,
+                    codec,
+                    supported_codecs,
+                    display_width,
+                    display_height,
+                    display_hidpi,
+                    ..
+                } => {
+                    quality = sess::QualityState {
+                        presets: presets.clone(),
+                        width,
+                        height,
+                        fps,
+                        max_fps,
+                        native_width,
+                        native_height,
+                        display_width,
+                        display_height,
+                        display_hidpi,
+                        codec: codec.clone(),
+                        supported_codecs: supported_codecs.clone(),
+                        ..Default::default()
+                    };
+                    let presets: Vec<&str> = presets.iter().map(|p| p.label.as_str()).collect();
+                    eprintln!(
+                        "[probe] 显示能力：流 {width}×{height}@{fps}（最高 {max_fps}）· 逻辑档位 {display_width}×{display_height}{} · 原生 {native_width}×{native_height} · 编码 {} · 可选 {supported_codecs:?} · 预设 {presets:?}",
+                        if display_hidpi { " HiDPI" } else { "" },
+                        codec.as_deref().unwrap_or("")
+                    );
+                    if let Some(sent_at) = switch_sent_at {
+                        if Some(fps) == switch_fps {
+                            switch_confirmed = true;
+                            eprintln!(
+                                "[probe] 只切帧率生效（{} ms 后被控端回报）：{width}×{height}@{fps}",
+                                sent_at.elapsed().as_millis()
+                            );
+                        }
+                    }
+                    if auto_bitrate && width > 0 && height > 0 && fps > 0 {
+                        let bps = sess::recommended_auto_bitrate(width, height, fps);
+                        if bps != auto_sent_bps {
+                            auto_sent_bps = bps;
+                            eprintln!("[probe] 自适应码率：{width}×{height}@{fps} → SetBitrate {{ bps: {bps} }}");
+                            handle.send(SessionCommand::SetBitrate { bps });
+                        }
+                    }
                 }
                 SessionUpdate::HostScreenState {
                     locked,
@@ -242,6 +332,11 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
         return Err(format!("会话提前结束：{reason}"));
     }
     let negotiated = negotiated.ok_or("没有完成协商（被控端没有回应，或握手失败）")?;
+    if switch_fps.is_some() && !switch_confirmed {
+        return Err(format!(
+            "已协商（{negotiated}），但下发 (0, 0, {switch_fps:?}) 只切帧率后被控端没有照办"
+        ));
+    }
     if frames_seen == 0 {
         let suspended = host_screen
             .and_then(|(locked, suspended)| sess::host_screen_hint(locked, suspended))
@@ -251,5 +346,12 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
             "已协商（{negotiated}），但 {seconds} 秒内没有收到任何画面（帧率始终为 0）{suspended}"
         ));
     }
-    Ok(format!("{negotiated}；{} 次统计都收到了画面", frames_seen))
+    let switched = if switch_fps.is_some() {
+        format!("；只切帧率到 {switch_fps:?} fps 生效")
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "{negotiated}；{frames_seen} 次统计都收到了画面{switched}"
+    ))
 }
