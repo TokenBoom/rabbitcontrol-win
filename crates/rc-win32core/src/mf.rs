@@ -177,7 +177,7 @@ impl Drop for ActivatedMft {
         // 顺序照 Chromium：`Destroy()` 里就是 `activate_->ShutdownObject()`。
         self.transform = None;
         if let Err(err) = unsafe { self.activate.ShutdownObject() } {
-            eprintln!(
+            tracing::warn!(
                 "[mf] {} 关闭硬件会话失败（这个会话可能要等进程退出才收回）：{err}",
                 self.info.friendly_name
             );

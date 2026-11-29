@@ -80,6 +80,98 @@ pub fn open_url(url: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// 「另存为」对话框（导出日志用）。返回 `None` 表示用户取消了。
+///
+/// `filter_name` 是下拉里显示的类型名（如「RabbitControl 日志」），`filter_spec` 是通配符
+/// （如 `*.zip`）；扩展名固定按 `zip` 补全。
+pub fn save_file_dialog(
+    owner: HWND,
+    title: &str,
+    filter_name: &str,
+    filter_spec: &str,
+    default_name: &str,
+) -> std::result::Result<Option<std::path::PathBuf>, String> {
+    use windows58::core::{HRESULT, PCWSTR as Pcstr58};
+    use windows58::Win32::Foundation::{ERROR_CANCELLED, HWND as Hwnd58};
+    use windows58::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows58::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows58::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
+
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
+    let title = wide(title);
+    let filter_name = wide(filter_name);
+    let filter_spec = wide(filter_spec);
+    let default_name = wide(default_name);
+    let extension = wide("zip");
+    let filters = [COMDLG_FILTERSPEC {
+        pszName: Pcstr58(filter_name.as_ptr()),
+        pszSpec: Pcstr58(filter_spec.as_ptr()),
+    }];
+    let failed = |err: windows58::core::Error| format!("打不开保存对话框：{err}");
+    // SAFETY: 字符串都以 0 结尾且在对话框关闭前一直有效；COM 已由主界面线程初始化。
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).map_err(failed)?;
+        dialog.SetTitle(Pcstr58(title.as_ptr())).map_err(failed)?;
+        dialog.SetFileTypes(&filters).map_err(failed)?;
+        dialog
+            .SetFileName(Pcstr58(default_name.as_ptr()))
+            .map_err(failed)?;
+        dialog
+            .SetDefaultExtension(Pcstr58(extension.as_ptr()))
+            .map_err(failed)?;
+        // 两个 crate 的 HWND 都只是句柄的裸指针包装（0.37 那边存的是 isize）
+        let owner58 = Hwnd58(owner.0 as *mut core::ffi::c_void);
+        if let Err(err) = dialog.Show(owner58) {
+            if err.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                return Ok(None);
+            }
+            return Err(format!("保存对话框没有完成：{err}"));
+        }
+        let item = dialog.GetResult().map_err(failed)?;
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(failed)?;
+        let text = path.to_string();
+        CoTaskMemFree(Some(path.0 as *const core::ffi::c_void));
+        Ok(Some(std::path::PathBuf::from(text.map_err(|err| {
+            format!("保存路径不是有效的文本：{err}")
+        })?)))
+    }
+}
+
+/// 在资源管理器里选中某个文件（导出完成后定位到刚生成的文件）。
+pub fn reveal_in_explorer(path: &std::path::Path) -> std::result::Result<(), String> {
+    use windows58::core::PCWSTR;
+    use windows58::Win32::UI::Shell::ShellExecuteW;
+    use windows58::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let program: Vec<u16> = "explorer.exe\0".encode_utf16().collect();
+    // `/select,"路径"`：路径可能带空格，要加引号
+    let arguments: Vec<u16> = format!("/select,\"{}\"", path.display())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: 三个字符串都以 0 结尾，调用期间一直有效；不持有任何指针。
+    let handle = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(program.as_ptr()),
+            PCWSTR(arguments.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if handle.0 as isize <= 32 {
+        Err(format!(
+            "系统没有响应打开资源管理器的请求（代码 {}）",
+            handle.0 as isize
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// 设计基准逻辑尺寸（含标题栏）。布局按此坐标书写；窗口物理尺寸 =
 /// 逻辑尺寸 × DPI × 小屏适配系数（由 App 在 DPI 变化时重设）。
 pub const DESIGN_WIDTH: f64 = 1000.0;
@@ -219,7 +311,7 @@ fn attach_caption(root: &FrameworkElement, hwnd: HWND) -> Result<()> {
     // 缺失元素只跳过不报错——拖动是增强功能，不应阻塞启动。
     for name in ["DragRegion", "LoginDragRegion"] {
         if root.FindName(name).is_err() {
-            eprintln!("[attach_caption] 拖动区 {name} 不存在，跳过");
+            tracing::warn!("[attach_caption] 拖动区 {name} 不存在，跳过");
             continue;
         }
         bind_drag_region(root, name, hwnd)?;

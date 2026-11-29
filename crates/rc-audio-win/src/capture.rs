@@ -182,7 +182,7 @@ fn pump_loop(
         let mut packet = match unsafe { capture.GetNextPacketSize() } {
             Ok(p) => p,
             Err(err) => {
-                eprintln!("[audio] 环回采集中断（GetNextPacketSize）：{err}");
+                tracing::warn!("[audio] 环回采集中断（GetNextPacketSize）：{err}");
                 return;
             }
         };
@@ -197,7 +197,7 @@ fn pump_loop(
             if let Err(err) =
                 unsafe { capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) }
             {
-                eprintln!("[audio] 环回采集中断（GetBuffer）：{err}");
+                tracing::warn!("[audio] 环回采集中断（GetBuffer）：{err}");
                 return;
             }
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
@@ -223,7 +223,7 @@ fn pump_loop(
             packet = match unsafe { capture.GetNextPacketSize() } {
                 Ok(p) => p,
                 Err(err) => {
-                    eprintln!("[audio] 环回采集中断（GetNextPacketSize）：{err}");
+                    tracing::warn!("[audio] 环回采集中断（GetNextPacketSize）：{err}");
                     return;
                 }
             };

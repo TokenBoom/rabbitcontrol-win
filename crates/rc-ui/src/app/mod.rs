@@ -209,7 +209,7 @@ impl<T> WithContext<T> for windows::core::Result<T> {
             let what = what();
             // 错误码为 S_OK 的「假错误」带不上自定义说明（Display 只按错误码取系统文案），
             // 所以这里另外写一行控制台日志，保证看得出是哪一步。
-            eprintln!(
+            tracing::warn!(
                 "[ui] {what} 失败：{err}（code {:#010X}）",
                 err.code().0 as u32
             );
@@ -371,13 +371,13 @@ impl App {
             #[cfg(debug_assertions)]
             preview_rows: Vec::new(),
         };
-        eprintln!("[App::new] pre-wire");
+        tracing::debug!("[App::new] pre-wire");
         app.terminal_view.metrics = pages::terminal_view::measure_metrics();
         app.wire().map_err(|e| {
-            eprintln!("[App::new] wire FAIL: {e}");
+            tracing::error!("[App::new] wire FAIL: {e}");
             e
         })?;
-        eprintln!("[App::new] wire OK");
+        tracing::debug!("[App::new] wire OK");
         app.apply_brand();
         // 登录浮层覆盖全窗：标题栏整个收起来（沉浸式）
         let _ = app.set_title_bar_visible(false);
@@ -417,13 +417,13 @@ impl App {
                 )));
             });
         }
-        eprintln!("[App::new] pre-set_content");
+        tracing::debug!("[App::new] pre-set_content");
         let canvas_root: FrameworkElement = app.canvas.clone().cast()?;
         shell.set_content(&canvas_root, &app.root).map_err(|e| {
-            eprintln!("[App::new] set_content FAIL: {e}");
+            tracing::error!("[App::new] set_content FAIL: {e}");
             e
         })?;
-        eprintln!("[App::new] set_content OK");
+        tracing::debug!("[App::new] set_content OK");
         Ok(app)
     }
 
@@ -445,7 +445,7 @@ impl App {
             move |_, e: &Option<UnhandledExceptionEventArgs>| {
                 let Some(e) = e else { return Ok(()) };
                 let message = e.Message().map(|m| m.to_string()).unwrap_or_default();
-                eprintln!(
+                tracing::error!(
                     "[ui] 界面框架未处理异常：{message}（HRESULT {:08X}）",
                     e.Exception().unwrap_or(windows::core::HRESULT(0)).0 as u32
                 );
@@ -456,7 +456,7 @@ impl App {
             },
         ));
         if let Err(err) = hooked {
-            eprintln!("[ui] 未处理异常钩子没挂上：{err}");
+            tracing::warn!("[ui] 未处理异常钩子没挂上：{err}");
         }
     }
 
@@ -563,6 +563,25 @@ impl App {
                 }),
             )?;
         }
+        // 设置：日志（开关 / 级别 / 保留时间 / 打开目录 / 导出 / 清空）
+        self.switch_toggled("LogToggle", Action::LogToggled(true))?;
+        for (name, action) in [
+            ("LogLevelBox", Action::LogLevelChanged),
+            ("LogRetentionBox", Action::LogRetentionChanged),
+        ] {
+            let sender = self.sender();
+            let combo: windows::UI::Xaml::Controls::Primitives::Selector =
+                self.root.FindName(name)?.cast()?;
+            combo.SelectionChanged(
+                windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
+                    sender.send(Event::Click(action.clone()));
+                    Ok(())
+                }),
+            )?;
+        }
+        self.click("OpenLogDirButton", Action::OpenLogDir)?;
+        self.click("ExportLogButton", Action::ExportLog)?;
+        self.click("ClearLogButton", Action::ClearLog)?;
         self.switch_toggled("HudToggle", Action::HudToggled(true))?;
         self.switch_toggled("EncryptToggle", Action::EncryptToggled(true))?;
         self.switch_toggled("LockOnExitToggle", Action::LockOnExitToggled(true))?;
@@ -974,7 +993,7 @@ impl App {
     pub fn dispatch(&mut self) -> Result<()> {
         if let Err(err) = self.dispatch_inner() {
             // 界面流程某一步失败不应拖垮整个消息循环；记下错误码，方便对照日志定位
-            eprintln!(
+            tracing::warn!(
                 "[dispatch] non-fatal error (continuing): {err} (code {:#010X})",
                 err.code().0 as u32
             );
@@ -1339,7 +1358,9 @@ impl App {
             return Ok(());
         }
         active.auto_bitrate_sent_bps = bps;
-        eprintln!("[session] 自适应码率：{width}×{height}@{fps} → SetBitrate {{ bps: {bps} }}");
+        tracing::info!(
+            "[session] 自适应码率：{width}×{height}@{fps} → SetBitrate {{ bps: {bps} }}"
+        );
         active
             .handle
             .send(rc_client_core::session_bridge::SessionCommand::SetBitrate { bps });
@@ -1450,6 +1471,8 @@ impl App {
             return Ok(());
         }
         self.tick += 1;
+        // 日志按保留时间清理：跨了天清一次（内部每 10 秒才看一眼日期）
+        self.daily_log_cleanup();
         self.tick_toast()?;
         // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走（双击标题栏、Win + 方向键、
         // 拖到屏幕边缘都能改它，没有事件可接，每个 tick 看一眼，变了才动界面）
@@ -2056,6 +2079,13 @@ impl App {
                     })
                 })
             }
+            // 设置页「日志」
+            Action::LogToggled(on) => self.on_log_toggled(on),
+            Action::LogLevelChanged => self.on_log_level_changed(),
+            Action::LogRetentionChanged => self.on_log_retention_changed(),
+            Action::OpenLogDir => self.on_open_log_dir(),
+            Action::ExportLog => self.on_export_log(),
+            Action::ClearLog => self.on_clear_log(),
             Action::HudToggled(on) => self.save_prefs_patch(|prefs| {
                 prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
                     show_hud: Some(on),
@@ -2176,7 +2206,7 @@ pub(crate) fn set_checked(toggle: &ToggleButton, on: bool) -> Result<()> {
 fn persist_host_enabled(on: bool) {
     let state = rc_appcore::agent_state::AgentState { host_enabled: on };
     if let Err(err) = state.save() {
-        eprintln!("[host] 保存被控开关失败：{err}");
+        tracing::error!("[host] 保存被控开关失败：{err}");
     }
 }
 

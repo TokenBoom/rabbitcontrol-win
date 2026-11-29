@@ -54,7 +54,7 @@ pub struct DxgiConfig {
 pub fn new_backend(cfg: DxgiConfig) -> Result<DxgiBackend> {
     let result = DxgiBackend::new(cfg);
     if let Err(err) = &result {
-        eprintln!("[capture] DXGI 采集后端初始化失败：{err}");
+        tracing::error!("[capture] DXGI 采集后端初始化失败：{err}");
     }
     result
 }

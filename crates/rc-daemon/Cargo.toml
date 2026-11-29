@@ -11,6 +11,9 @@ name = "rc-daemon"
 path = "src/main.rs"
 
 [dependencies]
+# 分级日志（见 rc-appcore::app_log）
+tracing.workspace = true
+
 rc-appcore = { path = "../rc-appcore" }
 rc-input.workspace = true
 rc-input-win = { path = "../rc-input-win" }

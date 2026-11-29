@@ -833,9 +833,11 @@ dependencies = [
  "pbkdf2",
  "rc-client-core",
  "rc-session",
+ "rc-win32core",
  "serde",
  "serde_json",
  "sha2",
+ "tracing",
  "tracing-subscriber",
  "windows 0.58.0",
 ]
@@ -855,6 +857,7 @@ dependencies = [
  "rc-audio",
  "rc-types",
  "rc-win32core",
+ "tracing",
  "windows 0.58.0",
 ]
 
@@ -874,6 +877,7 @@ dependencies = [
  "rc-d3d11",
  "rc-types",
  "rc-win32core",
+ "tracing",
  "windows 0.58.0",
 ]
 
@@ -958,6 +962,7 @@ dependencies = [
  "rc-types",
  "serde",
  "serde_json",
+ "tracing",
  "windows 0.58.0",
 ]
 
@@ -980,6 +985,7 @@ dependencies = [
  "rc-encode",
  "rc-types",
  "rc-win32core",
+ "tracing",
  "windows 0.58.0",
 ]
 
@@ -1010,6 +1016,7 @@ dependencies = [
  "rc-encode",
  "rc-types",
  "rc-win32core",
+ "tracing",
  "windows 0.58.0",
 ]
 
@@ -1033,6 +1040,7 @@ dependencies = [
  "rc-session",
  "rc-win32core",
  "serde_json",
+ "tracing",
  "windows 0.58.0",
 ]
 
@@ -1143,6 +1151,7 @@ dependencies = [
  "rc-render",
  "rc-types",
  "rc-win32core",
+ "tracing",
  "windows 0.58.0",
 ]
 
@@ -1215,6 +1224,7 @@ dependencies = [
  "rc-types",
  "serde",
  "serde_json",
+ "tracing",
  "unicode-width",
  "windows 0.37.0",
  "windows 0.58.0",
@@ -1225,6 +1235,7 @@ name = "rc-win32core"
 version = "0.1.0"
 dependencies = [
  "rc-types",
+ "tracing",
  "windows 0.58.0",
 ]
 
@@ -1611,7 +1622,19 @@ checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
  "log",
  "pin-project-lite",
+ "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

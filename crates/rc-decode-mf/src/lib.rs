@@ -194,7 +194,7 @@ fn mfw(e: windows::core::Error) -> Error {
 
 fn invalid(context: &str) -> impl Fn(windows::core::Error) -> Error + '_ {
     move |e| {
-        eprintln!("[decoder] {context}：{e}");
+        tracing::warn!("[decoder] {context}：{e}");
         Error::InvalidConfig(format!("{context}：{e}"))
     }
 }
@@ -228,7 +228,7 @@ impl MfDecoder {
             rc_win32core::mf::enum_all_sorted(),
         )
         .map_err(|err| Error::InvalidConfig(format!("{:?} 解码 MFT 枚举失败：{err}", cfg.codec)))?;
-        eprintln!(
+        tracing::debug!(
             "[decoder] {:?} 候选解码 MFT：{}",
             cfg.codec,
             candidates
@@ -242,7 +242,7 @@ impl MfDecoder {
             let mft = match rc_win32core::mf::ActivatedMft::activate(activate) {
                 Ok(mft) => mft,
                 Err(err) => {
-                    eprintln!("[decoder] 跳过 {:?} 候选：{err}", cfg.codec);
+                    tracing::debug!("[decoder] 跳过 {:?} 候选：{err}", cfg.codec);
                     continue;
                 }
             };
@@ -271,7 +271,7 @@ impl MfDecoder {
             match decoder.setup() {
                 Ok(()) => {
                     decoder.info.asynchronous = decoder.events.is_some();
-                    eprintln!(
+                    tracing::info!(
                         "[decoder] 选用解码 MFT：{}（{} · {}）",
                         decoder.info.mft,
                         if decoder.info.hardware {
@@ -289,7 +289,7 @@ impl MfDecoder {
                     return Ok(decoder);
                 }
                 Err(err) => {
-                    eprintln!("[decoder] {} 不可用：{err}", info.friendly_name);
+                    tracing::warn!("[decoder] {} 不可用：{err}", info.friendly_name);
                     last_error = err;
                 }
             }

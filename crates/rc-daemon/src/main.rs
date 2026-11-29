@@ -37,7 +37,7 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("run") => {
             if let Err(err) = service::run_service() {
-                eprintln!("{err}");
+                tracing::error!("{err}");
                 std::process::exit(1);
             }
         }

@@ -66,6 +66,8 @@ windows = { version = "0.58", features = [
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 分级日志（core 自己也用它打点；Windows 这边的事件走同一套，见 rc-appcore::app_log）
+tracing = "0.1"
 # 终端列宽表（CJK 全角 / 组合字符），与 macOS 端 xterm.js 的 Unicode 宽度同一口径
 unicode-width = "0.2"
 

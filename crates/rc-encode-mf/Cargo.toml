@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+# 分级日志（见 rc-appcore::app_log）
+tracing.workspace = true
+
 rc-capture.workspace = true
 rc-encode.workspace = true
 rc-types.workspace = true

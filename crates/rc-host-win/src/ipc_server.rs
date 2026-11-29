@@ -68,7 +68,8 @@ pub fn serve_named(
         };
         let response = match serde_json::from_str::<Request>(frame.trim_end_matches(['\n', '\r'])) {
             Ok(request) => {
-                diag_log!("请求：{request:?}");
+                // 每条请求都记会很吵：放到「调试」级
+                tracing::debug!("管道请求：{request:?}");
                 handle(&engine, &hooks, sink.as_ref(), request)
             }
             Err(err) => Response::err(format!("无法识别的请求：{err}")),

@@ -66,6 +66,14 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows::core::PW
     };
     STATUS_HANDLE.set(handler.0 as isize).ok();
     report_status(SERVICE_START_PENDING, 0);
+    // 日志：守护服务跑在 Session 0 的系统账户下，日志落在它自己的配置目录里（不是登录用户的那个）
+    let prefs = rc_appcore::local_prefs::LocalPrefs::load_from(
+        &rc_appcore::local_prefs::LocalPrefs::path(),
+    );
+    if let Err(err) = rc_appcore::app_log::init("daemon", &prefs.log_config()) {
+        tracing::error!("{err}");
+    }
+    tracing::info!("rc-daemon 服务启动（pid {}）", std::process::id());
     // 平台钩子（后续 host 能力下沉 daemon 时直接可用；当前无副作用）
     rc_platform_win::register_all();
 
@@ -147,14 +155,14 @@ fn pipe_serve_loop(stop: &AtomicBool) {
     let security = match PipeSecurity::interactive_only() {
         Ok(security) => security,
         Err(err) => {
-            eprintln!("[rc-daemon] 管道安全描述符创建失败：{err}");
+            tracing::error!("[rc-daemon] 管道安全描述符创建失败：{err}");
             return;
         }
     };
     let server = match PipeServer::create(PIPE_NAME, MAX_FRAME_BYTES, Some(security.attributes())) {
         Ok(server) => server,
         Err(err) => {
-            eprintln!("[rc-daemon] 管道创建失败：{err}");
+            tracing::error!("[rc-daemon] 管道创建失败：{err}");
             return;
         }
     };
@@ -179,7 +187,7 @@ fn pipe_serve_loop(stop: &AtomicBool) {
                 match authorize(&request, caller.as_ref(), console) {
                     Ok(()) => execute(request),
                     Err(reason) => {
-                        eprintln!("[rc-daemon] 拒绝请求 {request:?}：{reason}");
+                        tracing::warn!("[rc-daemon] 拒绝请求 {request:?}：{reason}");
                         Response::err(format!("拒绝：{reason}"))
                     }
                 }
@@ -404,7 +412,7 @@ pub fn install() -> Result<(), String> {
         let _ = CloseServiceHandle(service);
     }
     if let Err(err) = crate::firewall::register() {
-        eprintln!("[rc-daemon] 防火墙规则注册失败：{err}");
+        tracing::warn!("[rc-daemon] 防火墙规则注册失败：{err}");
     }
     Ok(())
 }
@@ -473,7 +481,7 @@ pub fn setup() -> Result<(), String> {
     install()?;
     control(true)?;
     if let Err(err) = crate::firewall::register() {
-        eprintln!("[rc-daemon] 防火墙规则注册失败：{err}");
+        tracing::warn!("[rc-daemon] 防火墙规则注册失败：{err}");
     }
     // 就绪探测：管道可达即成功（最长 ~5s）
     for _ in 0..10 {

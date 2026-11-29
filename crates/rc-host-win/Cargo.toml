@@ -16,6 +16,9 @@ path = "src/main.rs"
 embed-resource = "2.5"
 
 [dependencies]
+# 分级日志（见 rc-appcore::app_log）
+tracing.workspace = true
+
 rc-appcore = { path = "../rc-appcore" }
 rc-platform-win = { path = "../rc-platform-win" }
 rc-client-core.workspace = true

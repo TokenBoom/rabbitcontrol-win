@@ -174,7 +174,7 @@ impl App {
         if self.session_host.is_none() {
             self.session_host = Some(crate::ui::session_window::SessionWindow::new().map_err(
                 |e| {
-                    eprintln!("[session_window] 创建失败：{e}");
+                    tracing::error!("[session_window] 创建失败：{e}");
                     e
                 },
             )?);
@@ -667,7 +667,7 @@ impl App {
                         return Ok(());
                     };
                     // 帧率档宽高必须是 0（见 fps_request）：诊断时靠这一行核对真实下发的内容
-                    eprintln!(
+                    tracing::info!(
                         "[session] 画质菜单 {setting:?} → SetStreamParams {{ width: {width}, height: {height}, fps: {fps} }}"
                     );
                     handle.send(SessionCommand::SetStreamParams { width, height, fps });
@@ -701,7 +701,7 @@ impl App {
                     } else {
                         bps
                     };
-                    eprintln!(
+                    tracing::info!(
                         "[session] 画质菜单 → 码率 {}：SetBitrate {{ bps: {bps} }}",
                         sess::BITRATE_PRESETS[index]
                     );

@@ -7,7 +7,8 @@
 //!   `ProcessorNameString`；
 //! - [`total_memory_mb`]：`GlobalMemoryStatusEx` 报的物理内存总量；
 //! - [`os_version`]：`主版本.次版本.内部版本[.修订号]`（如 `10.0.26300.4053`），取自注册表
-//!   `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`。
+//!   `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`；
+//! - [`local_time`] / [`local_date`]：本地时间（日志的时间戳、按天分文件用）。
 //!
 //! 显卡型号由 DXGI 给（[`rc_d3d11`] 共享设备所在适配器的描述），MAC 地址沿用
 //! [`crate::net::primary_mac_address`]，两项都在平台层组装，不在这里。
@@ -23,7 +24,9 @@ use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{
+    GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 
 /// `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0`：各逻辑处理器共用的型号名。
 const CPU_KEY: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
@@ -96,6 +99,27 @@ pub fn total_memory_mb() -> Option<u64> {
     // SAFETY: `dwLength` 按约定填结构体大小，输出写入栈上的 `status`。
     unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
     Some(status.ullTotalPhys / 1024 / 1024)
+}
+
+/// 本地时间：`(年, 月, 日, 时, 分, 秒, 毫秒)`。日志的时间戳用它，读日志的人不用再换算时区。
+pub fn local_time() -> (u32, u32, u32, u32, u32, u32, u32) {
+    // SAFETY: 无参数，结果按值返回。
+    let now = unsafe { GetLocalTime() };
+    (
+        u32::from(now.wYear),
+        u32::from(now.wMonth),
+        u32::from(now.wDay),
+        u32::from(now.wHour),
+        u32::from(now.wMinute),
+        u32::from(now.wSecond),
+        u32::from(now.wMilliseconds),
+    )
+}
+
+/// 本地日期：`(年, 月, 日)`。
+pub fn local_date() -> (u32, u32, u32) {
+    let (year, month, day, ..) = local_time();
+    (year, month, day)
 }
 
 /// 操作系统版本（见模块文档）。

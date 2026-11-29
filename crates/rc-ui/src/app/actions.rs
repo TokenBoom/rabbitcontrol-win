@@ -106,6 +106,18 @@ pub(crate) enum Action {
     AutoStartToggled(bool),
     /// 设置页「允许远程唤醒本机」开关。
     WolToggled(bool),
+    /// 设置页「记录运行日志」开关。
+    LogToggled(bool),
+    /// 设置页「日志级别」下拉变了。
+    LogLevelChanged,
+    /// 设置页日志「保留时间」下拉变了。
+    LogRetentionChanged,
+    /// 设置页「打开目录」（日志）。
+    OpenLogDir,
+    /// 设置页「导出日志…」。
+    ExportLog,
+    /// 设置页「清空」（日志）。
+    ClearLog,
     /// 设置页「出站代理」的模式下拉变了（不使用 / 手动指定 / 跟随系统）。
     ProxyModeChanged,
     /// 标题栏「更多」菜单：安全锁定（没设密钥 = 去设置；设了 = 一键锁定；锁着 = 去解锁）。
@@ -273,6 +285,7 @@ impl Action {
             Action::HostToggle(_) => Some(Action::HostToggle(on)),
             Action::AutoStartToggled(_) => Some(Action::AutoStartToggled(on)),
             Action::WolToggled(_) => Some(Action::WolToggled(on)),
+            Action::LogToggled(_) => Some(Action::LogToggled(on)),
             Action::FileTransferToggled(_) => Some(Action::FileTransferToggled(on)),
             Action::AssistToggled(_) => Some(Action::AssistToggled(on)),
             Action::UpdateAutoCheckToggled(_) => Some(Action::UpdateAutoCheckToggled(on)),
@@ -296,12 +309,14 @@ impl Action {
                 | Action::FileTransferToggled(_)
                 | Action::UpdateAutoCheckToggled(_)
                 | Action::WolToggled(_)
+                | Action::LogToggled(_)
         )
     }
 
     /// 客户端安全锁定期间不能做的操作：一切会改动客户端设置的操作，以及退出登录。
     ///
-    /// 发起远程连接、看设备列表不受影响（与 UU 远程一致：锁定只限制本地设置和退出）。
+    /// 发起远程连接、看设备列表不受影响（与 UU 远程一致：锁定只限制本地设置和退出）；
+    /// 打开日志目录、导出、清空日志也不受限（不改设置）。
     pub(crate) fn is_protected_by_lock(&self) -> bool {
         matches!(
             self,
@@ -325,6 +340,9 @@ impl Action {
                 | Action::LockAutoAssistToggled(_)
                 | Action::LockAutoStartToggled(_)
                 | Action::WolToggled(_)
+                | Action::LogToggled(_)
+                | Action::LogLevelChanged
+                | Action::LogRetentionChanged
         )
     }
 }

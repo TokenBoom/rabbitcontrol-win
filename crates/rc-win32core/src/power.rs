@@ -138,7 +138,7 @@ fn notify_thread() {
         if status != ERROR_SUCCESS {
             // 通知拿不到：按「状态未知」处理——不算熄屏（宁可多试一次采集，
             // 也不把会话永久挂起）。
-            eprintln!(
+            tracing::warn!(
                 "[power] 注册显示器电源通知失败：{}",
                 windows::core::Error::new(
                     windows::core::HRESULT::from_win32(status.0),

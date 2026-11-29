@@ -10,7 +10,10 @@
 //! - [`client_lock`]：客户端安全锁定的配置与密钥校验（锁定期间不能改设置、不能退出）；
 //! - [`agent_ipc`]：主界面 ↔ 后台被控进程的命名管道协议；
 //! - [`named_pipe`]：命名管道服务端的通用骨架（守护服务与后台进程共用）；
-//! - [`trace_log`]：内部事件日志开关（环境变量 `RC_TRACE`，诊断用）。
+//! - [`trace_log`]：内部事件日志开关（环境变量 `RC_TRACE`，命令行诊断用）；
+//! - [`app_log`]：运行日志（设置页「日志」：分级、按天 / 按大小轮转、保留天数、一键清空）；
+//! - [`local_prefs`]：只属于 Windows 客户端的偏好（`ui-prefs.json`，后台进程也读）；
+//! - [`log_export`]：把日志和一份系统信息打成 zip 导出；
 //! - [`share_code`]：「复制并分享」的文案与设备码的 3-3-3 显示格式；
 //!
 //! 本 crate 不引用任何 UI 框架；可单测。
@@ -20,10 +23,13 @@
 
 pub mod agent_ipc;
 pub mod agent_state;
+pub mod app_log;
 pub mod auth_text;
 pub mod client_lock;
 pub mod daemon_ipc;
 pub mod host;
+pub mod local_prefs;
+pub mod log_export;
 pub mod named_pipe;
 pub mod p2p_port_lease;
 pub mod share_code;

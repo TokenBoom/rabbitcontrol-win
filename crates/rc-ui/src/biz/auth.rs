@@ -140,7 +140,7 @@ pub fn restore_session(
         Err(err) if err.contains("completed successfully") => {
             // v0.1.24 restore_on_startup 在某些场景下返回 HRESULT 0 作为错误，
             // 视为未保存会话，回退到手动登录。
-            eprintln!("[auth] restore_on_startup returned success-as-error, ignoring");
+            tracing::warn!("[auth] restore_on_startup returned success-as-error, ignoring");
             return Ok(None);
         }
         Ok(None) => return Ok(None),

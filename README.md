@@ -26,6 +26,7 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 - **出站代理**：设置 → 网络「代理设置」，三种模式——不使用 / 手动指定（`socks5://` 或 `http://`，密码只保存不显示）/ 跟随系统（读 Windows「Internet 选项」里的代理服务器；自动配置脚本不支持）。登录、信令、中继三条连接和检查更新都走它；开着代理时 core 自动不走 UDP，改走 mTLS 中继
 - **错误文案**：全部来自 core 的错误目录（`UiError`，取 Windows 平台的文案与恢复建议），应用层不再维护自己的映射表；按目录标的级别显示——写进对应文字位 / 轻提示 / 提示框。DXGI 输出重置、需要管理员权限（UAC）走 `platform.windows.*` 专属条目
 - **客户端安全锁定**（对齐 UU 远程「安全锁定」）：在「更多 → 安全锁定」里设置 8–16 位安全密钥后，可以一键锁定客户端。锁定期间本地不能修改任何客户端设置、不能退出登录、也不能关闭客户端；发起远程控制不受影响。可选「远程协助本设备期间自动锁定」「启动时自动锁定」（设置 → 安全）
+- **运行日志**（设置 → 常规「日志」）：默认开启，级别可选（错误 / 警告 / 信息 / 调试），保留时间可选（3 / 7 / 14 / 30 / 90 天 / 永久），支持打开日志目录、导出、一键清空。日志写在 `%USERPROFILE%\.config\rabbitcontrol\logs\`：主界面 `gui.log`、后台被控进程 `agent.log` 各一份，本地时间戳，单个文件写满 4 MB 或跨天就另起一个，超期的旧文件自动删。「调试」级只放开 RabbitControl 自己的模块，第三方库最多记到「信息」。导出是一个 zip（日志 + 一份系统信息：版本、core 构建信息、操作系统、CPU、内存、日志和代理设置，不含账号、令牌、代理密码）。主界面上改开关和级别立刻生效；后台进程要等它下次启动。守护服务跑在系统账户下，它的日志不在这个目录里
 
 ### 被控端（允许远端控制本机）
 
@@ -52,7 +53,7 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 - `rc-cli relay-check`：桌面采集的跨设备中转链路自检（不依赖桌面内容）
 - `rc-cli conv-bench`：BGRA→NV12 转换的 GPU 耗时
 - `rc-cli auth-probe`：登录联调回归（纯内存，不读写本地配置）；设备列表里标出哪台「可远程唤醒」，以及每台设备上报的硬件信息、此刻正在被谁控制
-- `rabbitcontrol-win --connect-probe <设备码>`：用另一套配置目录（`RC_CONFIG_DIR`）作「第二台设备」，无界面地把协商结果和画面统计打出来。它和主界面一样先恢复这套配置目录里保存的出站代理，并打印走的是哪个代理——代理有没有真的生效靠它验证。`--fps 30` 指定建连帧率；`--switch-fps 30` 在画面稳定后做一次「只切帧率」（与会话窗口画质菜单下发的内容相同），被控端不照办则退出码非 0；`--auto-bitrate` 按流像素与帧率下发自适应码率
+- `rabbitcontrol-win --connect-probe <设备码>`：用另一套配置目录（`RC_CONFIG_DIR`）作「第二台设备」，无界面地把协商结果和画面统计打出来。它和主界面一样先恢复这套配置目录里保存的出站代理，并打印走的是哪个代理——代理有没有真的生效靠它验证。`--fps 30` 指定建连帧率；`--switch-fps 30` 在画面稳定后做一次「只切帧率」（与会话窗口画质菜单下发的内容相同），被控端不照办则退出码非 0；`--auto-bitrate` 按流像素与帧率下发自适应码率。它输出到标准错误；想连 core 的内部事件一起看，设环境变量 `RC_TRACE=info`（这个变量现在只对探针生效，主界面的日志走设置页「日志」）
 - `rabbitcontrol-win --demo-terminal`（仅调试构建，建议同时带 `--no-agent-handshake --no-activate`）：不连远端，直接开会话窗口演示——按节奏放一段有代表性的远端输出（颜色 / 全角字符 / 全屏程序 / 滚动历史），键入由本地回显；画质菜单给了一组样例值可以点选，终端能关能开。Windows 被控端没有终端服务，终端面板的实机核对靠它
 - `--no-activate`（仅调试构建）：窗口显示时不抢前台。自动化核对界面时带上它，再用 `PrintWindow` 截图、UIA 的 Invoke / Toggle 触发控件，就不会打断正在用这台机器的人
 - 界面走查用的调试入口（都只在调试构建里生效）：
@@ -115,7 +116,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace -- --test-threads=1
 
-cargo run -p rc-ui          # 桌面端
+cargo run -p rc-ui          # 桌面端（调试构建带控制台：日志同时打到控制台和 logs\gui.log）
 cargo run -p rc-cli -- probe
 cargo run -p rc-cli -- loopback --duration 10                 # 全链路回环（桌面锁屏时自动改用合成帧）
 cargo run -p rc-cli -- loopback --source dxgi --strict        # 必须采真实桌面

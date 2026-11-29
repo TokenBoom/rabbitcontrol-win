@@ -261,14 +261,14 @@ fn acquire_lease(port: u16) -> Option<LeaseGuard> {
             .filter(|id| *id != 0)
             .map(LeaseGuard::spawn),
         Ok(response) => {
-            eprintln!(
+            tracing::warn!(
                 "[p2p] 跨进程 UDP 端口租约被拒（端口 {port}）：{}",
                 response.error.unwrap_or_default()
             );
             None
         }
         Err(err) => {
-            eprintln!("[p2p] 跨进程 UDP 端口租约申请失败（端口 {port}）：{err}");
+            tracing::warn!("[p2p] 跨进程 UDP 端口租约申请失败（端口 {port}）：{err}");
             None
         }
     }

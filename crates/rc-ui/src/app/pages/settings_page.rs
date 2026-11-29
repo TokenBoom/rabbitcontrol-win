@@ -168,6 +168,7 @@ impl App {
             .filter(|password| !password.is_empty());
         self.sync_host_password_box(custom_password.as_deref())?;
         self.show_host_verify_mode(custom_password.is_some())?;
+        self.sync_log_settings_ui()?;
         self.refresh_cert_status()
     }
 

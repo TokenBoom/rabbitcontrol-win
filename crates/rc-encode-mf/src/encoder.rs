@@ -293,7 +293,7 @@ impl MfEncoder {
         let candidates = encoder_candidates(cfg.codec).map_err(|err| {
             Error::InvalidConfig(format!("{:?} 编码 MFT 枚举失败：{err}", cfg.codec))
         })?;
-        eprintln!(
+        tracing::debug!(
             "[encoder] {:?} 候选编码 MFT：{}",
             cfg.codec,
             candidates
@@ -311,23 +311,25 @@ impl MfEncoder {
             // 换 codec，也别硬撑着出幻灯片。明确只要软件档（探测、诊断）时不受这条限制。
             if !info.hardware && tier == EncoderTier::Auto && !software_tier_accepts(cfg.resolution)
             {
-                eprintln!(
+                tracing::debug!(
                     "[encoder] 不拿软件编码器 {} 扛 {}×{}：超出软件档（1080p）",
-                    info.friendly_name, cfg.resolution.width, cfg.resolution.height
+                    info.friendly_name,
+                    cfg.resolution.width,
+                    cfg.resolution.height
                 );
                 continue;
             }
             let mft = match rc_win32core::mf::ActivatedMft::activate(activate) {
                 Ok(mft) => mft,
                 Err(err) => {
-                    eprintln!("[encoder] 跳过：{err}");
+                    tracing::debug!("[encoder] 跳过：{err}");
                     continue;
                 }
             };
             let name = mft.info.friendly_name.clone();
             match Self::build(mft, &cfg, shared.clone()) {
                 Ok(encoder) => {
-                    eprintln!(
+                    tracing::info!(
                         "[encoder] 选用编码 MFT：{}（{} · {}）",
                         encoder.info.mft,
                         if encoder.info.hardware {
@@ -344,7 +346,7 @@ impl MfEncoder {
                     return Ok(encoder);
                 }
                 Err(err) => {
-                    eprintln!("[encoder] {name} 不可用：{err}");
+                    tracing::warn!("[encoder] {name} 不可用：{err}");
                     last_error = err;
                 }
             }
@@ -412,7 +414,7 @@ impl MfEncoder {
                     Err(err) if mft.info.hardware => {
                         return Err(mf_err("绑定 D3D 管理器失败")(err));
                     }
-                    Err(err) => eprintln!(
+                    Err(err) => tracing::warn!(
                         "[encoder] {} 不接受 D3D 管理器，输入走内存：{err}",
                         mft.info.friendly_name
                     ),
@@ -688,7 +690,7 @@ impl MfEncoder {
                 Err(err)
                     if self.output_sample_mode == OutputSample::MftAllocates && retries == 0 =>
                 {
-                    eprintln!(
+                    tracing::debug!(
                         "[encoder] {} 不接受空输出样本，改由调用方提供试试：{err}",
                         self.info.mft
                     );
@@ -866,7 +868,7 @@ impl MfEncoder {
         // 请求了关键帧、码流却说不是：这个编码器嘴上说支持强制关键帧（IsSupported 通过），
         // 实际不理。记下来，改走固定 GOP 兜底（每 2 秒一个关键帧）。
         if force_idr && detected == Some(false) && self.info.force_keyframe {
-            eprintln!(
+            tracing::warn!(
                 "[encoder] {} 不理强制关键帧请求，改走固定 GOP",
                 self.info.mft
             );
@@ -925,7 +927,7 @@ impl Encoder for MfEncoder {
             return Err(Error::InvalidConfig("bitrate must be > 0".into()));
         }
         if set_u32(&self.codec, &CODECAPI_AVEncCommonMeanBitRate, bps).is_err() {
-            eprintln!(
+            tracing::warn!(
                 "[rc-encode-mf] 码率调整被驱动拒绝（保持旧值 {}）",
                 self.cfg.bitrate_bps
             );
@@ -1047,7 +1049,7 @@ impl Nv12Readback {
 /// 类型化错误辅助。
 fn mf_err(context: &'static str) -> impl Fn(windows::core::Error) -> Error {
     move |e| {
-        eprintln!("[encoder] {context}：{e}");
+        tracing::warn!("[encoder] {context}：{e}");
         Error::InvalidConfig(format!("{context}：{e}"))
     }
 }

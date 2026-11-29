@@ -40,7 +40,7 @@ impl App {
                 continue;
             }
             if let Err(err) = self.run_preview(line) {
-                eprintln!("[preview] {line} 失败：{err}");
+                tracing::debug!("[preview] {line} 失败：{err}");
             }
         }
     }
@@ -62,7 +62,7 @@ impl App {
                         .and_then(|checked| checked.Value().ok())
                 });
                 if !Self::preview_state(&control, state, command == "state!") {
-                    eprintln!("[preview] {id} 没有名为 {state} 的视觉状态");
+                    tracing::debug!("[preview] {id} 没有名为 {state} 的视觉状态");
                 }
                 self.preview_states
                     .push((id.to_string(), control.IsEnabled()?, checked));
@@ -81,7 +81,7 @@ impl App {
                     self.play_named(name);
                 }
             }
-            _ => eprintln!("[preview] 不认识的命令：{line}"),
+            _ => tracing::debug!("[preview] 不认识的命令：{line}"),
         }
         Ok(())
     }

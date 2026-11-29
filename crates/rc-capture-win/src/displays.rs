@@ -110,7 +110,7 @@ fn assign_ids(device_names: &[String]) -> Vec<u32> {
             while !used.insert(candidate) {
                 candidate += 1;
             }
-            eprintln!("[displays] 输出 {name} 的设备名解析不出编号，按 {candidate} 编号");
+            tracing::info!("[displays] 输出 {name} 的设备名解析不出编号，按 {candidate} 编号");
             *slot = Some(candidate);
         }
     }
@@ -222,7 +222,7 @@ pub fn list_online_displays() -> Vec<OnlineDisplay> {
     let attached = match enumerate_attached() {
         Ok(attached) => attached,
         Err(err) => {
-            eprintln!("[displays] 枚举显示器失败：{err}");
+            tracing::warn!("[displays] 枚举显示器失败：{err}");
             return Vec::new();
         }
     };

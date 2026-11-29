@@ -17,11 +17,14 @@ sha2 = "0.10"
 hmac = "0.12"
 pbkdf2 = "0.12"
 getrandom = "0.2"
+tracing.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "env-filter",
     "fmt",
     "std",
 ] }
+# 日志的时间戳 / 导出用的系统信息要本地时间和硬件概况：走平台基础层
+rc-win32core = { path = "../rc-win32core" }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security",

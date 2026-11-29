@@ -651,7 +651,7 @@ impl App {
                 }))
             });
         if composition.is_err() {
-            eprintln!("[ui] 终端：输入法组合事件不可用（旧系统），输入按逐字上屏处理");
+            tracing::info!("[ui] 终端：输入法组合事件不可用（旧系统），输入按逐字上屏处理");
         }
         ime_element.GotFocus(RoutedEventHandler::new({
             let events = self.sender();

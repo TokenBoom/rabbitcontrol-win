@@ -190,9 +190,13 @@ impl DuplicationSource {
         let duplication = unsafe { output.DuplicateOutput(&device) }
             .map_err(|e| Error::InvalidConfig(format!("DuplicateOutput 失败：{e}")))?;
         let desc = unsafe { duplication.GetDesc() };
-        eprintln!(
+        // 变量名不能叫 `display`：`tracing` 宏把它当成自己的 `field::display` 简写
+        let display_index = display;
+        tracing::info!(
             "[capture] DXGI duplication 已建立：{}x{}（显示器 {}）",
-            desc.ModeDesc.Width, desc.ModeDesc.Height, display
+            desc.ModeDesc.Width,
+            desc.ModeDesc.Height,
+            display_index
         );
         let mut query = None;
         unsafe {
@@ -265,7 +269,7 @@ impl DuplicationSource {
                 return Ok(None);
             }
             if code == DXGI_ERROR_ACCESS_LOST {
-                eprintln!(
+                tracing::info!(
                     "[capture] duplication 访问丢失（锁屏 / 切换桌面 / 显示模式变化），等待重建"
                 );
                 *invalidation = Some(InvalidationReason::AccessLost);
@@ -344,7 +348,7 @@ impl DuplicationSource {
                 Ok(())
             }
             Err(err) => {
-                eprintln!("[capture] 重建 duplication 失败，重建采集设备：{err}");
+                tracing::warn!("[capture] 重建 duplication 失败，重建采集设备：{err}");
                 *self = Self::new(self.display)?;
                 Ok(())
             }
@@ -537,7 +541,7 @@ impl DxgiBackend {
         }
         self.state_checked_at_us = Some(now);
         if desktop_is_unavailable() {
-            eprintln!("[capture] 锁屏或显示器熄屏：采集挂起（解锁 / 亮屏后自动恢复）");
+            tracing::info!("[capture] 锁屏或显示器熄屏：采集挂起（解锁 / 亮屏后自动恢复）");
             self.invalidation = Some(InvalidationReason::SessionLocked);
         }
     }
@@ -643,7 +647,7 @@ impl CaptureBackend for DxgiBackend {
         // 分辨率变化：这一帧照常交出去，下一次采集前上层 rebuild
         let desktop = self.source.desc();
         if width != desktop.ModeDesc.Width || height != desktop.ModeDesc.Height {
-            eprintln!("[capture] 显示分辨率变化 → {width}x{height}，等待重建");
+            tracing::info!("[capture] 显示分辨率变化 → {width}x{height}，等待重建");
             self.invalidation = Some(InvalidationReason::ResolutionChanged);
         }
 
@@ -652,7 +656,7 @@ impl CaptureBackend for DxgiBackend {
         if self.awaiting_first_frame {
             self.awaiting_first_frame = false;
             let (out_width, out_height) = output_size(self.cfg.resolution, width, height);
-            eprintln!("[capture] 首帧 {width}x{height} → 编码输入 {out_width}x{out_height}");
+            tracing::info!("[capture] 首帧 {width}x{height} → 编码输入 {out_width}x{out_height}");
         }
         let now_us = rc_win32core::host_time_us();
         let origin = self.cfg.origin_us.unwrap_or(0);
@@ -690,7 +694,7 @@ impl CaptureBackend for DxgiBackend {
         self.display.resolution = Resolution::new(desc.ModeDesc.Width, desc.ModeDesc.Height);
         self.awaiting_first_frame = true;
         if resuming {
-            eprintln!("[capture] 采集恢复：duplication 已重建");
+            tracing::info!("[capture] 采集恢复：duplication 已重建");
         }
         Ok(())
     }

@@ -116,7 +116,7 @@ impl App {
         let events = self.sender();
         self.auth.start_maintainer(move |reason| {
             // 强制重登：后台维护线程回调，停运行时并回登录页——原因必须告诉用户。
-            eprintln!("[auth] 需要重新登录：{reason}");
+            tracing::warn!("[auth] 需要重新登录：{reason}");
             events.send(Event::LogoutFinished(Err(format!("登录已失效：{reason}"))));
         });
         // 「允许被控」此前开着：后台进程已让位，由主界面把被控服务续上

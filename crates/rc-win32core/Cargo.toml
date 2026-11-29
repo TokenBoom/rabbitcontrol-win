@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+# 分级日志（见 rc-appcore::app_log）
+tracing.workspace = true
+
 rc-types.workspace = true
 # 比工作区清单多要几个命名空间：电源请求与电源通知（Power）、锁屏查询（RemoteDesktop）、
 # 锁定桌面（Shutdown）、物理内存总量（SystemInformation）、REASON_CONTEXT（Threading）、

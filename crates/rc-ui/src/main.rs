@@ -76,11 +76,31 @@ fn spawn_agent(gui_pid: u32) {
         .arg(gui_pid.to_string())
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     if let Err(err) = command.spawn() {
-        eprintln!("[agent] 拉起后台被控进程失败：{err}");
+        tracing::warn!("[agent] 拉起后台被控进程失败：{err}");
     }
 }
 
+/// 运行日志（设置页「日志」）：设置来自主界面自己的偏好文件。初始化失败只影响日志本身
+/// （写不了文件），不能因为它起不来。
+fn init_app_log() {
+    let prefs = biz::local_prefs::LocalPrefs::load_from(&biz::local_prefs::LocalPrefs::path());
+    if let Err(err) = rc_appcore::app_log::init("gui", &prefs.log_config()) {
+        eprintln!("{err}");
+    }
+    tracing::info!(
+        "RabbitControl 主界面 {} 启动（pid {}，{}构建）",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id(),
+        if cfg!(debug_assertions) {
+            "调试"
+        } else {
+            "发布"
+        }
+    );
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
+    init_app_log();
     if !acquire_single_instance() {
         return Ok(());
     }
@@ -103,29 +123,30 @@ fn run() -> Result<(), Box<dyn Error>> {
     #[cfg(debug_assertions)]
     if std::env::args().skip(1).any(|arg| arg == "--demo-terminal") {
         if let Err(err) = app.start_terminal_demo() {
-            eprintln!("[demo-terminal] {err}");
+            tracing::warn!("[demo-terminal] {err}");
         }
     }
     // 消息循环以错误结束（比如某一轮事件处理失败）时必须留下一行日志：以前直接丢掉，
     // 表现是界面一闪就退、控制台里什么都没有
     if let Err(err) = shell.show_and_run(|| app.dispatch()) {
-        eprintln!("[ui] 消息循环异常退出：{err}");
+        tracing::error!("[ui] 消息循环异常退出：{err}");
     }
     // 消息循环结束、任何界面对象析构之前：会话窗口是独立的顶层窗口，主窗口关了它不会自己消失。
     // 不先收掉它，界面框架关闭时它的输入站点还在，进程会在系统的输入组件里快速失败退出
     // （事件日志里是 InputHost.dll、0xc0000409）。
     if let Err(err) = app.shutdown() {
-        eprintln!("[ui] 退出收尾出错：{err}");
+        tracing::warn!("[ui] 退出收尾出错：{err}");
     }
     Ok(())
 }
 
 fn main() {
-    // 内部事件日志：设了环境变量 RC_TRACE 才生效（诊断用）
-    rc_appcore::trace_log::init_to_stderr("RC_TRACE");
-    // 无界面连接诊断：在初始化 XAML 之前处理（它不创建窗口）。
+    // 无界面连接诊断：在初始化 XAML 之前处理（它不创建窗口）。它是给人看标准错误的，
+    // 所以只有它还认环境变量 RC_TRACE（core 的内部事件也打到标准错误）；主界面的日志
+    // 走设置页「日志」（见 init_app_log）。
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--connect-probe") {
+        rc_appcore::trace_log::init_to_stderr("RC_TRACE");
         std::process::exit(connect_probe::run(&args));
     }
     // M6：--version 供打包脚本读取版本（XAML 初始化前退出）

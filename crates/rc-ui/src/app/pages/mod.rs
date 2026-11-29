@@ -8,6 +8,7 @@ pub mod chrome;
 pub mod client_lock;
 pub mod devices;
 pub mod favorites;
+pub mod log_settings;
 pub mod login;
 pub mod session_view;
 pub mod settings_page;

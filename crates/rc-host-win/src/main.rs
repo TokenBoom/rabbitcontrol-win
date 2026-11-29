@@ -25,7 +25,7 @@
 //! `--version` 也因此能在终端里打印出来。
 
 use rc_host_win::app::{self, Hooks};
-use rc_host_win::{diag, diag_log, engine::Engine, gui_probe};
+use rc_host_win::{diag_log, engine::Engine, gui_probe};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,8 +33,13 @@ fn main() {
         println!("rc-host-agent {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    diag::init(&diag::path());
-    rc_appcore::trace_log::init_to_file("RC_TRACE", &diag::path());
+    // 日志设置与主界面共用一份偏好（ui-prefs.json）：主界面上改了，这里下次启动时照着来
+    let prefs = rc_appcore::local_prefs::LocalPrefs::load_from(
+        &rc_appcore::local_prefs::LocalPrefs::path(),
+    );
+    if let Err(err) = rc_appcore::app_log::init("agent", &prefs.log_config()) {
+        eprintln!("{err}");
+    }
     diag_log!(
         "rc-host-agent {} 启动（pid {}，会话 {}）",
         env!("CARGO_PKG_VERSION"),

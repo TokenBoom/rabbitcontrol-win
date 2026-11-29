@@ -16,6 +16,9 @@ path = "src/main.rs"
 embed-resource = "2.5"
 
 [dependencies]
+# 分级日志（见 rc-appcore::app_log）
+tracing.workspace = true
+
 rc-appcore = { path = "../rc-appcore" }
 rc-platform-win = { path = "../rc-platform-win" }
 rc-d3d11 = { path = "../rc-d3d11" }
@@ -34,10 +37,12 @@ windows58 = { package = "windows", version = "0.58", features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Com",
     "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_System_Registry",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

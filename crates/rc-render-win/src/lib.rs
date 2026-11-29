@@ -373,7 +373,7 @@ impl Renderer for RendererWin {
         self.video_size = (desc.Width, desc.Height);
 
         let srvs = Self::nv12_srvs(&self.device, texture).map_err(|err| {
-            eprintln!("[render] 创建 NV12 着色器视图失败：{err}");
+            tracing::warn!("[render] 创建 NV12 着色器视图失败：{err}");
             mfw(err)
         })?;
         let viewport = self.viewport();
@@ -402,7 +402,7 @@ impl Renderer for RendererWin {
         if present_result.is_err() {
             self.rtv = Some(create_backbuffer_rtv(&self.device, &self.swapchain)?);
             let hr_err = windows::core::Error::from_hresult(present_result);
-            eprintln!("[render] Present 失败：{hr_err}");
+            tracing::warn!("[render] Present 失败：{hr_err}");
             return Err(Error::InvalidFrame(format!("Present 失败：{hr_err}")));
         }
         Ok(Timestamp(rc_win32core::host_time_us() as u32))

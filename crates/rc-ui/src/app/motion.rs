@@ -27,7 +27,7 @@ impl App {
             return false;
         };
         if let Err(err) = storyboard.Begin() {
-            eprintln!("[motion] {storyboard_name} 播放失败：{err}");
+            tracing::debug!("[motion] {storyboard_name} 播放失败：{err}");
             return false;
         }
         true

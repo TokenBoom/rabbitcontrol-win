@@ -575,6 +575,77 @@
                 <ToggleSwitch x:Name="WolToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
               </Grid>
             </Border>
+            <!-- 日志：开关 / 级别 / 保留时间，加打开目录、导出、清空。设置落在 ui-prefs.json，
+                 后台被控进程启动时读同一份；后台进程的日志开关要等它下次启动才生效 -->
+            <TextBlock Text="日志" Style="{StaticResource CaptionText}" Margin="0,8,0,6"/>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="记录运行日志" Style="{StaticResource BodyText}"/>
+                  <TextBlock x:Name="LogDirCaption" Text="只保存在本机，用来排查问题" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="LogToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="日志级别" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="越往后越详细；「调试」只在排查问题时打开" Style="{StaticResource CaptionText}"/>
+                </StackPanel>
+                <ComboBox x:Name="LogLevelBox" Grid.Column="1" Width="150" SelectedIndex="2" Style="{StaticResource SoftComboBox}">
+                  <ComboBoxItem Content="错误"/>
+                  <ComboBoxItem Content="警告"/>
+                  <ComboBoxItem Content="信息"/>
+                  <ComboBoxItem Content="调试"/>
+                </ComboBox>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="保留时间" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="超过时间的旧日志自动删除；单个文件写满 4 MB 会另起一个" Style="{StaticResource CaptionText}"/>
+                </StackPanel>
+                <ComboBox x:Name="LogRetentionBox" Grid.Column="1" Width="150" SelectedIndex="1" Style="{StaticResource SoftComboBox}">
+                  <ComboBoxItem Content="3 天"/>
+                  <ComboBoxItem Content="7 天"/>
+                  <ComboBoxItem Content="14 天"/>
+                  <ComboBoxItem Content="30 天"/>
+                  <ComboBoxItem Content="90 天"/>
+                  <ComboBoxItem Content="永久保留"/>
+                </ComboBox>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2" VerticalAlignment="Center">
+                  <TextBlock Text="日志文件" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="导出的是一个压缩包：主界面和后台被控进程的日志，外加一份系统信息" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                  <Button x:Name="OpenLogDirButton" Content="打开目录" Style="{StaticResource SecondaryButton}" Height="32"/>
+                  <Button x:Name="ExportLogButton" Content="导出日志…" Style="{StaticResource SecondaryButton}" Height="32"/>
+                  <Button x:Name="ClearLogButton" Content="清空" Style="{StaticResource SecondaryButton}" Height="32"/>
+                </StackPanel>
+              </Grid>
+            </Border>
             <!-- 「检查更新」「关于」只在右上角「更多」里（设置页不再重复一份） -->
           </StackPanel>
 
