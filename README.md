@@ -1,6 +1,6 @@
 # RabbitControl Windows（`TokenBoom/rabbitcontrol-win`）
 
-RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbitcontrol-core`](https://github.com/TokenBoom/rabbitcontrol-core) v0.2.18 构建：原生低延迟硬件后端、XAML Islands 桌面应用、被控端服务与用户会话代理。
+RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbitcontrol-core`](https://github.com/TokenBoom/rabbitcontrol-core) v0.2.19 构建：原生低延迟硬件后端、XAML Islands 桌面应用、被控端服务与用户会话代理。
 
 ## 功能概览
 
@@ -94,7 +94,7 @@ RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbit
 - **macOS v0.2.14 新增的「保持唤醒」设置 Windows 没有对应项**（它用 `caffeinate` 托管 Mac 的空闲唤醒，是给笔记本省电用的；Windows 被控会话期间本来就持有电源请求不让系统休眠）。
 - **core v0.2.14 的 UDP 直连修复没在真实网络里验过**。这次升级带来的修复都在 core 里：探测码率不再反超用户设的码率上限、拥塞低谷不把码率上限锁死、UDP 乱序不误杀 P 帧、IDR 去重、发送缓冲从 4 MiB 收到 512 KiB、`auto` 档位校准成 10M / 14M / 16M / 24M / 36M。Windows 这边升完只跑了单测、进程内回环和合成画面的实机测试。要验 issue #5 的验收标准（`auto` 档下 1080p / HiDPI 静止或轻载不再飙码率、120 fps 运动不周期性掉帧），需要两台机器，或者把本机的后台被控进程换成新构建后用第二身份连（见根目录 `AGENTS.md` §4 的自连脚本）。
 - **静止画面无损文字锐化（core v0.2.17 起端到端启用）：机制在真显卡上验过，真实会话里的观感没看过**。2026-11-29 核实过「整个产品线都没启用」——那时 core 的被控端没有生产代码产补丁块、各平台渲染器都没实现叠加、macOS 也报不支持；core v0.2.17 把被控端接通了（`StillSnapshotSource` + `Renderer::apply_still_tile / invalidate_still_tiles / clear_still_tiles`），macOS v0.2.15 起也报支持了。Windows 这边（2026-12-01）：被控端用 DXGI 的中转纹理经视频处理器换成流尺寸的 BGRA 读回当快照（桌面一动就作废重截），控制端的 D3D11 渲染器实现了叠加层。验证过的：快照读回在真显卡上四角 / 正中是已知颜色（`rc-cli relay-check`）、快照「先请求后送达、只送一次、桌面动了就作废」的单测；渲染器把补丁块叠到保留的上一帧上落位正确、按矩形作废只清那一块、全清回到纯视频（`cargo test -p rc-render-win still_tile_overlay -- --ignored --nocapture`）。**没验证的**：真实会话里文字是不是真的更清楚、静止后多久出来、色差对不对得上（macOS 当初就是担心 SCK→VT 与叠加的色差才一直没开），要真人连一次看。补丁块是 QOI，按「和有损画面不一样」才发，带宽开销在 core 里
-- **core v0.2.18 的网络改动没在真实网络里验过**。真实发送端丢包激活多块 XOR FEC、QUIC / Pacer 的排队上限与 cwnd 限速、DirectBWE 的冷却与步进都在 core 里，Windows 没有自研传输层（用的就是 core 的 `QuicTransport`），`tx_loss_rate` / `send_datagrams_owned` 都不需要转发。验收标准里「3%–5% 丢包下自动激活多块 FEC、干净链路 P50 / P95 无回退」要用两条机器（或一个丢包注入器）才验得了
+- **core v0.2.18 的网络改动没在真实网络里验过**。真实发送端丢包激活多块 XOR FEC、QUIC / Pacer 的排队上限与 cwnd 限速、DirectBWE 的冷却与步进都在 core 里，Windows 没有自研传输层（用的就是 core 的 `QuicTransport`），`tx_loss_rate` / `send_datagrams_owned` 都不需要转发。验收标准里「3%–5% 丢包下自动激活多块 FEC、干净链路 P50 / P95 无回退」要用两条机器（或一个丢包注入器）才验得了v0.2.19 又接着调了同一条链路（Pacer 在途帧不被中途截断、低码率下 384 KiB 保底、QUIC 发送缓冲回到 512 KiB、cwnd 限速乘数 9/10、发送端丢包率的采样窗口与快升慢降、HUD 丢包率改成 4 样本滑窗），零 API 变更，Windows 升完只跑了三连和进程内回环
 - **渲染器和解码器修了三个从 M2.7 起就在的问题，只在合成画面上验过**（见上面「渲染」那一项）。两条实机测试和 `hw-loop` 的尺寸核对都在开发机 GTX 970 上过了，但**会话窗口里的真实画面从来没被人眼看过**：色彩对不对（BT.709 有限范围）、缩放时清不清晰、letterbox 的黑边对不对、高分屏上糊不糊，都要真人连一次才知道。别的显卡上请把那两条实机测试跑一遍——像素着色器输入签名那条是驱动按寄存器对接的行为，Intel / AMD 上未必一样，但按现在的写法（输入签名和顶点输出一模一样）在哪家都应该对
 
 ## 架构设计要点
@@ -171,7 +171,7 @@ python scripts/make-icon.py   # 需要 Pillow
 
 ## 依赖
 
-- core `v0.2.18`（git tag 锁定；升级 = 改根 `Cargo.toml` 里 18 个 `rc-*` 的 tag）
+- core `v0.2.19`（git tag 锁定；升级 = 改根 `Cargo.toml` 里 18 个 `rc-*` 的 tag）
 - Rust stable（MSVC），Windows 10 1903+
 - VS 2022 Build Tools「使用 C++ 的桌面开发」工作负载
 - rc-ui 额外依赖 windows-rs 0.37（XAML Islands 投影）+ 0.58（DXGI/WASAPI），通过 `windows58` 别名共存
