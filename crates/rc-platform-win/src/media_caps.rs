@@ -4,8 +4,12 @@
 //! 所以每一项都必须是本机验证过的，不按型号猜、不照搬别的平台：
 //!
 //! - **编码**（被控端用）：对 AV1 / HEVC / H.264 各探两档。硬件档按分辨率阶梯从高档往低档
-//!   试，每一级都真建编码器、真编一帧、认得出关键帧才算过，第一个过的高档就是这一档的上限；
-//!   过不了的 codec 不列。软件档另量十几帧的耗时，量出来的吞吐再压到保守上限以内。
+//!   试，每一级都真建编码器、真编一帧、认得出关键帧、码流是闭合 GOP 没有重排才算过，第一个
+//!   过的高档就是这一档的上限；过不了的 codec 不列。软件档另量十几帧的耗时。
+//! - **编码档的吞吐上限按实测报**：两档都拿「1080p 噪声帧、一次一帧」的中位耗时折算 px/s
+//!   （留两成余量）。硬件档再和驱动自报、按 codec 的封顶取小——封顶和 core 的默认能力表一致
+//!   （H.264 280M、HEVC 750M），只是封顶；开发机 GTX 970 的 HEVC 实测只有封顶的三分之一多，
+//!   照封顶报 core 会给它选编不过来的高刷档。
 //! - **编码档有就不列软件档**：core 选型时同一 codec 只看最好的一档，硬件档在，软件档永远
 //!   轮不上；没有硬件档才探软件档、把它列出来兜底。
 //! - **解码**（控制端用）：解码器按尺寸真配起来，取配得起来的最高一档。「是不是硬解」以
@@ -72,8 +76,11 @@ const DECODE_LADDER_5K: [Resolution; 4] = [
 ];
 /// 软件档的分辨率封顶（1080p）：CPU 编码扛不动更大的画面，软件解码 4K 同样不现实。
 const SOFTWARE_MAX: Resolution = Resolution::new(1920, 1080);
-/// 硬件解码档的保守吞吐上限（px/s），依次是 H.264 / HEVC / AV1（与 core 的默认值一致）。
-const DECODE_HW_PIXEL_RATE: [u64; 3] = [280_000_000, 600_000_000, 400_000_000];
+/// 硬件解码档的保守吞吐上限（px/s），依次是 H.264 / HEVC / AV1。H.264 280M、HEVC 750M 和
+/// core 的默认能力表一致（HEVC 是 core v0.2.15 的高刷预算——控制端报小了，Retina 主机的
+/// 3K@120 HEVC 流会被按双端较小值降档）；AV1 沿用原值。这是常量不是实测：实测只回答
+/// 「解的时候走不走显卡」，吞吐按「显卡有这种 codec 的硬解就这么快」算。
+const DECODE_HW_PIXEL_RATE: [u64; 3] = [280_000_000, 750_000_000, 400_000_000];
 /// 软件解码档的保守吞吐上限（px/s，约 1080p30）。
 const DECODE_SW_PIXEL_RATE: u64 = 62_000_000;
 /// 实测解码用的码流规格：720p、60 帧。帧数要够多——线程的 CPU 时间按系统时钟节拍记账
@@ -190,12 +197,14 @@ fn probe_encode(codec: rc_encode::Codec, caps: &mut MediaCaps) {
                     latency_tier: LatencyTier::UltraLow,
                 });
                 caps.notes.push(format!(
-                    "{codec:?} 编码·硬件：{} @ {}×{}，上限 {} px/s；{}",
+                    "{codec:?} 编码·硬件：{} @ {}×{}，上限 {} px/s（{}）；{}；{}",
                     probe.info.mft,
                     size.width,
                     size.height,
                     probe.pixel_rate,
-                    describe_burst_plan(probe.burst)
+                    describe_pixel_rate(&probe),
+                    describe_burst_plan(probe.burst),
+                    describe_gop(probe.gop)
                 ));
                 return;
             }
@@ -222,8 +231,10 @@ fn probe_encode(codec: rc_encode::Codec, caps: &mut MediaCaps) {
                 latency_tier: LatencyTier::Normal,
             });
             caps.notes.push(format!(
-                "{codec:?} 编码·软件：{} @ 1080p，实测上限 {} px/s",
-                probe.info.mft, probe.pixel_rate
+                "{codec:?} 编码·软件：{} @ 1080p，实测上限 {} px/s；{}",
+                probe.info.mft,
+                probe.pixel_rate,
+                describe_gop(probe.gop)
             ));
         }
         Err(err) => caps.notes.push(format!("{codec:?} 编码·软件不行：{err}")),
@@ -353,6 +364,22 @@ fn decide_decode(
     })
 }
 
+/// 硬件编码档的吞吐上限是怎么来的（探测明细用；规则见 `rc_encode_mf` 的
+/// `hardware_pixel_rate`）：实测、按型号说的（驱动自报与封顶取小）两者再取小。
+fn describe_pixel_rate(probe: &rc_encode_mf::EncoderProbe) -> String {
+    let measured = probe
+        .measured_pixel_rate
+        .map_or("没量到".to_string(), |rate| format!("实测 {rate}"));
+    let reported = probe
+        .info
+        .reported_pixel_rate
+        .map_or("没报".to_string(), |rate| format!("自报 {rate}"));
+    format!(
+        "1080p 噪声帧 {measured}，按型号 {}（驱动{reported}），取小",
+        probe.info.pixel_rate()
+    )
+}
+
 /// 突发上限方案的一句话说明（探测明细用；方案怎么量出来的见 `rc_encode_mf::BurstPlan`）。
 fn describe_burst_plan(plan: rc_encode_mf::BurstPlan) -> String {
     match plan {
@@ -361,6 +388,16 @@ fn describe_burst_plan(plan: rc_encode_mf::BurstPlan) -> String {
         ),
         rc_encode_mf::BurstPlan::Default => "突发上限：默认码控（实测设 VBV 没好处）".to_string(),
         rc_encode_mf::BurstPlan::Unchecked => "突发上限：没测过，默认码控".to_string(),
+    }
+}
+
+/// GOP 核对的一句话说明（探测明细用；怎么核的见 `rc_encode_mf::GopInspector`）。
+fn describe_gop(gop: Option<rc_encode_mf::GopSummary>) -> String {
+    match gop {
+        Some(gop) if gop.is_closed() => format!("闭合 GOP（实测 {gop}）"),
+        // 探测不放行不闭合的档，这一支只防以后有人改了放行条件
+        Some(gop) => format!("不是闭合 GOP（实测 {gop}）"),
+        None => "GOP 没核对上".to_string(),
     }
 }
 
@@ -417,7 +454,8 @@ mod tests {
         let cap = decode(Codec::Hevc, Some((5120, 2880)), Some((4096, 2304))).unwrap();
         assert!(cap.hardware);
         assert_eq!((cap.max_width, cap.max_height), (4096, 2304));
-        assert_eq!(cap.max_pixel_rate, 600_000_000);
+        // HEVC 硬件解码档 750M：和 core 的默认能力表一致（core v0.2.15 的高刷预算）
+        assert_eq!(cap.max_pixel_rate, 750_000_000);
         assert_eq!(cap.latency_tier, LatencyTier::UltraLow);
         // 显卡能到 5K，解码器只配得起 4K → 上限取低的那个
         let cap = decode(Codec::Hevc, Some((4096, 2304)), Some((5120, 2880))).unwrap();

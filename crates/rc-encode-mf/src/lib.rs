@@ -10,6 +10,10 @@
 //!   守得住的会话里设上，core 的 Pacer 就不会被大帧挤爆；数值、量法、实测出来的规矩
 //!   都在 [`encoder`] 模块的文档里；
 //! - 样本时间戳是单调的 VFR PTS，帧间隔取自采集时间戳、钳在一个帧周期内；
+//! - 闭合 GOP：建编码器时关掉 B 帧和开放 GOP，能力探测时再按码流核一遍（[`GopInspector`]），
+//!   吐 B 片或前导图像的编码器不算可用；
+//! - 吞吐上限按实测报：拿噪声帧的中位耗时折算 px/s，硬件档再和驱动自报、按 codec 的封顶
+//!   取小——驱动不上报的显卡（开发机就是）照封顶报会虚报好几倍；
 //! - 显卡上的编码会话跟着 MFT 的激活对象收回（`IMFActivate::ShutdownObject`），不漏；
 //! - 能力探测：[`probe_encoder`] 真建编码器、真编几帧，[`EncoderTier`] 指定探哪一档。
 //!
@@ -17,10 +21,12 @@
 
 #![deny(missing_docs)]
 
+pub mod bitstream;
 pub mod encoder;
 pub mod probe;
 
+pub use bitstream::{GopInspector, GopSummary, Picture, RandomAccess, SliceCounts};
 pub use encoder::{
-    burst_plan, encode_test_stream, pacer_byte_cap, probe_encoder, vbv_buffer_bytes, BurstPlan,
-    EncoderInfo, EncoderProbe, EncoderTier, MfEncoder,
+    burst_plan, encode_test_stream, gop_summary, measured_throughput, pacer_byte_cap,
+    probe_encoder, vbv_buffer_bytes, BurstPlan, EncoderInfo, EncoderProbe, EncoderTier, MfEncoder,
 };

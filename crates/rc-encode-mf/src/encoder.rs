@@ -29,6 +29,24 @@
 //! （见 [`detect_keyframe`]），都不行才回退到「本帧请求过 IDR」。首个输出之后编码器
 //! 可能要求更换输出类型（`MF_E_TRANSFORM_STREAM_CHANGE`），按它给的第一种设上再取。
 //!
+//! # 闭合 GOP 与吞吐上限都按实测（core v0.2.15）
+//!
+//! core 的管线按「一帧进一帧出、先编的先到」运转（E3 / E4），并拿能力表里的
+//! `max_pixel_rate` 判定「120 fps 时这个 codec 顶不顶得住」。这两件事都不能靠「参数写了」
+//! 「常量写了多大」来保证：
+//!
+//! - **闭合 GOP**：建编码器时写「无 B 帧」（`CODECAPI_AVEncMPVDefaultBPictureCount = 0`）和
+//!   「不开开放 GOP」（`CODECAPI_AVEncMPVGOPOpen = 0`），听没听要看码流——微软的两个软件
+//!   编码器 `IsSupported` 都说认，读回来却是空的。所以能力探测把编出来的帧交给
+//!   [`GopInspector`] 读片类型和随机接入点：出现 B 片、前导图像（HEVC RASL）或隐藏关键帧
+//!   （AV1），这一档就不用（[`probe_encoder`]）。开发机四个编码器实测都是闭合的 IDR
+//!   （NVIDIA 的两个不认这两个键，出来的本来就是闭合的）。顺带一个发现：两个 HEVC 编码器
+//!   都把 IDR 的片类型标成 P，核对器把随机接入点一律按帧内计。
+//! - **吞吐**：硬件档不照封顶报。量突发上限的那 16 帧噪声帧顺手计时，中位耗时折成 px/s
+//!   （留两成余量），再和驱动自报、按 codec 的封顶取小（[`hardware_pixel_rate`]）。开发机
+//!   的 GTX 970 驱动不上报吞吐：HEVC 按封顶能报 750M px/s，实测只有 213M；H.264 实测
+//!   365M，封顶 280M 仍然更小。
+//!
 //! # 码率、突发上限与时间戳（core v0.2.12 的编码端契约）
 //!
 //! core 的 Pacer 以目标码率的 `2.0×` 排空，队列里积压超过 100 ms 的字节上限就整帧淘汰。
@@ -84,12 +102,12 @@ use windows::Win32::Media::MediaFoundation::{
     eAVScenarioInfo_DisplayRemoting, CODECAPI_AVEncCommonBufferSize,
     CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxNumRefFrame,
-    CODECAPI_AVLowLatencyMode, CODECAPI_AVScenarioInfo, ICodecAPI, IMFActivate, IMFMediaBuffer,
-    IMFMediaEventGenerator, IMFMediaType, IMFMediaTypeHandler, IMFSample, IMFTransform,
-    METransformHaveOutput, METransformNeedInput, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSampleExtension_VideoEncodePictureType, MFVideoFormat_AV1,
+    CODECAPI_AVEncMPVGOPOpen, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
+    CODECAPI_AVEncVideoMaxNumRefFrame, CODECAPI_AVLowLatencyMode, CODECAPI_AVScenarioInfo,
+    ICodecAPI, IMFActivate, IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType,
+    IMFMediaTypeHandler, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSampleExtension_VideoEncodePictureType, MFVideoFormat_AV1,
     MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
@@ -102,6 +120,8 @@ use windows::Win32::Media::MediaFoundation::{
 
 use rc_win32core::mf::{MfGuard, MftInfo};
 
+use crate::bitstream::{GopInspector, GopSummary};
+
 /// 事件轮询间隔。
 const EVENT_POLL: Duration = Duration::from_millis(1);
 /// 取走迟到输出的等待上限（它本来就已经产生了）。
@@ -113,8 +133,11 @@ const OUTPUT_BUFFER_MIN: u32 = 4 * 1024 * 1024;
 const OUTPUT_BUFFER_MAX: u32 = 64 * 1024 * 1024;
 /// 一个宏块的像素数（16×16）：驱动的吞吐上限按宏块报。
 const PIXELS_PER_MACROBLOCK: u64 = 16 * 16;
-/// 硬件编码档的保守吞吐上限（px/s，依次是 H.264 / HEVC / AV1）；驱动没报时用。
-const DEFAULT_HW_PIXEL_RATE: [u64; 3] = [280_000_000, 600_000_000, 400_000_000];
+/// 硬件编码档的保守吞吐封顶（px/s，依次是 H.264 / HEVC / AV1）：驱动没报时直接用它当上限，
+/// 报了取两者较小。H.264 280M、HEVC 750M 和 core 的默认能力表、macOS 上报的一致（HEVC 是
+/// core v0.2.15 的高刷预算，之前这里是 600M）；AV1 沿用原值。**它只是封顶**：能力探测还会
+/// 实测这台编码器的吞吐（[`measured_throughput`]），实测更低就按实测报。
+const DEFAULT_HW_PIXEL_RATE: [u64; 3] = [280_000_000, 750_000_000, 400_000_000];
 /// 软件编码档的保守吞吐上限（px/s，约等于 1080p30）：CPU 编码慢，报高了协商会选它扛不动的档。
 pub const SW_PIXEL_RATE: u64 = 62_000_000;
 /// 软件编码档的保守最大分辨率（1080p）：CPU 编码扛不动更大的画面。
@@ -179,8 +202,9 @@ pub struct EncoderInfo {
 }
 
 impl EncoderInfo {
-    /// 这台编码器的吞吐上限（px/s）。硬件档：驱动报了取「驱动的数值」与「档位保守值」里
-    /// 较小的那个，没报用保守值；软件档一律按保守值——CPU 编码慢是事实，不采信自报。
+    /// 这台编码器按型号说的吞吐上限（px/s），还没算实测。硬件档：驱动报了取「驱动的数值」
+    /// 与档位保守值里较小的那个，没报用保守值；软件档一律按保守值——CPU 编码慢是事实，
+    /// 不采信自报。实际上报的还要再和实测取小（[`hardware_pixel_rate`]）。
     pub fn pixel_rate(&self) -> u64 {
         let ceiling = self.default_pixel_rate();
         if !self.hardware {
@@ -423,20 +447,48 @@ fn wide(bytes: usize) -> u64 {
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
-/// 各台编码器实测出来的突发上限方案，按 codec + MFT 名称记。探测线程写，会话读。
-fn burst_plans() -> &'static Mutex<HashMap<(Codec, String), BurstPlan>> {
-    static PLANS: OnceLock<Mutex<HashMap<(Codec, String), BurstPlan>>> = OnceLock::new();
-    PLANS.get_or_init(|| Mutex::new(HashMap::new()))
+/// 一台硬件编码器实测出来的结论，按 codec + MFT 名称记。探测线程写，会话读。
+#[derive(Debug, Clone, Copy)]
+struct Measured {
+    /// 突发上限方案。
+    burst: BurstPlan,
+    /// 按码流核对的 GOP 构成（量突发上限的那十几帧顺带核的）；没量到是 `None`。
+    gop: Option<GopSummary>,
+    /// 实测吞吐上限（px/s，留过余量）；没量到是 `None`。
+    throughput: Option<u64>,
+}
+
+fn measured() -> &'static Mutex<HashMap<(Codec, String), Measured>> {
+    static TABLE: OnceLock<Mutex<HashMap<(Codec, String), Measured>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 这台编码器的突发上限方案；没测过是 [`BurstPlan::Unchecked`]（按默认码控走）。
 pub fn burst_plan(codec: Codec, mft: &str) -> BurstPlan {
-    burst_plans()
+    measured()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(codec, mft.to_string()))
-        .copied()
+        .map(|measured| measured.burst)
         .unwrap_or(BurstPlan::Unchecked)
+}
+
+/// 这台硬件编码器按码流核出来的 GOP 构成（能力探测时量的）；没量过是 `None`。
+pub fn gop_summary(codec: Codec, mft: &str) -> Option<GopSummary> {
+    measured()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(codec, mft.to_string()))
+        .and_then(|measured| measured.gop)
+}
+
+/// 这台硬件编码器实测出来的吞吐上限（px/s，留过余量；能力探测时量的）；没量过是 `None`。
+pub fn measured_throughput(codec: Codec, mft: &str) -> Option<u64> {
+    measured()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(codec, mft.to_string()))
+        .and_then(|measured| measured.throughput)
 }
 
 /// 一次码控实测量到的数。
@@ -472,40 +524,90 @@ fn burst_window_passes(sample: &BurstSample, default: &BurstSample, bitrate_bps:
     idr_kept && frame_ok && rate_ok
 }
 
-/// 给一台硬件编码器实测突发上限（能力探测时调，结果记进 [`burst_plan`] 的表）。
+/// 给一台硬件编码器做实测（能力探测时调，结果记进 [`burst_plan`] / [`gop_summary`] /
+/// [`measured_throughput`] 的表）。
 ///
-/// 调用方必须已经持有 MFT 建立锁。返回这一次（或之前）量出来的方案。
+/// 调用方必须已经持有 MFT 建立锁。返回这一次（或之前）量出来的突发上限方案。
 pub(crate) fn probe_burst(codec: Codec, mft: &str) -> BurstPlan {
     let key = (codec, mft.to_string());
     {
-        let mut plans = burst_plans().lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = measured().lock().unwrap_or_else(|e| e.into_inner());
         // 测过就不重测；没测过先占个位（中途出错也留下「默认」，不让每次探测都重跑）
-        if let Some(plan) = plans.get(&key) {
-            return *plan;
+        if let Some(measured) = table.get(&key) {
+            return measured.burst;
         }
-        plans.insert(key.clone(), BurstPlan::Default);
+        table.insert(
+            key.clone(),
+            Measured {
+                burst: BurstPlan::Default,
+                gop: None,
+                throughput: None,
+            },
+        );
     }
-    let Some(plan) = measure_burst(codec, mft) else {
+    let Some(result) = measure_burst(codec, mft) else {
         return BurstPlan::Default;
     };
-    burst_plans()
+    let throughput = result
+        .throughput
+        .map_or_else(|| "没量到".to_string(), |rate| format!("{rate} px/s"));
+    let gop = result
+        .gop
+        .as_ref()
+        .map_or_else(|| "没量到".to_string(), ToString::to_string);
+    tracing::info!("[encoder] {mft}（{codec:?}）GOP 核对：{gop}；实测吞吐 {throughput}");
+    let burst = result.burst;
+    measured()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, plan);
-    plan
+        .insert(key, result);
+    burst
+}
+
+/// 一遍实测量到的数。
+struct BurstRun {
+    sample: BurstSample,
+    /// VBV 缓冲编码器接不接受。
+    vbv_accepted: bool,
+    /// 这一遍码流的 GOP 构成。
+    gop: GopSummary,
+    /// 各帧的编码耗时（微秒，不含上传画面），量吞吐用。
+    micros: Vec<u64>,
+}
+
+/// 突发上限、吞吐和 GOP 在哪个档上量：1080p / 14 Mbps / 60 fps（和定数值时做的实验同一个档）。
+const BURST_PROBE_WIDTH: u32 = 1920;
+const BURST_PROBE_HEIGHT: u32 = 1080;
+const BURST_PROBE_BITRATE: u32 = 14_000_000;
+const BURST_PROBE_FPS: u32 = 60;
+
+impl BurstRun {
+    /// 实测吞吐上限（px/s）：一帧的像素数除以中位耗时，留两成余量（[`measured_pixel_rate`]）。
+    fn throughput(&self) -> Option<u64> {
+        let mut sorted = self.micros.clone();
+        sorted.sort_unstable();
+        let median = *sorted.get(sorted.len() / 2)?;
+        measured_pixel_rate(BURST_PROBE_WIDTH, BURST_PROBE_HEIGHT, median)
+    }
 }
 
 /// [`probe_burst`] 的本体：真建编码器、真编几帧。建不起来或编不出码流返回 `None`。
 ///
-/// 在 1080p / 14 Mbps / 60 fps 上量（和定数值时做的实验同一个档）。先按默认码控编一个
-/// 桌面样画面的关键帧，它的大小是基准；再依次试 [`BURST_WINDOWS_MS`] 里的时长：设类型
-/// 之前写码控，编一个关键帧和一串最费码率的画面（整屏噪声），拿量到的数过
+/// 先按默认码控编一个桌面样画面的关键帧，它的大小是基准；再依次试 [`BURST_WINDOWS_MS`]
+/// 里的时长：设类型之前写码控，编一个关键帧和一串最费码率的画面（整屏噪声），拿量到的数过
 /// [`burst_window_passes`]。第一个过的留下，都不过记 [`BurstPlan::Default`]。
-fn measure_burst(codec: Codec, mft: &str) -> Option<BurstPlan> {
-    const WIDTH: u32 = 1920;
-    const HEIGHT: u32 = 1080;
-    const BITRATE: u32 = 14_000_000;
-    const FPS: u32 = 60;
+///
+/// 默认码控那一遍顺带量出另外两样（码控不影响它们，一遍够了）：
+///
+/// - **GOP**：编出来的码流按码流核一遍（[`GopInspector`]）；
+/// - **吞吐**：噪声帧是编码最慢的画面，拿中位耗时折算 px/s。一次只有一帧在编，和会话里
+///   一样（这个编码器不支持流水线编码）。开发机实测这个数比按封顶能报的小得多：GTX 970
+///   的 HEVC 封顶 750M px/s，量出来只有 272M——不量就会虚报近两倍。
+fn measure_burst(codec: Codec, mft: &str) -> Option<Measured> {
+    const WIDTH: u32 = BURST_PROBE_WIDTH;
+    const HEIGHT: u32 = BURST_PROBE_HEIGHT;
+    const BITRATE: u32 = BURST_PROBE_BITRATE;
+    const FPS: u32 = BURST_PROBE_FPS;
     /// 每个方案编多少帧最费码率的画面。
     const HARD_FRAMES: usize = 16;
     /// 噪声画面备几张轮着用：生成一张 1080p 噪声在调试构建下要几百毫秒。
@@ -525,8 +627,8 @@ fn measure_burst(codec: Codec, mft: &str) -> Option<BurstPlan> {
         ..EncoderConfig::default()
     };
 
-    // 按方案建编码器，编一个关键帧加一串噪声帧，返回量到的数和「VBV 设上了没有」。
-    let run = |plan: BurstPlan| -> Option<(BurstSample, bool)> {
+    // 按方案建编码器，编一个关键帧加一串噪声帧
+    let run = |plan: BurstPlan| -> Option<BurstRun> {
         upload_nv12(
             &shared,
             &resource,
@@ -550,14 +652,17 @@ fn measure_burst(codec: Codec, mft: &str) -> Option<BurstPlan> {
         if detected != Some(true) {
             return None;
         }
+        let mut gop = GopInspector::new(codec);
+        gop.feed(&first.data);
         let mut sample = BurstSample {
             idr_bytes: first.data.len(),
             max_frame_bytes: first.data.len(),
             bps: 0,
         };
-        let accepted = encoder.info().vbv_accepted;
+        let vbv_accepted = encoder.info().vbv_accepted;
         let mut ts = SteppingTimestamp::new(FPS);
         let mut total = 0usize;
+        let mut micros = Vec::with_capacity(HARD_FRAMES);
         for index in 0..HARD_FRAMES {
             frame.timestamp = Timestamp(ts.next());
             upload_nv12(
@@ -567,42 +672,61 @@ fn measure_burst(codec: Codec, mft: &str) -> Option<BurstPlan> {
                 HEIGHT,
                 &noise[index % noise.len()],
             );
+            let started = Instant::now();
             let (encoded, _) = encoder.encode_frame(&frame, false, deadline(&frame)).ok()?;
+            micros.push(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
+            gop.feed(&encoded.data);
             total += encoded.data.len();
             sample.max_frame_bytes = sample.max_frame_bytes.max(encoded.data.len());
         }
         sample.bps = total as u64 * 8 * u64::from(FPS) / HARD_FRAMES as u64;
-        Some((sample, accepted))
+        Some(BurstRun {
+            sample,
+            vbv_accepted,
+            gop: gop.summary(),
+            micros,
+        })
     };
 
-    let default = run(BurstPlan::Default)?.0;
+    let default = run(BurstPlan::Default)?;
+    let gop = default.gop;
+    let throughput = default.throughput();
     for window_ms in BURST_WINDOWS_MS {
-        if let Some((sample, true)) = run(BurstPlan::Vbv(window_ms)) {
-            if burst_window_passes(&sample, &default, BITRATE) {
+        if let Some(run) = run(BurstPlan::Vbv(window_ms)).filter(|run| run.vbv_accepted) {
+            let sample = &run.sample;
+            if burst_window_passes(sample, &default.sample, BITRATE) {
                 tracing::info!(
                     "[encoder] {mft}（{codec:?}）突发上限实测：VBV {window_ms} ms 可用（首帧 {} / 默认码控 {} 字节，最大帧 {} / {} 字节，噪声画面 {} / {} bps）",
                     sample.idr_bytes,
-                    default.idr_bytes,
+                    default.sample.idr_bytes,
                     sample.max_frame_bytes,
-                    default.max_frame_bytes,
+                    default.sample.max_frame_bytes,
                     sample.bps,
-                    default.bps
+                    default.sample.bps
                 );
-                return Some(BurstPlan::Vbv(window_ms));
+                return Some(Measured {
+                    burst: BurstPlan::Vbv(window_ms),
+                    gop: Some(gop),
+                    throughput,
+                });
             }
             tracing::info!(
                 "[encoder] {mft}（{codec:?}）突发上限实测：VBV {window_ms} ms 不行（首帧 {} / 默认码控 {} 字节，最大帧 {} / {} 字节，噪声画面 {} / {} bps）",
                 sample.idr_bytes,
-                default.idr_bytes,
+                default.sample.idr_bytes,
                 sample.max_frame_bytes,
-                default.max_frame_bytes,
+                default.sample.max_frame_bytes,
                 sample.bps,
-                default.bps
+                default.sample.bps
             );
         }
     }
     tracing::info!("[encoder] {mft}（{codec:?}）突发上限实测：设 VBV 没好处，按默认码控");
-    Some(BurstPlan::Default)
+    Some(Measured {
+        burst: BurstPlan::Default,
+        gop: Some(gop),
+        throughput,
+    })
 }
 
 /// 建编码器时在候选里挑哪一个。
@@ -921,9 +1045,12 @@ impl MfEncoder {
                 .SetInputType(0, &in_type, 0)
                 .map_err(mf_err("设置输入类型失败"))?;
 
-            // 编码参数：码控 + 低延迟 + 单参考帧 + 无 B 帧 + GOP——不支持的键跳过
-            // （部分驱动 / 软件编码器只实现 ICodecAPI 的子集，拒绝属常态）。默认码控在这里
-            // 写（类型之后）；设了 VBV 的已经在类型之前写完。
+            // 编码参数：码控 + 低延迟 + 单参考帧 + 闭合 GOP（无 B 帧、不开开放 GOP）——不支持
+            // 的键跳过（部分驱动 / 软件编码器只实现 ICodecAPI 的子集，拒绝属常态）。默认码控
+            // 在这里写（类型之后）；设了 VBV 的已经在类型之前写完。
+            // core 的管线按「一帧进一帧出、先编的先到」运转：B 帧要等后面的帧才能出，前导
+            // 图像参照的是关键帧之前的画面，都是开放 GOP 的重排。参数听没听由能力探测按
+            // 码流核对（`GopInspector`），不听的编码器不用。
             let applied = early_rate_control.unwrap_or_else(|| {
                 let applied = apply_cbr(&codec, None, cfg.bitrate_bps);
                 tracing::info!(
@@ -937,6 +1064,9 @@ impl MfEncoder {
             let _ = set_bool(&codec, &CODECAPI_AVLowLatencyMode);
             let _ = set_u32(&codec, &CODECAPI_AVEncVideoMaxNumRefFrame, 1);
             let _ = set_u32(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+            // H.264 / HEVC 的开放 GOP 开关（MPEG-2 时代传下来的键，0 = 闭合）。开发机上四个
+            // 编码器不设也只出闭合的 IDR，别的显卡不保证，认这个键的都关上
+            let _ = set_u32(&codec, &CODECAPI_AVEncMPVGOPOpen, 0);
             if cfg.codec == Codec::Av1 {
                 // 屏幕内容场景：让 AV1 用上调色板 / 块内拷贝这类工具（文字更清楚），
                 // 参考 Chromium 对 Intel AV1 的做法；驱动不支持就跳过
@@ -1727,28 +1857,24 @@ fn av1_first_frame_is_key(data: &[u8]) -> Option<bool> {
     None
 }
 
-/// AV1 的 `leb128()`：低 7 位是数值，最高位表示后面还有字节。返回 `(值, 用了几字节)`。
-fn read_leb128(data: &[u8]) -> Option<(u32, usize)> {
-    let mut value: u64 = 0;
-    for (used, byte) in data.iter().take(8).enumerate() {
-        value |= u64::from(byte & 0x7F) << (7 * used);
-        if byte & 0x80 == 0 {
-            return u32::try_from(value).ok().map(|value| (value, used + 1));
-        }
-    }
-    None
-}
+/// AV1 的 `leb128()` 在 [`crate::bitstream`] 里（码流核对也用它）。
+use crate::bitstream::read_leb128;
 
 /// 编码档自测的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderProbe {
+    /// 上报的吞吐上限（px/s）。硬件档：codec 保守封顶、驱动自报、实测三者取小；软件档：
+    /// 按实测中位耗时折算，再压到保守上限以内。
+    pub pixel_rate: u64,
+    /// 实测出来的吞吐上限（px/s，留过余量、没压封顶），诊断打印用；没量到是 `None`。
+    pub measured_pixel_rate: Option<u64>,
     /// 实际选中的编码 MFT。
     pub info: EncoderInfo,
-    /// 推荐吞吐上限（px/s）：硬件档取驱动自报与保守值的较小者；软件档按实测中位耗时折算，
-    /// 再压到保守上限以内。
-    pub pixel_rate: u64,
     /// 这台编码器实测出来的突发上限方案（软件档不测，恒为默认）。
     pub burst: BurstPlan,
+    /// 探测时编的那几帧按码流核出来的 GOP 构成（[`GopSummary::is_closed`] 的才放行）；
+    /// 硬件档没量成时为 `None`（没有证据，也没拦）。
+    pub gop: Option<GopSummary>,
 }
 
 /// 软件档量吞吐时编的帧数（首帧之后）。
@@ -1756,11 +1882,31 @@ const MEASURE_FRAMES: u8 = 12;
 /// 探测时一帧的编码预算（微秒）：比会话宽得多，探测问的是「行不行」不是「快不快」。
 const PROBE_BUDGET_US: u32 = 2_000_000;
 
+/// 这台编码器的码流不是闭合 GOP、或者带重排（B 片 / 前导图像 / 隐藏关键帧）：不能用。
+///
+/// core 的管线按「一帧进一帧出、先编的先到」运转（E3 / E4），带重排的编码器会等后面的帧，
+/// 表现为每帧超时、不停地请求关键帧。参数写在建编码器时（关 B 帧、关开放 GOP），这里按
+/// 码流核对它听没听——这台机器上见过「返回成功却没存下」的编码器。
+fn require_closed_gop(info: &EncoderInfo, gop: &GopSummary) -> Result<()> {
+    if gop.is_closed() {
+        return Ok(());
+    }
+    tracing::warn!(
+        "[encoder] {} 吐出的码流不是闭合 GOP 或带重排（{gop}），这一档不用",
+        info.mft
+    );
+    Err(Error::InvalidConfig(format!(
+        "{} 吐出的码流不是闭合 GOP 或带重排（{gop}）",
+        info.mft
+    )))
+}
+
 /// 真建一个编码器、真编几帧，确认这一档在本机真能用。
 ///
-/// 三件事都成立才算过：建得起来、吐得出码流、吐出来的关键帧认得出来（认不出关键帧的
-/// 编码器不能用——解码端会一直等关键帧）。软件档再编十几帧量一下中位耗时，用来定它的
-/// 吞吐上限。硬件档过完自测，顺便把它的突发上限量出来（[`probe_burst`]，每台只量一次）。
+/// 四件事都成立才算过：建得起来、吐得出码流、吐出来的关键帧认得出来（认不出关键帧的
+/// 编码器不能用——解码端会一直等关键帧）、码流是闭合 GOP 没有重排（[`require_closed_gop`]）。
+/// 软件档再编十几帧量一下中位耗时，用来定它的吞吐上限。硬件档过完自测，顺便把它的突发
+/// 上限量出来（[`probe_burst`]，每台只量一次），GOP 也是在那十几帧上核的。
 /// 探测用合成纹理，不经过采集，锁屏 / 熄屏时也能跑。
 pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderProbe> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
@@ -1812,19 +1958,28 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
     }
     let info = encoder.info().clone();
     if info.hardware {
-        // 自测过了：把会话让出来，再量这台编码器的突发上限（要再建几个编码器）
+        // 自测过了：把会话让出来，再量这台编码器的突发上限、吞吐和 GOP（要再建几个编码器）
         drop(encoder);
         let burst = probe_burst(cfg.codec, &info.mft);
+        let gop = gop_summary(cfg.codec, &info.mft);
+        if let Some(gop) = &gop {
+            require_closed_gop(&info, gop)?;
+        }
+        let measured_pixel_rate = measured_throughput(cfg.codec, &info.mft);
         return Ok(EncoderProbe {
-            pixel_rate: info.pixel_rate(),
+            pixel_rate: hardware_pixel_rate(&info, measured_pixel_rate),
+            measured_pixel_rate,
             burst,
             info,
+            gop,
         });
     }
 
     // 软件档：换着画面再编若干帧（画面不变的话 P 帧全是跳过，量不出真实开销），
-    // 取中位耗时。读回 + 编码都算在里面。
+    // 取中位耗时。读回 + 编码都算在里面。GOP 也在这些帧上核。
     let mut micros = Vec::with_capacity(usize::from(MEASURE_FRAMES));
+    let mut gop = GopInspector::new(cfg.codec);
+    gop.feed(&first.data);
     for index in 1..=MEASURE_FRAMES {
         upload_nv12(
             &shared,
@@ -1844,13 +1999,20 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
                 info.mft
             )));
         }
+        gop.feed(&encoded.data);
     }
     micros.sort_unstable();
     let median = micros[micros.len() / 2];
+    let gop = gop.summary();
+    require_closed_gop(&info, &gop)?;
+    let median = u64::try_from(median).unwrap_or(u64::MAX);
+    let measured_pixel_rate = measured_pixel_rate(width, height, median);
     Ok(EncoderProbe {
-        pixel_rate: software_pixel_rate(width, height, u64::try_from(median).unwrap_or(u64::MAX)),
+        pixel_rate: software_pixel_rate(width, height, median),
+        measured_pixel_rate,
         burst: BurstPlan::Default,
         info,
+        gop: Some(gop),
     })
 }
 
@@ -1936,12 +2098,32 @@ pub fn encode_test_stream(
 }
 
 /// 软件编码档的吞吐上限（px/s）：按实测中位耗时折算，留两成余量，再压到保守上限以内。
+/// 按实测的单帧中位耗时折算吞吐（px/s），留两成余量：`像素数 ÷ 耗时 × 0.8`。
+/// 没量到（耗时为 0）返回 `None`。
+fn measured_pixel_rate(width: u32, height: u32, median_encode_us: u64) -> Option<u64> {
+    (median_encode_us > 0)
+        .then(|| u64::from(width) * u64::from(height) * 1_000_000 * 4 / (median_encode_us * 5))
+}
+
+/// 软件编码档的吞吐上限（px/s）：按实测中位耗时折算（[`measured_pixel_rate`]），再压到
+/// 保守上限 [`SW_PIXEL_RATE`] 以内；没量到按上限。
 fn software_pixel_rate(width: u32, height: u32, median_encode_us: u64) -> u64 {
-    if median_encode_us == 0 {
-        return SW_PIXEL_RATE;
-    }
-    let measured = u64::from(width) * u64::from(height) * 1_000_000 * 4 / (median_encode_us * 5);
-    measured.min(SW_PIXEL_RATE)
+    measured_pixel_rate(width, height, median_encode_us)
+        .unwrap_or(SW_PIXEL_RATE)
+        .min(SW_PIXEL_RATE)
+}
+
+/// 硬件编码档上报的吞吐上限（px/s）：codec 的保守封顶、驱动自报（[`EncoderInfo::pixel_rate`]
+/// 两者取小）和实测吞吐三者里最小的。没量到（[`None`]）就只剩前两个。
+///
+/// 实测是必须的：保守封顶只是「这台编码器大概能到哪」的猜测。开发机的 GTX 970 上，HEVC
+/// 按封顶是 600M px/s，量出来只有 272M——core 拿这个数判定「120 fps 时这个 codec 顶不顶得住」，
+/// 虚报了就会给它选一个编不过来的档。
+fn hardware_pixel_rate(info: &EncoderInfo, measured: Option<u64>) -> u64 {
+    measured.map_or_else(
+        || info.pixel_rate(),
+        |measured| info.pixel_rate().min(measured),
+    )
 }
 
 /// 合成帧的时间戳：从 1 µs 起、按帧率的帧间隔逐帧推进（真采集的帧间隔由采集端给）。
@@ -2074,8 +2256,9 @@ fn desktop_nv12(width: u32, height: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        av1_first_frame_is_key, detect_keyframe, h264_first_slice_is_idr, hevc_first_slice_is_idr,
-        read_leb128, software_pixel_rate, synthetic_nv12, EncoderInfo, EncoderTier, SW_PIXEL_RATE,
+        av1_first_frame_is_key, detect_keyframe, h264_first_slice_is_idr, hardware_pixel_rate,
+        hevc_first_slice_is_idr, measured_pixel_rate, read_leb128, software_pixel_rate,
+        synthetic_nv12, EncoderInfo, EncoderTier, SW_PIXEL_RATE,
     };
     use rc_encode::{Codec, EncoderConfig};
     use rc_types::Resolution;
@@ -2191,7 +2374,7 @@ mod tests {
     }
 
     #[test]
-    fn pixel_rate_takes_the_smaller_of_the_driver_report_and_the_tier_ceiling() {
+    fn pixel_rate_by_model_takes_the_smaller_of_the_driver_report_and_the_tier_ceiling() {
         let nvidia = EncoderInfo {
             codec: Codec::Hevc,
             mft: "NVIDIA HEVC Encoder MFT".into(),
@@ -2203,17 +2386,17 @@ mod tests {
         };
         // 驱动报得比保守值低：信驱动的（弱显卡扛不动就是扛不动）
         assert_eq!(nvidia.pixel_rate(), 400_000_000);
-        // 驱动报得再高，也不超过档位的保守值
+        // 驱动报得再高，也不超过档位的保守值（HEVC 750M，和 core 的默认能力表一致）
         let boastful = EncoderInfo {
             reported_pixel_rate: Some(1_000_000_000),
             ..nvidia.clone()
         };
-        assert_eq!(boastful.pixel_rate(), 600_000_000, "HEVC 硬件档的保守值");
+        assert_eq!(boastful.pixel_rate(), 750_000_000, "HEVC 硬件档的封顶");
         let quiet = EncoderInfo {
             reported_pixel_rate: Some(0),
             ..nvidia.clone()
         };
-        assert_eq!(quiet.pixel_rate(), 600_000_000, "驱动没报按保守值");
+        assert_eq!(quiet.pixel_rate(), 750_000_000, "驱动没报按封顶");
         let software = EncoderInfo {
             hardware: false,
             reported_pixel_rate: Some(9_000_000_000),
@@ -2237,11 +2420,48 @@ mod tests {
         );
         // 每帧 20 ms：折算 83M，压到保守上限
         assert_eq!(software_pixel_rate(1920, 1080, 20_000), SW_PIXEL_RATE);
+        // 没量到按上限
         assert_eq!(
             software_pixel_rate(640, 360, 0),
             SW_PIXEL_RATE,
             "没量到按上限"
         );
+    }
+
+    #[test]
+    fn hardware_pixel_rate_takes_the_smallest_of_ceiling_driver_and_measurement() {
+        let mut info = EncoderInfo {
+            codec: Codec::Hevc,
+            mft: "测试编码器".into(),
+            hardware: true,
+            reported_pixel_rate: None,
+            force_keyframe: true,
+            vbv_bytes: None,
+            vbv_accepted: false,
+        };
+        // 没量到：按封顶（HEVC 750M，和 core 的默认能力表一致）
+        assert_eq!(hardware_pixel_rate(&info, None), 750_000_000);
+        // 开发机的实测：HEVC 1080p 噪声帧 7.6 ms 一帧
+        let measured = measured_pixel_rate(1920, 1080, 7_600).unwrap();
+        assert_eq!(hardware_pixel_rate(&info, Some(measured)), measured);
+        assert!(measured < 300_000_000, "实测 {measured}");
+        // 驱动自报 400M：和实测（约 218M）取小
+        info.reported_pixel_rate = Some(400_000_000);
+        assert_eq!(hardware_pixel_rate(&info, Some(measured)), measured);
+        // 实测比驱动自报还快：按驱动自报
+        info.reported_pixel_rate = Some(100_000_000);
+        assert_eq!(hardware_pixel_rate(&info, Some(measured)), 100_000_000);
+        assert_eq!(hardware_pixel_rate(&info, None), 100_000_000);
+    }
+
+    #[test]
+    fn measured_pixel_rate_leaves_a_fifth_as_margin() {
+        // 1080p 每帧 4.4 ms：468M px/s，留两成余量后 374M
+        assert_eq!(
+            measured_pixel_rate(1920, 1080, 4_435),
+            Some(2_073_600 * 1_000_000 * 4 / (4_435 * 5))
+        );
+        assert_eq!(measured_pixel_rate(1920, 1080, 0), None);
     }
 
     #[test]
@@ -2527,6 +2747,208 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// 实机：本机每一档编码器（硬件、软件 × H.264 / HEVC / AV1）吐出来的码流都是闭合 GOP、
+    /// 没有重排——逐帧按码流读片类型和随机接入点种类，中途再要一个关键帧。顺带把编码器里
+    /// B 帧 / 开放 GOP / 参考帧几个参数读回来。
+    /// `cargo test -p rc-encode-mf gop_is_closed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn gop_is_closed_on_every_encoder() {
+        use super::*;
+        use crate::bitstream::GopInspector;
+        use windows::Win32::Media::MediaFoundation::CODECAPI_AVEncMPVGOPOpen;
+
+        let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
+            .expect("COM");
+        let shared = SharedDevice::get().expect("D3D11");
+        let (width, height) = (1920u32, 1080u32);
+        let mut open = Vec::new();
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            for tier in [EncoderTier::Hardware, EncoderTier::Software] {
+                let cfg = EncoderConfig {
+                    codec,
+                    resolution: Resolution::new(width, height),
+                    fps: 60,
+                    bitrate_bps: 14_000_000,
+                    ..EncoderConfig::default()
+                };
+                let Ok(mut encoder) = MfEncoder::with_tier(cfg, tier) else {
+                    eprintln!("{codec:?} {tier:?}: 这一档没有");
+                    continue;
+                };
+                let source = shared.create_nv12_texture(width, height).unwrap();
+                let resource: super::ID3D11Resource = source.clone().cast().unwrap();
+                let mut frame = CapturedFrame {
+                    texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
+                    timestamp: Timestamp(1),
+                    dirty: None,
+                    seq: rc_types::CaptureSeq(1),
+                    is_repeat: false,
+                    resource_guard: None,
+                };
+                let mut ts = SteppingTimestamp::new(60);
+                let mut gop = GopInspector::new(codec);
+                let mut frames = Vec::new();
+                let mut first_frame = Vec::new();
+                for index in 0..48u8 {
+                    if index > 0 {
+                        frame.timestamp = Timestamp(ts.next());
+                        upload_nv12(
+                            &shared,
+                            &resource,
+                            width,
+                            height,
+                            &synthetic_nv12(width, height, index),
+                        );
+                    }
+                    let deadline = Timestamp(frame.timestamp.0 + PROBE_BUDGET_US);
+                    let (encoded, _) = encoder
+                        .encode_frame(&frame, index == 0 || index == 24, deadline)
+                        .unwrap_or_else(|err| panic!("{codec:?} {tier:?} 第 {index} 帧：{err}"));
+                    if index == 0 {
+                        first_frame = encoded.data.clone();
+                    }
+                    let picture = gop.feed(&encoded.data);
+                    frames.push(format!(
+                        "{:?}",
+                        picture.map(|p| (p.access, p.slices, p.leading_slices, p.hidden_keyframe))
+                    ));
+                }
+                let supported =
+                    |key: &super::GUID| unsafe { encoder.codec.IsSupported(key) }.is_ok();
+                eprintln!(
+                    "{codec:?} {tier:?} {}：认 B 帧开关 {} / 开放 GOP 开关 {}；读回 B 帧 {:?} / 开放 GOP {:?} / 参考帧 {:?}；{}",
+                    encoder.info().mft,
+                    supported(&CODECAPI_AVEncMPVDefaultBPictureCount),
+                    supported(&CODECAPI_AVEncMPVGOPOpen),
+                    read_rate_u32(&encoder.codec, &CODECAPI_AVEncMPVDefaultBPictureCount),
+                    read_rate_u32(&encoder.codec, &CODECAPI_AVEncMPVGOPOpen),
+                    read_rate_u32(&encoder.codec, &CODECAPI_AVEncVideoMaxNumRefFrame),
+                    gop.summary()
+                );
+                eprintln!("  逐帧：{}", frames.join(" "));
+                if std::env::var_os("RC_TEST_DUMP_NAL").is_some() {
+                    dump_nals(codec, "首帧", &first_frame);
+                }
+                if !gop.summary().is_closed() {
+                    open.push(format!("{codec:?} {tier:?} {}", encoder.info().mft));
+                }
+            }
+        }
+        assert!(open.is_empty(), "不是闭合 GOP 或带重排：{open:?}");
+    }
+
+    /// 实机：各档硬件编码器的实际吞吐（单帧编码耗时，一次只有一帧在编——和会话里一样）。
+    /// 换着画面编噪声帧，量每帧 `encode_frame` 的耗时，折成 px/s，和上报的吞吐上限对照。
+    /// `cargo test -p rc-encode-mf hardware_encode_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn hardware_encode_throughput() {
+        use super::*;
+        let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
+            .expect("COM");
+        let shared = SharedDevice::get().expect("D3D11");
+        for (width, height) in [(1920u32, 1080u32), (2560u32, 1440u32)] {
+            let noise: Vec<Vec<u8>> = (0..4)
+                .map(|index| synthetic_nv12(width, height, 200 + index))
+                .collect();
+            for codec in [Codec::H264, Codec::Hevc] {
+                let cfg = EncoderConfig {
+                    codec,
+                    resolution: Resolution::new(width, height),
+                    fps: 120,
+                    bitrate_bps: 60_000_000,
+                    ..EncoderConfig::default()
+                };
+                let Ok(mut encoder) = MfEncoder::with_tier(cfg, EncoderTier::Hardware) else {
+                    eprintln!("{codec:?}: 没有硬件编码器");
+                    continue;
+                };
+                let source = shared.create_nv12_texture(width, height).unwrap();
+                let resource: super::ID3D11Resource = source.clone().cast().unwrap();
+                let mut frame = CapturedFrame {
+                    texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
+                    timestamp: Timestamp(1),
+                    dirty: None,
+                    seq: rc_types::CaptureSeq(1),
+                    is_repeat: false,
+                    resource_guard: None,
+                };
+                let mut ts = SteppingTimestamp::new(120);
+                let mut micros = Vec::new();
+                let mut bytes = 0usize;
+                for index in 0..61u8 {
+                    frame.timestamp = Timestamp(ts.next());
+                    upload_nv12(
+                        &shared,
+                        &resource,
+                        width,
+                        height,
+                        &noise[usize::from(index) % 4],
+                    );
+                    let deadline = Timestamp(frame.timestamp.0 + PROBE_BUDGET_US);
+                    let started = Instant::now();
+                    let (encoded, _) = encoder.encode_frame(&frame, index == 0, deadline).unwrap();
+                    let elapsed = started.elapsed().as_micros();
+                    if index == 0 {
+                        // 首帧是关键帧，另算
+                        eprintln!(
+                            "  {codec:?} {width}×{height} 首帧（关键帧）：{elapsed} µs，{} 字节",
+                            encoded.data.len()
+                        );
+                        continue;
+                    }
+                    micros.push(elapsed);
+                    bytes += encoded.data.len();
+                }
+                micros.sort_unstable();
+                let at = |q: usize| micros[(micros.len() - 1) * q / 100];
+                let median_us = at(50);
+                let px = u64::from(width) * u64::from(height);
+                eprintln!(
+                    "{codec:?} {} {width}×{height}（{} 帧）：单帧耗时 p50 {median_us} µs / p95 {} µs / 最大 {} µs → p50 吞吐 {:.0} M px/s；码流 {:.1} Mbps；上报上限 {} px/s",
+                    encoder.info().mft,
+                    micros.len(),
+                    at(95),
+                    micros[micros.len() - 1],
+                    px as f64 / median_us as f64,
+                    bytes as f64 * 8.0 / 1e6 / micros.len() as f64 * 120.0,
+                    encoder.info().pixel_rate()
+                );
+            }
+        }
+    }
+
+    /// 实机测试排错用（`RC_TEST_DUMP_NAL=1`）：把一个访问单元里的 NAL 单元逐个打出来
+    /// （类型、长度、前 24 字节），好对着码流手工核对片头的读法。
+    fn dump_nals(codec: Codec, label: &str, data: &[u8]) {
+        let mut starts = Vec::new();
+        let mut at = 0;
+        while at + 3 <= data.len() {
+            if data[at..at + 3] == [0, 0, 1] {
+                starts.push(at + 3);
+                at += 3;
+            } else {
+                at += 1;
+            }
+        }
+        for (index, &start) in starts.iter().enumerate() {
+            let stop = starts.get(index + 1).map_or(data.len(), |next| next - 3);
+            let nal = &data[start..stop];
+            let kind = match codec {
+                Codec::Av1 => (nal[0] >> 3) & 0x0F,
+                Codec::Hevc => (nal[0] >> 1) & 0x3F,
+                Codec::H264 => nal[0] & 0x1F,
+            };
+            let head = nal.len().min(24);
+            eprintln!(
+                "    {label} NAL 类型 {kind}：{} 字节，{:02X?}",
+                nal.len(),
+                &nal[..head]
+            );
         }
     }
 

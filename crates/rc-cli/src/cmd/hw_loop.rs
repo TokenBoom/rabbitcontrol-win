@@ -164,6 +164,7 @@ pub fn run(
     // 跑到一半要一个关键帧
     let idr_at = frames / 2;
     let mut stats = Stats::default();
+    let mut gop = rc_encode_mf::GopInspector::new(codec.codec());
     let started = Instant::now();
     for index in 0..frames {
         let luma = 16 + index * 219 / frames;
@@ -197,6 +198,7 @@ pub fn run(
             .map_err(|err| format!("第 {} 帧编码失败：{err}", index + 1))?;
         stats.encode.add(running.finish());
         stats.encode.bytes += encoded.data.len();
+        gop.feed(&encoded.data);
 
         let running = Running::start();
         let output = decoder
@@ -276,6 +278,17 @@ pub fn run(
         verdict(&stats.decode, frames),
     );
     println!("实测 {:.1} fps", frames as f64 / elapsed.as_secs_f64());
+    // GOP：按码流核一遍（有没有 B 片、前导图像、隐藏关键帧），能力探测用的同一套读法
+    let gop = gop.summary();
+    println!(
+        "GOP 核对（按码流）：{}——{}",
+        gop,
+        if gop.is_closed() {
+            "闭合、无重排"
+        } else {
+            "不是闭合 GOP 或带重排"
+        }
+    );
     if stats.decoded != frames {
         return Err(format!("只解出 {}/{frames} 帧", stats.decoded));
     }
