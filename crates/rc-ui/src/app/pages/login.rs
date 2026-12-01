@@ -191,14 +191,12 @@ impl App {
             Ok(port) => port,
             Err(err) => return self.label(error_name, &err),
         };
-        let relay_port = match settings::parse_port(
-            &relay_input,
-            server_config::DEFAULT_RELAY_PORT,
-            "中继端口",
-        ) {
-            Ok(port) => port,
-            Err(err) => return self.label(error_name, &err),
-        };
+        let relay_port =
+            match settings::parse_port(&relay_input, server_config::DEFAULT_RELAY_PORT, "中继端口")
+            {
+                Ok(port) => port,
+                Err(err) => return self.label(error_name, &err),
+            };
 
         self.set_busy(true)?;
         self.label(error_name, "正在连接并校验服务器…")?;
