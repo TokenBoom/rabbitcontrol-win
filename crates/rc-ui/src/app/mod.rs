@@ -834,6 +834,13 @@ impl App {
                 crate::ui::cursor::set_hovering(false);
                 Ok(())
             }))?;
+            // 舞台拿到焦点（切回会话窗口、Alt+Tab 回来）也刷新一遍光标：切换窗口时系统会把
+            // 光标设回默认值，指针没动就不会再有光标消息（core v0.2.18「不点击也刷新」，
+            // 会话窗口过程里的 WM_SETFOCUS / WM_ACTIVATE 是同一件事的另一半）
+            panel_hover.GotFocus(RoutedEventHandler::new(|_, _| {
+                crate::ui::cursor::refresh();
+                Ok(())
+            }))?;
         }
         {
             // 键盘：挂在 SessionStage（面板获得焦点或点击后生效）。

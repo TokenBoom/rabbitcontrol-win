@@ -467,6 +467,11 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             wake_main(3);
             LRESULT(0)
         }
+        WM_SETFOCUS | WM_ACTIVATE => {
+            // 窗口回到前台、指针没动：把舞台上该显示的光标再设一遍（见 `ui::cursor::refresh`）
+            super::cursor::refresh();
+            DefWindowProcW(hwnd, msg, w, l)
+        }
         WM_SETCURSOR => {
             // 兜底：消息循环已经把派给输入站点的那一份吃掉了；有谁把这条消息送到顶层窗口
             // （指针在舞台上）也按策略设。其余交给默认处理（状态条、缩放边框）

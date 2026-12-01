@@ -181,6 +181,16 @@ pub fn set_policy(policy: CursorPolicy) {
     sync(was);
 }
 
+/// 会话窗口被激活 / 舞台获得焦点之后把光标再设一遍（core v0.2.18，对齐 macOS 的「不点击也
+/// 刷新」）。切换窗口时系统会把光标设回窗口类的默认值，而指针没动就不会再来 `WM_SETCURSOR`——
+/// 这时舞台上显示的是箭头而不是远端的形状，得我们自己补上。指针不在舞台上、或者策略是
+/// 「不管」时什么都不做。
+pub fn refresh() {
+    if takeover() {
+        set_cursor(current_cursor());
+    }
+}
+
 /// 接管开始 / 结束之后把光标设对。开始：设成该显示的；结束（指针离开了舞台，或者策略变回
 /// 默认）：显式设回系统箭头——XAML 未必会自己设。
 fn sync(was: bool) {
@@ -194,6 +204,9 @@ fn sync(was: bool) {
 }
 
 /// 记下一个远端形状。带了位图、又没见过的，建成系统光标存起来。
+///
+/// 位图全透明的（`RemoteCursor::image` 给 `None`）不存：策略说是「远端形状」而形状表里没有，
+/// [`current_cursor`] 就退回系统箭头——被控端偶尔推来的「隐形」形状不会把本地的光标弄没。
 pub fn remember_shape(cursor: &RemoteCursor) {
     let Some(image) = cursor.image() else {
         return;
@@ -303,5 +316,42 @@ mod tests {
         assert!(!takeover());
         assert!(SHAPES.with(|shapes| shapes.borrow().is_empty()));
         HOVERING.with(|cell| cell.set(false));
+    }
+
+    #[test]
+    fn a_fully_transparent_shape_falls_back_to_the_arrow() {
+        // 被控端推来一张全透明的「隐形」形状（core v0.2.18 的智能鼠标修复）：不建系统光标，
+        // 策略哪怕指到它，显示的也是系统箭头，本地的光标不会没了
+        let cursor = RemoteCursor {
+            visible: true,
+            has_custom_shape: true,
+            shape_id: 7,
+            width: 2,
+            height: 2,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_b64: Some(rc_client_core::display_ctrl::base64_encode(&[0; 16])),
+        };
+        assert!(cursor.image().is_none(), "全透明的位图当作没有形状");
+        remember_shape(&cursor);
+        assert!(!SHAPES.with(|shapes| shapes.borrow().contains_key(&7)));
+        POLICY.with(|cell| cell.set(CursorPolicy::RemoteShape { shape_id: 7 }));
+        HOVERING.with(|cell| cell.set(true));
+        assert_eq!(current_cursor(), arrow().0, "形状表里没有：退回箭头");
+        // 聚焦刷新在接管中就是再设一遍同一个光标，不会藏起来
+        refresh();
+        assert_eq!(current_cursor(), arrow().0);
+        POLICY.with(|cell| cell.set(CursorPolicy::Default));
+        HOVERING.with(|cell| cell.set(false));
+    }
+
+    #[test]
+    fn refresh_outside_the_stage_is_a_no_op() {
+        POLICY.with(|cell| cell.set(CursorPolicy::Hidden));
+        HOVERING.with(|cell| cell.set(false));
+        // 指针不在舞台上：不接管，刷新什么都不做（设了藏起来的光标会让别处的指针消失）
+        refresh();
+        assert!(!takeover());
+        POLICY.with(|cell| cell.set(CursorPolicy::Default));
     }
 }

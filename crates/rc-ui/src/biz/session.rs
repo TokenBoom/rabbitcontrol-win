@@ -448,8 +448,13 @@ impl RemoteCursor {
         })
     }
 
-    /// 位图（BGRA、直通 alpha、行从上到下），给系统光标用。没带位图、解不出来、或者长度和
-    /// 尺寸对不上，返回 `None`。
+    /// 位图（BGRA、直通 alpha、行从上到下），给系统光标用。没带位图、解不出来、长度和
+    /// 尺寸对不上，或者**整张全透明**，返回 `None`。
+    ///
+    /// 全透明的位图当它没有形状（core v0.2.18 的智能鼠标修复，与 macOS `session-input.js`
+    /// 的 `maxAlpha === 0` 同一条规则）：被控端偶尔会推来一张看不见的「隐形」形状，拿它建
+    /// 系统光标的话本地的指针就没了。规则是「智能跟踪」下**永远不藏本地光标**，没有能用的
+    /// 形状就退回系统箭头；只有「远程光标」模式才藏（光标在画面里）。
     pub fn image(&self) -> Option<rc_win32core::cursor::CursorImage> {
         let rgba = rc_client_core::display_ctrl::base64_decode(self.rgba_b64.as_deref()?)?;
         let expected = (self.width as usize)
@@ -458,7 +463,7 @@ impl RemoteCursor {
         if self.width == 0 || self.height == 0 || self.width > 512 || self.height > 512 {
             return None;
         }
-        if rgba.len() != expected {
+        if rgba.len() != expected || rgba.chunks_exact(4).all(|px| px[3] == 0) {
             return None;
         }
         let bgra: Vec<u8> = rgba
