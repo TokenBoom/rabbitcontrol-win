@@ -15,6 +15,8 @@
 //!   state  <元素名> <视觉状态>   进入指定状态并定格（PointerOver / Pressed / Disabled …）
 //!   state! <元素名> <视觉状态>   同上，但带转场动画（用来核对从一个状态回到另一个状态的过程）
 //!   row    <序号> hover|normal   设备列表里第几行的悬停 / 平时
+//!   hover  in|out                假装指针进了 / 离开了会话舞台（舞台上的系统光标据此接管）
+//!   cursor default|hidden|shape  会话舞台的系统光标按指定策略设：系统默认 / 藏起来 / 演示用的远端形状
 //!   reset                       以上全部恢复
 //!   ```
 //!

@@ -22,19 +22,22 @@
 //!   物理内存总量、操作系统版本。**已实现**。
 //! - **线程耗时** [`thread`]：调用线程的 CPU 时间（判断一段活是不是真在显卡上跑）。
 //!   **已实现**。
+//! - **系统光标** [`cursor`]：此刻光标可不可见、图像是什么（被控端的两种鼠标模式都用，
+//!   core v0.2.16）。**已实现**。
 //! - **主机时钟** [`host_time_us`]：单调微秒时钟，采集帧时间戳与管线时钟的统一基准。
 //!
 //! # 当前状态
 //!
-//! [`ComApartment`]、[`mf`]、[`power`]、[`net`]、[`sysinfo`]、[`thread`] 已实现；
+//! [`ComApartment`]、[`mf`]、[`power`]、[`net`]、[`sysinfo`]、[`thread`]、[`cursor`] 已实现；
 //! [`MessageWindow`] 与 MMCSS 线程 QoS（[`promote_current_thread_qos`]）仍是骨架占位。
 //! unsafe 策略：crate 级 `deny(unsafe_code)`，FFI 边界模块
-//! （`com`/`mf`/`power`/`net`/`sysinfo`）定点 `allow` 并在模块头注明安全不变量。
+//! （`com`/`cursor`/`mf`/`power`/`net`/`sysinfo`）定点 `allow` 并在模块头注明安全不变量。
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
 mod com;
+pub mod cursor;
 pub mod mf;
 pub mod net;
 pub mod power;

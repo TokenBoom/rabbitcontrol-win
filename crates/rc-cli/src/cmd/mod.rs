@@ -37,6 +37,9 @@ pub enum Command {
         /// 采哪块显示器：0 = 主显示器，其余是 `probe` 列出的显示器 ID（多显示器切屏走的就是这条路径）。
         #[arg(long, default_value_t = 0)]
         display: u32,
+        /// 把系统指针画进画面（控制端选「使用被控端鼠标」时的样子）：桌面不动、只动鼠标也该出帧。
+        #[arg(long)]
+        cursor: bool,
     },
     /// 合成帧 → 编码 → 解码 → 读回校验，单独验证编解码链路（不经过采集）。
     HwLoop {
@@ -145,7 +148,8 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             duration,
             settle,
             display,
-        } => capture_probe::run(duration, settle, display).map(|()| ExitCode::SUCCESS),
+            cursor,
+        } => capture_probe::run(duration, settle, display, cursor).map(|()| ExitCode::SUCCESS),
         Command::HwLoop {
             width,
             height,

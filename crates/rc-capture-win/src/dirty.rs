@@ -62,7 +62,7 @@ const MAX_RECTS: usize = 1024;
 
 impl RawRect {
     /// 换成 `Rect` 并裁剪到 `frame` 内。空矩形、上下左右翻了的、完全在画面外的返回 `None`。
-    fn to_rect(self, frame: (u32, u32)) -> Option<Rect> {
+    pub(crate) fn to_rect(self, frame: (u32, u32)) -> Option<Rect> {
         let left = (self.left.max(0) as u32).min(frame.0);
         let top = (self.top.max(0) as u32).min(frame.1);
         let right = (self.right.max(0) as u32).min(frame.0);

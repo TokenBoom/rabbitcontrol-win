@@ -545,6 +545,7 @@
                 </StackPanel>
                 <ComboBox x:Name="QualityBox" Grid.Column="1" Width="150" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
                   <ComboBoxItem Content="自适应"/>
+                  <ComboBoxItem Content="流畅 4 Mbps"/>
                   <ComboBoxItem Content="8 Mbps"/>
                   <ComboBoxItem Content="14 Mbps"/>
                   <ComboBoxItem Content="30 Mbps"/>

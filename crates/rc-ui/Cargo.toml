@@ -22,6 +22,8 @@ tracing.workspace = true
 rc-appcore = { path = "../rc-appcore" }
 rc-platform-win = { path = "../rc-platform-win" }
 rc-d3d11 = { path = "../rc-d3d11" }
+# 会话舞台的系统光标：远端形状 → 系统光标句柄（Win32 调用都在那边）
+rc-win32core = { path = "../rc-win32core" }
 rc-client-core.workspace = true
 rc-session.workspace = true
 rc-tools.workspace = true

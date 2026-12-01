@@ -113,11 +113,16 @@ pub fn build_session_config(
         fps: params.fps,
         bitrate_bps: params.bitrate_bps,
         prefer_hardware: true,
+        // 真后端里再选一次：解码走不走显卡（core v0.2.16 把它和「用不用真后端」拆开了）。
+        // 这台机器解码走不走显卡是能力探测实测出来的，能走就用。
+        prefer_hardware_decode: true,
         // M3.4：rc-clipboard-win 已实装，默认开启（运行时经 SetClipboardEnabled 开关）
         clipboard_enabled: true,
         connection_mode: Default::default(),
         tools_only: false,
-        audio_enabled: false, // M3.5 WASAPI 播放器落地后开启
+        // 远端声音：rc-audio-win 的播放器早就实装了，这里却一直停在「等它落地」——控制端从来没
+        // 播过远端的声音。静音是会话状态条上的开关（SetAudioMuted），偏好记在 ui-prefs.json。
+        audio_enabled: true,
         encrypt_connection: params.encrypt_connection,
         mtls_config: Some(mtls_config),
         owner_grant: None,
@@ -142,31 +147,63 @@ pub fn local_device_name() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
+/// 一个码率档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitratePreset {
+    /// 档位名（与 core `AppPrefs::bitrate_preset` 认的一致）。
+    pub name: &'static str,
+    /// 菜单上的文案。
+    pub label: &'static str,
+    /// 下发的码率（bps）；自适应是 0——不下发固定值，按分辨率与帧率动态调，见
+    /// [`recommended_auto_bitrate`]。
+    pub bps: u32,
+}
+
 /// 码率档位（设置页「画质偏好」与会话窗口「码率」共用，顺序即菜单顺序）。
 ///
-/// 自适应 / 8M / 14M / 30M / 60M / 100M / 150M——后三档是 core v0.2.9 为 Retina 2× 流
-/// （`3024×1964@90` 要 80 Mbps）加的，名字与 core `AppPrefs::bitrate_preset` 认的一致。
-pub const BITRATE_PRESETS: [&str; 7] = ["auto", "8m", "14m", "30m", "60m", "100m", "150m"];
-/// 各档位在菜单上的文案。
-pub const BITRATE_LABELS: [&str; 7] = [
-    "自适应",
-    "8 Mbps",
-    "14 Mbps",
-    "30 Mbps",
-    "60 Mbps",
-    "100 Mbps",
-    "150 Mbps",
-];
-/// 各档位下发的码率；自适应是 0（不下发固定值，按分辨率与帧率动态调，见
-/// [`recommended_auto_bitrate`]）。
-pub const BITRATE_STEPS_BPS: [u32; 7] = [
-    0,
-    8_000_000,
-    14_000_000,
-    30_000_000,
-    60_000_000,
-    100_000_000,
-    150_000_000,
+/// 自适应 / 流畅 4M / 8M / 14M / 30M / 60M / 100M / 150M。「流畅 4M」是 core v0.2.16 加的，
+/// 给弱网用；后三档是 core v0.2.9 为 Retina 2× 流（`3024×1964@90` 要 80 Mbps）加的。
+pub const BITRATE_PRESETS: [BitratePreset; 8] = [
+    BitratePreset {
+        name: "auto",
+        label: "自适应",
+        bps: 0,
+    },
+    BitratePreset {
+        name: "4m",
+        label: "流畅 4 Mbps",
+        bps: 4_000_000,
+    },
+    BitratePreset {
+        name: "8m",
+        label: "8 Mbps",
+        bps: 8_000_000,
+    },
+    BitratePreset {
+        name: "14m",
+        label: "14 Mbps",
+        bps: 14_000_000,
+    },
+    BitratePreset {
+        name: "30m",
+        label: "30 Mbps",
+        bps: 30_000_000,
+    },
+    BitratePreset {
+        name: "60m",
+        label: "60 Mbps",
+        bps: 60_000_000,
+    },
+    BitratePreset {
+        name: "100m",
+        label: "100 Mbps",
+        bps: 100_000_000,
+    },
+    BitratePreset {
+        name: "150m",
+        label: "150 Mbps",
+        bps: 150_000_000,
+    },
 ];
 
 /// 自适应档建连时的起步码率：还不知道流尺寸，先给 core 的默认码率（v0.2.12 起是 14 Mbps，
@@ -177,16 +214,11 @@ pub fn auto_start_bitrate_bps() -> u32 {
 
 /// 码率档位 → bps；自适应与不认识的档位按起步码率（固定档位认不出时不能给 0）。
 pub fn bitrate_preset_to_bps(preset: &str) -> u32 {
-    let fixed = BITRATE_PRESETS
+    BITRATE_PRESETS
         .iter()
-        .zip(BITRATE_STEPS_BPS)
-        .find(|(name, _)| **name == preset)
-        .map_or(0, |(_, bps)| bps);
-    if fixed == 0 {
-        auto_start_bitrate_bps()
-    } else {
-        fixed
-    }
+        .find(|known| known.name == preset)
+        .filter(|known| known.bps > 0)
+        .map_or_else(auto_start_bitrate_bps, |known| known.bps)
 }
 
 /// 自适应档按流像素与帧率的推荐码率（core 的单一真源，与 macOS 同一张表）：
@@ -320,6 +352,125 @@ pub const MOUSE_MODES: [(&str, &str); 3] = [
     ("remote", "远程光标"),
     ("local", "本地光标"),
 ];
+
+/// 远端光标的形状状态：被控端在「智能跟踪」下推来的 `SessionUpdate::CursorShapeState`。
+///
+/// 位图只在**新形状**时带一次（按 `shape_id` 去重），之后只推可见性和标识。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCursor {
+    /// 远端的光标此刻可见。
+    pub visible: bool,
+    /// 有自定义形状（没有就是系统默认的那一张）。
+    pub has_custom_shape: bool,
+    /// 形状标识（像素一样的形状永远同一个数；0 = 没有自定义形状）。
+    pub shape_id: u64,
+    /// 位图宽（像素）。
+    pub width: u32,
+    /// 位图高（像素）。
+    pub height: u32,
+    /// 热点（像素，相对左上角）。
+    pub hotspot_x: i32,
+    /// 热点（像素，相对左上角）。
+    pub hotspot_y: i32,
+    /// 新形状的位图：RGBA8 的 Base64；形状没变时为 `None`。
+    pub rgba_b64: Option<String>,
+}
+
+/// 会话舞台上的系统光标该怎么显示（与 macOS `syncCursorVisibility` 同一套规则）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorPolicy {
+    /// 系统默认光标：本地模式、仅观看、远端光标不可见、或者还没有自定义形状。
+    Default,
+    /// 隐藏本地光标：「远程光标」时光标在画面里，本地的不显示。
+    Hidden,
+    /// 本地指针 + 远端的形状：「智能跟踪」时指针跟着本地鼠标走（画面不动也跟手），
+    /// 形状用被控端推来的那一张。
+    RemoteShape {
+        /// 用哪个形状。
+        shape_id: u64,
+    },
+}
+
+/// 舞台上的系统光标按什么策略显示。
+///
+/// - `remote`：隐藏本地光标，光标在画面里。仅观看的会话也一样——不藏会同时看到两个指针；
+/// - `smart`（而且本端在控制、不是仅观看）：远端光标可见、有自定义形状时用远端的形状；
+///   对端没推过形状、或光标藏着（打字时有些程序会藏光标）就退回系统默认——不能把本地的
+///   光标藏没了，否则用户找不到自己的指针；
+/// - 其余（`local`、仅观看下的 `smart`、旧版被控端没上报模式）：系统默认。
+pub fn cursor_policy(
+    mouse_mode: Option<&str>,
+    cursor: Option<&RemoteCursor>,
+    controlling: bool,
+) -> CursorPolicy {
+    match mouse_mode {
+        Some("remote") => CursorPolicy::Hidden,
+        Some("smart") if controlling => match cursor {
+            Some(cursor) if cursor.visible && cursor.has_custom_shape && cursor.shape_id != 0 => {
+                CursorPolicy::RemoteShape {
+                    shape_id: cursor.shape_id,
+                }
+            }
+            _ => CursorPolicy::Default,
+        },
+        _ => CursorPolicy::Default,
+    }
+}
+
+impl RemoteCursor {
+    /// 从会话更新里取出来；不是光标形状状态返回 `None`。
+    pub fn from_update(update: &SessionUpdate) -> Option<Self> {
+        let SessionUpdate::CursorShapeState {
+            visible,
+            has_custom_shape,
+            shape_id,
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            rgba_b64,
+        } = update
+        else {
+            return None;
+        };
+        Some(Self {
+            visible: *visible,
+            has_custom_shape: *has_custom_shape,
+            shape_id: *shape_id,
+            width: *width,
+            height: *height,
+            hotspot_x: *hotspot_x,
+            hotspot_y: *hotspot_y,
+            rgba_b64: rgba_b64.clone(),
+        })
+    }
+
+    /// 位图（BGRA、直通 alpha、行从上到下），给系统光标用。没带位图、解不出来、或者长度和
+    /// 尺寸对不上，返回 `None`。
+    pub fn image(&self) -> Option<rc_win32core::cursor::CursorImage> {
+        let rgba = rc_client_core::display_ctrl::base64_decode(self.rgba_b64.as_deref()?)?;
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)?;
+        if self.width == 0 || self.height == 0 || self.width > 512 || self.height > 512 {
+            return None;
+        }
+        if rgba.len() != expected {
+            return None;
+        }
+        let bgra: Vec<u8> = rgba
+            .chunks_exact(4)
+            .flat_map(|px| [px[2], px[1], px[0], px[3]])
+            .collect();
+        Some(rc_win32core::cursor::CursorImage {
+            width: self.width,
+            height: self.height,
+            hotspot_x: self.hotspot_x,
+            hotspot_y: self.hotspot_y,
+            bgra,
+        })
+    }
+}
 
 /// 两个尺寸是否是同一档位（都非零，且宽高各差不超过 2 像素——偶数对齐会差 1–2）。
 fn size_matches(a_width: u32, a_height: u32, b_width: u32, b_height: u32) -> bool {
@@ -501,10 +652,14 @@ pub struct SettingGroup {
 }
 
 /// 由被控端能力与当前生效值，算出菜单的各组选项（纯函数，菜单与勾都从它来）。
+///
+/// `watch_only`：仅观看的会话不给人改被控端的鼠标模式（观看者没有控制权，和 macOS 的
+/// 「观看模式下不可修改被控端外设与快捷键设置」一致），那一组置灰。
 pub fn setting_groups(
     quality: &QualityState,
     fps_options: &[u32],
     bitrate_preset: &str,
+    watch_only: bool,
 ) -> Vec<SettingGroup> {
     // 勾的下标按菜单里实际列出的预设算（当前档位不在被控端预设里时，菜单最前面补了一项）
     let presets = menu_presets(quality);
@@ -565,11 +720,11 @@ pub fn setting_groups(
             setting: StreamSetting::Bitrate,
             selected: BITRATE_PRESETS
                 .iter()
-                .position(|preset| *preset == bitrate_preset)
+                .position(|preset| preset.name == bitrate_preset)
                 .unwrap_or(0),
-            options: BITRATE_LABELS
+            options: BITRATE_PRESETS
                 .iter()
-                .map(|label| label.to_string())
+                .map(|preset| preset.label.to_string())
                 .collect(),
             enabled: true,
         },
@@ -584,7 +739,7 @@ pub fn setting_groups(
                 .iter()
                 .map(|(_, label)| label.to_string())
                 .collect(),
-            enabled: true,
+            enabled: !watch_only,
         },
         SettingGroup {
             setting: StreamSetting::Display,
@@ -935,6 +1090,7 @@ mod tests {
 
     #[test]
     fn bitrate_presets_map() {
+        assert_eq!(bitrate_preset_to_bps("4m"), 4_000_000);
         assert_eq!(bitrate_preset_to_bps("8m"), 8_000_000);
         assert_eq!(bitrate_preset_to_bps("14m"), 14_000_000);
         assert_eq!(bitrate_preset_to_bps("30m"), 30_000_000);
@@ -1015,7 +1171,7 @@ mod tests {
 
     #[test]
     fn setting_groups_follow_the_effective_values() {
-        let groups = setting_groups(&sample_quality(), &[30, 60, 120], "14m");
+        let groups = setting_groups(&sample_quality(), &[30, 60, 120], "14m", false);
         let group = |setting| {
             groups
                 .iter()
@@ -1036,6 +1192,7 @@ mod tests {
             group(StreamSetting::Bitrate).options,
             [
                 "自适应",
+                "流畅 4 Mbps",
                 "8 Mbps",
                 "14 Mbps",
                 "30 Mbps",
@@ -1044,7 +1201,7 @@ mod tests {
                 "150 Mbps"
             ]
         );
-        assert_eq!(group(StreamSetting::Bitrate).selected, 2);
+        assert_eq!(group(StreamSetting::Bitrate).selected, 3);
         assert_eq!(
             group(StreamSetting::Codec).options,
             ["跟随当前", "HEVC", "H.264"]
@@ -1065,7 +1222,7 @@ mod tests {
             supported_codecs: Vec::new(),
             ..sample_quality()
         };
-        let codec = setting_groups(&state, &[60], "auto")
+        let codec = setting_groups(&state, &[60], "auto", false)
             .into_iter()
             .find(|g| g.setting == StreamSetting::Codec)
             .expect("编解码组");
@@ -1077,7 +1234,7 @@ mod tests {
     fn retina_menu_highlights_the_logical_hidpi_preset_not_the_stream_pixels() {
         // 预设是逻辑档位、流是物理像素：拿流去比永远对不上，必须按 display_* 匹配
         let quality = retina_quality();
-        let groups = setting_groups(&quality, &[30, 60, 120], "auto");
+        let groups = setting_groups(&quality, &[30, 60, 120], "auto", false);
         let resolution = groups
             .iter()
             .find(|g| g.setting == StreamSetting::Resolution)
@@ -1101,6 +1258,139 @@ mod tests {
         assert_eq!(plain.matched_preset_index(), Some(1));
     }
 
+    fn remote_cursor(shape_id: u64, visible: bool) -> RemoteCursor {
+        RemoteCursor {
+            visible,
+            has_custom_shape: shape_id != 0,
+            shape_id,
+            width: 0,
+            height: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_b64: None,
+        }
+    }
+
+    #[test]
+    fn cursor_policy_follows_the_mouse_mode_like_macos() {
+        let shape = remote_cursor(77, true);
+        // 远程光标：本地藏起来（光标在画面里），不看远端状态
+        assert_eq!(
+            cursor_policy(Some("remote"), Some(&shape), true),
+            CursorPolicy::Hidden
+        );
+        // 智能跟踪：控制中、远端可见、有自定义形状 → 远端的形状
+        assert_eq!(
+            cursor_policy(Some("smart"), Some(&shape), true),
+            CursorPolicy::RemoteShape { shape_id: 77 }
+        );
+        // 远端把光标藏了（打字时程序会这样）、或者没有自定义形状：退回系统默认——
+        // 不能把本地的光标也藏没了，不然用户找不到自己的指针
+        assert_eq!(
+            cursor_policy(Some("smart"), Some(&remote_cursor(77, false)), true),
+            CursorPolicy::Default
+        );
+        assert_eq!(
+            cursor_policy(Some("smart"), Some(&remote_cursor(0, true)), true),
+            CursorPolicy::Default
+        );
+        // 旧版被控端没推过形状
+        assert_eq!(
+            cursor_policy(Some("smart"), None, true),
+            CursorPolicy::Default
+        );
+        // 仅观看 / 还没连上：「智能跟踪」一律系统默认（和 macOS 一致）；「远程光标」照样藏——
+        // 那时光标在画面里，不藏的话会同时看到两个
+        assert_eq!(
+            cursor_policy(Some("smart"), Some(&shape), false),
+            CursorPolicy::Default
+        );
+        assert_eq!(
+            cursor_policy(Some("remote"), Some(&shape), false),
+            CursorPolicy::Hidden
+        );
+        // 本地光标 / 没上报模式
+        assert_eq!(
+            cursor_policy(Some("local"), Some(&shape), true),
+            CursorPolicy::Default
+        );
+        assert_eq!(
+            cursor_policy(None, Some(&shape), true),
+            CursorPolicy::Default
+        );
+    }
+
+    #[test]
+    fn remote_cursor_comes_from_its_update_with_the_bitmap_as_bgra() {
+        let update = SessionUpdate::CursorShapeState {
+            visible: true,
+            has_custom_shape: true,
+            shape_id: 9,
+            width: 2,
+            height: 1,
+            hotspot_x: 1,
+            hotspot_y: 0,
+            rgba_b64: Some(rc_client_core::display_ctrl::base64_encode(&[
+                255, 0, 0, 255, 0, 255, 0, 128,
+            ])),
+        };
+        let cursor = RemoteCursor::from_update(&update).expect("光标形状状态");
+        assert_eq!(cursor.shape_id, 9);
+        let image = cursor.image().expect("位图");
+        assert_eq!(
+            (image.width, image.height, image.hotspot_x, image.hotspot_y),
+            (2, 1, 1, 0)
+        );
+        // 线上传的是 RGBA，系统光标要 BGRA；alpha 原样
+        assert_eq!(image.bgra, vec![0, 0, 255, 255, 0, 255, 0, 128]);
+        // 形状没变的那次更新不带位图
+        assert!(remote_cursor(9, true).image().is_none());
+        // 长度对不上 / 解不出来：不要
+        let mut broken = remote_cursor(9, true);
+        broken.width = 2;
+        broken.height = 1;
+        broken.rgba_b64 = Some(rc_client_core::display_ctrl::base64_encode(&[1, 2, 3]));
+        assert!(broken.image().is_none());
+        broken.rgba_b64 = Some("不是 base64！".into());
+        assert!(broken.image().is_none());
+        // 别的更新里取不到
+        assert!(RemoteCursor::from_update(&SessionUpdate::MouseModeState {
+            mode: "smart".into()
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn watch_only_sessions_cannot_change_the_mouse_mode() {
+        let quality = sample_quality();
+        let group = |watch_only| {
+            setting_groups(&quality, &[60], "auto", watch_only)
+                .into_iter()
+                .find(|g| g.setting == StreamSetting::Mouse)
+                .expect("鼠标模式组")
+        };
+        assert!(group(false).enabled);
+        assert!(!group(true).enabled, "仅观看：不给改被控端的鼠标模式");
+        // 其余各组照常可调（看的人也能选分辨率 / 帧率 / 码率）
+        for g in setting_groups(&quality, &[60], "auto", true) {
+            if g.setting != StreamSetting::Mouse {
+                assert!(g.enabled, "{:?}", g.setting);
+            }
+        }
+    }
+
+    #[test]
+    fn bitrate_menu_lists_the_smooth_4m_tier_right_after_auto() {
+        let groups = setting_groups(&sample_quality(), &[60], "4m", false);
+        let bitrate = groups
+            .iter()
+            .find(|g| g.setting == StreamSetting::Bitrate)
+            .expect("码率组");
+        assert_eq!(bitrate.options[1], "流畅 4 Mbps");
+        assert_eq!(bitrate.selected, 1);
+        assert_eq!(BITRATE_PRESETS.len(), bitrate.options.len());
+    }
+
     #[test]
     fn current_mode_is_added_to_the_menu_when_no_preset_matches() {
         // 切到一个预设之外的档位（比如被控端自动选的）：补一项当前档位在最前面
@@ -1111,7 +1401,7 @@ mod tests {
             height: 2234,
             ..retina_quality()
         };
-        let groups = setting_groups(&quality, &[30, 60], "auto");
+        let groups = setting_groups(&quality, &[30, 60], "auto", false);
         let resolution = groups
             .iter()
             .find(|g| g.setting == StreamSetting::Resolution)

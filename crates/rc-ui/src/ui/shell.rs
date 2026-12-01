@@ -259,10 +259,16 @@ impl Shell {
                     _ => {
                         let mut handled = BOOL::default();
                         self.native.PreTranslateMessage(&msg, &mut handled)?;
+                        // 会话舞台上的系统光标（鼠标模式）：XAML 的输入站点自己设光标，宿主窗口
+                        // 管不到，所以在这里接管（见 `ui::cursor` 的模块文档）
+                        if crate::ui::cursor::swallow(msg.hwnd.0, msg.message, msg.lParam.0) {
+                            continue;
+                        }
                         if !handled.as_bool() {
                             TranslateMessage(&msg);
                             DispatchMessageW(&msg);
                         }
+                        crate::ui::cursor::after_dispatch(msg.hwnd.0);
                     }
                 }
             }

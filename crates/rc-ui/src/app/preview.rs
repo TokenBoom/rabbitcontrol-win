@@ -75,6 +75,23 @@ impl App {
                 self.preview_rows.push(index);
             }
             "reset" => self.reset_preview(),
+            // 舞台上的系统光标：假装指针进了 / 出了舞台（`hover in` / `hover out`），按指定策略
+            // 设（`cursor default` / `cursor hidden` / `cursor shape`）。走查会话窗口接管光标
+            // 用：系统不给投递的指针消息发光标消息，只能这样对着窗口过程验
+            "hover" => crate::ui::cursor::set_hovering(words.next() != Some("out")),
+            "cursor" => match words.next() {
+                Some("hidden") => {
+                    crate::ui::cursor::set_policy(crate::biz::session::CursorPolicy::Hidden)
+                }
+                Some("shape") => {
+                    let cursor = Self::demo_cursor();
+                    crate::ui::cursor::remember_shape(&cursor);
+                    crate::ui::cursor::set_policy(crate::biz::session::CursorPolicy::RemoteShape {
+                        shape_id: cursor.shape_id,
+                    });
+                }
+                _ => crate::ui::cursor::set_policy(crate::biz::session::CursorPolicy::Default),
+            },
             // 按名字播一段动效（走查用：核对动效播出来是什么样）
             "sb" => {
                 if let Some(name) = words.next() {
@@ -90,6 +107,40 @@ impl App {
         let host: StackPanel = self.find("DeviceListHost")?;
         let children = super::panel_children(&host)?;
         children.GetAt(index as u32)?.cast()
+    }
+
+    /// 演示用的远端光标形状：16×16 的洋红十字，中间一个透明点。只为看清「换成了远端的形状」。
+    fn demo_cursor() -> crate::biz::session::RemoteCursor {
+        const SIZE: u32 = 16;
+        let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let on_cross = (4..12).contains(&x) || (4..12).contains(&y);
+                let transparent = (7..9).contains(&x) && (7..9).contains(&y);
+                rgba.extend_from_slice(if transparent {
+                    &[0, 0, 0, 0]
+                } else if on_cross {
+                    &[255, 0, 255, 255]
+                } else {
+                    &[0, 0, 0, 0]
+                });
+            }
+        }
+        let image = crate::biz::session::RemoteCursor {
+            visible: true,
+            has_custom_shape: true,
+            shape_id: 0,
+            width: SIZE,
+            height: SIZE,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            rgba_b64: Some(rc_client_core::display_ctrl::base64_encode(&rgba)),
+        };
+        // 标识按像素算，和被控端报的口径一致
+        crate::biz::session::RemoteCursor {
+            shape_id: image.image().map_or(0, |image| image.shape_id()),
+            ..image
+        }
     }
 
     /// 把预览改过的控件和列表行恢复成真实状态。

@@ -113,6 +113,8 @@ pub struct App {
     /// 「显示与画质」菜单：每组的选项与当前生效项；菜单项元素留着，用来打勾。
     quality_menu: Vec<sess::SettingGroup>,
     quality_items: Vec<Vec<windows::UI::Xaml::Controls::MenuFlyoutItem>>,
+    /// 被控端最近一次推来的光标形状状态（「智能跟踪」用；旧版被控端不推，为 `None`）。
+    remote_cursor: Option<sess::RemoteCursor>,
     /// M3.7 自动重连：待触发的 tick / 目标设备 / 已尝试次数。
     pending_reconnect_tick: Option<u64>,
     reconnect_target: Option<String>,
@@ -313,6 +315,7 @@ impl App {
             quality_sig: String::new(),
             quality_menu: Vec::new(),
             quality_items: Vec::new(),
+            remote_cursor: None,
             pending_reconnect_tick: None,
             reconnect_target: None,
             reconnect_attempts: 0,
@@ -645,6 +648,9 @@ impl App {
         self.click("SessionDisconnect", Action::SessionDisconnect)?;
         self.click("SessionReconnect", Action::SessionReconnect)?;
         self.click("SessionFullscreen", Action::SessionFullscreen)?;
+        // 远端声音静音（ToggleButton：选中 = 静音；点了之后状态由处理函数读）
+        self.click("SessionMute", Action::SessionMuteClicked)?;
+        self.sync_mute_button()?;
         // 状态条就是标题栏（窗口没有系统标题栏）：整条可拖、双击最大化；右端是最小化 / 最大化 · 还原 / 关闭
         {
             let root = self
@@ -809,6 +815,22 @@ impl App {
                     sender.send(Event::SessionPointer(SessionPointerEvent::Wheel { delta }));
                     args.SetHandled(true)?;
                 }
+                Ok(())
+            }))?;
+            // 舞台上的系统光标按鼠标模式走（见 `ui::cursor`）：指针进 / 出舞台时记下来，
+            // 进来的那一刻就把光标设对。系统的光标消息比指针事件先到，指针刚进舞台的那一下
+            // 还不知道自己在舞台上——这里补上
+            let panel_hover: UIElement = panel.clone().cast()?;
+            panel_hover.PointerEntered(PointerEventHandler::new(|_, _| {
+                crate::ui::cursor::set_hovering(true);
+                Ok(())
+            }))?;
+            panel_hover.PointerExited(PointerEventHandler::new(|_, _| {
+                crate::ui::cursor::set_hovering(false);
+                Ok(())
+            }))?;
+            panel_hover.PointerCanceled(PointerEventHandler::new(|_, _| {
+                crate::ui::cursor::set_hovering(false);
                 Ok(())
             }))?;
         }
@@ -1124,6 +1146,10 @@ impl App {
                             self.tool_perms = tool_perms;
                             self.session_view = SessionView::Idle;
                             self.session_hud = None;
+                            // 上次连完要是静着音走的，这次接着静音（core 的会话默认是出声的）
+                            if self.chrome.local_prefs.audio_muted {
+                                self.set_audio_muted(true)?;
+                            }
                             self.apply_session_view();
                         }
                         Err(message) => {
@@ -1536,6 +1562,9 @@ impl App {
         let mut session_updates = Vec::new();
         let mut session_running = false;
         let mut hud_dirty = false;
+        // 鼠标模式 / 远端光标状态变了：排空之后重算一次舞台光标的策略
+        let mut cursor_dirty = false;
+        let view_before = self.session_view.clone();
         if let Some(active) = self.session.as_ref() {
             session_running = active.handle.is_running();
             while let Some(update) = active.handle.try_recv_update() {
@@ -1596,10 +1625,20 @@ impl App {
                 // 流尺寸 / 帧率变了：自适应码率跟着重算
                 self.sync_auto_bitrate()?;
             }
-            // M3.3：鼠标模式回传 → 工具条选中态
+            // M3.3：鼠标模式回传 → 工具条选中态 + 舞台上的系统光标
             if let SessionUpdate::MouseModeState { mode } = &update {
                 self.quality.mouse_mode = Some(mode.clone());
                 self.sync_quality_menu()?;
+                cursor_dirty = true;
+            }
+            // 智能跟踪：被控端推来的光标形状（新形状才带位图）。先把它做成系统光标存着，
+            // 指针换到那个形状时才拿得出来
+            if let SessionUpdate::CursorShapeState { .. } = &update {
+                self.remote_cursor = sess::RemoteCursor::from_update(&update);
+                if let Some(cursor) = &self.remote_cursor {
+                    crate::ui::cursor::remember_shape(cursor);
+                }
+                cursor_dirty = true;
             }
             // M3.8：显示器列表回传 → 下拉重建
             if let SessionUpdate::DisplaysState {
@@ -1677,6 +1716,10 @@ impl App {
                 self.reconnect_attempts = 0;
             }
             self.session_view = sess::view_state_of(&update, &self.session_view);
+        }
+        // 舞台上的系统光标：鼠标模式 / 远端光标状态变了，或者会话状态变了（连上、断开）
+        if cursor_dirty || self.session_view != view_before {
+            self.sync_stage_cursor()?;
         }
 
         // M3.7：到点触发自动重连（会话已结束时启动新连接）。
@@ -1860,10 +1903,11 @@ impl App {
             Action::SessionDisconnect => {
                 self.manual_disconnect = true;
                 self.pending_reconnect_tick = None;
-                // 「断开后锁定远程屏幕」：先请被控端锁屏，再断开
+                // 「断开后锁定远程屏幕」：先请被控端锁屏，再断开。仅观看的会话没有控制权，
+                // 不去锁对方的屏幕（和 macOS 一致；关闭确认卡片上也不提这一句）
                 let lock_on_exit = self.prefs.lock().unwrap().lock_on_exit;
                 if let Some(active) = self.session.as_ref() {
-                    if lock_on_exit {
+                    if lock_on_exit && !active.watch_only {
                         active.handle.request_lock_on_disconnect();
                     }
                     sess::disconnect(&active.handle);
@@ -1929,6 +1973,7 @@ impl App {
                 }
                 self.sync_session_window_buttons()
             }
+            Action::SessionMuteClicked => self.on_session_mute_clicked(),
             Action::SessionMinimize => self.session_window_command(SC_MINIMIZE as usize),
             Action::SessionToggleMaximize => {
                 // 按窗口此刻的真实状态二选一：用户也可能是双击标题栏、Win + 方向键改的
@@ -2079,7 +2124,7 @@ impl App {
                     sess::BITRATE_PRESETS[index.max(0) as usize % sess::BITRATE_PRESETS.len()];
                 self.save_prefs_patch(|prefs| {
                     prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
-                        bitrate_preset: Some(preset.to_string()),
+                        bitrate_preset: Some(preset.name.to_string()),
                         ..Default::default()
                     })
                 })

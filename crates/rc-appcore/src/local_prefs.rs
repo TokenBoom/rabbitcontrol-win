@@ -25,6 +25,8 @@ pub struct LocalPrefs {
     pub log_level: LogLevel,
     /// 轮转日志保留几天；`0` = 一直留着。
     pub log_retention_days: u32,
+    /// 远端声音静音（会话状态条的开关）：开着时会话里不播远端的声音，也让被控端暂停编码音频。
+    pub audio_muted: bool,
 }
 
 impl Default for LocalPrefs {
@@ -34,6 +36,7 @@ impl Default for LocalPrefs {
             log_enabled: true,
             log_level: LogLevel::Info,
             log_retention_days: DEFAULT_RETENTION_DAYS,
+            audio_muted: false,
         }
     }
 }
@@ -138,7 +141,7 @@ mod tests {
         // 认识的字段照常读出来，多出来的未知字段不碍事；旧版本留下的文件没有日志相关的键，也按默认
         std::fs::write(
             dir.join("extra.json"),
-            br#"{"autoCheckUpdate":false,"future":1,"logLevel":"debug","logRetentionDays":30}"#,
+            br#"{"autoCheckUpdate":false,"future":1,"logLevel":"debug","logRetentionDays":30,"audioMuted":true}"#,
         )
         .unwrap();
         let prefs = LocalPrefs::load_from(&dir.join("extra.json"));
@@ -146,6 +149,8 @@ mod tests {
         assert!(prefs.log_enabled);
         assert_eq!(prefs.log_level, LogLevel::Debug);
         assert_eq!(prefs.log_retention_days, 30);
+        assert!(prefs.audio_muted, "静音偏好要读得出来");
+        assert!(!defaults.audio_muted, "默认不静音");
         // 日志级别写了不认识的值：按默认，别的字段不受影响
         std::fs::write(
             dir.join("odd.json"),
@@ -169,6 +174,7 @@ mod tests {
             log_enabled: false,
             log_level: LogLevel::Warn,
             log_retention_days: 0,
+            audio_muted: true,
         };
         prefs.save_to(&path).unwrap();
         assert_eq!(LocalPrefs::load_from(&path), prefs);

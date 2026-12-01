@@ -117,6 +117,10 @@
         <ToggleButton x:Name="ToolToggle" Style="{StaticResource GhostToggleButton}" AutomationProperties.Name="工具面板" ToolTipService.ToolTip="工具（终端 / 文件 / 端口映射）">
           <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE90F;" FontSize="16"/>
         </ToggleButton>
+        <!-- 远端声音静音：选中 = 静音。对端不发声音时点它没有可听的变化，但状态照记 -->
+        <ToggleButton x:Name="SessionMute" Style="{StaticResource GhostToggleButton}" AutomationProperties.Name="静音" ToolTipService.ToolTip="静音远端声音">
+          <FontIcon x:Name="SessionMuteGlyph" FontFamily="Segoe MDL2 Assets" Glyph="&#xE767;" FontSize="16"/>
+        </ToggleButton>
         <Button x:Name="SessionQuality" Style="{StaticResource GhostIconButton}" AutomationProperties.Name="显示与画质" ToolTipService.ToolTip="显示与画质">
           <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE714;" FontSize="16"/>
           <Button.Flyout>

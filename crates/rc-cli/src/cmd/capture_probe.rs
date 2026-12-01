@@ -13,13 +13,15 @@ use rc_capture_win::{new_backend, DxgiConfig};
 
 /// 运行采集探测。`settle_s`：创建 duplication 之后、开始取帧之前先静置的秒数
 /// （用来验证「首帧是不是只在创建后立刻去取才拿得到」）。`display`：显示器 ID
-/// （0 = 主显示器），多显示器切屏后采的就是这个 ID 对应的输出。
-pub fn run(duration_s: u64, settle_s: u64, display: u32) -> Result<(), String> {
+/// （0 = 主显示器），多显示器切屏后采的就是这个 ID 对应的输出。`cursor`：把系统指针画进
+/// 画面（控制端选「使用被控端鼠标」时的样子），桌面不动、只动鼠标也该出帧。
+pub fn run(duration_s: u64, settle_s: u64, display: u32, cursor: bool) -> Result<(), String> {
     let mut backend = new_backend(DxgiConfig {
         display,
         fps: 60,
         resolution: None,
         origin_us: None,
+        shows_cursor: cursor,
     })
     .map_err(|err| format!("DXGI 采集初始化失败：{err}"))?;
     let which = if display == 0 {
@@ -27,7 +29,13 @@ pub fn run(duration_s: u64, settle_s: u64, display: u32) -> Result<(), String> {
     } else {
         format!("显示器 {display}")
     };
-    println!("== DXGI 采集探测 ==\n{which} · 时长 {duration_s} s（期间请让屏幕内容有变化）");
+    println!(
+        "== DXGI 采集探测 ==\n{which} · 时长 {duration_s} s（期间请让屏幕内容有变化）{}",
+        if cursor { " · 指针画进画面" } else { "" }
+    );
+    if cursor {
+        println!("桌面不动、只动鼠标：移动的时候该一直出「小范围变化」的帧，停下就不出了");
+    }
     if settle_s > 0 {
         println!("duplication 已创建，静置 {settle_s} s 后再开始取帧 …");
         std::thread::sleep(Duration::from_secs(settle_s));
@@ -37,6 +45,8 @@ pub fn run(duration_s: u64, settle_s: u64, display: u32) -> Result<(), String> {
     // 变化区域的统计：未知 / 全屏、已知（记最大的一帧占画面的比例）、明确零变化
     let (mut unknown, mut known, mut zero) = (0u32, 0u32, 0u32);
     let mut largest_ratio: f64 = 0.0;
+    // 已知里只动了不到 0.5% 画面的：多半是只有指针动了
+    let mut tiny = 0u32;
     let (width, height) = {
         let resolution = backend.display_info().resolution;
         (u64::from(resolution.width), u64::from(resolution.height))
@@ -55,8 +65,11 @@ pub fn run(duration_s: u64, settle_s: u64, display: u32) -> Result<(), String> {
                     Some(rect) if rect.is_empty() => zero += 1,
                     Some(rect) => {
                         known += 1;
-                        largest_ratio =
-                            largest_ratio.max(rect.area() as f64 / (width * height).max(1) as f64);
+                        let ratio = rect.area() as f64 / (width * height).max(1) as f64;
+                        largest_ratio = largest_ratio.max(ratio);
+                        if ratio < 0.005 {
+                            tiny += 1;
+                        }
                     }
                 }
                 if frames <= 12 {
@@ -88,8 +101,13 @@ pub fn run(duration_s: u64, settle_s: u64, display: u32) -> Result<(), String> {
     }
     println!("帧数：{frames}（空转 {idle} 次，首帧在 {first_frame_ms} ms）");
     println!(
-        "变化区域：未知 / 全屏 {unknown} 帧，已知 {known} 帧（最大的占画面 {:.2}%），明确零变化 {zero} 帧",
-        largest_ratio * 100.0
+        "变化区域：未知 / 全屏 {unknown} 帧，已知 {known} 帧（最大的占画面 {:.2}%），明确零变化 {zero} 帧{}",
+        largest_ratio * 100.0,
+        if cursor {
+            format!("；其中小范围变化（多半是只有指针动了）{tiny} 帧")
+        } else {
+            String::new()
+        }
     );
     if frames == 0 {
         return Err("探测期间没有采到任何画面更新".to_string());

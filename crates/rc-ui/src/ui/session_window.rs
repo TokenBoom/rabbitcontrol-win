@@ -12,6 +12,8 @@
 //!   释放输入并断开会话；
 //! - 全屏：去掉缩放边框与最小化 / 最大化样式、铺满当前显示器，Esc 退出；退出后回到全屏前的
 //!   位置与最大化状态；
+//! - 舞台上的系统光标由消息循环接管（[`super::cursor`]）：XAML 的输入站点自己设光标、
+//!   消息不往上冒，派给它的 `WM_SETCURSOR` 在循环里就被换成该显示的那一个；
 //! - 消息泵复用主窗口循环（GetMessageW 全线程分发，本窗口消息走默认处理）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -209,6 +211,8 @@ impl SessionWindow {
                 .ctx(|| "会话窗口：取 Island 子窗口".to_string())?;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, island.0);
             fit_island(hwnd, island);
+            // 舞台上的系统光标在消息循环里接管，要知道输入站点在哪个窗口里
+            super::cursor::attach_session_window(hwnd);
             let content = XamlReader::Load(include_str!("assets/session_window.xaml"))
                 .ctx(|| "会话窗口：解析 XAML".to_string())?;
             let root: FrameworkElement = content
@@ -463,8 +467,20 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             wake_main(3);
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            // 兜底：消息循环已经把派给输入站点的那一份吃掉了；有谁把这条消息送到顶层窗口
+            // （指针在舞台上）也按策略设。其余交给默认处理（状态条、缩放边框）
+            if super::cursor::on_set_cursor(l) {
+                super::cursor::HANDLED
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
+        }
         WM_DESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            // 远端光标形状不再有人用：光标回系统默认，句柄全销毁
+            super::cursor::reset();
+            super::cursor::detach_session_window();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, w, l),

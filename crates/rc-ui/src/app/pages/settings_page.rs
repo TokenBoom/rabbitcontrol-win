@@ -127,7 +127,7 @@ impl App {
         // 与会话窗口的码率菜单同一份档位表（顺序即下拉框顺序）；不认识的档位按自适应
         let index = crate::biz::session::BITRATE_PRESETS
             .iter()
-            .position(|preset| *preset == prefs.bitrate_preset.as_str())
+            .position(|preset| preset.name == prefs.bitrate_preset.as_str())
             .unwrap_or(0);
         if let Some(combo) = self.find_opt::<ComboBox>("QualityBox") {
             let selector: Selector = combo.cast()?;

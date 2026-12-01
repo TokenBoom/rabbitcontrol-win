@@ -49,7 +49,7 @@ impl App {
     }
 
     /// 偏好落盘；失败时在轻提示里说明，不中止后面的生效。
-    fn save_local_prefs(&mut self) -> Result<bool> {
+    pub(crate) fn save_local_prefs(&mut self) -> Result<bool> {
         let path = LocalPrefs::path();
         match self.chrome.local_prefs.save_to(&path) {
             Ok(()) => Ok(true),

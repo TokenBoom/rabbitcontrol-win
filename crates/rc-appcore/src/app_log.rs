@@ -159,9 +159,15 @@ impl<S: tracing::Subscriber> Filter<S> for DynamicFilter {
         let min = self.min_level.load(Ordering::Relaxed);
         let event = rank_of(metadata.level());
         // 「调试 / 跟踪」只放开自己的模块：第三方库最多记到「信息」
-        let own = metadata.target().starts_with("rc_");
-        event <= min && (event < 3 || own)
+        event <= min && (event < 3 || is_own_target(metadata.target()))
     }
+}
+
+/// 是不是本工作区自己的代码。库 crate 都是 `rc_` 开头；可执行文件的 crate 名跟的是二进制名
+/// （主界面是 `rabbitcontrol_win`，不是 `rc_ui`）——以前只认 `rc_`，主界面自己打的「调试」级
+/// 日志一条也进不了日志文件，只有编码 / 解码那些库的能进去。
+fn is_own_target(target: &str) -> bool {
+    target.starts_with("rc_") || target.starts_with("rabbitcontrol")
 }
 
 // ===== 写文件 =====
@@ -538,6 +544,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn debug_level_is_open_for_our_libraries_and_binaries_only() {
+        assert!(is_own_target("rc_encode_mf::encoder"));
+        assert!(is_own_target("rc_appcore"));
+        // 可执行文件的 crate 名跟的是二进制名
+        assert!(is_own_target("rabbitcontrol_win::ui::cursor"));
+        assert!(is_own_target("rc_host_agent::engine"), "后台被控进程");
+        assert!(!is_own_target("quinn::connection"));
+        assert!(!is_own_target("hyper_util::client"));
     }
 
     #[test]

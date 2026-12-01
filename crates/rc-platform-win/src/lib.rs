@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rc_capture::CaptureBackend;
 use rc_client_core::platform::{
     ClientPlatformHooks, DeviceHardwareInfo, DisplayModeSessionGuard, HardwareRendererOutput,
-    PlatformDisplayInfo, PlatformDisplayMode, PreallocatedRenderSurface,
+    HostCursorSnapshot, PlatformDisplayInfo, PlatformDisplayMode, PreallocatedRenderSurface,
 };
 use rc_decode::Decoder;
 use rc_encode::Encoder;
@@ -52,6 +52,8 @@ impl PlatformMediaProvider for WinMediaProvider {
             fps: cfg.fps,
             resolution: Some(cfg.resolution.to_even()),
             origin_us: cfg.clock_origin_us,
+            // 控制端的鼠标模式：选「使用被控端鼠标」时指针画进画面
+            shows_cursor: cfg.shows_cursor,
         })?;
         Ok((Box::new(dxgi), "dxgi"))
     }
@@ -276,6 +278,41 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
     fn device_hardware_info(&self) -> DeviceHardwareInfo {
         static INFO: OnceLock<DeviceHardwareInfo> = OnceLock::new();
         INFO.get_or_init(collect_hardware_info).clone()
+    }
+
+    /// 此刻系统光标的可见性与形状（「智能鼠标」，core v0.2.16）：core 每 40 ms 问一次，形状
+    /// 标识变了才把位图推给控制端，所以这里的活只有一个光标那么重。锁屏 / 安全桌面上读不到，
+    /// 返回 `None`（core 当作没有变化）。
+    ///
+    /// 形状标识是像素的哈希而不是光标句柄：同一个形状句柄可能被应用重建，句柄变了形状没变，
+    /// 控制端就该继续用它缓存的那一张。
+    fn poll_host_cursor_shape(&self) -> Option<HostCursorSnapshot> {
+        let cursor = rc_win32core::cursor::current_cursor()?;
+        if !cursor.visible {
+            return Some(HostCursorSnapshot {
+                visible: false,
+                shape_id: 0,
+                width: 0,
+                height: 0,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                bgra: Vec::new(),
+            });
+        }
+        let image = cursor.image?;
+        // core 只收 512×512 以内、长度正好 `宽 × 高 × 4` 的位图
+        if image.width == 0 || image.height == 0 || image.width > 512 || image.height > 512 {
+            return None;
+        }
+        Some(HostCursorSnapshot {
+            visible: true,
+            shape_id: image.shape_id(),
+            width: image.width,
+            height: image.height,
+            hotspot_x: image.hotspot_x,
+            hotspot_y: image.hotspot_y,
+            bgra: image.bgra,
+        })
     }
 
     /// 上报的应用版本：本工作区的版本号（登录、信令注册、更新检测都用它）。

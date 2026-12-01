@@ -33,7 +33,7 @@ pub use displays::{
     list_main_display_modes, list_online_displays, main_display_backing_resolution,
     main_display_logical_resolution, DisplayModePreset, OnlineDisplay,
 };
-pub use dxgi::{conversion_gpu_ms, relay_self_check, DxgiBackend};
+pub use dxgi::{conversion_gpu_ms, pointer_overlay_self_check, relay_self_check, DxgiBackend};
 
 use rc_capture::CaptureBackend;
 pub use rc_capture::DisplayInfo;
@@ -50,6 +50,9 @@ pub struct DxgiConfig {
     pub resolution: Option<Resolution>,
     /// 平台单调时钟原点（微秒），帧时间戳以此为零偏移基准。
     pub origin_us: Option<u64>,
+    /// 把系统指针画进每一帧（控制端选「使用被控端鼠标」时的 `shows_cursor`）。关着时指针
+    /// 不进画面，桌面不动、只有指针动的更新也不出帧（铁律 2）。
+    pub shows_cursor: bool,
 }
 
 /// 构造 DXGI 采集后端（duplication 立即建立，失败上抛由平台层降级）。

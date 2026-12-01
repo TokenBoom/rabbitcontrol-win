@@ -8,7 +8,8 @@
 //!   → CopyResource 到跨设备中转纹理 → ReleaseFrame → 等本设备 GPU 写完
 //! [共享设备]     CopyResource 到自有 BGRA 纹理
 //!   → VideoProcessorBlt BGRA → NV12               （BT.709 有限范围，缩放到协商分辨率；
-//!                                                   每帧一张纹理环，编码器零拷贝输入）
+//!                                                   每帧一张纹理环，编码器零拷贝输入；
+//!                                                   要画指针时它当第二路输入一起混进去）
 //!   → CapturedFrame { texture: FrameTexture::D3D11 }
 //! ```
 //!
@@ -43,12 +44,22 @@
 //! 口子报给 core：[`CapturedFrame::dirty`]（外接矩形，给编码器看变了多少）与
 //! [`CaptureBackend::last_dirty_rects`]（逐个矩形，换算到编码输入尺寸）。三种语义
 //! （未知 / 全屏、已知、明确零变化）见 [`crate::dirty`] 的模块文档；简单说：拿不准就按
-//! 全屏报，报少了比报多了贵。
+//! 全屏报，报少了比报多了贵。画着指针时，指针挪走的和挪到的两块也算进变化区域。
+//!
+//! # 指针（控制端的鼠标模式，core v0.2.16）
+//!
+//! 控制端选「使用被控端鼠标」时 [`DxgiConfig::shows_cursor`] 打开，系统指针画进每一帧：
+//! 位置取自桌面复制给的指针坐标，图像取自系统光标自己（[`rc_win32core::cursor`]），
+//! 当视频处理器的第二路输入、按 alpha 混在桌面上，在色彩转换**之前**——和桌面像素走同一条
+//! 量化 / 缩放的路，缩小流里指针跟着小、远端的指针位置才对得上。形状变了才重传纹理。
+//!
+//! 这时「桌面没动、指针动了」也算一帧（不然桌面静止时画面里的指针不动）；指针没变样的
+//! 鼠标更新照旧丢掉。指针不进画面时（另两种模式）不出这种帧，铁律 2 不破。
+//! [`pointer_overlay_self_check`] 在真显卡上读回验证过这条合成路径。
 //!
 //! # 已知限制（v1）
 //!
-//! - 屏幕旋转未做坐标补偿；
-//! - 光标不并入帧内容（鼠标-only 更新按无内容帧丢弃，由控制端叠加）。
+//! - 屏幕旋转未做坐标补偿（指针位置同样没补偿）。
 
 #![allow(unsafe_code)] // DXGI / D3D11 FFI 边界
 
@@ -62,11 +73,11 @@ use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Resource, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
@@ -192,10 +203,22 @@ struct DuplicationSource {
     frames_served: u64,
 }
 
-/// 取到的一帧：桌面尺寸与变化区域（桌面像素坐标）。
+/// 取到的一帧：桌面尺寸、变化区域和指针状态。
 struct AcquiredFrame {
     size: (u32, u32),
     change: Change,
+    /// 桌面图像有没有更新；`false` 是「桌面没动、指针动了」，只有要画指针时才交出去。
+    desktop_updated: bool,
+    /// 指针此刻的状态。
+    pointer: PointerSample,
+}
+
+/// 指针此刻的状态（桌面像素坐标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerSample {
+    visible: bool,
+    x: i32,
+    y: i32,
 }
 
 impl DuplicationSource {
@@ -272,13 +295,17 @@ impl DuplicationSource {
             .ok_or_else(|| Error::InvalidConfig("中转纹理尚未创建".into()))
     }
 
-    /// 等到下一帧桌面更新并搬进中转纹理。返回桌面尺寸与这一帧的变化区域。
+    /// 等到下一帧桌面更新并搬进中转纹理。返回桌面尺寸、这一帧的变化区域和指针状态。
     ///
-    /// `Ok(None)`：超时、无内容更新（鼠标-only），或访问丢失（此时置 `invalidation`）。
+    /// `pointer_frames`：要不要「桌面没动、指针动了」的帧。要画指针的话得要——不然桌面静止时
+    /// 画面里的指针不会动；不画时照旧丢掉（铁律 2：鼠标-only 更新不产帧）。
+    ///
+    /// `Ok(None)`：超时、无内容更新，或访问丢失（此时置 `invalidation`）。
     fn acquire_into_relay(
         &mut self,
         timeout: Duration,
         invalidation: &mut Option<InvalidationReason>,
+        pointer_frames: bool,
     ) -> Result<Option<AcquiredFrame>> {
         let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -304,14 +331,32 @@ impl DuplicationSource {
             return Err(recoverable(format!("DXGI AcquireNextFrame 失败：{err}")));
         }
 
+        let pointer = PointerSample {
+            visible: info.PointerPosition.Visible.as_bool(),
+            x: info.PointerPosition.Position.x,
+            y: info.PointerPosition.Position.y,
+        };
         // 变化区域的元数据只在这一帧释放之前读得到
         let change = self.read_change(&info);
-        // 铁律 2：无内容更新（鼠标-only）不产帧
+        // 铁律 2：无内容更新（鼠标-only）不产帧——除非要跟着画指针
         let copied = self.copy_to_relay(resource.as_ref(), &info);
         // duplication 帧必须立即释放（契约：句柄仅到下一次采集）
         let _ = unsafe { self.duplication.ReleaseFrame() };
         let Some(size) = copied? else {
-            return Ok(None);
+            if !pointer_frames {
+                return Ok(None);
+            }
+            // 桌面还是中转纹理里那一张；指针的状态照实带回去，画不画由上层定
+            let relay = self
+                .relay
+                .as_ref()
+                .ok_or_else(|| Error::InvalidConfig("中转纹理尚未创建".into()))?;
+            return Ok(Some(AcquiredFrame {
+                size: texture_size(&relay.writer),
+                change: Change::Known(Vec::new()),
+                desktop_updated: false,
+                pointer,
+            }));
         };
         self.wait_gpu();
         self.frames_served += 1;
@@ -321,7 +366,12 @@ impl DuplicationSource {
         } else {
             Change::Unknown
         };
-        Ok(Some(AcquiredFrame { size, change }))
+        Ok(Some(AcquiredFrame {
+            size,
+            change,
+            desktop_updated: true,
+            pointer,
+        }))
     }
 
     /// 读这一帧的变化区域（必须在 `ReleaseFrame` 之前）。读不出来按全屏算。
@@ -473,11 +523,102 @@ unsafe fn read_meta<T: Clone + Default>(
 
 /// BGRA → NV12 视频处理器（输入为桌面尺寸，输出为协商分辨率；任一变化即重建）。
 struct VideoConverter {
-    context: ID3D11VideoContext,
+    context: ID3D11VideoContext1,
     processor: ID3D11VideoProcessor,
+    /// 建输入视图要用的两样：指针图像的视图在会话中途按形状建。
+    video_device: ID3D11VideoDevice,
+    enumerator: ID3D11VideoProcessorEnumerator,
     input_view: ID3D11VideoProcessorInputView,
     /// 与 NV12 帧纹理环一一对应的输出视图。
     output_views: Vec<ID3D11VideoProcessorOutputView>,
+}
+
+/// 画到画面上去的指针：图像的输入视图、它在输出画面上的落点，和它在桌面坐标里盖住的那块
+/// （报变化区域用）。
+struct PointerOverlay {
+    view: ID3D11VideoProcessorInputView,
+    placement: PointerPlacement,
+    /// 盖住的区域（桌面像素坐标，已裁到桌面内）。
+    rect: RawRect,
+    /// 形状标识（和「智能鼠标」钩子报给 core 的是同一个数）。
+    shape_id: u64,
+}
+
+/// 指针落在输出画面的哪里（输出像素坐标），以及取图像的哪一块。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PointerPlacement {
+    dest: RECT,
+    source: RECT,
+}
+
+/// 算指针落在输出画面的哪里：图像先按「输出 / 桌面」等比缩放（流被缩小的话指针跟着小，
+/// 远端的指针位置才对得上），再裁到画面内；裁掉的部分从取图区域里扣掉，露出来的不变形。
+/// 整张都在画面外返回 `None`。`at` 是指针热点在桌面坐标里的位置。
+fn pointer_placement(
+    image: (i32, i32),
+    hotspot: (i32, i32),
+    at: (i32, i32),
+    frame: (i32, i32),
+    output: (i32, i32),
+) -> Option<PointerPlacement> {
+    if image.0 <= 0
+        || image.1 <= 0
+        || frame.0 <= 0
+        || frame.1 <= 0
+        || output.0 <= 0
+        || output.1 <= 0
+    {
+        return None;
+    }
+    let (image, frame, output) = (
+        (i64::from(image.0), i64::from(image.1)),
+        (i64::from(frame.0), i64::from(frame.1)),
+        (i64::from(output.0), i64::from(output.1)),
+    );
+    let floor = |num: i64, den: i64| num.div_euclid(den);
+    let ceil = |num: i64, den: i64| -(-num).div_euclid(den);
+    // 图像四角：桌面坐标 → 输出坐标（左上向下取整、右下向上取整，宁大勿小）
+    let left = i64::from(at.0 - hotspot.0);
+    let top = i64::from(at.1 - hotspot.1);
+    let scaled = (
+        floor(left * output.0, frame.0),
+        floor(top * output.1, frame.1),
+        ceil((left + image.0) * output.0, frame.0),
+        ceil((top + image.1) * output.1, frame.1),
+    );
+    let clipped = (
+        scaled.0.max(0),
+        scaled.1.max(0),
+        scaled.2.min(output.0),
+        scaled.3.min(output.1),
+    );
+    if clipped.2 <= clipped.0 || clipped.3 <= clipped.1 {
+        return None;
+    }
+    // 取图区域：裁掉的边按同一比例往回算（露出来的那块左 / 上不缺像素），夹在图像范围内
+    let (scaled_w, scaled_h) = (scaled.2 - scaled.0, scaled.3 - scaled.1);
+    let (left, top, right, bottom) = (
+        ceil((clipped.0 - scaled.0) * image.0, scaled_w),
+        ceil((clipped.1 - scaled.1) * image.1, scaled_h),
+        floor((clipped.2 - scaled.0) * image.0, scaled_w),
+        floor((clipped.3 - scaled.1) * image.1, scaled_h),
+    );
+    let (left, top) = (left.clamp(0, image.0), top.clamp(0, image.1));
+    let (right, bottom) = (right.clamp(left, image.0), bottom.clamp(top, image.1));
+    Some(PointerPlacement {
+        dest: RECT {
+            left: clipped.0 as i32,
+            top: clipped.1 as i32,
+            right: clipped.2 as i32,
+            bottom: clipped.3 as i32,
+        },
+        source: RECT {
+            left: left as i32,
+            top: top as i32,
+            right: right as i32,
+            bottom: bottom as i32,
+        },
+    })
 }
 
 /// 帧纹理保活守卫（Arc 存入 CapturedFrame.resource_guard）。
@@ -500,6 +641,10 @@ pub struct DxgiBackend {
     nv12_ring: Vec<ID3D11Texture2D>,
     ring_next: usize,
     converter: Option<VideoConverter>,
+    /// 指针图像的输入视图，按形状标识复用（形状没变就不重传纹理）。
+    overlay: Option<(u64, ID3D11VideoProcessorInputView)>,
+    /// 上一帧画上去的指针：形状标识 + 盖住的区域（桌面像素坐标）。没画是 `None`。
+    drawn: Option<(u64, RawRect)>,
     /// 待重建的失效原因。`Some` 期间不出帧，直到 `rebuild` 成功才清零。
     invalidation: Option<InvalidationReason>,
     /// 上次查询锁屏 / 熄屏状态的主机时钟（微秒），用来节流查询。
@@ -536,6 +681,8 @@ impl DxgiBackend {
             nv12_ring: Vec::new(),
             ring_next: 0,
             converter: None,
+            overlay: None,
+            drawn: None,
             invalidation: None,
             state_checked_at_us: None,
             awaiting_first_frame: true,
@@ -552,6 +699,8 @@ impl DxgiBackend {
         self.nv12_ring.clear();
         self.ring_next = 0;
         self.bgra_copy = None;
+        self.overlay = None;
+        self.drawn = None;
     }
 
     /// 清掉变化区域（duplication 重建之后调用）：旧帧的脏区不能留给重建后的首帧。
@@ -631,11 +780,14 @@ impl DxgiBackend {
     }
 
     /// 共享设备上：中转纹理 → 自有 BGRA 纹理 → NV12 帧纹理环的下一张（硬件转换 + 缩放）。
+    /// 要画指针的话，转换时把它当第二路输入叠在上面（在色彩转换之前，和桌面像素走同一条
+    /// 量化 / 缩放的路）。
     fn convert_to_nv12(
         &mut self,
         relay: ID3D11Texture2D,
         width: u32,
         height: u32,
+        overlay: Option<&PointerOverlay>,
     ) -> Result<ID3D11Texture2D> {
         self.ensure_pools(width, height)?;
         let (Some(converter), Some(bgra)) = (self.converter.as_ref(), self.bgra_copy.as_ref())
@@ -648,8 +800,65 @@ impl DxgiBackend {
             return Err(Error::InvalidConfig("NV12 帧纹理环缺失".into()));
         };
         copy_resource(&relay, bgra)?;
-        blt_to(converter, index)?;
+        blt_to(converter, index, overlay)?;
         Ok(nv12.clone())
+    }
+
+    /// 这一帧要画的指针：指针可见、读得出系统光标、并且有露在桌面里的部分。其余情况 `None`。
+    ///
+    /// 形状变了才重传纹理（指针的形状远比位置少变）。`frame` 是桌面尺寸、`output` 是编码输入
+    /// 尺寸，都是像素。
+    fn pointer_overlay(
+        &mut self,
+        pointer: PointerSample,
+        frame: (u32, u32),
+        output: (u32, u32),
+    ) -> Result<Option<PointerOverlay>> {
+        if !pointer.visible {
+            return Ok(None);
+        }
+        let Some(cursor) = rc_win32core::cursor::current_cursor() else {
+            // 读不到（安全桌面上会这样）：这一帧不画，不当作出错
+            return Ok(None);
+        };
+        let Some(image) = cursor.image else {
+            return Ok(None);
+        };
+        let Some(placement) = pointer_placement(
+            (image.width as i32, image.height as i32),
+            (image.hotspot_x, image.hotspot_y),
+            (pointer.x, pointer.y),
+            (frame.0 as i32, frame.1 as i32),
+            (output.0 as i32, output.1 as i32),
+        ) else {
+            return Ok(None);
+        };
+        let shape_id = image.shape_id();
+        let view = match &self.overlay {
+            Some((known, view)) if *known == shape_id => view.clone(),
+            _ => {
+                let converter = self
+                    .converter
+                    .as_ref()
+                    .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
+                let view = upload_pointer(converter, &image)?;
+                self.overlay = Some((shape_id, view.clone()));
+                view
+            }
+        };
+        // 盖住的区域：桌面坐标，裁到桌面内（报变化区域用）
+        let rect = RawRect {
+            left: (pointer.x - image.hotspot_x).max(0),
+            top: (pointer.y - image.hotspot_y).max(0),
+            right: (pointer.x - image.hotspot_x + image.width as i32).min(frame.0 as i32),
+            bottom: (pointer.y - image.hotspot_y + image.height as i32).min(frame.1 as i32),
+        };
+        Ok(Some(PointerOverlay {
+            view,
+            placement,
+            rect,
+            shape_id,
+        }))
     }
 
     /// 节流查询锁屏 / 熄屏状态，进入挂起。
@@ -747,14 +956,65 @@ unsafe fn create_converter(
         DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     );
     Ok(VideoConverter {
-        context: context
-            .cast()
-            .map_err(|e| Error::InvalidConfig(format!("视频上下文降级失败：{e}")))?,
+        context: context.clone(),
         processor,
+        video_device,
+        enumerator,
         input_view,
         output_views,
     })
 }
+
+/// 把指针图像传上显卡，建好视频处理器的输入视图（之后每帧把它当第二路输入叠在桌面上）。
+fn upload_pointer(
+    converter: &VideoConverter,
+    image: &rc_win32core::cursor::CursorImage,
+) -> Result<ID3D11VideoProcessorInputView> {
+    if image.width == 0 || image.height == 0 {
+        return Err(Error::InvalidConfig("指针图像是空的".into()));
+    }
+    let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+    let texture = create_bgra_texture(&shared.device(), image.width, image.height, 0)?;
+    let resource: ID3D11Resource = texture
+        .cast()
+        .map_err(|e| Error::InvalidConfig(format!("指针纹理转资源失败：{e}")))?;
+    let row_bytes = image.width as usize * 4;
+    // SAFETY: UpdateSubresource 按行读 `row_bytes` 字节、共 `height` 行，正好是 bgra 的长度
+    unsafe {
+        shared.context().UpdateSubresource(
+            &resource,
+            0,
+            None,
+            image.bgra.as_ptr().cast(),
+            row_bytes as u32,
+            0,
+        )
+    };
+    let mut view = None;
+    // SAFETY: 纹理、枚举器和描述都是有效的对象，输出指针指向一个合法的 Option
+    unsafe {
+        converter.video_device.CreateVideoProcessorInputView(
+            &texture,
+            &converter.enumerator,
+            &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            },
+            Some(&mut view),
+        )
+    }
+    .map_err(|e| Error::InvalidConfig(format!("指针输入视图创建失败：{e}")))?;
+    view.ok_or_else(|| Error::InvalidConfig("指针输入视图未返回".into()))
+}
+
+/// 指针作为第二路输入时视频处理器的流号。
+const POINTER_STREAM: u32 = 1;
 
 impl CaptureBackend for DxgiBackend {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
@@ -763,13 +1023,17 @@ impl CaptureBackend for DxgiBackend {
             return Ok(None);
         }
         let mut access_lost = None;
-        let acquired = self.source.acquire_into_relay(timeout, &mut access_lost);
+        let acquired =
+            self.source
+                .acquire_into_relay(timeout, &mut access_lost, self.cfg.shows_cursor);
         if let Some(reason) = access_lost {
             self.invalidation = Some(reason);
         }
         let Some(AcquiredFrame {
             size: (width, height),
             change,
+            desktop_updated,
+            pointer,
         }) = acquired?
         else {
             return Ok(None);
@@ -781,28 +1045,52 @@ impl CaptureBackend for DxgiBackend {
 
         // 分辨率变化：这一帧照常交出去，下一次采集前上层 rebuild
         let desktop = self.source.desc();
-        if width != desktop.ModeDesc.Width || height != desktop.ModeDesc.Height {
+        if desktop_updated && (width != desktop.ModeDesc.Width || height != desktop.ModeDesc.Height)
+        {
             tracing::info!("[capture] 显示分辨率变化 → {width}x{height}，等待重建");
             self.invalidation = Some(InvalidationReason::ResolutionChanged);
         }
 
-        let nv12 = self.convert_to_nv12(relay, width, height)?;
-        self.seq += 1;
+        self.ensure_pools(width, height)?;
         let (out_width, out_height) = output_size(self.cfg.resolution, width, height);
+        // 要画指针的话，这一帧画成什么样；不画就是什么都没画
+        let overlay = if self.cfg.shows_cursor {
+            self.pointer_overlay(pointer, (width, height), (out_width, out_height))?
+        } else {
+            None
+        };
+        let now_drawn = overlay
+            .as_ref()
+            .map(|overlay| (overlay.shape_id, overlay.rect));
+        // 桌面没动、指针也没变样：这一帧和上一帧一个像素都不差，不交（铁律 2）。指针帧不交
+        // 不算断链——下一帧桌面的元数据对的是上一个桌面帧，和它无关
+        if !desktop_updated && now_drawn == self.drawn {
+            self.change_chain_ok = change_chain_ok;
+            return Ok(None);
+        }
+        // 变化区域：桌面自己变的，加上指针挪走的和挪到的两块。上一帧没交出去的话桌面的
+        // 元数据接不上，按全屏算
+        let mut change = if change_chain_ok {
+            change
+        } else {
+            Change::Unknown
+        };
+        if let Change::Known(rects) = &mut change {
+            for (_, rect) in self.drawn.into_iter().chain(now_drawn) {
+                if let Some(rect) = rect.to_rect((width, height)) {
+                    rects.push(rect);
+                }
+            }
+        }
+        let nv12 = self.convert_to_nv12(relay, width, height, overlay.as_ref())?;
+        self.drawn = now_drawn;
+        self.seq += 1;
         if self.awaiting_first_frame {
             self.awaiting_first_frame = false;
             tracing::info!("[capture] 首帧 {width}x{height} → 编码输入 {out_width}x{out_height}");
         }
-        // 变化区域换算到编码输入尺寸。上一帧没交出去的话这一帧的元数据接不上，按全屏算
-        let change = dirty::to_output(
-            &if change_chain_ok {
-                change
-            } else {
-                Change::Unknown
-            },
-            (width, height),
-            (out_width, out_height),
-        );
+        // 变化区域换算到编码输入尺寸。
+        let change = dirty::to_output(&change, (width, height), (out_width, out_height));
         self.last_dirty_rects.clear();
         self.last_dirty_rects.extend_from_slice(change.rects());
         self.change_chain_ok = true;
@@ -948,7 +1236,7 @@ pub fn conversion_gpu_ms(
     let mut convert = || {
         let index = ring_next;
         ring_next = (index + 1) % converter.output_views.len();
-        blt_to(&converter, index)
+        blt_to(&converter, index, None)
     };
     convert()?;
     wait_gpu();
@@ -993,30 +1281,249 @@ fn copy_resource(src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
     Ok(())
 }
 
-/// 把视频处理器输入视图的内容转换到输出纹理环第 `index` 张（硬件转换 + 缩放）。
-fn blt_to(converter: &VideoConverter, index: usize) -> Result<()> {
+/// 把视频处理器输入视图的内容转换到输出纹理环第 `index` 张（硬件转换 + 缩放）。`overlay`
+/// 是这一帧要叠上去的指针：当第二路输入，按 alpha 混在桌面上，落在算好的位置。
+fn blt_to(
+    converter: &VideoConverter,
+    index: usize,
+    overlay: Option<&PointerOverlay>,
+) -> Result<()> {
     let Some(output_view) = converter.output_views.get(index) else {
         return Err(Error::InvalidConfig("NV12 帧纹理环缺失".into()));
     };
-    let streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+    unsafe {
+        if let Some(overlay) = overlay {
+            let (processor, context) = (&converter.processor, &converter.context);
+            context.VideoProcessorSetStreamFrameFormat(
+                processor,
+                POINTER_STREAM,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            context.VideoProcessorSetStreamColorSpace1(
+                processor,
+                POINTER_STREAM,
+                DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            );
+            context.VideoProcessorSetStreamAutoProcessingMode(
+                processor,
+                POINTER_STREAM,
+                windows::Win32::Foundation::FALSE,
+            );
+            context.VideoProcessorSetStreamSourceRect(
+                processor,
+                POINTER_STREAM,
+                windows::Win32::Foundation::TRUE,
+                Some(&overlay.placement.source),
+            );
+            context.VideoProcessorSetStreamDestRect(
+                processor,
+                POINTER_STREAM,
+                windows::Win32::Foundation::TRUE,
+                Some(&overlay.placement.dest),
+            );
+            // 按 alpha 混在桌面上：指针图像是直通 alpha
+            context.VideoProcessorSetStreamAlpha(
+                processor,
+                POINTER_STREAM,
+                windows::Win32::Foundation::TRUE,
+                1.0,
+            );
+        }
+    }
+    let stream = |view: &ID3D11VideoProcessorInputView| D3D11_VIDEO_PROCESSOR_STREAM {
         Enable: windows::Win32::Foundation::TRUE,
         OutputIndex: 0,
         InputFrameOrField: 0,
         PastFrames: 0,
         FutureFrames: 0,
         ppPastSurfaces: std::ptr::null_mut(),
-        pInputSurface: std::mem::ManuallyDrop::new(Some(converter.input_view.clone())),
+        pInputSurface: std::mem::ManuallyDrop::new(Some(view.clone())),
         ppFutureSurfaces: std::ptr::null_mut(),
         ppPastSurfacesRight: std::ptr::null_mut(),
         pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
         ppFutureSurfacesRight: std::ptr::null_mut(),
-    }];
+    };
+    // 没有指针就只给一路；数组里多出来的那一路不传过去
+    let mut streams = [
+        stream(&converter.input_view),
+        overlay.map_or_else(D3D11_VIDEO_PROCESSOR_STREAM::default, |o| stream(&o.view)),
+    ];
+    let count = 1 + usize::from(overlay.is_some());
+    let blit_result = unsafe {
+        let result = converter.context.VideoProcessorBlt(
+            &converter.processor,
+            output_view,
+            0,
+            &streams[..count],
+        );
+        // 流结构里的输入表面是我们克隆出来的引用，视频处理器用完就还回去——不然每帧漏一个
+        // 引用计数（以前这里靠不释放躲过 double-release，引用就一直在涨）
+        for stream in &mut streams[..count] {
+            std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+        }
+        result
+    };
+    blit_result.map_err(|e| Error::InvalidConfig(format!("色彩转换失败：{e}")))
+}
+
+/// 诊断：验证「指针叠在画面上」这条合成路径，读回四个位置的亮度：指针不在的地方、指针不透明
+/// 的地方、半透明的地方、全透明的地方。纯灰 128 的桌面上叠一张 8×8 的白色指针（左 4 列不
+/// 透明、中 3 列 alpha 128、最右一列全透明），按 BT.709 有限范围四处的亮度该是
+/// 126 / 235 / 181 / 126 上下。不依赖桌面内容，锁屏时也能跑。
+///
+/// 四处都对得上才算过：过不了说明这台显卡的视频处理器不按 alpha 混第二路输入，
+/// 「使用被控端鼠标」时指针会画错——把它报出来，别让用户以为是自己看花了。
+pub fn pointer_overlay_self_check() -> std::result::Result<[u8; 4], String> {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+
+    const WIDTH: u32 = 320;
+    const HEIGHT: u32 = 180;
+    const GRAY: u8 = 128;
+    // 指针左上角落在 (100, 60)
+    const AT: (i32, i32) = (100, 60);
+
+    let shared = SharedDevice::get().map_err(|e| e.to_string())?;
+    let device = shared.device();
+    let context = shared.context();
+    let video_context: ID3D11VideoContext1 = shared
+        .context()
+        .cast()
+        .map_err(|e| format!("上下文无视频接口：{e}"))?;
+    let desktop = create_bgra_texture(&device, WIDTH, HEIGHT, 0).map_err(|e| e.to_string())?;
+    let gray: Vec<u8> = [GRAY, GRAY, GRAY, 255u8]
+        .iter()
+        .copied()
+        .cycle()
+        .take((WIDTH * HEIGHT * 4) as usize)
+        .collect();
+    let desktop_resource: ID3D11Resource = desktop.cast().map_err(|e| e.to_string())?;
     unsafe {
-        converter
-            .context
-            .VideoProcessorBlt(&converter.processor, output_view, 0, &streams)
+        context.UpdateSubresource(
+            &desktop_resource,
+            0,
+            None,
+            gray.as_ptr().cast(),
+            WIDTH * 4,
+            0,
+        )
+    };
+    let nv12 = shared
+        .create_nv12_texture(WIDTH, HEIGHT)
+        .map_err(|e| e.to_string())?;
+    let frame_rate = DXGI_RATIONAL {
+        Numerator: 60,
+        Denominator: 1,
+    };
+    let converter = unsafe {
+        create_converter(
+            &device,
+            &video_context,
+            &desktop,
+            std::slice::from_ref(&nv12),
+            &D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputWidth: WIDTH,
+                InputHeight: HEIGHT,
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: frame_rate,
+                OutputFrameRate: frame_rate,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                OutputWidth: WIDTH,
+                OutputHeight: HEIGHT,
+            },
+        )
     }
-    .map_err(|e| Error::InvalidConfig(format!("色彩转换失败：{e}")))
+    .map_err(|e| e.to_string())?;
+    // 8×8 的白色指针：左边 4 列不透明、中间 3 列 alpha 128、最后一列全透明（行优先存放）
+    let mut bgra = Vec::with_capacity(8 * 8 * 4);
+    for _row in 0..8 {
+        for col in 0..8 {
+            let alpha = match col {
+                0..=3 => 255,
+                4..=6 => 128,
+                _ => 0,
+            };
+            bgra.extend_from_slice(&[255, 255, 255, alpha]);
+        }
+    }
+    let image = rc_win32core::cursor::CursorImage {
+        width: 8,
+        height: 8,
+        hotspot_x: 0,
+        hotspot_y: 0,
+        bgra,
+    };
+    let view = upload_pointer(&converter, &image).map_err(|e| e.to_string())?;
+    let placement = pointer_placement(
+        (8, 8),
+        (0, 0),
+        AT,
+        (WIDTH as i32, HEIGHT as i32),
+        (WIDTH as i32, HEIGHT as i32),
+    )
+    .ok_or("指针落点算不出来")?;
+    let overlay = PointerOverlay {
+        view,
+        placement,
+        rect: RawRect {
+            left: AT.0,
+            top: AT.1,
+            right: AT.0 + 8,
+            bottom: AT.1 + 8,
+        },
+        shape_id: image.shape_id(),
+    };
+    blt_to(&converter, 0, Some(&overlay)).map_err(|e| e.to_string())?;
+
+    // 读回：NV12 → 暂存纹理 → CPU
+    let mut staging = None;
+    unsafe {
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: WIDTH,
+                Height: HEIGHT,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            },
+            None,
+            Some(&mut staging),
+        )
+    }
+    .map_err(|e| format!("创建读回暂存纹理失败：{e}"))?;
+    let staging = staging.ok_or("读回暂存纹理未返回")?;
+    let nv12_resource: ID3D11Resource = nv12.cast().map_err(|e| e.to_string())?;
+    let staging_resource: ID3D11Resource = staging.cast().map_err(|e| e.to_string())?;
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    let sample = unsafe {
+        context.CopyResource(&staging_resource, &nv12_resource);
+        context
+            .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| format!("读回映射失败：{e}"))?;
+        let base = mapped.pData as *const u8;
+        let pitch = mapped.RowPitch as usize;
+        let luma = |x: i32, y: i32| *base.add(y as usize * pitch + x as usize);
+        // 桌面里指针不在的地方 / 指针不透明的那几列 / 半透明的那几列 / 全透明的那一列
+        let samples = [
+            luma(20, 20),
+            luma(AT.0 + 1, AT.1 + 4),
+            luma(AT.0 + 5, AT.1 + 4),
+            luma(AT.0 + 7, AT.1 + 4),
+        ];
+        context.Unmap(&staging_resource, 0);
+        samples
+    };
+    Ok(sample)
 }
 
 /// 在 `device` 上建一张 BGRA 纹理（`misc_flags`：跨设备共享时传 `D3D11_RESOURCE_MISC_SHARED`）。
@@ -1137,7 +1644,7 @@ pub fn relay_self_check() -> std::result::Result<(u8, u8), String> {
         )
     }
     .map_err(|e| e.to_string())?;
-    blt_to(&converter, 0).map_err(|e| e.to_string())?;
+    blt_to(&converter, 0, None).map_err(|e| e.to_string())?;
 
     // 读回：NV12 → 暂存纹理 → CPU
     let mut staging = None;
@@ -1186,6 +1693,106 @@ pub fn relay_self_check() -> std::result::Result<(u8, u8), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 实机：指针叠加的合成（视频处理器第二路输入按 alpha 混）。
+    /// `cargo test -p rc-capture-win pointer_overlay -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn pointer_overlay_blends_by_alpha() {
+        let samples = pointer_overlay_self_check().expect("自检跑完");
+        eprintln!("指针叠加自检：桌面 {} / 不透明 {} / 半透明 {} / 全透明 {}（期望 126 / 235 / 181 / 126）", samples[0], samples[1], samples[2], samples[3]);
+        let near = |got: u8, want: i32| (i32::from(got) - want).abs() <= 12;
+        assert!(near(samples[0], 126), "桌面处 {}/126", samples[0]);
+        assert!(near(samples[1], 235), "不透明处 {}/235", samples[1]);
+        assert!(near(samples[2], 181), "半透明处 {}/181", samples[2]);
+        assert!(near(samples[3], 126), "全透明处 {}/126", samples[3]);
+    }
+
+    #[test]
+    fn pointer_placement_scales_and_clips() {
+        let full = pointer_placement((32, 32), (4, 4), (100, 60), (320, 180), (320, 180)).unwrap();
+        assert_eq!(
+            full.dest,
+            RECT {
+                left: 96,
+                top: 56,
+                right: 128,
+                bottom: 88
+            }
+        );
+        assert_eq!(
+            full.source,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 32,
+                bottom: 32
+            }
+        );
+        // 流缩到一半：指针跟着缩，位置按比例
+        let scaled = pointer_placement((32, 32), (4, 4), (100, 60), (320, 180), (160, 90)).unwrap();
+        assert_eq!(
+            scaled.dest,
+            RECT {
+                left: 48,
+                top: 28,
+                right: 64,
+                bottom: 44
+            }
+        );
+        assert_eq!(
+            scaled.source,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 32,
+                bottom: 32
+            }
+        );
+        // 伸出左上角：露出来的 30×31 画在 (0,0)，取图区域扣掉画面外的 2 列 1 行
+        let corner = pointer_placement((32, 32), (4, 4), (2, 3), (320, 180), (320, 180)).unwrap();
+        assert_eq!(
+            corner.dest,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 30,
+                bottom: 31
+            }
+        );
+        assert_eq!(
+            corner.source,
+            RECT {
+                left: 2,
+                top: 1,
+                right: 32,
+                bottom: 32
+            }
+        );
+        // 伸出右下角同理
+        let far = pointer_placement((32, 32), (0, 0), (310, 170), (320, 180), (320, 180)).unwrap();
+        assert_eq!(
+            far.dest,
+            RECT {
+                left: 310,
+                top: 170,
+                right: 320,
+                bottom: 180
+            }
+        );
+        assert_eq!(
+            far.source,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10
+            }
+        );
+        // 整张在画面外
+        assert!(pointer_placement((32, 32), (0, 0), (400, 60), (320, 180), (320, 180)).is_none());
+        assert!(pointer_placement((32, 32), (0, 0), (-40, 60), (320, 180), (320, 180)).is_none());
+    }
 
     #[test]
     fn negotiated_resolution_is_clamped_to_the_desktop_and_even() {

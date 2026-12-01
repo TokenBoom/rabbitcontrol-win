@@ -61,6 +61,8 @@ pub(crate) enum Action {
     /// 会话窗口「显示与画质」菜单里选了一项（哪一组、第几个选项）。
     StreamSettingPicked(StreamSetting, usize),
     SessionFullscreen,
+    /// 会话状态条的「静音」开关被点了一下（选中 = 不播远端声音）。
+    SessionMuteClicked,
     /// 会话窗口的状态条就是标题栏：最小化 / 最大化 · 还原（按窗口当前的状态二选一）。
     SessionMinimize,
     SessionToggleMaximize,

@@ -1538,6 +1538,11 @@ impl Encoder for MfEncoder {
         }
     }
 
+    /// 调码率。自适应码率的微调和画质菜单的手动切档（`set_bitrate_manual`，core v0.2.16）
+    /// 都走这里：MF 的硬件编码器实测不认 QP 键（`IsSupported` 说认、写了不变，见
+    /// `qp_keys_are_supported_or_not`），macOS 那套「按档位设 QP 下限」在这里没有对应物；
+    /// 轻载衰减也没采纳。所以手动切档唯一要保证的是切得干净——翻倍以上按新码率重建编码器，
+    /// 重建后的第一帧是关键帧、缓冲按新码率算（`low_bitrate_switch_converges`）。
     fn set_bitrate(&mut self, bps: u32) -> Result<()> {
         if bps == 0 {
             return Err(Error::InvalidConfig("bitrate must be > 0".into()));
@@ -2918,6 +2923,141 @@ mod tests {
                     bytes as f64 * 8.0 / 1e6 / micros.len() as f64 * 120.0,
                     encoder.info().pixel_rate()
                 );
+            }
+        }
+    }
+
+    /// 实机：画质菜单把码率从 14M 切到「流畅 4M」之后，码率多少帧收敛、有没有过冲。
+    /// core v0.2.16 的 `set_bitrate_manual` 走的就是这条路；macOS 是靠按档位设 QP 下限做的，
+    /// MF 的硬件编码器不认 QP 键（见 `qp_keys_are_supported_or_not`），这里看码控自己收不收得住。
+    /// `cargo test -p rc-encode-mf low_bitrate_switch -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn low_bitrate_switch_converges() {
+        use super::*;
+        let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
+            .expect("COM");
+        // 先把能力探测跑一遍：会话里的编码器按探测出来的突发上限方案建
+        let _ = probe_encoder(
+            EncoderConfig {
+                resolution: Resolution::new(1920, 1080),
+                fps: 60,
+                bitrate_bps: 14_000_000,
+                ..EncoderConfig::default()
+            },
+            EncoderTier::Hardware,
+        );
+        let shared = SharedDevice::get().expect("D3D11");
+        let (width, height) = (1920u32, 1080u32);
+        for codec in [Codec::H264, Codec::Hevc] {
+            for tier in [EncoderTier::Hardware, EncoderTier::Software] {
+                let noise: Vec<Vec<u8>> = (0..4)
+                    .map(|index| synthetic_nv12(width, height, 200 + index))
+                    .collect();
+                let source = shared.create_nv12_texture(width, height).unwrap();
+                let resource: super::ID3D11Resource = source.clone().cast().unwrap();
+                let cfg = EncoderConfig {
+                    codec,
+                    resolution: Resolution::new(width, height),
+                    fps: 60,
+                    bitrate_bps: 14_000_000,
+                    ..EncoderConfig::default()
+                };
+                let Ok(mut encoder) = MfEncoder::with_tier(cfg, tier) else {
+                    eprintln!("{codec:?} {tier:?}: 这一档没有");
+                    continue;
+                };
+                let mut frame = CapturedFrame {
+                    texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
+                    timestamp: Timestamp(1),
+                    dirty: None,
+                    seq: rc_types::CaptureSeq(1),
+                    is_repeat: false,
+                    resource_guard: None,
+                };
+                let mut ts = SteppingTimestamp::new(60);
+                let mut sizes = Vec::new();
+                let mut keyframes = Vec::new();
+                const BEFORE: usize = 20;
+                const AFTER: usize = 60;
+                for index in 0..(BEFORE + AFTER) {
+                    if index == BEFORE {
+                        encoder
+                            .set_bitrate_manual(4_000_000)
+                            .expect("set_bitrate_manual");
+                    }
+                    frame.timestamp = Timestamp(ts.next());
+                    upload_nv12(&shared, &resource, width, height, &noise[index % 4]);
+                    let deadline = Timestamp(frame.timestamp.0 + PROBE_BUDGET_US);
+                    let (encoded, _) = encoder.encode_frame(&frame, index == 0, deadline).unwrap();
+                    sizes.push(encoded.data.len());
+                    keyframes.push(encoded.is_keyframe);
+                }
+                let mbps = |slice: &[usize]| {
+                    slice.iter().map::<u64, _>(|&n| n as u64).sum::<u64>() as f64 * 8.0 * 60.0
+                        / 1e6
+                        / slice.len() as f64
+                };
+                eprintln!(
+                    "{codec:?} {tier:?} {}：切换前 {:.1} Mbps → 切换后 1–5 帧 {:.1} / 6–10 帧 {:.1} / 11–20 帧 {:.1} / 21–60 帧 {:.1} Mbps；切换后最大帧 {} 字节；重建后的关键帧在第 {} 帧",
+                    encoder.info().mft,
+                    mbps(&sizes[..BEFORE]),
+                    mbps(&sizes[BEFORE..BEFORE + 5]),
+                    mbps(&sizes[BEFORE + 5..BEFORE + 10]),
+                    mbps(&sizes[BEFORE + 10..BEFORE + 20]),
+                    mbps(&sizes[BEFORE + 20..]),
+                    sizes[BEFORE..].iter().max().copied().unwrap(),
+                    keyframes[BEFORE..]
+                        .iter()
+                        .position(|&k| k)
+                        .map_or(usize::MAX, |p| p + 1)
+                );
+            }
+        }
+    }
+
+    /// 实机：各档编码器认不认 QP 相关的 `ICodecAPI` 键（最小 / 最大 / 当前 QP）。macOS 给
+    /// VideoToolbox 按码率档位设 QP 下限（`MinAllowedFrameQP`），MF 上认不认要先量。
+    /// `cargo test -p rc-encode-mf qp_keys -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn qp_keys_are_supported_or_not() {
+        use super::*;
+        use windows::Win32::Media::MediaFoundation::{
+            CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP,
+        };
+        let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
+            .expect("COM");
+        for codec in [Codec::H264, Codec::Hevc] {
+            for tier in [EncoderTier::Hardware, EncoderTier::Software] {
+                let cfg = EncoderConfig {
+                    codec,
+                    resolution: Resolution::new(1920, 1080),
+                    fps: 60,
+                    bitrate_bps: 4_000_000,
+                    ..EncoderConfig::default()
+                };
+                let Ok(encoder) = MfEncoder::with_tier(cfg, tier) else {
+                    eprintln!("{codec:?} {tier:?}: 这一档没有");
+                    continue;
+                };
+                let key = |name: &str, key: &super::GUID| {
+                    let supported = unsafe { encoder.codec.IsSupported(key) }.is_ok();
+                    let current = read_rate_u32(&encoder.codec, key);
+                    let written = if set_u32(&encoder.codec, key, 26).is_ok() {
+                        "成功"
+                    } else {
+                        "被拒"
+                    };
+                    eprintln!(
+                        "  {name}: IsSupported {supported} / 设 26 {written} / 读回 {current:?} → {:?}",
+                        read_rate_u32(&encoder.codec, key)
+                    );
+                };
+                eprintln!("{codec:?} {tier:?} {}：", encoder.info().mft);
+                key("MinQP", &CODECAPI_AVEncVideoMinQP);
+                key("MaxQP", &CODECAPI_AVEncVideoMaxQP);
+                key("EncodeQP", &CODECAPI_AVEncVideoEncodeQP);
             }
         }
     }

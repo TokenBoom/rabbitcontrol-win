@@ -12,6 +12,7 @@ use windows::core::Interface;
 use windows::core::HSTRING;
 use windows::System::VirtualKey;
 use windows::UI::Xaml::Controls::Control;
+use windows::UI::Xaml::Controls::Primitives::ToggleButton;
 use windows::UI::Xaml::Controls::{
     FontIcon, IconElement, MenuFlyout, MenuFlyoutItem, MenuFlyoutItemBase, MenuFlyoutSubItem,
     PasswordBox, SwapChainPanel,
@@ -254,8 +255,13 @@ impl App {
             return Ok(());
         }
         self.session_close_prompt = true;
-        // 「断开后锁定远程屏幕」开着的话提前说一声，免得用户以为是自己把远端锁了
-        let lock_on_exit = self.prefs.lock().unwrap().lock_on_exit;
+        // 「断开后锁定远程屏幕」开着的话提前说一声，免得用户以为是自己把远端锁了。
+        // 仅观看的会话没有控制权，不会去锁（和 macOS 一致），也就不用说
+        let lock_on_exit = self.prefs.lock().unwrap().lock_on_exit
+            && self
+                .session
+                .as_ref()
+                .map_or(true, |active| !active.watch_only);
         self.set_visible("SessionCloseLockNote", lock_on_exit)?;
         self.set_visible("SessionCloseOverlay", true)?;
         self.play_named("SessionCloseCardIn");
@@ -270,6 +276,68 @@ impl App {
         self.session_close_prompt = false;
         crate::ui::session_window::cancel_close_prompt();
         self.set_visible("SessionCloseOverlay", false)
+    }
+
+    /// 舞台上的系统光标按鼠标模式走（规则见 `sess::cursor_policy`）：「远程光标」时藏起来、
+    /// 光标在画面里；「智能跟踪」时用被控端推来的形状；其余系统默认。只在控制时生效，
+    /// 仅观看的会话一律系统默认（和 macOS 一致）。
+    pub(crate) fn sync_stage_cursor(&self) -> Result<()> {
+        let controlling = matches!(self.session_view, SessionView::Negotiated { .. })
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|active| !active.watch_only);
+        crate::ui::cursor::set_policy(sess::cursor_policy(
+            self.quality.mouse_mode.as_deref(),
+            self.remote_cursor.as_ref(),
+            controlling,
+        ));
+        Ok(())
+    }
+
+    /// 状态条的「静音」开关被点了一下：按钮的选中态就是用户要的状态，照它生效。
+    ///
+    /// 对端有没有在发声音这里不知道（core 没有这方面的通知），所以按钮常在：对端不发声音时
+    /// 点它没有可听的变化，状态照样记下来。
+    pub(crate) fn on_session_mute_clicked(&mut self) -> Result<()> {
+        let muted = self
+            .find_opt::<ToggleButton>("SessionMute")
+            .and_then(|toggle| toggle.IsChecked().ok())
+            .and_then(|checked| checked.Value().ok())
+            .unwrap_or(false);
+        self.set_audio_muted(muted)
+    }
+
+    /// 静音 / 恢复远端声音：有会话就下发（core 同时让被控端暂停 / 恢复编码音频）；偏好落盘，
+    /// 下次连接沿用。
+    pub(crate) fn set_audio_muted(&mut self, muted: bool) -> Result<()> {
+        if muted != self.chrome.local_prefs.audio_muted {
+            self.chrome.local_prefs.audio_muted = muted;
+            self.save_local_prefs()?;
+        }
+        if let Some(active) = self.session.as_ref() {
+            tracing::info!("[session] 远端声音：SetAudioMuted {{ muted: {muted} }}");
+            active.handle.send(SessionCommand::SetAudioMuted { muted });
+        }
+        self.sync_mute_button()
+    }
+
+    /// 「静音」开关的外观跟着偏好走：选中 = 静音（喇叭划线），否则是喇叭。
+    pub(crate) fn sync_mute_button(&self) -> Result<()> {
+        let muted = self.chrome.local_prefs.audio_muted;
+        self.set_checked_named("SessionMute", muted)?;
+        if let Some(glyph) = self.find_opt::<FontIcon>("SessionMuteGlyph") {
+            glyph.SetGlyph(HSTRING::from(if muted { "\u{E74F}" } else { "\u{E767}" }))?;
+        }
+        let text = if muted {
+            "已静音（点击恢复远端声音）"
+        } else {
+            "静音远端声音"
+        };
+        self.tooltip("SessionMute", text)?;
+        let toggle: UIElement = self.find("SessionMute")?;
+        windows::UI::Xaml::Automation::AutomationProperties::SetName(&toggle, text)?;
+        Ok(())
     }
 
     /// 退出前的收尾（主窗口的消息循环结束之后调用）：断开会话、销毁会话窗口。
@@ -371,6 +439,9 @@ impl App {
         // 先把会话窗口建出来，再改它里面的元素（顺序反了查找会落空）。
         self.host_screen_hint = None;
         self.session_preempted = false;
+        // 新会话：远端还没推过光标形状，舞台上的光标先回系统默认
+        self.remote_cursor = None;
+        crate::ui::cursor::reset();
         self.ensure_session_window(&name)?;
         self.set_session_overlay(
             if takeover {
@@ -529,8 +600,14 @@ impl App {
     /// 当前生效项每次都对齐（热切换后被控端回传权威值）。
     pub(crate) fn sync_quality_menu(&mut self) -> Result<()> {
         let bitrate_preset = self.prefs.lock().unwrap().bitrate_preset.clone();
-        let groups =
-            sess::setting_groups(&self.quality, &self.quality_fps_options, &bitrate_preset);
+        let groups = sess::setting_groups(
+            &self.quality,
+            &self.quality_fps_options,
+            &bitrate_preset,
+            self.session
+                .as_ref()
+                .is_some_and(|active| active.watch_only),
+        );
         let signature: String = groups
             .iter()
             .map(|group| format!("{:?}|{:?}|{}", group.setting, group.options, group.enabled))
@@ -687,10 +764,11 @@ impl App {
                 }
                 // 码率：自适应按流尺寸与帧率现算（还不知道尺寸就先给起步值），固定档直接下发
                 StreamSetting::Bitrate => {
-                    let Some(bps) = sess::BITRATE_STEPS_BPS.get(index).copied() else {
+                    let Some(preset) = sess::BITRATE_PRESETS.get(index) else {
                         return Ok(());
                     };
-                    let bps = if bps == 0 {
+                    let is_auto = preset.bps == 0;
+                    let bps = if is_auto {
                         let (width, height, fps) =
                             (self.quality.width, self.quality.height, self.quality.fps);
                         if width > 0 && height > 0 && fps > 0 {
@@ -699,18 +777,18 @@ impl App {
                             sess::auto_start_bitrate_bps()
                         }
                     } else {
-                        bps
+                        preset.bps
                     };
                     tracing::info!(
                         "[session] 画质菜单 → 码率 {}：SetBitrate {{ bps: {bps} }}",
-                        sess::BITRATE_PRESETS[index]
+                        preset.name
                     );
                     handle.send(SessionCommand::SetBitrate { bps });
                     // 自适应：记住这次下发的值，流变了只补发差值；固定档：清掉，切回自适应时重发
-                    active.auto_bitrate_sent_bps = if index == 0 { bps } else { 0 };
-                    auto_bps = if index == 0 { bps } else { 0 };
+                    active.auto_bitrate_sent_bps = if is_auto { bps } else { 0 };
+                    auto_bps = if is_auto { bps } else { 0 };
                     // 固定档位的 bps 也记进偏好（下次连接沿用）
-                    if index != 0 {
+                    if !is_auto {
                         fixed_bps = bps;
                     }
                 }
@@ -765,7 +843,7 @@ impl App {
             };
             self.save_prefs_patch(|prefs| {
                 prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
-                    bitrate_preset: Some(preset.to_string()),
+                    bitrate_preset: Some(preset.name.to_string()),
                     bitrate_bps,
                     ..Default::default()
                 })
