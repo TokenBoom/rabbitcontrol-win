@@ -78,6 +78,47 @@ pub fn format_origin(cfg: &ServerConfig) -> String {
         .unwrap_or_else(|| "未配置服务器".to_string())
 }
 
+/// 解析端口输入框内容；留空回退默认端口，非空需为 1..=65535 的整数。
+pub fn parse_port(input: &str, default_port: u16, label: &str) -> Result<u16, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(default_port);
+    }
+    match trimmed.parse::<u16>() {
+        Ok(port) if port > 0 => Ok(port),
+        _ => Err(format!("{label}必须是 1-65535 之间的整数。")),
+    }
+}
+
+/// 返回有效的信令与中继端口（为 0 时回退默认值）。
+pub fn effective_ports(cfg: &ServerConfig) -> (u16, u16) {
+    (
+        if cfg.signal_port == 0 {
+            server_config::DEFAULT_SIGNAL_PORT
+        } else {
+            cfg.signal_port
+        },
+        if cfg.relay_port == 0 {
+            server_config::DEFAULT_RELAY_PORT
+        } else {
+            cfg.relay_port
+        },
+    )
+}
+
+/// 格式化用于设置页展示的完整服务器摘要（含信令与中继端口）。
+pub fn format_server_summary(cfg: &ServerConfig) -> String {
+    if !cfg.is_configured() {
+        return "未配置服务器".to_string();
+    }
+    format!(
+        "{}（信令 {} / 中继 {}）",
+        format_origin(cfg),
+        cfg.signal_port,
+        cfg.relay_port
+    )
+}
+
 /// 生成设置页输入框的初始可编辑服务器地址。
 pub fn editable_origin(cfg: &ServerConfig) -> String {
     cfg.api_base_url()
@@ -93,8 +134,16 @@ pub fn load_config_from(path: &Path) -> ServerConfig {
 pub fn probe_and_save_server(
     current: &ServerConfig,
     input: &str,
+    signal_port: Option<u16>,
+    relay_port: Option<u16>,
     path: &Path,
 ) -> Result<(ServerConfig, bool), String> {
+    for (port, label) in [(signal_port, "信令端口"), (relay_port, "中继端口")] {
+        if port == Some(0) {
+            return Err(format!("{label}必须是 1-65535 之间的整数。"));
+        }
+    }
+
     let origin = parse_origin(input)?;
     let client = AuthHttpClient::new(origin.host.clone(), origin.api_port, origin.use_https, None)
         .map_err(auth::format_auth_error)?;
@@ -112,19 +161,23 @@ pub fn probe_and_save_server(
         || current.use_https != origin.use_https
         || current.ca_fingerprint_sha256 != ca_fp;
 
+    let (cur_signal, cur_relay) = effective_ports(current);
+    let effective_signal_port = signal_port.unwrap_or(if endpoint_changed {
+        server_config::DEFAULT_SIGNAL_PORT
+    } else {
+        cur_signal
+    });
+    let effective_relay_port = relay_port.unwrap_or(if endpoint_changed {
+        server_config::DEFAULT_RELAY_PORT
+    } else {
+        cur_relay
+    });
+
     let next = ServerConfig {
         enabled: true,
         server_host: origin.host,
-        signal_port: if current.signal_port == 0 {
-            server_config::DEFAULT_SIGNAL_PORT
-        } else {
-            current.signal_port
-        },
-        relay_port: if current.relay_port == 0 {
-            server_config::DEFAULT_RELAY_PORT
-        } else {
-            current.relay_port
-        },
+        signal_port: effective_signal_port,
+        relay_port: effective_relay_port,
         api_port: origin.api_port,
         use_https: origin.use_https,
         ca_fingerprint_sha256: ca_fp,
@@ -245,7 +298,23 @@ mod tests {
         assert_eq!(loaded, saved);
         assert_eq!(format_origin(&loaded), "http://127.0.0.1:21118");
         assert_eq!(editable_origin(&loaded), "http://127.0.0.1:21118");
+        assert_eq!(
+            format_server_summary(&loaded),
+            "http://127.0.0.1:21118（信令 21116 / 中继 21117）"
+        );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_port_validates_and_falls_back_to_default() {
+        assert_eq!(parse_port("", 21116, "信令端口").unwrap(), 21116);
+        assert_eq!(parse_port("   ", 21117, "中继端口").unwrap(), 21117);
+        assert_eq!(parse_port(" 41116 ", 21116, "信令端口").unwrap(), 41116);
+        assert_eq!(parse_port("65535", 21117, "中继端口").unwrap(), 65535);
+
+        for invalid in ["0", "-1", "65536", "abc", "21116a"] {
+            assert!(parse_port(invalid, 21116, "信令端口").is_err(), "{invalid}");
+        }
     }
 }

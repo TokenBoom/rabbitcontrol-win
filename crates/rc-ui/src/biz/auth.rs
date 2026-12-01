@@ -104,9 +104,12 @@ pub fn probe_and_save_server(
     manager: &AuthSessionManager,
     server_path: &Path,
     input: &str,
+    signal_port: Option<u16>,
+    relay_port: Option<u16>,
 ) -> Result<ServerConfig, String> {
     let current = manager.server_config();
-    let (next, endpoint_changed) = settings::probe_and_save_server(&current, input, server_path)?;
+    let (next, endpoint_changed) =
+        settings::probe_and_save_server(&current, input, signal_port, relay_port, server_path)?;
     if endpoint_changed {
         let (old_cfg, prev_sess) = manager.take_logout_context_and_wipe();
         if prev_sess.is_some() {

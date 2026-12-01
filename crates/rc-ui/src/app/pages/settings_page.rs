@@ -116,10 +116,16 @@ impl App {
     }
 
     pub(crate) fn settings_tab_current(&self) -> Result<()> {
-        let origin = biz_settings::format_origin(&self.auth.server_config());
+        let cfg = self.auth.server_config();
+        let (signal_port, relay_port) = biz_settings::effective_ports(&cfg);
         self.find::<TextBox>("NetworkOrigin")?
-            .SetText(HSTRING::from(&origin))?;
-        self.label("CurrentServerCaption", &format!("当前：{origin}"))
+            .SetText(HSTRING::from(&biz_settings::editable_origin(&cfg)))?;
+        self.find::<TextBox>("NetworkSignalPort")?
+            .SetText(HSTRING::from(&signal_port.to_string()))?;
+        self.find::<TextBox>("NetworkRelayPort")?
+            .SetText(HSTRING::from(&relay_port.to_string()))?;
+        let summary = biz_settings::format_server_summary(&cfg);
+        self.label("CurrentServerCaption", &format!("当前：{summary}"))
     }
 
     pub(crate) fn load_prefs_into_ui(&mut self) -> Result<()> {

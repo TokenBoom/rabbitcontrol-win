@@ -657,6 +657,170 @@
   </Style>
 
   <!-- ========== 输入 ========== -->
+  <!-- 自定义 TextBox / PasswordBox 模板：系统默认模板会把 ContentElement 与 PlaceholderTextContentPresenter
+       垂直拉伸导致文字紧贴上方；此处显式绑定 VerticalContentAlignment，实现所有输入框垂直居中。 -->
+  <ControlTemplate x:Key="SoftTextBoxTemplate" TargetType="TextBox">
+    <Grid>
+      <VisualStateManager.VisualStateGroups>
+        <VisualStateGroup x:Name="CommonStates">
+          <VisualState x:Name="Normal"/>
+          <VisualState x:Name="Disabled">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="BorderElement" Storyboard.TargetProperty="Opacity" To="0.55" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="ContentElement" Storyboard.TargetProperty="Opacity" To="0.55" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="PlaceholderTextContentPresenter" Storyboard.TargetProperty="Opacity" To="0.55" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="PointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="BorderElement" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextControlBackgroundPointerOver}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="BorderElement" Storyboard.TargetProperty="BorderBrush" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextControlBorderBrushPointerOver}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Focused">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="BorderElement" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextControlBackgroundFocused}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="BorderElement" Storyboard.TargetProperty="BorderBrush" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextControlBorderBrushFocused}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+        </VisualStateGroup>
+        <VisualStateGroup x:Name="ButtonStates">
+          <VisualState x:Name="ButtonVisible">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="DeleteButton" Storyboard.TargetProperty="Visibility" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="Visible"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="ButtonCollapsed"/>
+        </VisualStateGroup>
+      </VisualStateManager.VisualStateGroups>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <Border x:Name="BorderElement" Grid.ColumnSpan="2"
+              Background="{TemplateBinding Background}"
+              BorderBrush="{TemplateBinding BorderBrush}"
+              BorderThickness="{TemplateBinding BorderThickness}"
+              CornerRadius="{TemplateBinding CornerRadius}"/>
+      <ScrollViewer x:Name="ContentElement" Grid.Column="0"
+                    VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                    Margin="{TemplateBinding BorderThickness}"
+                    Padding="{TemplateBinding Padding}"
+                    Foreground="{TemplateBinding Foreground}"
+                    ZoomMode="Disabled"
+                    AutomationProperties.AccessibilityView="Raw"
+                    HorizontalScrollMode="{TemplateBinding ScrollViewer.HorizontalScrollMode}"
+                    HorizontalScrollBarVisibility="{TemplateBinding ScrollViewer.HorizontalScrollBarVisibility}"
+                    VerticalScrollMode="{TemplateBinding ScrollViewer.VerticalScrollMode}"
+                    VerticalScrollBarVisibility="{TemplateBinding ScrollViewer.VerticalScrollBarVisibility}"
+                    IsHorizontalRailEnabled="{TemplateBinding ScrollViewer.IsHorizontalRailEnabled}"
+                    IsVerticalRailEnabled="{TemplateBinding ScrollViewer.IsVerticalRailEnabled}"
+                    IsDeferredScrollingEnabled="{TemplateBinding ScrollViewer.IsDeferredScrollingEnabled}"/>
+      <TextBlock x:Name="PlaceholderTextContentPresenter" Grid.Column="0" Grid.ColumnSpan="2"
+                 VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                 Margin="{TemplateBinding BorderThickness}"
+                 Padding="{TemplateBinding Padding}"
+                 Text="{TemplateBinding PlaceholderText}"
+                 TextAlignment="{TemplateBinding TextAlignment}"
+                 TextWrapping="{TemplateBinding TextWrapping}"
+                 Foreground="{ThemeResource TextControlPlaceholderForeground}"
+                 IsHitTestVisible="False"/>
+      <Button x:Name="DeleteButton" Grid.Column="1" Visibility="Collapsed"
+              VerticalAlignment="Center" IsTabStop="False" Width="28" Height="28"
+              Margin="0,0,4,0" Background="Transparent" BorderThickness="0" Padding="0"
+              CornerRadius="6" FontFamily="Segoe MDL2 Assets" FontSize="10"
+              Foreground="{ThemeResource TextControlPlaceholderForeground}" Content="&#xE711;"/>
+    </Grid>
+  </ControlTemplate>
+
+  <ControlTemplate x:Key="SoftPasswordBoxTemplate" TargetType="PasswordBox">
+    <Grid>
+      <VisualStateManager.VisualStateGroups>
+        <VisualStateGroup x:Name="CommonStates">
+          <VisualState x:Name="Normal"/>
+          <VisualState x:Name="Disabled">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="BorderElement" Storyboard.TargetProperty="Opacity" To="0.55" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="ContentElement" Storyboard.TargetProperty="Opacity" To="0.55" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="PlaceholderTextContentPresenter" Storyboard.TargetProperty="Opacity" To="0.55" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="PointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="BorderElement" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextControlBackgroundPointerOver}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="BorderElement" Storyboard.TargetProperty="BorderBrush" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextControlBorderBrushPointerOver}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Focused">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="BorderElement" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextControlBackgroundFocused}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="BorderElement" Storyboard.TargetProperty="BorderBrush" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextControlBorderBrushFocused}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+        </VisualStateGroup>
+        <VisualStateGroup x:Name="ButtonStates">
+          <VisualState x:Name="ButtonVisible">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RevealButton" Storyboard.TargetProperty="Visibility" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="Visible"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="ButtonCollapsed"/>
+        </VisualStateGroup>
+      </VisualStateManager.VisualStateGroups>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <Border x:Name="BorderElement" Grid.ColumnSpan="2"
+              Background="{TemplateBinding Background}"
+              BorderBrush="{TemplateBinding BorderBrush}"
+              BorderThickness="{TemplateBinding BorderThickness}"
+              CornerRadius="{TemplateBinding CornerRadius}"/>
+      <ScrollViewer x:Name="ContentElement" Grid.Column="0"
+                    VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                    Margin="{TemplateBinding BorderThickness}"
+                    Padding="{TemplateBinding Padding}"
+                    Foreground="{TemplateBinding Foreground}"
+                    ZoomMode="Disabled"
+                    AutomationProperties.AccessibilityView="Raw"
+                    HorizontalScrollMode="{TemplateBinding ScrollViewer.HorizontalScrollMode}"
+                    HorizontalScrollBarVisibility="{TemplateBinding ScrollViewer.HorizontalScrollBarVisibility}"
+                    IsHorizontalRailEnabled="{TemplateBinding ScrollViewer.IsHorizontalRailEnabled}"/>
+      <TextBlock x:Name="PlaceholderTextContentPresenter" Grid.Column="0" Grid.ColumnSpan="2"
+                 VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
+                 Margin="{TemplateBinding BorderThickness}"
+                 Padding="{TemplateBinding Padding}"
+                 Text="{TemplateBinding PlaceholderText}"
+                 Foreground="{ThemeResource TextControlPlaceholderForeground}"
+                 IsHitTestVisible="False"/>
+      <Button x:Name="RevealButton" Grid.Column="1" Visibility="Collapsed"
+              VerticalAlignment="Center" IsTabStop="False" Width="28" Height="28"
+              Margin="0,0,4,0" Background="Transparent" BorderThickness="0" Padding="0"
+              CornerRadius="6" FontFamily="Segoe MDL2 Assets" FontSize="13"
+              Foreground="{ThemeResource TextControlPlaceholderForeground}" Content="&#xE7B3;"/>
+    </Grid>
+  </ControlTemplate>
+
   <!-- 填充式、无描边；悬停 / 聚焦的底色与描边由上面覆盖的 TextControl* 主题资源接管 -->
   <!-- 输入框：填充式、无可见边框。边框厚度留 1（透明）而不是 0——系统模板聚焦 / 悬停时只是把描边换成
        对应的颜色，厚度为 0 的话这圈描边画不出来，点进输入框就没有任何「焦点在这」的反馈 -->
@@ -665,20 +829,22 @@
     <Setter Property="BorderBrush" Value="Transparent"/>
     <Setter Property="BorderThickness" Value="1"/>
     <Setter Property="CornerRadius" Value="8"/>
-    <Setter Property="Padding" Value="11,6"/>
+    <Setter Property="Padding" Value="11,0"/>
     <Setter Property="MinHeight" Value="36"/>
     <Setter Property="FontSize" Value="14"/>
     <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Template" Value="{StaticResource SoftTextBoxTemplate}"/>
   </Style>
   <Style x:Key="SoftPasswordBox" TargetType="PasswordBox">
     <Setter Property="Background" Value="{ThemeResource FieldFillBrush}"/>
     <Setter Property="BorderBrush" Value="Transparent"/>
     <Setter Property="BorderThickness" Value="1"/>
     <Setter Property="CornerRadius" Value="8"/>
-    <Setter Property="Padding" Value="11,6"/>
+    <Setter Property="Padding" Value="11,0"/>
     <Setter Property="MinHeight" Value="36"/>
     <Setter Property="FontSize" Value="14"/>
     <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Template" Value="{StaticResource SoftPasswordBoxTemplate}"/>
   </Style>
   <Style x:Key="SoftComboBox" TargetType="ComboBox">
     <Setter Property="Background" Value="{ThemeResource NeutralFillBrush}"/>

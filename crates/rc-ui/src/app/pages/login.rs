@@ -161,30 +161,59 @@ impl App {
         self.label("LoginError", error)
     }
 
-    pub(crate) fn save_server_settings(&mut self) -> Result<()> {
-        let input = self.find::<TextBox>("Origin")?.Text()?.to_string();
-        let input_network = self
-            .find_opt::<TextBox>("NetworkOrigin")
+    pub(crate) fn save_server_settings(&mut self, from_network_panel: bool) -> Result<()> {
+        let (origin_name, signal_name, relay_name, error_name) = if from_network_panel {
+            (
+                "NetworkOrigin",
+                "NetworkSignalPort",
+                "NetworkRelayPort",
+                "NetworkError",
+            )
+        } else {
+            ("Origin", "SignalPort", "RelayPort", "SettingsError")
+        };
+
+        let origin_input = self.find::<TextBox>(origin_name)?.Text()?.to_string();
+        let signal_input = self
+            .find_opt::<TextBox>(signal_name)
             .map(|box_| box_.Text().unwrap_or_default().to_string())
             .unwrap_or_default();
-        let effective = if input_network.is_empty() || input.is_empty() {
-            if input.is_empty() {
-                input_network
-            } else {
-                input
-            }
-        } else {
-            input
+        let relay_input = self
+            .find_opt::<TextBox>(relay_name)
+            .map(|box_| box_.Text().unwrap_or_default().to_string())
+            .unwrap_or_default();
+
+        let signal_port = match settings::parse_port(
+            &signal_input,
+            server_config::DEFAULT_SIGNAL_PORT,
+            "信令端口",
+        ) {
+            Ok(port) => port,
+            Err(err) => return self.label(error_name, &err),
         };
+        let relay_port = match settings::parse_port(
+            &relay_input,
+            server_config::DEFAULT_RELAY_PORT,
+            "中继端口",
+        ) {
+            Ok(port) => port,
+            Err(err) => return self.label(error_name, &err),
+        };
+
         self.set_busy(true)?;
-        self.label("SettingsError", "正在连接并校验服务器…")?;
-        self.label("NetworkError", "正在连接并校验服务器…")?;
+        self.label(error_name, "正在连接并校验服务器…")?;
         let manager = self.auth.manager();
         let server_path = self.auth.server_path();
         let events = self.sender();
         thread::spawn(move || {
-            let result =
-                auth::probe_and_save_server(&manager, &server_path, &effective).map(|_| ());
+            let result = auth::probe_and_save_server(
+                &manager,
+                &server_path,
+                &origin_input,
+                Some(signal_port),
+                Some(relay_port),
+            )
+            .map(|_| ());
             events.send(Event::SaveServerFinished(result));
         });
         Ok(())

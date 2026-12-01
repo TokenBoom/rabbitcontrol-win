@@ -83,7 +83,7 @@ fn sign_in(
     if !manager.server_config().is_configured() {
         let origin = flag_value(args, "--origin")
             .ok_or("这套配置目录还没保存服务器，请加 --origin https://主机:21118")?;
-        auth::probe_and_save_server(manager, server_path, origin)?;
+        auth::probe_and_save_server(manager, server_path, origin, None, None)?;
     }
     if let Some(account) = auth::restore_session(manager, server_path)? {
         eprintln!("[probe] 恢复登录：{}", account.email);

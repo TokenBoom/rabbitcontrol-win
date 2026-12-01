@@ -34,11 +34,13 @@ use windows::UI::Xaml::Controls::{SwapChainPanel, ToolTipService};
 use windows::UI::Xaml::Input::PointerEventHandler;
 
 /// 全局禁用控件清单（busy 态）；缺失的条目自动跳过。
-const BUSY_CONTROLS: [&str; 13] = [
+const BUSY_CONTROLS: [&str; 17] = [
     "SignIn",
     "Email",
     "Password",
     "Origin",
+    "SignalPort",
+    "RelayPort",
     "SaveServer",
     "RefreshDevices",
     "ConnectPeerButton",
@@ -46,6 +48,8 @@ const BUSY_CONTROLS: [&str; 13] = [
     "LogoutButton",
     "ProbeServer",
     "NetworkOrigin",
+    "NetworkSignalPort",
+    "NetworkRelayPort",
     // 这两个开关会发起耗时流程（启动被控服务 / 提权安装服务），忙碌期间必须禁用，
     // 否则开关拨过去了操作却被拦下，显示的状态和实际对不上
     "HostSwitch",
@@ -491,6 +495,8 @@ impl App {
         self.click("SaveServer", Action::SaveServer)?;
         self.key_enter("Password", Action::Login)?;
         self.key_enter("Origin", Action::SaveServer)?;
+        self.key_enter("SignalPort", Action::SaveServer)?;
+        self.key_enter("RelayPort", Action::SaveServer)?;
         // 主壳
         self.click("LogoutButton", Action::Logout)?;
         self.click("RefreshDevices", Action::RefreshDevices)?;
@@ -633,6 +639,9 @@ impl App {
         self.click("RenamePromptCancel", Action::RenamePromptCancel)?;
         self.click("HostReject", Action::HostReject)?;
         self.click("ProbeServer", Action::ProbeServer)?;
+        self.key_enter("NetworkOrigin", Action::ProbeServer)?;
+        self.key_enter("NetworkSignalPort", Action::ProbeServer)?;
+        self.key_enter("NetworkRelayPort", Action::ProbeServer)?;
         self.click("BannerDisconnect", Action::BannerDisconnect)?;
         self.wire_chrome()?;
         self.wire_motion()
@@ -1127,8 +1136,14 @@ impl App {
                             if !self.logged_in {
                                 self.set_visible("LoginView", true)?;
                                 self.set_visible("ServerSettingsView", false)?;
+                            } else if !self.auth.is_logged_in() {
+                                self.return_to_login("服务器地址已变更，请重新登录。".to_string())?;
                             } else {
                                 self.settings_tab_current()?;
+                                // 若仅调整了信令/中继端口，立即同步信令运行时使新端口生效
+                                let allow_remote_assist =
+                                    self.prefs.lock().unwrap().allow_remote_assist;
+                                let _ = self.runtime.sync(allow_remote_assist);
                             }
                         }
                     }
@@ -1807,9 +1822,14 @@ impl App {
             Action::OpenServerSettings => {
                 // 导航操作：解除 busy（启动 restore 卡住时用户仍可查看/修改服务器设置）
                 self.set_busy(false)?;
-                let origin = settings::editable_origin(&self.auth.server_config());
+                let cfg = self.auth.server_config();
+                let (signal_port, relay_port) = settings::effective_ports(&cfg);
                 self.find::<TextBox>("Origin")?
-                    .SetText(HSTRING::from(&origin))?;
+                    .SetText(HSTRING::from(&settings::editable_origin(&cfg)))?;
+                self.find::<TextBox>("SignalPort")?
+                    .SetText(HSTRING::from(&signal_port.to_string()))?;
+                self.find::<TextBox>("RelayPort")?
+                    .SetText(HSTRING::from(&relay_port.to_string()))?;
                 self.label("SettingsError", "")?;
                 self.set_visible("LoginView", false)?;
                 self.set_visible("ServerSettingsView", true)
@@ -1834,8 +1854,8 @@ impl App {
                 self.set_visible("LoginView", true)?;
                 self.set_visible("ServerSettingsView", false)
             }
-            Action::SaveServer => self.save_server_settings(),
-            Action::ProbeServer => self.save_server_settings(),
+            Action::SaveServer => self.save_server_settings(false),
+            Action::ProbeServer => self.save_server_settings(true),
             Action::Logout => {
                 if self.logged_in {
                     self.do_logout()?;
