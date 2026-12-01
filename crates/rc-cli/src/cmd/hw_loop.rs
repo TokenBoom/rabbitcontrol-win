@@ -233,6 +233,23 @@ pub fn run(
             ));
         }
         let decoded_texture = texture_of(&decoded_frame)?;
+        if index == 0 {
+            // 解码器交给后面的帧尺寸必须是合成帧的尺寸。显卡驱动按 16 行对齐分配输出纹理
+            // （1080p → 1920×1088），解码器要只取画面那一块——这里把纹理尺寸和帧尺寸都打出来
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { decoded_texture.GetDesc(&mut desc) };
+            println!(
+                "  解码输出：纹理 {}×{}，交给后面的画面 {}×{}（合成帧 {width}×{height}）",
+                desc.Width, desc.Height, decoded_frame.width, decoded_frame.height
+            );
+            if (decoded_frame.width, decoded_frame.height) != (width, height) {
+                return Err(format!(
+                    "解码出来的画面是 {}×{}，不是合成帧的 {width}×{height}：对齐用的行被当成了画面，\
+                     渲染器会按错误的尺寸做 letterbox",
+                    decoded_frame.width, decoded_frame.height
+                ));
+            }
+        }
         let (actual_luma, actual_chroma) = pixels.sample(&shared, &decoded_texture)?;
         let luma_ok = (actual_luma as i32 - luma as i32).abs() <= LUMA_TOLERANCE;
         let chroma_ok = (actual_chroma as i32 - 128).abs() <= CHROMA_TOLERANCE;

@@ -568,6 +568,21 @@
                 <ToggleSwitch x:Name="HudToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
               </Grid>
             </Border>
+            <!-- core v0.2.17：画面静止约半秒后被控端补发无损的小块（QOI），控制端叠在视频上——
+                 视频是有损的，文字和界面细节静止后换成原图，看得更清楚；动一下就恢复 -->
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="静止画面无损文字锐化" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="画面静止约半秒后把文字和界面细节换成无损的；对端不支持时自动不生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="RefineToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
             <Border Style="{StaticResource SettingRowBorder}">
               <Grid ColumnSpacing="16">
                 <Grid.ColumnDefinitions>

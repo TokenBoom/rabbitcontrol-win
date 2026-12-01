@@ -1,7 +1,20 @@
-//! RabbitControl Windows D3D11 渲染器（NV12 → RGB，letterbox 呈现）。
+//! RabbitControl Windows D3D11 渲染器（NV12 → RGB，letterbox 呈现，外加静止无损补丁的叠加层）。
 //!
 //! 解码输出 NV12 纹理 → 双 SRV → BT.709 shader → letterbox 上屏。
 //! 共享设备：全部资源创建在 [`rc_d3d11::SharedDevice`] 上。
+//!
+//! # 静止无损补丁（core v0.2.17）
+//!
+//! 被控端在画面静止约半秒后把文字、界面细节一小块一小块无损地补发过来（QOI），渲染器把
+//! 它们叠在最后一张视频帧上：视频是有损的，静止后换成原图，看得更清楚。
+//!
+//! - 叠加层是**按需**建的一张视频尺寸的 BGRA 纹理（[`RendererWin::still`]），一块补丁写进
+//!   它自己的矩形；
+//! - 屏幕静止时不会有新的视频帧，所以每叠一块就用**保留的上一帧**重画一遍再呈现
+//!   （[`RendererWin::redraw`]）。上一帧是解码器纹理环里的一张，这里多持一份引用；
+//!   环里各张轮着用，多持一张不会挡住解码；
+//! - 新的动态帧一到，叠加层整张丢掉：补丁是对着旧画面做的，core 那边也会清，渲染器先
+//!   一步，免得新帧上贴着旧块。
 
 #![deny(missing_docs)]
 #![allow(unsafe_code)] // FFI 边界
@@ -9,23 +22,24 @@
 use rc_capture::FrameTexture;
 use rc_d3d11::SharedDevice;
 use rc_decode::DecodedFrame;
-use rc_render::Renderer;
-use rc_types::{Error, Result, Timestamp};
+use rc_render::{Renderer, StillTilePatch};
+use rc_types::{Error, PixelFormat, Rect, Result, Timestamp};
 use windows::core::Interface;
-use windows::Win32::Foundation::FALSE;
+use windows::Win32::Foundation::{FALSE, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+    ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11BlendState, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState,
-    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader, D3D11_BLEND_DESC, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_ZERO,
-    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_FLOAT32_MAX, D3D11_RASTERIZER_DESC,
-    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC, D3D11_RTV_DIMENSION_TEXTURE2D,
-    D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEX2D_RTV, D3D11_TEX2D_SRV,
-    D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_VIEWPORT,
+    ID3D11BlendState, ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader, D3D11_BLEND_DESC, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+    D3D11_BLEND_ZERO, D3D11_BOX, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER,
+    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_FLOAT32_MAX,
+    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
+    D3D11_RTV_DIMENSION_TEXTURE2D, D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_TEX2D_RTV, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
@@ -35,22 +49,26 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
 };
 
+/// 全屏三角形：三个顶点 (-1,-1)、(3,-1)、(-1,3)，盖住整个渲染目标（多出的部分在屏外）。
+///
+/// 别改回「4 个顶点的三角形带」。原来的写法按 `vid == 1` / `vid == 2` 挑坐标，第 4 个顶点
+/// （vid = 3）算出来是左上角而不是右下角，于是带的第二个三角形和第一个是同一块——从
+/// e167750 起会话窗口只画了画面的左上半边（右上到左下的对角线以上），右下一路是黑的。
+/// 以前只量过帧率、没核对过像素，2026-12-01 在显卡上读回才发现。单个三角形没有「带」
+/// 里相邻三角形绕向交替的坑，也不依赖剔除模式。
 const VS_SRC: &str = r"
 struct VSOut { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut main(uint vid : SV_VertexID) {
     VSOut o;
-    float2 xy = float2((vid == 1) ? 1.0 : -1.0, (vid == 2) ? -1.0 : 1.0);
+    float2 xy = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
     o.pos = float4(xy, 0.0, 1.0);
     o.uv = float2((xy.x + 1.0) * 0.5, 1.0 - (xy.y + 1.0) * 0.5);
     return o;
 }
 ";
 
-const PS_NV12_SRC: &str = r"
-Texture2D texY  : register(t0);
-Texture2D texUV : register(t1);
-SamplerState samp : register(s0);
-float4 main(float2 uv : TEXCOORD0) : SV_Target {
+/// 视频 → RGB 的那一段（BT.709 有限范围），两个像素着色器共用。
+const PS_VIDEO: &str = r"
     // 码流约定：BT.709 有限范围（与 macOS 被控端的 420v、Windows 采集端的
     // VideoProcessor 输出一致）。不展开 16-235 的话画面会发灰。
     float y = (texY.Sample(samp, uv).r - 16.0 / 255.0) * (255.0 / 219.0);
@@ -59,9 +77,65 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target {
     rgb.r = y + 1.5748 * c.x;
     rgb.g = y - 0.1873 * c.x - 0.4681 * c.y;
     rgb.b = y + 1.8556 * c.y;
-    return float4(saturate(rgb), 1.0);
+    rgb = saturate(rgb);
+";
+
+/// 像素着色器的输入签名必须和顶点着色器的输出**一模一样**（`SV_POSITION` 在前、`TEXCOORD0`
+/// 在后），不能图省事写成裸参数 `float4 main(float2 uv : TEXCOORD0)`。
+///
+/// 裸参数的输入签名里 TEXCOORD0 落在 o0 寄存器，而顶点着色器输出里 SV_POSITION 占着 o0、
+/// TEXCOORD0 在 o1；这台机器（GTX 970）的驱动按寄存器对接，对不上就把 `uv` 当成 0——整幅
+/// 画面采到的都是左上角那一个纹素。e167750 起两个像素着色器都是裸参数写法，会话窗口从来没
+/// 显示过真实画面；2026-12-01 把 `uv` 原样输出到渲染目标上才看出来（`SV_POSITION` 一直是对的，
+/// 所以只看「画没画出来」发现不了）。守着它的实机测试：`fullscreen_frame_covers_every_corner`。
+const PS_NV12_SRC: &str = r"
+Texture2D texY  : register(t0);
+Texture2D texUV : register(t1);
+SamplerState samp : register(s0);
+struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+float4 main(PSIn i) : SV_Target {
+    float2 uv = i.uv;
+    VIDEO
+    return float4(rgb, 1.0);
 }
 ";
+
+/// 带叠加层的版本：第三个槽是静止补丁的叠加层（预乘 alpha），alpha = 0 的地方取视频。
+/// 输入签名的规矩同上。
+const PS_NV12_STILL_SRC: &str = r"
+Texture2D texY  : register(t0);
+Texture2D texUV : register(t1);
+Texture2D texStill : register(t2);
+SamplerState samp : register(s0);
+struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+float4 main(PSIn i) : SV_Target {
+    float2 uv = i.uv;
+    VIDEO
+    float4 still = texStill.Sample(samp, uv);
+    // 预乘 alpha：先把颜色还原，再按覆盖率混上去——缩放时块的四边和视频自然衔接，
+    // 不会发黑
+    if (still.a > 0.0) {
+        rgb = lerp(rgb, saturate(still.rgb / still.a), still.a);
+    }
+    return float4(rgb, 1.0);
+}
+";
+
+/// 保留的上一帧：叠补丁时拿它重画。只留两个着色器视图——视图引用着解码器纹理环里的那张
+/// 纹理，环里各张轮着用，多留一份引用不会挡住解码。
+struct LastFrame {
+    srvs: [ID3D11ShaderResourceView; 2],
+}
+
+/// 静止补丁的叠加层：视频尺寸的 BGRA 纹理（预乘 alpha），按需建。
+struct StillLayer {
+    texture: ID3D11Texture2D,
+    srv: ID3D11ShaderResourceView,
+    /// 同一张纹理的渲染目标视图：按矩形作废补丁块时清零用（`ClearView` 对着色器资源视图
+    /// 不起作用，实测清了红块还在）。
+    rtv: ID3D11RenderTargetView,
+    size: (u32, u32),
+}
 
 /// Windows D3D11 渲染器。
 pub struct RendererWin {
@@ -72,12 +146,20 @@ pub struct RendererWin {
     rtv: Option<ID3D11RenderTargetView>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
+    /// 带静止补丁叠加层的像素着色器。
+    ps_still: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     vsync: bool,
     video_size: (u32, u32),
     swap_size: (u32, u32),
     #[allow(dead_code)] // 保活上一帧 SRV，防 GPU 引用悬垂
     prev_srvs: Option<[ID3D11ShaderResourceView; 2]>,
+    /// 上一帧（成功呈现之后记下）：补丁块到了要用它重画。
+    last_frame: Option<LastFrame>,
+    /// 叠加层；新的动态帧一到就丢。
+    still: Option<StillLayer>,
+    /// 1×1 的全透明纹理：没有叠加层时占着第三个槽。
+    blank: ID3D11ShaderResourceView,
 }
 
 unsafe impl Send for RendererWin {}
@@ -106,7 +188,9 @@ impl RendererWin {
         let rtv = Some(create_backbuffer_rtv(&device, &swapchain)?);
         let vs = compile_vs(&device)?;
         let ps = compile_ps(&device, PS_NV12_SRC)?;
+        let ps_still = compile_ps(&device, PS_NV12_STILL_SRC)?;
         let sampler = create_sampler(&device)?;
+        let blank = create_blank_srv(&device)?;
 
         let r = Self {
             swapchain,
@@ -115,11 +199,15 @@ impl RendererWin {
             rtv,
             vs,
             ps,
+            ps_still,
             sampler,
             vsync: false,
             video_size: (0, 0),
             swap_size,
             prev_srvs: None,
+            last_frame: None,
+            still: None,
+            blank,
         };
         r.setup_states();
         Ok(r)
@@ -225,6 +313,161 @@ impl RendererWin {
             uv.ok_or_else(windows::core::Error::from_win32)?,
         ])
     }
+
+    /// 画一笔：视频帧（三个纹理槽：Y、UV、叠加层或占位）按 letterbox 视口铺满整个渲染目标。
+    /// `clear`：先清成黑色（新帧）；重画时不清，整幅画面都会被这一笔盖住。
+    fn draw(
+        &self,
+        rtv: &ID3D11RenderTargetView,
+        srvs: &[ID3D11ShaderResourceView; 3],
+        with_still: bool,
+        clear: bool,
+    ) {
+        let viewport = self.viewport();
+        // SAFETY: 渲染目标、着色器、采样器和三个视图都是活着的对象；视口按交换链尺寸算
+        unsafe {
+            self.context
+                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            if clear {
+                self.context
+                    .ClearRenderTargetView(rtv, &[0.0f32, 0.0, 0.0, 1.0]);
+            }
+            self.context.RSSetViewports(Some(&[viewport]));
+            // 单个全屏三角形（见 VS_SRC），不是 4 个顶点的三角形带
+            self.context
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.context.VSSetShader(&self.vs, None);
+            self.context
+                .PSSetShader(if with_still { &self.ps_still } else { &self.ps }, None);
+            self.context
+                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            self.context.PSSetShaderResources(
+                0,
+                Some(&[
+                    Some(srvs[0].clone()),
+                    Some(srvs[1].clone()),
+                    Some(srvs[2].clone()),
+                ]),
+            );
+            self.context.Draw(3, 0);
+            // 画完就解绑：上下文不会替解码器的纹理环多攥着一份引用，后台缓冲也不再被占着
+            // （ResizeBuffers 要求它没有引用）
+            self.context
+                .PSSetShaderResources(0, Some(&[None, None, None]));
+            self.context.OMSetRenderTargets(None, None);
+        }
+    }
+
+    /// 画一笔并呈现。
+    fn composite(
+        &self,
+        srvs: &[ID3D11ShaderResourceView; 3],
+        with_still: bool,
+        clear: bool,
+    ) -> Result<()> {
+        let Some(rtv) = self.rtv.as_ref() else {
+            return Err(Error::InvalidFrame(
+                "渲染目标未就绪（交换链正在调整尺寸）".into(),
+            ));
+        };
+        self.draw(rtv, srvs, with_still, clear);
+        let interval = if self.vsync { 1u32 } else { 0u32 };
+        // SAFETY: 交换链有效
+        let present_result = unsafe {
+            self.swapchain
+                .Present(interval, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+        };
+        if present_result.is_err() {
+            let err = windows::core::Error::from_hresult(present_result);
+            tracing::warn!("[render] Present 失败：{err}");
+            return Err(Error::InvalidFrame(format!("Present 失败：{err}")));
+        }
+        Ok(())
+    }
+
+    /// 用保留的上一帧重画一遍（带上现在的叠加层）并呈现。屏幕静止时没有新帧，补丁块
+    /// 叠上去之后全靠这一下才看得见。
+    fn redraw(&self) -> Result<()> {
+        let Some(last) = self.last_frame.as_ref() else {
+            return Err(Error::InvalidFrame("还没有画面，没法叠补丁".into()));
+        };
+        let still = self.still.as_ref();
+        let srvs = [
+            last.srvs[0].clone(),
+            last.srvs[1].clone(),
+            still
+                .map(|layer| layer.srv.clone())
+                .unwrap_or_else(|| self.blank.clone()),
+        ];
+        self.composite(&srvs, still.is_some(), false)
+    }
+
+    /// 叠加层还没有、或者尺寸和视频对不上：按视频尺寸建一张。
+    fn ensure_still_layer(&mut self) -> Result<()> {
+        let size = self.video_size;
+        if self.still.as_ref().is_some_and(|layer| layer.size == size) {
+            return Ok(());
+        }
+        if size.0 == 0 || size.1 == 0 {
+            return Err(Error::InvalidFrame("视频尺寸未知，建不了叠加层".into()));
+        }
+        self.still = Some(create_still_layer(&self.device, size.0, size.1)?);
+        Ok(())
+    }
+
+    /// Present 失败（设备丢失之类）之后重建后台缓冲的视图。
+    fn recover_after_present_failure(&mut self) {
+        self.rtv = None;
+        match create_backbuffer_rtv(&self.device, &self.swapchain) {
+            Ok(rtv) => self.rtv = Some(rtv),
+            Err(err) => tracing::warn!("[render] 重建后台缓冲视图失败：{err}"),
+        }
+    }
+}
+
+/// 校验一块补丁：矩形非空、在画面内、像素格式和长度对得上。
+fn validate_still_tile(patch: &StillTilePatch, frame: (u32, u32)) -> Result<()> {
+    let rect = patch.rect;
+    if rect.width == 0 || rect.height == 0 {
+        return Err(Error::InvalidFrame(format!(
+            "still tile rect must be non-empty, got {rect:?}"
+        )));
+    }
+    if !matches!(patch.format, PixelFormat::Bgra8 | PixelFormat::Rgba8) {
+        return Err(Error::InvalidFrame(format!(
+            "still tile requires Rgba8/Bgra8, got {:?}",
+            patch.format
+        )));
+    }
+    let right = u64::from(rect.x) + u64::from(rect.width);
+    let bottom = u64::from(rect.y) + u64::from(rect.height);
+    if right > u64::from(frame.0) || bottom > u64::from(frame.1) {
+        return Err(Error::InvalidFrame(format!(
+            "still tile {:?} out of frame bounds {frame:?}",
+            patch.rect
+        )));
+    }
+    let expected = rect.width as usize * rect.height as usize * 4;
+    if patch.pixels.len() != expected {
+        return Err(Error::InvalidFrame(format!(
+            "still tile pixel len {} != expected {expected}",
+            patch.pixels.len()
+        )));
+    }
+    Ok(())
+}
+
+/// 把一块补丁的像素写成叠加层要的样子：BGRA、不透明（预乘 alpha 之后就是它本身）。
+fn tile_pixels_for_layer(patch: &StillTilePatch) -> Vec<u8> {
+    let mut pixels = patch.pixels.clone();
+    let swap_red_blue = patch.format == PixelFormat::Rgba8;
+    for pixel in pixels.chunks_exact_mut(4) {
+        if swap_red_blue {
+            pixel.swap(0, 2);
+        }
+        pixel[3] = 255;
+    }
+    pixels
 }
 
 fn mfw(e: windows::core::Error) -> Error {
@@ -281,7 +524,101 @@ fn create_composition_swapchain(
     unsafe { factory.CreateSwapChainForComposition(device, &desc, None) }.map_err(mfw)
 }
 
+/// 建一张 `width × height` 的 BGRA 纹理（着色器资源；创建时内容全零）。
+fn create_bgra_texture(device: &ID3D11Device, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+    let mut texture = None;
+    unsafe {
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+                BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0
+                    as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            },
+            None,
+            Some(&mut texture),
+        )
+    }
+    .map_err(|e| Error::InvalidConfig(format!("创建 BGRA 纹理失败：{e}")))?;
+    texture.ok_or_else(|| Error::InvalidConfig("BGRA 纹理未返回".into()))
+}
+
+/// 建静止补丁的叠加层：既当着色器资源（画的时候采样），又当渲染目标（按矩形清零）。
+fn create_still_layer(device: &ID3D11Device, width: u32, height: u32) -> Result<StillLayer> {
+    let mut texture = None;
+    unsafe {
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+                BindFlags: (windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE
+                    | windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET)
+                    .0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            },
+            None,
+            Some(&mut texture),
+        )
+    }
+    .map_err(|e| Error::InvalidConfig(format!("创建叠加层纹理失败：{e}")))?;
+    let texture = texture.ok_or_else(|| Error::InvalidConfig("叠加层纹理未返回".into()))?;
+    let srv = bgra_srv(device, &texture)?;
+    let mut rtv = None;
+    unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut rtv)) }
+        .map_err(|e| Error::InvalidConfig(format!("创建叠加层渲染目标失败：{e}")))?;
+    let rtv = rtv.ok_or_else(|| Error::InvalidConfig("叠加层渲染目标未返回".into()))?;
+    Ok(StillLayer {
+        texture,
+        srv,
+        rtv,
+        size: (width, height),
+    })
+}
+
+fn bgra_srv(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
+    let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+        Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+            },
+        },
+    };
+    let mut srv = None;
+    unsafe { device.CreateShaderResourceView(texture, Some(&desc), Some(&mut srv)) }
+        .map_err(|e| Error::InvalidConfig(format!("创建 BGRA 着色器视图失败：{e}")))?;
+    srv.ok_or_else(|| Error::InvalidConfig("BGRA 着色器视图未返回".into()))
+}
+
+/// 1×1 的全透明纹理的视图：没有叠加层时占着第三个槽。
+fn create_blank_srv(device: &ID3D11Device) -> Result<ID3D11ShaderResourceView> {
+    bgra_srv(device, &create_bgra_texture(device, 1, 1)?)
+}
+
 fn compile_blob(src: &str, entry: &str, target: &str) -> windows::core::Result<ID3DBlob> {
+    // 两个像素着色器共用「视频 → RGB」那一段：编译前拼进去
+    let src = src.replace("VIDEO", PS_VIDEO);
     let entry_z = format!("{entry}\0");
     let target_z = format!("{target}\0");
     let mut blob = None;
@@ -362,49 +699,27 @@ impl Renderer for RendererWin {
         // COM 对象再 Drop，等于每帧多 Release 一次，解码器的纹理被提前销毁。
         let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }
             .ok_or_else(|| Error::InvalidFrame("解码帧纹理指针为空".into()))?;
-        let Some(rtv) = self.rtv.as_ref() else {
-            return Err(Error::InvalidFrame(
-                "渲染目标未就绪（交换链正在调整尺寸）".into(),
-            ));
-        };
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         self.video_size = (desc.Width, desc.Height);
+        // 新的动态帧到了：上一帧的补丁块作废（它们是对着旧画面做的）
+        self.still = None;
 
         let srvs = Self::nv12_srvs(&self.device, texture).map_err(|err| {
             tracing::warn!("[render] 创建 NV12 着色器视图失败：{err}");
             mfw(err)
         })?;
-        let viewport = self.viewport();
-        unsafe {
-            self.context
-                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            self.context
-                .ClearRenderTargetView(rtv, &[0.0f32, 0.0, 0.0, 1.0]);
-            self.context.RSSetViewports(Some(&[viewport]));
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            self.context.VSSetShader(&self.vs, None);
-            self.context.PSSetShader(&self.ps, None);
-            self.context
-                .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            self.context
-                .PSSetShaderResources(0, Some(&[Some(srvs[0].clone()), Some(srvs[1].clone())]));
-            self.context.Draw(4, 0);
+        let blank = self.blank.clone();
+        let composite = self.composite(&[srvs[0].clone(), srvs[1].clone(), blank], false, true);
+        if let Err(err) = composite {
+            // Present 失败后后台缓冲的视图可能已经失效：重建，下一个帧才画得出来
+            self.recover_after_present_failure();
+            self.last_frame = None;
+            return Err(err);
         }
-        let interval = if self.vsync { 1u32 } else { 0u32 };
-        let present_result = unsafe {
-            self.swapchain
-                .Present(interval, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
-        };
-        drop(srvs);
-        if present_result.is_err() {
-            self.rtv = Some(create_backbuffer_rtv(&self.device, &self.swapchain)?);
-            let hr_err = windows::core::Error::from_hresult(present_result);
-            tracing::warn!("[render] Present 失败：{hr_err}");
-            return Err(Error::InvalidFrame(format!("Present 失败：{hr_err}")));
-        }
+        // 记下这一帧：补丁块到了拿它重画
+        self.last_frame = Some(LastFrame { srvs: srvs.clone() });
         Ok(Timestamp(rc_win32core::host_time_us() as u32))
     }
 
@@ -427,6 +742,12 @@ impl Renderer for RendererWin {
         }
         .map_err(mfw)?;
         self.rtv = Some(create_backbuffer_rtv(&self.device, &self.swapchain)?);
+        // ResizeBuffers 之后后台缓冲是空的：手上有上一帧就先画回去，别黑一下等下一帧
+        if self.last_frame.is_some() {
+            if let Err(err) = self.redraw() {
+                tracing::debug!("[render] 调整尺寸后重画上一帧失败：{err}");
+            }
+        }
         Ok(())
     }
 
@@ -435,7 +756,80 @@ impl Renderer for RendererWin {
     }
 
     fn set_cursor(&mut self, _pos: (i32, i32), _visible: bool) {
-        // D7 光标本地叠加：M3 实现。
+        // D7 光标本地叠加：本端的光标在消息循环里接管（见 rc-ui `ui::cursor`）。
+    }
+
+    fn apply_still_tile(&mut self, patch: &StillTilePatch) -> Result<()> {
+        if self.last_frame.is_none() {
+            return Err(Error::InvalidFrame("还没有画面，叠不了补丁".into()));
+        }
+        let size = self.video_size;
+        validate_still_tile(patch, size)?;
+        self.ensure_still_layer()?;
+        let Some(layer) = self.still.as_mut() else {
+            return Err(Error::InvalidFrame("叠加层没建起来".into()));
+        };
+        let rect = patch.rect;
+        let pixels = tile_pixels_for_layer(patch);
+        let resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+            layer.texture.clone().cast().map_err(mfw)?;
+        // SAFETY: UpdateSubresource 按行读 `width × 4` 字节、共 `height` 行，正好是 pixels 的长度；
+        // 框在矩形内（已经校验过）
+        unsafe {
+            self.context.UpdateSubresource(
+                &resource,
+                0,
+                Some(&D3D11_BOX {
+                    left: rect.x,
+                    top: rect.y,
+                    front: 0,
+                    right: rect.x + rect.width,
+                    bottom: rect.y + rect.height,
+                    back: 1,
+                }),
+                pixels.as_ptr().cast(),
+                rect.width * 4,
+                0,
+            )
+        };
+        // 屏幕静止时没有新帧：立刻用上一帧重画，补丁才看得见
+        self.redraw()
+    }
+
+    fn invalidate_still_tiles(&mut self, dirty_rects: &[Rect]) {
+        let Some(layer) = self.still.as_mut() else {
+            return;
+        };
+        if dirty_rects.is_empty() {
+            return;
+        }
+        let rects: Vec<RECT> = dirty_rects
+            .iter()
+            .map(|rect| RECT {
+                left: rect.x as i32,
+                top: rect.y as i32,
+                right: (rect.x + rect.width) as i32,
+                bottom: (rect.y + rect.height) as i32,
+            })
+            .collect();
+        let Ok(context) = self.context.cast::<ID3D11DeviceContext1>() else {
+            return;
+        };
+        // SAFETY: 视图有效，颜色数组和矩形列表在调用期间存活。对着渲染目标视图清——
+        // 对着色器资源视图清不掉（见 StillLayer::rtv）
+        unsafe {
+            context.ClearView(&layer.rtv, &[0.0; 4], Some(&rects));
+        }
+        let _ = self.redraw();
+    }
+
+    fn clear_still_tiles(&mut self) {
+        if self.still.take().is_some() {
+            // 画面上还贴着补丁（比如用户关了开关、而屏幕没动）：重画一遍把它们抹掉
+            if let Err(err) = self.redraw() {
+                tracing::debug!("[render] 清掉叠加层后重画失败：{err}");
+            }
+        }
     }
 }
 
@@ -504,5 +898,519 @@ impl Renderer for D3d11Renderer {
     }
     fn set_cursor(&mut self, pos: (i32, i32), visible: bool) {
         self.inner.set_cursor(pos, visible)
+    }
+    fn apply_still_tile(&mut self, patch: &StillTilePatch) -> Result<()> {
+        self.inner.apply_still_tile(patch)
+    }
+    fn invalidate_still_tiles(&mut self, dirty_rects: &[Rect]) {
+        self.inner.invalidate_still_tiles(dirty_rects)
+    }
+    fn clear_still_tiles(&mut self) {
+        self.inner.clear_still_tiles()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D11::{D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ};
+
+    fn tile(rect: Rect, format: PixelFormat, fill: [u8; 4]) -> StillTilePatch {
+        StillTilePatch {
+            stream_epoch: 1,
+            base_frame_seq: 1,
+            rect,
+            format,
+            pixels: fill
+                .iter()
+                .copied()
+                .cycle()
+                .take((rect.width * rect.height * 4) as usize)
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn still_tiles_are_validated_before_they_touch_the_gpu() {
+        let frame = (320u32, 180u32);
+        assert!(validate_still_tile(
+            &tile(Rect::new(0, 0, 32, 32), PixelFormat::Bgra8, [1; 4]),
+            frame
+        )
+        .is_ok());
+        // 空矩形
+        assert!(validate_still_tile(
+            &tile(Rect::new(0, 0, 0, 32), PixelFormat::Bgra8, [1; 4]),
+            frame
+        )
+        .is_err());
+        // 越界（右边、下边）
+        assert!(validate_still_tile(
+            &tile(Rect::new(300, 0, 32, 32), PixelFormat::Bgra8, [1; 4]),
+            frame
+        )
+        .is_err());
+        assert!(validate_still_tile(
+            &tile(Rect::new(0, 160, 32, 32), PixelFormat::Bgra8, [1; 4]),
+            frame
+        )
+        .is_err());
+        // 贴着边正好：合法
+        assert!(validate_still_tile(
+            &tile(Rect::new(288, 148, 32, 32), PixelFormat::Bgra8, [1; 4]),
+            frame
+        )
+        .is_ok());
+        // 格式 / 长度
+        assert!(validate_still_tile(
+            &tile(Rect::new(0, 0, 32, 32), PixelFormat::Nv12, [1; 4]),
+            frame
+        )
+        .is_err());
+        let mut short = tile(Rect::new(0, 0, 32, 32), PixelFormat::Bgra8, [1; 4]);
+        short.pixels.truncate(10);
+        assert!(validate_still_tile(&short, frame).is_err());
+    }
+
+    #[test]
+    fn tile_pixels_become_opaque_bgra() {
+        // Bgra8：原样，alpha 换成不透明
+        let bgra = tile(Rect::new(0, 0, 1, 1), PixelFormat::Bgra8, [1, 2, 3, 0]);
+        assert_eq!(tile_pixels_for_layer(&bgra), vec![1, 2, 3, 255]);
+        // Rgba8：红蓝对调
+        let rgba = tile(Rect::new(0, 0, 1, 1), PixelFormat::Rgba8, [1, 2, 3, 0]);
+        assert_eq!(tile_pixels_for_layer(&rgba), vec![3, 2, 1, 255]);
+    }
+
+    #[test]
+    fn tiles_without_a_frame_or_outside_the_frame_are_rejected_without_a_swapchain_present() {
+        let mut renderer = RendererWin::new(None).expect("离屏交换链");
+        // 还没有画面
+        assert!(renderer
+            .apply_still_tile(&tile(Rect::new(0, 0, 4, 4), PixelFormat::Bgra8, [255; 4]))
+            .is_err());
+    }
+
+    /// 实机：补丁叠到保留的上一帧上，读回来的像素是对的。
+    ///
+    /// 翻转模型的交换链在锁屏会话里两个缓冲不按固定节奏轮换，从它身上读回不可靠；所以把
+    /// 渲染器同一套绘制（`draw`）画到一张离屏渲染目标上读回——着色器、letterbox 视口、
+    /// 叠加层的写入走的都是会话里的那条路。
+    /// `cargo test -p rc-render-win still_tile_overlay -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn still_tile_overlay_lands_on_the_last_frame() {
+        let shared = SharedDevice::get().expect("D3D11");
+        let mut renderer = RendererWin::new(None).expect("离屏交换链");
+        // 320×180 的全黑 NV12 帧（Y = 16、UV = 128 → BT.709 有限范围的黑），交换链是 640×360，
+        // 整整放大一倍：补丁块该落在输出像素 (80..160, 40..100) 这一块上
+        let (width, height) = (320u32, 180u32);
+        let texture = shared
+            .create_nv12_texture(width, height)
+            .expect("NV12 纹理");
+        let mut plane = vec![16u8; (width * height) as usize];
+        plane.resize((width * height * 3 / 2) as usize, 128);
+        let resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+            texture.clone().cast().expect("转资源");
+        unsafe {
+            shared
+                .context()
+                .UpdateSubresource(&resource, 0, None, plane.as_ptr().cast(), width, 0)
+        };
+        let frame = DecodedFrame {
+            texture: FrameTexture::D3D11(Interface::as_raw(&texture)),
+            decode_done_ts: Timestamp(0),
+            width,
+            height,
+        };
+        renderer.present(frame).expect("呈现黑帧");
+
+        // 离屏渲染目标 + 读回暂存（640×360，和交换链一个尺寸）
+        let device = shared.device();
+        let usage_default = windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT;
+        let usage_staging = windows::Win32::Graphics::Direct3D11::D3D11_USAGE_STAGING;
+        let bind_rt = windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET;
+        let cpu_read = windows::Win32::Graphics::Direct3D11::D3D11_CPU_ACCESS_READ;
+        let mut target = None;
+        unsafe {
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: 640,
+                    Height: 360,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: usage_default,
+                    BindFlags: bind_rt.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                },
+                None,
+                Some(&mut target),
+            )
+        }
+        .expect("建离屏目标");
+        let target = target.expect("离屏目标");
+        let mut rtv = None;
+        unsafe {
+            device.CreateRenderTargetView(
+                &target,
+                Some(&D3D11_RENDER_TARGET_VIEW_DESC {
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous:
+                        windows::Win32::Graphics::Direct3D11::D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 },
+                        },
+                }),
+                Some(&mut rtv),
+            )
+        }
+        .expect("建渲染目标视图");
+        let rtv = rtv.expect("渲染目标视图");
+        let mut staging = None;
+        unsafe {
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: 640,
+                    Height: 360,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: usage_staging,
+                    BindFlags: 0,
+                    CPUAccessFlags: cpu_read.0 as u32,
+                    MiscFlags: 0,
+                },
+                None,
+                Some(&mut staging),
+            )
+        }
+        .expect("建读回纹理");
+        let staging = staging.expect("读回纹理");
+        let target_resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+            target.clone().cast().expect("转资源");
+        let staging_resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+            staging.cast().expect("转资源");
+
+        // 按渲染器此刻的状态画到离屏目标上，读回四个点：白块内 / 白块内靠边 / 远处 / 白块外紧邻
+        type Samples = ([u8; 3], [u8; 3], [u8; 3], [u8; 3]);
+        let snapshot = |renderer: &RendererWin, label: &str| -> Samples {
+            let last = renderer.last_frame.as_ref().expect("有上一帧");
+            let srvs = [
+                last.srvs[0].clone(),
+                last.srvs[1].clone(),
+                renderer
+                    .still
+                    .as_ref()
+                    .map(|layer| layer.srv.clone())
+                    .unwrap_or_else(|| renderer.blank.clone()),
+            ];
+            renderer.draw(&rtv, &srvs, renderer.still.is_some(), true);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            let map_read = windows::Win32::Graphics::Direct3D11::D3D11_MAP_READ;
+            unsafe {
+                shared
+                    .context()
+                    .CopyResource(&staging_resource, &target_resource);
+                shared
+                    .context()
+                    .Map(&staging_resource, 0, map_read, 0, Some(&mut mapped))
+                    .expect("映射");
+            }
+            let pitch = mapped.RowPitch as usize;
+            let sample = |x: usize, y: usize| -> [u8; 3] {
+                let at = y * pitch + x * 4;
+                // SAFETY: 映射期间可读，坐标在 640×360 内
+                unsafe {
+                    std::slice::from_raw_parts((mapped.pData as *const u8).add(at), 3)
+                        .try_into()
+                        .unwrap()
+                }
+            };
+            let samples = (
+                sample(120, 70),
+                sample(158, 98),
+                sample(300, 300),
+                sample(164, 104),
+            );
+            unsafe {
+                shared.context().Unmap(&staging_resource, 0);
+            }
+            eprintln!(
+                "{label}：白块内 {:?} / 白块内靠边 {:?} / 远处 {:?} / 白块外紧邻 {:?}",
+                samples.0, samples.1, samples.2, samples.3
+            );
+            samples
+        };
+
+        let all_black = |pixels: &[&[u8; 3]], what: &str| {
+            for pixel in pixels {
+                assert!(pixel.iter().all(|v| *v <= 5), "{what}：{pixel:?}");
+            }
+        };
+        let (a, b, c, d) = snapshot(&renderer, "叠补丁之前");
+        all_black(&[&a, &b, &c, &d], "没有补丁时整幅是黑的");
+
+        let patch = tile(Rect::new(40, 20, 40, 30), PixelFormat::Bgra8, [255; 4]);
+        renderer.apply_still_tile(&patch).expect("叠补丁");
+        let (inside, inside_edge, outside, just_outside) = snapshot(&renderer, "叠白块之后");
+        for channel in inside.iter().chain(inside_edge.iter()) {
+            assert!(
+                *channel >= 250,
+                "白块内该是白的：{inside:?} {inside_edge:?}"
+            );
+        }
+        all_black(&[&outside, &just_outside], "白块外");
+
+        // 第二块（Rgba8 的红）：落在另一处，不碰第一块。输出坐标盖 (400..464, 200..264)
+        let red = tile(
+            Rect::new(200, 100, 32, 32),
+            PixelFormat::Rgba8,
+            [255, 0, 0, 255],
+        );
+        renderer.apply_still_tile(&red).expect("叠红块");
+        let after_red = snapshot(&renderer, "叠红块之后");
+        assert!(
+            after_red.0.iter().all(|v| *v >= 250),
+            "白块还在：{:?}",
+            after_red.0
+        );
+        // 远处那个采样点 (300,300) 在红块 (400..464, 200..264) 之外：单独读红块中心
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            shared
+                .context()
+                .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("映射");
+            let pitch = mapped.RowPitch as usize;
+            // SAFETY: 映射期间可读，坐标在 640×360 内
+            let at = 232 * pitch + 432 * 4;
+            let red_center: [u8; 3] =
+                std::slice::from_raw_parts((mapped.pData as *const u8).add(at), 3)
+                    .try_into()
+                    .unwrap();
+            shared.context().Unmap(&staging_resource, 0);
+            eprintln!("红块中心 {red_center:?}（期望 [0, 0, 255]：BGRA 里的纯红）");
+            assert_eq!(red_center, [0, 0, 255]);
+        }
+        assert!(
+            after_red.2.iter().all(|v| *v <= 5),
+            "块外还是黑的：{:?}",
+            after_red.2
+        );
+
+        // 按矩形作废红块那一带：红没了、白块还在
+        renderer.invalidate_still_tiles(&[Rect::new(200, 100, 32, 32)]);
+        let after_invalidate = snapshot(&renderer, "作废红块之后");
+        assert!(
+            after_invalidate.0.iter().all(|v| *v >= 250),
+            "白块不受影响：{:?}",
+            after_invalidate.0
+        );
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            shared
+                .context()
+                .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("映射");
+            let pitch = mapped.RowPitch as usize;
+            // SAFETY: 映射期间可读，坐标在 640×360 内
+            let at = 232 * pitch + 432 * 4;
+            let red_center: [u8; 3] =
+                std::slice::from_raw_parts((mapped.pData as *const u8).add(at), 3)
+                    .try_into()
+                    .unwrap();
+            shared.context().Unmap(&staging_resource, 0);
+            eprintln!("作废之后红块中心 {red_center:?}（期望黑）");
+            assert!(red_center.iter().all(|v| *v <= 5));
+        }
+
+        // 全部清掉：回到纯黑
+        renderer.clear_still_tiles();
+        let (a, b, c, d) = snapshot(&renderer, "全部清掉之后");
+        all_black(&[&a, &b, &c, &d], "清掉之后整幅是黑的");
+    }
+
+    /// 实机：一帧视频铺满整个渲染目标，四个角都是这一帧的像素，方向也没翻。
+    ///
+    /// 守着 e167750 起「只画了左上半边」的那个坑（见 `VS_SRC`）：没画到的地方读回来是清屏的
+    /// 黑，所以拿**全白**的帧来对——四个角、四条边的中点和正中都得是白的；再拿左上四分之一
+    /// 白的帧核对方向（上下颠倒的话白块会跑到左下，左右颠倒会跑到右上）。画到离屏渲染目标上
+    /// 读回，走的是会话里同一条 `draw`。
+    /// `cargo test -p rc-render-win fullscreen_frame_covers -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn fullscreen_frame_covers_every_corner_the_right_way_up() {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING,
+        };
+        type Point = (usize, usize);
+
+        let shared = SharedDevice::get().expect("D3D11");
+        let mut renderer = RendererWin::new(None).expect("离屏交换链");
+        let (width, height) = (320u32, 180u32);
+        let device = shared.device();
+        // 离屏渲染目标 + 读回暂存（640×360，和交换链一个尺寸；帧整整放大一倍）
+        let describe = |usage, bind: u32, cpu: u32| D3D11_TEXTURE2D_DESC {
+            Width: 640,
+            Height: 360,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            MiscFlags: 0,
+        };
+        let render_desc = describe(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0);
+        let staging_desc = describe(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+        let mut target = None;
+        unsafe { device.CreateTexture2D(&render_desc, None, Some(&mut target)) }
+            .expect("建离屏目标");
+        let target = target.expect("离屏目标");
+        let mut rtv = None;
+        unsafe { device.CreateRenderTargetView(&target, None, Some(&mut rtv)) }
+            .expect("建渲染目标视图");
+        let rtv = rtv.expect("渲染目标视图");
+        let mut staging = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
+            .expect("建读回纹理");
+        let staging = staging.expect("读回纹理");
+        let target_resource: ID3D11Resource = target.clone().cast().expect("转资源");
+        let staging_resource: ID3D11Resource = staging.cast().expect("转资源");
+
+        // 呈现一帧（Y 平面由 y_of 给出，UV = 128），按渲染器此刻的画法画到离屏目标上，读回各点
+        let present_and_read = |renderer: &mut RendererWin,
+                                y_of: &dyn Fn(u32, u32) -> u8,
+                                points: &[Point]|
+         -> Vec<[u8; 3]> {
+            let texture = shared
+                .create_nv12_texture(width, height)
+                .expect("NV12 纹理");
+            let mut plane = Vec::with_capacity((width * height * 3 / 2) as usize);
+            for row in 0..height {
+                for col in 0..width {
+                    plane.push(y_of(col, row));
+                }
+            }
+            plane.resize((width * height * 3 / 2) as usize, 128);
+            let resource: ID3D11Resource = texture.clone().cast().expect("转资源");
+            unsafe {
+                shared.context().UpdateSubresource(
+                    &resource,
+                    0,
+                    None,
+                    plane.as_ptr().cast(),
+                    width,
+                    0,
+                )
+            };
+            let frame = DecodedFrame {
+                texture: FrameTexture::D3D11(Interface::as_raw(&texture)),
+                decode_done_ts: Timestamp(0),
+                width,
+                height,
+            };
+            renderer.present(frame).expect("呈现");
+            let last = renderer.last_frame.as_ref().expect("有上一帧");
+            renderer.draw(
+                &rtv,
+                &[
+                    last.srvs[0].clone(),
+                    last.srvs[1].clone(),
+                    renderer.blank.clone(),
+                ],
+                false,
+                true,
+            );
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                shared
+                    .context()
+                    .CopyResource(&staging_resource, &target_resource);
+                shared
+                    .context()
+                    .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .expect("映射");
+            }
+            let pitch = mapped.RowPitch as usize;
+            let read = |x: usize, y: usize| -> [u8; 3] {
+                let at = y * pitch + x * 4;
+                // SAFETY: 映射期间可读，坐标在 640×360 内
+                unsafe {
+                    std::slice::from_raw_parts((mapped.pData as *const u8).add(at), 3)
+                        .try_into()
+                        .unwrap()
+                }
+            };
+            let pixels: Vec<[u8; 3]> = points.iter().map(|&(x, y)| read(x, y)).collect();
+            unsafe { shared.context().Unmap(&staging_resource, 0) };
+            pixels
+        };
+
+        // 全白的帧：四个角、四条边的中点、正中都得是白的
+        const EVERYWHERE: [Point; 9] = [
+            (10, 10),
+            (320, 10),
+            (630, 10),
+            (10, 180),
+            (320, 180),
+            (630, 180),
+            (10, 350),
+            (320, 350),
+            (630, 350),
+        ];
+        let white = present_and_read(&mut renderer, &|_, _| 235, &EVERYWHERE);
+        eprintln!("全白帧，九个点依次 {white:?}");
+        for (point, pixel) in EVERYWHERE.iter().zip(&white) {
+            assert!(
+                pixel.iter().all(|v| *v >= 250),
+                "全白帧在 {point:?} 读到 {pixel:?}：这一处没画到，或颜色不对"
+            );
+        }
+
+        // 左上四分之一白的帧：白块留在左上（没上下 / 左右颠倒），其余是黑的
+        let quadrant = |col: u32, row: u32| {
+            if col < width / 2 && row < height / 2 {
+                235
+            } else {
+                16
+            }
+        };
+        const SPOTS: [Point; 6] = [
+            (10, 10),
+            (200, 100),
+            (630, 10),
+            (10, 350),
+            (630, 350),
+            (500, 300),
+        ];
+        let pixels = present_and_read(&mut renderer, &quadrant, &SPOTS);
+        eprintln!("左上四分之一白的帧，六个点依次 {pixels:?}");
+        for (pixel, what) in pixels[..2].iter().zip(["左上角", "白块里的另一点"]) {
+            assert!(pixel.iter().all(|v| *v >= 250), "{what}该是白的：{pixel:?}");
+        }
+        for (pixel, what) in
+            pixels[2..]
+                .iter()
+                .zip(["右上角", "左下角", "右下角", "右下半边里的点"])
+        {
+            assert!(pixel.iter().all(|v| *v <= 5), "{what}该是黑的：{pixel:?}");
+        }
     }
 }

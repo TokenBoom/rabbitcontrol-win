@@ -171,6 +171,7 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
         encrypt_connection: true,
         self_device_id: runtime.snapshot().and_then(|s| s.device_id),
         self_device_name: sess::local_device_name(),
+        still_refinement_enabled: prefs.still_refinement_enabled,
     };
     let cfg = sess::build_session_config(&auth_runtime.manager(), grant, &params)?;
     let handle = SessionHandle::spawn(cfg);

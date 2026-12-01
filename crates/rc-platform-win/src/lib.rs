@@ -26,7 +26,7 @@ use rc_client_core::platform::{
 use rc_decode::Decoder;
 use rc_encode::Encoder;
 use rc_input::InputInjector;
-use rc_pipeline::{CodecCapability, PipelineConfig, PlatformMediaProvider};
+use rc_pipeline::{CodecCapability, PipelineConfig, PlatformMediaProvider, RefinementCapability};
 use rc_render::Renderer;
 use rc_types::{Resolution, Result};
 
@@ -91,6 +91,18 @@ impl PlatformMediaProvider for WinMediaProvider {
 
     fn decode_capabilities(&self) -> Vec<CodecCapability> {
         media_caps::probed_or_probe().decode.clone()
+    }
+
+    /// 静止画面无损文字锐化（core v0.2.17）：两头都实装了才报支持——
+    /// 被控端抓静止快照（`rc_capture_win::dxgi::StillSnapshot`：直接取转换成 NV12 之前的桌面，
+    /// 是 RGB 原图，所以 `true_rgb_capture` 如实为真），控制端的 D3D11 渲染器把补丁块叠上去。
+    /// 报了支持，对端就会开始发补丁块：渲染器叠不了的话等于白占带宽。
+    fn refinement_capability(&self) -> RefinementCapability {
+        RefinementCapability {
+            supported: true,
+            true_rgb_capture: true,
+            formats: vec!["qoi".into()],
+        }
     }
 
     fn create_renderer(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Renderer>, &'static str)> {

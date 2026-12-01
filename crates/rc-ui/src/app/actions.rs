@@ -51,6 +51,8 @@ pub(crate) enum Action {
     SettingsTab(u8),
     QualityChanged,
     HudToggled(bool),
+    /// 「静止画面无损文字锐化」开关（设置页）：画面静止约半秒后把文字细节换成无损的。
+    RefineToggled(bool),
     EncryptToggled(bool),
     LockOnExitToggled(bool),
     ProbeServer,
@@ -282,6 +284,7 @@ impl Action {
     pub(crate) fn from_switch(kind: &Action, on: bool) -> Option<Action> {
         match kind {
             Action::HudToggled(_) => Some(Action::HudToggled(on)),
+            Action::RefineToggled(_) => Some(Action::RefineToggled(on)),
             Action::EncryptToggled(_) => Some(Action::EncryptToggled(on)),
             Action::LockOnExitToggled(_) => Some(Action::LockOnExitToggled(on)),
             Action::HostToggle(_) => Some(Action::HostToggle(on)),
@@ -305,6 +308,7 @@ impl Action {
         matches!(
             self,
             Action::HudToggled(_)
+                | Action::RefineToggled(_)
                 | Action::EncryptToggled(_)
                 | Action::LockOnExitToggled(_)
                 | Action::AssistToggled(_)
@@ -332,6 +336,7 @@ impl Action {
                 | Action::FileTransferToggled(_)
                 | Action::LockOnExitToggled(_)
                 | Action::HudToggled(_)
+                | Action::RefineToggled(_)
                 | Action::EncryptToggled(_)
                 | Action::AutoStartToggled(_)
                 | Action::QualityChanged
@@ -445,6 +450,7 @@ mod switch_tests {
             Action::UpdateAutoCheckToggled(false),
             Action::LockAutoAssistToggled(false),
             Action::LockAutoStartToggled(false),
+            Action::RefineToggled(false),
         ] {
             let on = Action::from_switch(&kind, true).expect("开关类操作必须能派发");
             let off = Action::from_switch(&kind, false).expect("开关类操作必须能派发");
@@ -463,11 +469,27 @@ mod switch_tests {
                         Action::LockAutoStartToggled(_),
                         Action::LockAutoStartToggled(true),
                         Action::LockAutoStartToggled(false)
+                    ) | (
+                        Action::RefineToggled(_),
+                        Action::RefineToggled(true),
+                        Action::RefineToggled(false)
                     )
                 ),
                 "派发出的必须是同一种操作，并带上开关的实际状态"
             );
         }
+    }
+
+    #[test]
+    fn still_refinement_switch_is_a_lock_protected_light_toggle() {
+        assert!(
+            Action::RefineToggled(true).is_light_toggle(),
+            "改偏好即刻生效"
+        );
+        assert!(
+            Action::RefineToggled(true).is_protected_by_lock(),
+            "锁定期间不能改设置"
+        );
     }
 
     #[test]

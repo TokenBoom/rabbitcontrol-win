@@ -136,6 +136,9 @@ impl App {
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("HudToggle") {
             toggle.SetIsOn(prefs.show_hud)?;
         }
+        if let Some(toggle) = self.find_opt::<ToggleSwitch>("RefineToggle") {
+            toggle.SetIsOn(prefs.still_refinement_enabled)?;
+        }
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("EncryptToggle") {
             toggle.SetIsOn(prefs.default_encrypt_connection)?;
         }

@@ -590,6 +590,7 @@ impl App {
         self.click("ExportLogButton", Action::ExportLog)?;
         self.click("ClearLogButton", Action::ClearLog)?;
         self.switch_toggled("HudToggle", Action::HudToggled(true))?;
+        self.switch_toggled("RefineToggle", Action::RefineToggled(true))?;
         self.switch_toggled("EncryptToggle", Action::EncryptToggled(true))?;
         self.switch_toggled("LockOnExitToggle", Action::LockOnExitToggled(true))?;
         self.switch_toggled("HostSwitch", Action::HostToggle(true))?;
@@ -2142,6 +2143,8 @@ impl App {
                     ..Default::default()
                 })
             }),
+            // 「静止画面无损文字锐化」：记进偏好，会话中当场开关（core v0.2.17）
+            Action::RefineToggled(on) => self.on_refine_toggled(on),
             // 安全 tab 的开关：写入偏好并落盘，成功后页内提示，失败把开关拨回原位
             Action::EncryptToggled(on) => {
                 let saved = self.on_security_toggle(

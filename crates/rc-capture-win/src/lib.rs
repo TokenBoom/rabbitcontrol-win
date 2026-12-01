@@ -33,7 +33,10 @@ pub use displays::{
     list_main_display_modes, list_online_displays, main_display_backing_resolution,
     main_display_logical_resolution, DisplayModePreset, OnlineDisplay,
 };
-pub use dxgi::{conversion_gpu_ms, pointer_overlay_self_check, relay_self_check, DxgiBackend};
+pub use dxgi::{
+    conversion_gpu_ms, pointer_overlay_self_check, relay_self_check, still_snapshot_self_check,
+    DxgiBackend,
+};
 
 use rc_capture::CaptureBackend;
 pub use rc_capture::DisplayInfo;

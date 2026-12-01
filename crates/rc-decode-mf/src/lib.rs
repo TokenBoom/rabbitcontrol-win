@@ -48,8 +48,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_TYPE,
     MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
 
 /// 交给上层后仍然有效的解码帧数量（纹理环长度）：第 N 帧的纹理在第 N+4 帧到来时才会改写。
@@ -163,6 +163,10 @@ pub struct MfDecoder {
     info: DecoderInfo,
     /// 声明给解码器的画面尺寸（见 [`MfDecoderConfig::frame_size`]）。
     frame_size: Resolution,
+    /// 画面尺寸：输出类型里的 `MF_MT_FRAME_SIZE`（首帧后重新协商时更新）。显卡解码器常按
+    /// 16 行对齐分配输出纹理（1080p → 1920×1088），**不能用纹理尺寸当画面尺寸**：渲染器
+    /// 按它做 letterbox，HUD、静止补帧的校验也都拿它当帧尺寸。
+    picture_size: Option<(u32, u32)>,
     /// 异步 MFT 的事件队列；同步 MFT 为 `None`。
     events: Option<IMFMediaEventGenerator>,
     /// MFT 本体与它的激活对象。声明在事件队列之后：队列先释放，轮到它时才调
@@ -204,6 +208,33 @@ fn texture_size(texture: &ID3D11Texture2D) -> (u32, u32) {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
     (desc.Width, desc.Height)
+}
+
+/// 画面尺寸：输出类型的 `MF_MT_FRAME_SIZE`，再和最小显示光圈取交集（有的解码器把帧尺寸报成
+/// 对齐后的尺寸，可见区域在光圈里）。读不到、或者尺寸为 0，返回 `None`，调用方退回纹理尺寸。
+fn picture_size_of(media_type: &IMFMediaType) -> Option<(u32, u32)> {
+    // SAFETY: 媒体类型有效；光圈的值是 16 字节的 MFVideoArea（两个 MFOffset 共 8 字节 + SIZE 8 字节），
+    // 按裸字节读
+    unsafe {
+        let size = media_type.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+        let (mut width, mut height) = ((size >> 32) as u32, size as u32);
+        let mut area = [0u8; 16];
+        if media_type
+            .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area, None)
+            .is_ok()
+        {
+            // SIZE { cx: i32, cy: i32 } 在偏移 8 起
+            let extent = |from: usize| {
+                i32::from_le_bytes([area[from], area[from + 1], area[from + 2], area[from + 3]])
+            };
+            let (cx, cy) = (extent(8), extent(12));
+            if cx > 0 && cy > 0 {
+                width = width.min(cx as u32);
+                height = height.min(cy as u32);
+            }
+        }
+        (width > 0 && height > 0).then_some((width, height))
+    }
 }
 
 impl MfDecoder {
@@ -249,6 +280,7 @@ impl MfDecoder {
             let mut decoder = Self {
                 codec: cfg.codec,
                 frame_size: cfg.frame_size,
+                picture_size: None,
                 info: DecoderInfo {
                     codec: cfg.codec,
                     mft: info.friendly_name.clone(),
@@ -389,39 +421,52 @@ impl MfDecoder {
 
     /// 从 MFT 自报的可用输出类型里选 NV12 并设置（盲设新类型会被拒绝）。
     fn set_nv12_output_type(&mut self) -> Result<()> {
-        unsafe {
+        let set = 'found: {
             for index in 0..16u32 {
-                match self.mft.transform().GetOutputAvailableType(0, index) {
-                    Ok(available) => {
-                        let is_nv12 = available
-                            .GetGUID(&MF_MT_SUBTYPE)
-                            .map(|subtype| subtype == MFVideoFormat_NV12)
-                            .unwrap_or(false);
-                        if is_nv12 {
-                            // 输出类型不带尺寸（AV1VideoExtension）：按声明尺寸补上，
-                            // 首帧后它还会按真实尺寸要求重设
-                            let declared = available.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
-                            if declared == 0 {
-                                available
-                                    .SetUINT64(
-                                        &MF_MT_FRAME_SIZE,
-                                        (u64::from(self.frame_size.width) << 32)
-                                            | u64::from(self.frame_size.height),
-                                    )
-                                    .map_err(invalid("补输出画面尺寸失败"))?;
-                            }
-                            self.mft
-                                .transform()
-                                .SetOutputType(0, &available, 0)
-                                .map_err(invalid("SetOutputType 失败"))?;
-                            return Ok(());
-                        }
-                    }
-                    Err(_) => break, // 枚举结束
+                // SAFETY: MFT 有效；枚举到的类型只在本轮循环内使用
+                let available =
+                    match unsafe { self.mft.transform().GetOutputAvailableType(0, index) } {
+                        Ok(available) => available,
+                        Err(_) => break 'found None, // 枚举结束
+                    };
+                // SAFETY: 媒体类型有效
+                let is_nv12 = unsafe {
+                    available
+                        .GetGUID(&MF_MT_SUBTYPE)
+                        .map(|subtype| subtype == MFVideoFormat_NV12)
+                        .unwrap_or(false)
+                };
+                if !is_nv12 {
+                    continue;
                 }
+                unsafe {
+                    // 输出类型不带尺寸（AV1VideoExtension）：按声明尺寸补上，
+                    // 首帧后它还会按真实尺寸要求重设
+                    let declared = available.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+                    if declared == 0 {
+                        available
+                            .SetUINT64(
+                                &MF_MT_FRAME_SIZE,
+                                (u64::from(self.frame_size.width) << 32)
+                                    | u64::from(self.frame_size.height),
+                            )
+                            .map_err(invalid("补输出画面尺寸失败"))?;
+                    }
+                    self.mft
+                        .transform()
+                        .SetOutputType(0, &available, 0)
+                        .map_err(invalid("SetOutputType 失败"))?;
+                }
+                break 'found Some(available);
             }
-        }
-        Err(Error::InvalidConfig("解码器未提供 NV12 输出类型".into()))
+            None
+        };
+        let Some(media_type) = set else {
+            return Err(Error::InvalidConfig("解码器未提供 NV12 输出类型".into()));
+        };
+        // 画面尺寸记下来：拷进纹理环时只拷画面那一块（见 `copy_to_ring`）
+        self.picture_size = picture_size_of(&media_type);
+        Ok(())
     }
 
     /// 等到指定类型的 MFT 事件；其它事件按序留存。超时返回 `Error::Timeout`。
@@ -625,7 +670,15 @@ impl MfDecoder {
             .GetSubresourceIndex()
             .map_err(invalid("GetSubresourceIndex 失败"))?;
 
-        let (width, height) = texture_size(&source);
+        // 画面尺寸以输出类型为准，只拷画面那一块。显卡解码器常按 16 行对齐分配输出纹理
+        // （微软的 H.264 解码器解 1080p 给的是 1920×1088），按纹理尺寸拷会把底下对齐出来的
+        // 几行也当成画面：渲染器按帧尺寸做 letterbox，整幅会被压扁、底部多出几行。
+        // 没拿到输出类型的尺寸（或它比纹理还大）就退回纹理尺寸
+        let (texture_width, texture_height) = texture_size(&source);
+        let (width, height) = self
+            .picture_size
+            .map(|(width, height)| (width.min(texture_width), height.min(texture_height)))
+            .unwrap_or((texture_width, texture_height));
         let target = self.ring_target(width, height)?;
         let source_resource: ID3D11Resource =
             source.cast().map_err(invalid("解码源纹理转资源失败"))?;

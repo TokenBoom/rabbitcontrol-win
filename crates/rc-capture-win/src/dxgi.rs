@@ -63,20 +63,25 @@
 
 #![allow(unsafe_code)] // DXGI / D3D11 FFI 边界
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rc_capture::{CaptureBackend, CapturedFrame, DisplayInfo, FrameTexture, InvalidationReason};
+use rc_capture::{
+    CaptureBackend, CapturedFrame, DisplayInfo, FrameTexture, InvalidationReason,
+    StillSnapshotSource,
+};
 use rc_d3d11::SharedDevice;
-use rc_types::{DisplayId, Error, Rect, Resolution, Result};
+use rc_types::{CpuFrame, DisplayId, Error, PixelFormat, Rect, Resolution, Result};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Resource, ID3D11Texture2D,
     ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED,
-    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
@@ -544,6 +549,52 @@ struct PointerOverlay {
     shape_id: u64,
 }
 
+/// 静止补帧的抓帧请求与结果（core v0.2.17 的 [`StillSnapshotSource`]）。
+///
+/// core 在**会话线程**上要快照，而抓帧要用的视频处理器、读回都在**采集线程**的上下文里，
+/// 所以这里只是个交接盒：会话线程留下请求，采集线程下一次被叫到（屏幕静止时它仍在轮询，
+/// 十几毫秒一轮）把帧抓好放进来；会话线程下一拍来取（core 取不到会 100 ms 后重试）。
+/// 桌面一动，抓好还没取走的帧就作废——补丁块要是照着旧画面做的，贴到新画面上就是错的。
+#[derive(Debug, Default)]
+struct StillSnapshot {
+    /// 会话线程下了请求。
+    requested: AtomicBool,
+    /// 采集线程抓好的帧。
+    frame: Mutex<Option<CpuFrame>>,
+}
+
+impl StillSnapshot {
+    /// 桌面变了 / 采集重建：抓好没取走的帧作废。
+    fn discard(&self) {
+        if let Ok(mut frame) = self.frame.lock() {
+            *frame = None;
+        }
+    }
+}
+
+impl StillSnapshotSource for StillSnapshot {
+    fn snapshot_still_frame(&self) -> Option<CpuFrame> {
+        if let Ok(mut frame) = self.frame.lock() {
+            if let Some(frame) = frame.take() {
+                return Some(frame);
+            }
+        }
+        self.requested.store(true, Ordering::Release);
+        // 这一拍先空手回去；采集线程抓好之后下一拍来取
+        None
+    }
+}
+
+/// 抓静止快照用的纹理：流尺寸的 BGRA 输出和它的读回暂存（按需建，尺寸变了重建）。
+struct StillTextures {
+    /// 视频处理器的输出目标（BGRA，和编码输入一个尺寸）。
+    output: ID3D11Texture2D,
+    view: ID3D11VideoProcessorOutputView,
+    /// CPU 可读的暂存纹理，同尺寸。
+    staging: ID3D11Texture2D,
+    size: (u32, u32),
+}
+
 /// 指针落在输出画面的哪里（输出像素坐标），以及取图像的哪一块。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PointerPlacement {
@@ -645,6 +696,12 @@ pub struct DxgiBackend {
     overlay: Option<(u64, ID3D11VideoProcessorInputView)>,
     /// 上一帧画上去的指针：形状标识 + 盖住的区域（桌面像素坐标）。没画是 `None`。
     drawn: Option<(u64, RawRect)>,
+    /// 上一帧的指针叠加（视图和落点）：抓静止快照时照原样再叠一遍，快照才和视频帧一个样。
+    last_overlay: Option<PointerOverlay>,
+    /// 静止补帧的抓帧请求与结果：core 在会话线程上要，采集线程做。
+    still: Arc<StillSnapshot>,
+    /// 抓静止快照用的几张纹理（流尺寸的 BGRA 输出和读回暂存），按需建。
+    still_textures: Option<StillTextures>,
     /// 待重建的失效原因。`Some` 期间不出帧，直到 `rebuild` 成功才清零。
     invalidation: Option<InvalidationReason>,
     /// 上次查询锁屏 / 熄屏状态的主机时钟（微秒），用来节流查询。
@@ -683,6 +740,9 @@ impl DxgiBackend {
             converter: None,
             overlay: None,
             drawn: None,
+            last_overlay: None,
+            still: Arc::new(StillSnapshot::default()),
+            still_textures: None,
             invalidation: None,
             state_checked_at_us: None,
             awaiting_first_frame: true,
@@ -701,6 +761,9 @@ impl DxgiBackend {
         self.bgra_copy = None;
         self.overlay = None;
         self.drawn = None;
+        self.last_overlay = None;
+        self.still_textures = None;
+        self.still.discard();
     }
 
     /// 清掉变化区域（duplication 重建之后调用）：旧帧的脏区不能留给重建后的首帧。
@@ -859,6 +922,121 @@ impl DxgiBackend {
             rect,
             shape_id,
         }))
+    }
+
+    /// 有静止快照的请求就抓一张（每次取帧之后都调：屏幕静止时采集线程照样在轮询）。
+    fn serve_still_snapshot(&mut self) -> Result<()> {
+        if !self.still.requested.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        // 挂起 / 还没出过帧：没有画面可抓。让 core 过 100 ms 再来
+        if self.invalidation.is_some() || self.converter.is_none() {
+            return Ok(());
+        }
+        let Some(relay) = self.source.relay.as_ref().map(|relay| relay.reader.clone()) else {
+            return Ok(());
+        };
+        match self.read_still_snapshot(&relay) {
+            Ok(frame) => {
+                *self
+                    .still
+                    .frame
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(frame);
+            }
+            // 抓不到不算采集出错：core 会再来要
+            Err(err) => tracing::debug!("[capture] 静止快照没抓到：{err}"),
+        }
+        Ok(())
+    }
+
+    /// 抓一张静止快照：中转纹理里的桌面（加上和上一帧一样的指针）经视频处理器缩到编码输入
+    /// 尺寸、输出成 BGRA，再读回内存。
+    ///
+    /// 和视频帧走**同一个视频处理器、同样的缩放**：补丁块的像素网格才和视频帧严格对齐
+    /// （core 要求快照和流的尺寸一致；换一个缩放器，块的四边就会和视频错位）。直接取转换成
+    /// NV12 之前的桌面，所以是 RGB 的原图，没有色度抽样和量化的损失。
+    fn read_still_snapshot(&mut self, relay: &ID3D11Texture2D) -> Result<CpuFrame> {
+        let (width, height) = texture_size(relay);
+        let (out_width, out_height) = output_size(self.cfg.resolution, width, height);
+        self.ensure_pools(width, height)?;
+        self.ensure_still_textures(out_width, out_height)?;
+        let (Some(converter), Some(bgra), Some(still)) = (
+            self.converter.as_ref(),
+            self.bgra_copy.as_ref(),
+            self.still_textures.as_ref(),
+        ) else {
+            return Err(Error::InvalidConfig("抓静止快照的资源没建齐".into()));
+        };
+        copy_resource(relay, bgra)?;
+        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let readback = unsafe {
+            // 视频帧那一路输出的是 BT.709 有限范围的 NV12；这里要全范围的 RGB。色彩空间是
+            // 视频处理器上的状态，换过去、转完立刻换回来，下一帧视频不受影响
+            converter.context.VideoProcessorSetOutputColorSpace1(
+                &converter.processor,
+                DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            );
+            let blit = blt_into(converter, &still.view, self.last_overlay.as_ref());
+            converter.context.VideoProcessorSetOutputColorSpace1(
+                &converter.processor,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            );
+            blit?;
+            read_back_bgra(&shared.context(), &still.output, &still.staging, still.size)
+        };
+        tracing::debug!("[capture] 静止快照：桌面 {width}x{height} → {out_width}x{out_height}");
+        readback
+    }
+
+    /// 抓静止快照用的两张纹理（BGRA 输出、读回暂存）和输出视图，尺寸变了重建。
+    fn ensure_still_textures(&mut self, width: u32, height: u32) -> Result<()> {
+        if self
+            .still_textures
+            .as_ref()
+            .is_some_and(|textures| textures.size == (width, height))
+        {
+            return Ok(());
+        }
+        let converter = self
+            .converter
+            .as_ref()
+            .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
+        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let device = shared.device();
+        let output = create_bgra_texture(&device, width, height, 0)?;
+        let mut staging = None;
+        unsafe {
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                },
+                None,
+                Some(&mut staging),
+            )
+        }
+        .map_err(|e| Error::InvalidConfig(format!("创建静止快照的读回纹理失败：{e}")))?;
+        let staging = staging.ok_or_else(|| Error::InvalidConfig("读回纹理未返回".into()))?;
+        let view = create_output_view(converter, &output)?;
+        self.still_textures = Some(StillTextures {
+            output,
+            view,
+            staging,
+            size: (width, height),
+        });
+        Ok(())
     }
 
     /// 节流查询锁屏 / 熄屏状态，进入挂起。
@@ -1036,6 +1214,8 @@ impl CaptureBackend for DxgiBackend {
             pointer,
         }) = acquired?
         else {
+            // 屏幕静止时的常态：顺手看看有没有静止快照的请求
+            self.serve_still_snapshot()?;
             return Ok(None);
         };
         // 这一帧已经从 duplication 取出来了：成功交出去之前先当链条断了
@@ -1049,6 +1229,10 @@ impl CaptureBackend for DxgiBackend {
         {
             tracing::info!("[capture] 显示分辨率变化 → {width}x{height}，等待重建");
             self.invalidation = Some(InvalidationReason::ResolutionChanged);
+        }
+        // 桌面变了：抓好还没取走的静止快照是旧画面的，作废
+        if desktop_updated {
+            self.still.discard();
         }
 
         self.ensure_pools(width, height)?;
@@ -1066,6 +1250,7 @@ impl CaptureBackend for DxgiBackend {
         // 不算断链——下一帧桌面的元数据对的是上一个桌面帧，和它无关
         if !desktop_updated && now_drawn == self.drawn {
             self.change_chain_ok = change_chain_ok;
+            self.serve_still_snapshot()?;
             return Ok(None);
         }
         // 变化区域：桌面自己变的，加上指针挪走的和挪到的两块。上一帧没交出去的话桌面的
@@ -1084,6 +1269,7 @@ impl CaptureBackend for DxgiBackend {
         }
         let nv12 = self.convert_to_nv12(relay, width, height, overlay.as_ref())?;
         self.drawn = now_drawn;
+        self.last_overlay = overlay;
         self.seq += 1;
         if self.awaiting_first_frame {
             self.awaiting_first_frame = false;
@@ -1143,6 +1329,123 @@ impl CaptureBackend for DxgiBackend {
     fn last_dirty_rects(&self) -> &[Rect] {
         &self.last_dirty_rects
     }
+
+    /// 静止快照的来源（core v0.2.17 的静止无损补帧）：抓帧在采集线程上做，见 [`StillSnapshot`]。
+    fn still_snapshot_source(&self) -> Option<Arc<dyn StillSnapshotSource>> {
+        Some(self.still.clone())
+    }
+}
+
+/// 诊断：验证「抓静止快照」这条路径——桌面经视频处理器缩到一半、输出成 BGRA、读回。纯灰 128
+/// 的 320×180 桌面正中有一块 64×64 的白方块；缩成 160×90 之后四角该还是 128、正中该是 255。
+/// 不依赖桌面内容，锁屏时也能跑。
+pub fn still_snapshot_self_check() -> std::result::Result<[[u8; 3]; 2], String> {
+    const WIDTH: u32 = 320;
+    const HEIGHT: u32 = 180;
+    const GRAY: u8 = 128;
+    let (out_width, out_height) = (WIDTH / 2, HEIGHT / 2);
+
+    let shared = SharedDevice::get().map_err(|e| e.to_string())?;
+    let device = shared.device();
+    let video_context: ID3D11VideoContext1 = shared
+        .context()
+        .cast()
+        .map_err(|e| format!("上下文无视频接口：{e}"))?;
+    let desktop = create_bgra_texture(&device, WIDTH, HEIGHT, 0).map_err(|e| e.to_string())?;
+    // 桌面像素：灰底，正中 64×64 白
+    let mut pixels: Vec<u8> = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let white = (128..192).contains(&x) && (58..122).contains(&y);
+            pixels.extend_from_slice(&[if white { 255 } else { GRAY }; 3]);
+            pixels.push(255);
+        }
+    }
+    let desktop_resource: ID3D11Resource = desktop.cast().map_err(|e| e.to_string())?;
+    unsafe {
+        shared.context().UpdateSubresource(
+            &desktop_resource,
+            0,
+            None,
+            pixels.as_ptr().cast(),
+            WIDTH * 4,
+            0,
+        )
+    };
+    let frame_rate = DXGI_RATIONAL {
+        Numerator: 60,
+        Denominator: 1,
+    };
+    let converter = unsafe {
+        create_converter(
+            &device,
+            &video_context,
+            &desktop,
+            &[],
+            &D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputWidth: WIDTH,
+                InputHeight: HEIGHT,
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: frame_rate,
+                OutputFrameRate: frame_rate,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                OutputWidth: out_width,
+                OutputHeight: out_height,
+            },
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    let output =
+        create_bgra_texture(&device, out_width, out_height, 0).map_err(|e| e.to_string())?;
+    let view = create_output_view(&converter, &output).map_err(|e| e.to_string())?;
+    let mut staging = None;
+    unsafe {
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: out_width,
+                Height: out_height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            },
+            None,
+            Some(&mut staging),
+        )
+    }
+    .map_err(|e| format!("创建读回纹理失败：{e}"))?;
+    let staging = staging.ok_or("读回纹理未返回")?;
+    unsafe {
+        converter.context.VideoProcessorSetOutputColorSpace1(
+            &converter.processor,
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        );
+    }
+    blt_into(&converter, &view, None).map_err(|e| e.to_string())?;
+    let frame = unsafe {
+        read_back_bgra(
+            &shared.context(),
+            &output,
+            &staging,
+            (out_width, out_height),
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    let pixel = |x: usize, y: usize| -> [u8; 3] {
+        let at = (y * out_width as usize + x) * 4;
+        frame.data[at..at + 3].try_into().unwrap()
+    };
+    Ok([
+        pixel(4, 4),
+        pixel(out_width as usize / 2, out_height as usize / 2),
+    ])
 }
 
 /// 诊断：实测一次 BGRA → NV12 视频处理器转换（含缩放）的 GPU 耗时，单位毫秒。
@@ -1291,6 +1594,15 @@ fn blt_to(
     let Some(output_view) = converter.output_views.get(index) else {
         return Err(Error::InvalidConfig("NV12 帧纹理环缺失".into()));
     };
+    blt_into(converter, output_view, overlay)
+}
+
+/// [`blt_to`] 的本体：转到一个指定的输出视图上（静止快照也从这里走，输出是 BGRA）。
+fn blt_into(
+    converter: &VideoConverter,
+    output_view: &ID3D11VideoProcessorOutputView,
+    overlay: Option<&PointerOverlay>,
+) -> Result<()> {
     unsafe {
         if let Some(overlay) = overlay {
             let (processor, context) = (&converter.processor, &converter.context);
@@ -1364,6 +1676,73 @@ fn blt_to(
         result
     };
     blit_result.map_err(|e| Error::InvalidConfig(format!("色彩转换失败：{e}")))
+}
+
+/// 给一张纹理建视频处理器的输出视图。
+fn create_output_view(
+    converter: &VideoConverter,
+    output: &ID3D11Texture2D,
+) -> Result<ID3D11VideoProcessorOutputView> {
+    let mut view = None;
+    // SAFETY: 纹理和枚举器都是有效对象，输出指针指向一个合法的 Option
+    unsafe {
+        converter.video_device.CreateVideoProcessorOutputView(
+            output,
+            &converter.enumerator,
+            &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            },
+            Some(&mut view),
+        )
+    }
+    .map_err(|e| Error::InvalidConfig(format!("输出视图创建失败：{e}")))?;
+    view.ok_or_else(|| Error::InvalidConfig("视频处理器视图未返回".into()))
+}
+
+/// 把视频处理器刚写好的 BGRA 输出读回成一帧 CPU 图像（行紧密排列）。
+///
+/// SAFETY: 调用方保证 `output` 上的转换已经提交到 `context`，`staging` 和它同尺寸。
+unsafe fn read_back_bgra(
+    context: &ID3D11DeviceContext,
+    output: &ID3D11Texture2D,
+    staging: &ID3D11Texture2D,
+    size: (u32, u32),
+) -> Result<CpuFrame> {
+    let source: ID3D11Resource = output
+        .cast()
+        .map_err(|e| Error::InvalidConfig(format!("快照输出纹理转资源失败：{e}")))?;
+    let target: ID3D11Resource = staging
+        .cast()
+        .map_err(|e| Error::InvalidConfig(format!("快照读回纹理转资源失败：{e}")))?;
+    context.CopyResource(&target, &source);
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    context
+        .Map(&target, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        .map_err(|e| Error::Capture {
+            recoverable: true,
+            msg: format!("静止快照读回失败：{e}"),
+        })?;
+    let row_bytes = size.0 as usize * 4;
+    let pitch = mapped.RowPitch as usize;
+    let mut data = vec![0u8; row_bytes * size.1 as usize];
+    for (row, line) in data.chunks_mut(row_bytes).enumerate() {
+        // SAFETY: 映射期间每行 `pitch` 字节可读，`pitch` 不小于 `row_bytes`，共 `size.1` 行
+        line.copy_from_slice(std::slice::from_raw_parts(
+            (mapped.pData as *const u8).add(row * pitch),
+            row_bytes,
+        ));
+    }
+    context.Unmap(&target, 0);
+    Ok(CpuFrame {
+        width: size.0,
+        height: size.1,
+        format: PixelFormat::Bgra8,
+        stride: size.0 * 4,
+        data,
+    })
 }
 
 /// 诊断：验证「指针叠在画面上」这条合成路径，读回四个位置的亮度：指针不在的地方、指针不透明
@@ -1693,6 +2072,60 @@ pub fn relay_self_check() -> std::result::Result<(u8, u8), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame_with(tag: u8) -> CpuFrame {
+        CpuFrame {
+            width: 1,
+            height: 1,
+            format: PixelFormat::Bgra8,
+            stride: 4,
+            data: vec![tag; 4],
+        }
+    }
+
+    #[test]
+    fn still_snapshot_is_requested_then_served_then_taken_once() {
+        let still = StillSnapshot::default();
+        // 会话线程第一次来要：留下请求，这一拍空手回去
+        assert!(still.snapshot_still_frame().is_none());
+        assert!(still.requested.load(Ordering::Acquire));
+        // 采集线程看到请求、取走，抓好放进盒子
+        assert!(still.requested.swap(false, Ordering::AcqRel));
+        *still.frame.lock().unwrap() = Some(frame_with(7));
+        // 会话线程来取：拿到抓好的那张，不重复下请求
+        let served = still.snapshot_still_frame().expect("抓好的一张");
+        assert_eq!(served.data, vec![7; 4]);
+        assert!(!still.requested.load(Ordering::Acquire));
+        // 只发一次：再来就是下新请求
+        assert!(still.snapshot_still_frame().is_none());
+        assert!(still.requested.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_still_snapshot_goes_stale_when_the_desktop_moves() {
+        let still = StillSnapshot::default();
+        *still.frame.lock().unwrap() = Some(frame_with(1));
+        // 桌面动了：抓好的旧画面作废，不能贴到新画面上
+        still.discard();
+        assert!(still.snapshot_still_frame().is_none());
+    }
+
+    /// 实机：静止快照的读回（桌面经视频处理器缩到一半、输出 BGRA）。
+    /// `cargo test -p rc-capture-win still_snapshot -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn still_snapshot_scales_and_reads_back() {
+        let [corner, center] = still_snapshot_self_check().expect("自检跑完");
+        eprintln!("静止快照自检：四角 {corner:?} / 正中 {center:?}（期望 128 / 255）");
+        for (name, pixel, want) in [("四角", corner, 128), ("正中", center, 255)] {
+            for channel in pixel {
+                assert!(
+                    (i16::from(channel) - want).abs() <= 2,
+                    "{name}处 {pixel:?}，期望 {want}"
+                );
+            }
+        }
+    }
 
     /// 实机：指针叠加的合成（视频处理器第二路输入按 alpha 混）。
     /// `cargo test -p rc-capture-win pointer_overlay -- --ignored --nocapture`

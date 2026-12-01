@@ -46,6 +46,8 @@ pub struct ConnectParams {
     pub self_device_id: Option<String>,
     /// 本端设备名（计算机名）。
     pub self_device_name: Option<String>,
+    /// 「静止画面无损文字锐化」（设置页开关，core v0.2.17）。
+    pub still_refinement_enabled: bool,
 }
 
 /// `request_connect` 阻塞上限。
@@ -136,6 +138,7 @@ pub fn build_session_config(
         self_device_name: params.self_device_name.clone(),
         // `None` 时 core 默认填 `std::env::consts::OS`（即 "windows"）
         self_os: None,
+        still_refinement_enabled: params.still_refinement_enabled,
     })
 }
 

@@ -278,6 +278,28 @@ impl App {
         self.set_visible("SessionCloseOverlay", false)
     }
 
+    /// 设置页「静止画面无损文字锐化」开关（core v0.2.17）：记进偏好，下次连接沿用；会话进行
+    /// 中就当场开关——关的时候 core 顺手清掉已经叠上去的无损层，并让被控端停发。
+    /// 和已保存的值一致就不是用户在操作（程序回填控件时它也会发 `Toggled`）。
+    pub(crate) fn on_refine_toggled(&mut self, on: bool) -> Result<()> {
+        if on == self.prefs.lock().unwrap().still_refinement_enabled {
+            return Ok(());
+        }
+        self.save_prefs_patch(|prefs| {
+            prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
+                still_refinement_enabled: Some(on),
+                ..Default::default()
+            })
+        })?;
+        if let Some(active) = self.session.as_ref() {
+            tracing::info!(
+                "[session] 静止画面无损文字锐化：SetStillRefinementEnabled {{ enabled: {on} }}"
+            );
+            active.handle.set_still_refinement_enabled(on);
+        }
+        Ok(())
+    }
+
     /// 舞台上的系统光标按鼠标模式走（规则见 `sess::cursor_policy`）：「远程光标」时藏起来、
     /// 光标在画面里；「智能跟踪」时用被控端推来的形状；其余系统默认。只在控制时生效，
     /// 仅观看的会话一律系统默认（和 macOS 一致）。
@@ -405,11 +427,12 @@ impl App {
             .and_then(|v| v.Value().ok())
             .unwrap_or(false);
         self.peer_watch_only = watch_only;
-        let (bitrate_preset, encrypt_connection) = {
+        let (bitrate_preset, encrypt_connection, still_refinement_enabled) = {
             let prefs = self.prefs.lock().unwrap();
             (
                 prefs.bitrate_preset.clone(),
                 prefs.default_encrypt_connection,
+                prefs.still_refinement_enabled,
             )
         };
         let params = sess::ConnectParams {
@@ -428,6 +451,7 @@ impl App {
             // core v0.2.8：告诉被控端是谁在控制（设备码 + 计算机名）
             self_device_id: self.runtime.snapshot().and_then(|s| s.device_id),
             self_device_name: sess::local_device_name(),
+            still_refinement_enabled,
         };
         let name = self
             .devices
