@@ -112,6 +112,8 @@ pub(crate) enum Action {
     WolToggled(bool),
     /// 设置页「记录运行日志」开关。
     LogToggled(bool),
+    /// 设置页「帧级对账调试日志」开关（core v0.2.26：1 秒双端帧计数与网络事件）。
+    DebugLogToggled(bool),
     /// 设置页「日志级别」下拉变了。
     LogLevelChanged,
     /// 设置页日志「保留时间」下拉变了。
@@ -223,6 +225,10 @@ pub(crate) enum SessionPointerEvent {
     Wheel {
         delta: i32,
     },
+    /// 指针捕获丢失 / 取消：安全释放全部已按下的鼠标键，避免拖拽卡键（不动正在按住的键盘修饰键）。
+    ReleaseButtons,
+    /// 舞台失焦：安全释放全部已按下的键鼠与修饰键。
+    ReleaseAll,
 }
 
 /// 会话键盘事件（纯值）。
@@ -291,6 +297,7 @@ impl Action {
             Action::AutoStartToggled(_) => Some(Action::AutoStartToggled(on)),
             Action::WolToggled(_) => Some(Action::WolToggled(on)),
             Action::LogToggled(_) => Some(Action::LogToggled(on)),
+            Action::DebugLogToggled(_) => Some(Action::DebugLogToggled(on)),
             Action::FileTransferToggled(_) => Some(Action::FileTransferToggled(on)),
             Action::AssistToggled(_) => Some(Action::AssistToggled(on)),
             Action::UpdateAutoCheckToggled(_) => Some(Action::UpdateAutoCheckToggled(on)),
@@ -316,6 +323,7 @@ impl Action {
                 | Action::UpdateAutoCheckToggled(_)
                 | Action::WolToggled(_)
                 | Action::LogToggled(_)
+                | Action::DebugLogToggled(_)
         )
     }
 
@@ -348,6 +356,7 @@ impl Action {
                 | Action::LockAutoStartToggled(_)
                 | Action::WolToggled(_)
                 | Action::LogToggled(_)
+                | Action::DebugLogToggled(_)
                 | Action::LogLevelChanged
                 | Action::LogRetentionChanged
         )
@@ -451,6 +460,7 @@ mod switch_tests {
             Action::LockAutoAssistToggled(false),
             Action::LockAutoStartToggled(false),
             Action::RefineToggled(false),
+            Action::DebugLogToggled(false),
         ] {
             let on = Action::from_switch(&kind, true).expect("开关类操作必须能派发");
             let off = Action::from_switch(&kind, false).expect("开关类操作必须能派发");
@@ -473,6 +483,10 @@ mod switch_tests {
                         Action::RefineToggled(_),
                         Action::RefineToggled(true),
                         Action::RefineToggled(false)
+                    ) | (
+                        Action::DebugLogToggled(_),
+                        Action::DebugLogToggled(true),
+                        Action::DebugLogToggled(false)
                     )
                 ),
                 "派发出的必须是同一种操作，并带上开关的实际状态"
@@ -490,6 +504,8 @@ mod switch_tests {
             Action::RefineToggled(true).is_protected_by_lock(),
             "锁定期间不能改设置"
         );
+        assert!(Action::DebugLogToggled(true).is_light_toggle());
+        assert!(Action::DebugLogToggled(true).is_protected_by_lock());
     }
 
     #[test]

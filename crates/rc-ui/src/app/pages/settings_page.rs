@@ -154,6 +154,9 @@ impl App {
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("WolToggle") {
             toggle.SetIsOn(prefs.allow_wol)?;
         }
+        if let Some(toggle) = self.find_opt::<ToggleSwitch>("DebugLogToggle") {
+            toggle.SetIsOn(prefs.debug_log_enabled)?;
+        }
         self.render_wol_caption()?;
         // 代理：下拉指到已保存的模式，地址只显示不含密码的形式
         if let Some(combo) = self.find_opt::<ComboBox>("ProxyModeBox") {

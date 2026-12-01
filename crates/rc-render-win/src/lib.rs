@@ -19,10 +19,13 @@
 #![deny(missing_docs)]
 #![allow(unsafe_code)] // FFI 边界
 
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
 use rc_capture::FrameTexture;
 use rc_d3d11::SharedDevice;
 use rc_decode::DecodedFrame;
-use rc_render::{Renderer, StillTilePatch};
+use rc_render::{RenderDiagCounters, Renderer, StillTilePatch};
 use rc_types::{Error, PixelFormat, Rect, Result, Timestamp};
 use windows::core::Interface;
 use windows::Win32::Foundation::{FALSE, RECT};
@@ -160,6 +163,8 @@ pub struct RendererWin {
     still: Option<StillLayer>,
     /// 1×1 的全透明纹理：没有叠加层时占着第三个槽。
     blank: ID3D11ShaderResourceView,
+    /// 渲染层无锁诊断计数器（core v0.2.26：1 秒帧级对账调试日志）。
+    diag: Arc<RenderDiagCounters>,
 }
 
 unsafe impl Send for RendererWin {}
@@ -208,6 +213,7 @@ impl RendererWin {
             last_frame: None,
             still: None,
             blank,
+            diag: Arc::new(RenderDiagCounters::default()),
         };
         r.setup_states();
         Ok(r)
@@ -366,6 +372,7 @@ impl RendererWin {
         clear: bool,
     ) -> Result<()> {
         let Some(rtv) = self.rtv.as_ref() else {
+            self.diag.no_drawable_drops.fetch_add(1, Ordering::Relaxed);
             return Err(Error::InvalidFrame(
                 "渲染目标未就绪（交换链正在调整尺寸）".into(),
             ));
@@ -378,10 +385,14 @@ impl RendererWin {
                 .Present(interval, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
         };
         if present_result.is_err() {
+            self.diag.no_drawable_drops.fetch_add(1, Ordering::Relaxed);
             let err = windows::core::Error::from_hresult(present_result);
             tracing::warn!("[render] Present 失败：{err}");
             return Err(Error::InvalidFrame(format!("Present 失败：{err}")));
         }
+        self.diag
+            .presented_drawables
+            .fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -831,6 +842,10 @@ impl Renderer for RendererWin {
             }
         }
     }
+
+    fn diag_counters(&self) -> Option<Arc<RenderDiagCounters>> {
+        Some(Arc::clone(&self.diag))
+    }
 }
 
 /// platform-win 兼容配置。
@@ -896,6 +911,9 @@ impl Renderer for D3d11Renderer {
     fn set_vsync(&mut self, on: bool) {
         self.inner.set_vsync(on)
     }
+    fn set_pacing_fps(&mut self, fps: Option<u32>) {
+        self.inner.set_pacing_fps(fps)
+    }
     fn set_cursor(&mut self, pos: (i32, i32), visible: bool) {
         self.inner.set_cursor(pos, visible)
     }
@@ -907,6 +925,9 @@ impl Renderer for D3d11Renderer {
     }
     fn clear_still_tiles(&mut self) {
         self.inner.clear_still_tiles()
+    }
+    fn diag_counters(&self) -> Option<Arc<RenderDiagCounters>> {
+        self.inner.diag_counters()
     }
 }
 

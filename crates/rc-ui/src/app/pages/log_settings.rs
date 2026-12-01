@@ -79,6 +79,29 @@ impl App {
         })
     }
 
+    /// 「帧级对账调试日志」开关（core v0.2.26）：每 1 秒往 `logs/debug-{host,client}.log`
+    /// 写全链路帧计数与网络事件，保存进 `prefs.json` 并在当前进程热生效。
+    pub(crate) fn on_debug_log_toggled(&mut self, on: bool) -> Result<()> {
+        if on == self.prefs.lock().unwrap().debug_log_enabled {
+            return Ok(());
+        }
+        self.save_prefs_patch(|prefs| {
+            prefs.debug_log_enabled = on;
+            Ok(())
+        })?;
+        rc_client_core::debug_log::set_debug_log_enabled(on);
+        tracing::info!(
+            "帧级对账调试日志：{}（目录 {}）",
+            if on { "已开启" } else { "已关闭" },
+            rc_client_core::debug_log::debug_log_dir().display()
+        );
+        self.show_toast(if on {
+            "已开启 1 秒帧级对账调试日志"
+        } else {
+            "已关闭帧级对账调试日志"
+        })
+    }
+
     /// 「日志级别」下拉变了。
     pub(crate) fn on_log_level_changed(&mut self) -> Result<()> {
         let Some(level) = self.combo_level("LogLevelBox") else {

@@ -436,7 +436,8 @@ pub fn cleanup_in(dir: &Path, today: i64, retention_days: u32) -> io::Result<usi
     Ok(deleted)
 }
 
-/// 清空全部日志：三个程序的当前文件截成空文件，轮转文件全删。返回删掉的轮转文件数。
+/// 清空全部日志：运行日志与帧级对账调试日志的当前文件截成空文件，轮转文件全删。
+/// 返回删掉的轮转文件数。
 pub fn clear_all() -> Result<usize, String> {
     let dir = logs_dir();
     let entries = std::fs::read_dir(&dir).map_err(|err| format!("打不开日志目录：{err}"))?;
@@ -448,14 +449,17 @@ pub fn clear_all() -> Result<usize, String> {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if KINDS.iter().any(|kind| name == format!("{kind}.log")) {
-            // 正被别的进程写着：只能截断，不能删
+        let is_active = KINDS.iter().any(|kind| name == format!("{kind}.log"))
+            || name == rc_client_core::debug_log::HOST_DEBUG_LOG_FILE
+            || name == rc_client_core::debug_log::CLIENT_DEBUG_LOG_FILE;
+        if is_active {
+            // 正被别的进程或后台调试日志线程写着：只能截断，不能删
             OpenOptions::new()
                 .write(true)
                 .open(entry.path())
                 .and_then(|file| file.set_len(0))
                 .map_err(|err| format!("清空 {name} 失败：{err}"))?;
-        } else if name.ends_with(".log") {
+        } else if name.ends_with(".log") || name.ends_with(".log.1") {
             // 轮转文件正被别的程序读着之类：跳过，不算失败
             if std::fs::remove_file(entry.path()).is_ok() {
                 deleted += 1;

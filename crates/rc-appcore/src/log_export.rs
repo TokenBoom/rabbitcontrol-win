@@ -40,7 +40,7 @@ fn collect_entries() -> Result<Vec<(String, Vec<u8>)>, String> {
         let Some(name) = name.to_str().map(str::to_string) else {
             continue;
         };
-        if is_file && name.ends_with(".log") {
+        if is_file && (name.ends_with(".log") || name.ends_with(".log.1")) {
             paths.push((name, entry.path()));
         }
     }
@@ -85,7 +85,7 @@ fn system_info() -> String {
          操作系统：Windows {}\n\
          CPU：{}\n\
          物理内存：{} MB\n\
-         日志设置：{}，级别 {}，保留 {}\n\
+         日志设置：{}，级别 {}，保留 {}；帧级对账调试日志：{}\n\
         出站代理：{mode}\n\
         导出进程：pid {}\n\
         说明：日志只记本地事件与错误原因，不含账号、令牌、证书内容。\n",
@@ -111,6 +111,11 @@ fn system_info() -> String {
         },
         prefs.log_level.label(),
         retention_label(prefs.log_retention_days),
+        if rc_client_core::debug_log::is_debug_log_enabled() {
+            "开启"
+        } else {
+            "关闭"
+        },
         std::process::id(),
     )
 }

@@ -669,6 +669,19 @@
                   <ColumnDefinition Width="*"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="帧级对账调试日志" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="每 1 秒记录采集、编码、传输、解码和渲染计数到 debug-host.log / debug-client.log；关闭时零开销" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="DebugLogToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
                 <StackPanel Spacing="2" VerticalAlignment="Center">
                   <TextBlock Text="日志文件" Style="{StaticResource BodyText}"/>
                   <TextBlock Text="导出的是一个压缩包：主界面和后台被控进程的日志，外加一份系统信息" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>

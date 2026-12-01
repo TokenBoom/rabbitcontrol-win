@@ -40,6 +40,19 @@ impl App {
     }
 
     pub(crate) fn on_session_pointer(&mut self, event: SessionPointerEvent) -> Result<()> {
+        match event {
+            SessionPointerEvent::ReleaseButtons => {
+                // 捕获丢失 / 指针取消：只释放滞留的鼠标键，避免正常结束 Shift+点击 拖拽时误放键盘修饰键
+                self.release_pressed_buttons();
+                return Ok(());
+            }
+            SessionPointerEvent::ReleaseAll => {
+                // 无论是否切到仅观看或刚断开，只要还记录着按住的键鼠就一律释放，避免远端粘键
+                self.release_pressed_input();
+                return Ok(());
+            }
+            _ => {}
+        }
         // 直接字段访问：session 借用与 pressed_* 修改字段不相交。
         let Some(active) = self.session.as_ref() else {
             return Ok(());
@@ -85,6 +98,9 @@ impl App {
             SessionPointerEvent::Wheel { delta } => {
                 // 经 core 的会话级累加器：按行上报，精密触控板的小增量攒够一行才发（见 `wheel_event`）
                 handle.send_ui_input(&sess::wheel_event(delta), video);
+            }
+            SessionPointerEvent::ReleaseButtons | SessionPointerEvent::ReleaseAll => {
+                unreachable!("已在入口处理")
             }
         }
         Ok(())
@@ -145,18 +161,11 @@ impl App {
         Ok(())
     }
 
-    pub(crate) fn release_pressed_input(&mut self) {
+    pub(crate) fn release_pressed_buttons(&mut self) {
         let Some(active) = self.session.as_ref() else {
+            self.pressed_buttons.clear();
             return;
         };
-        let modifiers = self.pressed_modifiers;
-        for scancode in self.pressed_keys.drain(..) {
-            active.handle.send_input(InputEvent::Key {
-                scancode,
-                pressed: false,
-                modifiers,
-            });
-        }
         for button in self.pressed_buttons.drain(..) {
             active.handle.send_input(InputEvent::MouseButton {
                 button: match button {
@@ -167,7 +176,25 @@ impl App {
                 pressed: false,
             });
         }
+    }
+
+    pub(crate) fn release_pressed_input(&mut self) {
+        let Some(active) = self.session.as_ref() else {
+            self.pressed_keys.clear();
+            self.pressed_buttons.clear();
+            self.pressed_modifiers = 0;
+            return;
+        };
+        let modifiers = self.pressed_modifiers;
+        for scancode in self.pressed_keys.drain(..) {
+            active.handle.send_input(InputEvent::Key {
+                scancode,
+                pressed: false,
+                modifiers,
+            });
+        }
         self.pressed_modifiers = 0;
+        self.release_pressed_buttons();
     }
 
     /// M3.6：确保独立会话窗口存在并显示（复用既有窗口；首次创建后接线）。

@@ -274,8 +274,9 @@ impl App {
         let runtime = Arc::new(SignalRuntime::new(auth.manager()));
         let prefs_path = app_prefs::default_prefs_path();
         let prefs = app_prefs::load_from_path(&prefs_path);
-        // 已保存的出站代理必须先于登录 / 信令 / 更新检查生效
+        // 已保存的出站代理与帧级对账调试日志必须先于登录 / 信令 / 会话生效
         rc_client_core::proxy::set_global_proxy_config(prefs.proxy.clone());
+        rc_client_core::debug_log::set_debug_log_enabled(prefs.debug_log_enabled);
         let allow_file_transfer = prefs.allow_assist_file_transfer;
         let local_prefs = local_prefs::LocalPrefs::load_from(&local_prefs::LocalPrefs::path());
         let history_store = TargetHistory::load_from(&history::default_history_path());
@@ -570,8 +571,9 @@ impl App {
                 }),
             )?;
         }
-        // 设置：日志（开关 / 级别 / 保留时间 / 打开目录 / 导出 / 清空）
+        // 设置：日志（开关 / 帧级调试日志 / 级别 / 保留时间 / 打开目录 / 导出 / 清空）
         self.switch_toggled("LogToggle", Action::LogToggled(true))?;
+        self.switch_toggled("DebugLogToggle", Action::DebugLogToggled(true))?;
         for (name, action) in [
             ("LogLevelBox", Action::LogLevelChanged),
             ("LogRetentionBox", Action::LogRetentionChanged),
@@ -751,20 +753,26 @@ impl App {
             let panel_press: UIElement = panel.clone().cast()?;
             let sender_press = sender.clone();
             let reference = panel_press.clone();
+            let capture_target = panel_press.clone();
             panel_press.PointerPressed(PointerEventHandler::new(move |_, args| {
                 if let Some(args) = args {
                     let pt = args.GetCurrentPoint(&reference)?;
                     let pos = pt.Position()?;
                     let props = pt.Properties()?;
-                    let button = if props.IsLeftButtonPressed()? {
-                        0u8
-                    } else if props.IsRightButtonPressed()? {
-                        1
-                    } else if props.IsMiddleButtonPressed()? {
-                        2
-                    } else {
-                        return Ok(());
+                    let kind = props.PointerUpdateKind()?;
+                    let button = match kind {
+                        windows::UI::Input::PointerUpdateKind::LeftButtonPressed => 0u8,
+                        windows::UI::Input::PointerUpdateKind::RightButtonPressed => 1,
+                        windows::UI::Input::PointerUpdateKind::MiddleButtonPressed => 2,
+                        _ if props.IsLeftButtonPressed()? => 0,
+                        _ if props.IsRightButtonPressed()? => 1,
+                        _ if props.IsMiddleButtonPressed()? => 2,
+                        _ => return Ok(()),
                     };
+                    // 捕获指针：拖拽窗口/选区滑出舞台边界后再松开也能收到 PointerReleased，避免粘键
+                    if let Ok(pointer) = args.Pointer() {
+                        let _ = capture_target.CapturePointer(&pointer);
+                    }
                     args.SetHandled(true)?;
                     let sender = sender_press.clone();
                     sender.send(Event::SessionPointer(SessionPointerEvent::Button {
@@ -780,20 +788,26 @@ impl App {
             let panel_release: UIElement = panel_released.cast()?;
             let sender_release = sender.clone();
             let reference = panel_release.clone();
+            let release_target = panel_release.clone();
             panel_release.PointerReleased(PointerEventHandler::new(move |_, args| {
                 if let Some(args) = args {
                     let pt = args.GetCurrentPoint(&reference)?;
                     let pos = pt.Position()?;
                     let props = pt.Properties()?;
-                    let button = if !props.IsLeftButtonPressed()? {
-                        0u8
-                    } else if !props.IsRightButtonPressed()? {
-                        1
-                    } else if !props.IsMiddleButtonPressed()? {
-                        2
-                    } else {
-                        return Ok(());
+                    let kind = props.PointerUpdateKind()?;
+                    let button = match kind {
+                        windows::UI::Input::PointerUpdateKind::LeftButtonReleased => 0u8,
+                        windows::UI::Input::PointerUpdateKind::RightButtonReleased => 1,
+                        windows::UI::Input::PointerUpdateKind::MiddleButtonReleased => 2,
+                        _ => return Ok(()),
                     };
+                    // 所有按键均已松开时归还指针捕获
+                    let any_held = props.IsLeftButtonPressed().unwrap_or(false)
+                        || props.IsRightButtonPressed().unwrap_or(false)
+                        || props.IsMiddleButtonPressed().unwrap_or(false);
+                    if !any_held {
+                        let _ = release_target.ReleasePointerCaptures();
+                    }
                     args.SetHandled(true)?;
                     let sender = sender_release.clone();
                     sender.send(Event::SessionPointer(SessionPointerEvent::Button {
@@ -830,8 +844,20 @@ impl App {
                 crate::ui::cursor::set_hovering(false);
                 Ok(())
             }))?;
-            panel_hover.PointerCanceled(PointerEventHandler::new(|_, _| {
+            let sender_cancel = sender.clone();
+            panel_hover.PointerCanceled(PointerEventHandler::new(move |_, _| {
                 crate::ui::cursor::set_hovering(false);
+                sender_cancel.send(Event::SessionPointer(SessionPointerEvent::ReleaseButtons));
+                Ok(())
+            }))?;
+            let sender_cap_lost = sender.clone();
+            panel_hover.PointerCaptureLost(PointerEventHandler::new(move |_, _| {
+                sender_cap_lost.send(Event::SessionPointer(SessionPointerEvent::ReleaseButtons));
+                Ok(())
+            }))?;
+            let sender_lost_focus = sender.clone();
+            panel_hover.LostFocus(RoutedEventHandler::new(move |_, _| {
+                sender_lost_focus.send(Event::SessionPointer(SessionPointerEvent::ReleaseAll));
                 Ok(())
             }))?;
             // 舞台拿到焦点（切回会话窗口、Alt+Tab 回来）也刷新一遍光标：切换窗口时系统会把
@@ -2139,6 +2165,7 @@ impl App {
             }
             // 设置页「日志」
             Action::LogToggled(on) => self.on_log_toggled(on),
+            Action::DebugLogToggled(on) => self.on_debug_log_toggled(on),
             Action::LogLevelChanged => self.on_log_level_changed(),
             Action::LogRetentionChanged => self.on_log_retention_changed(),
             Action::OpenLogDir => self.on_open_log_dir(),

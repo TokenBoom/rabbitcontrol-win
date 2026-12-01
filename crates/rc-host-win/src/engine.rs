@@ -214,8 +214,9 @@ impl Engine {
             Arc::new(cert),
         ));
         let prefs = app_prefs::load_from_path(prefs_path);
-        // 已保存的出站代理对后台进程同样生效（必须早于任何网络连接）
+        // 已保存的出站代理与 1 秒帧级对账调试日志对后台进程同样生效（早于任何网络连接）
         rc_client_core::proxy::set_global_proxy_config(prefs.proxy.clone());
+        rc_client_core::debug_log::set_debug_log_enabled(prefs.debug_log_enabled);
         let now = Instant::now();
         Ok(Self {
             state_path: state_path.to_path_buf(),
@@ -271,6 +272,8 @@ impl Engine {
         let cfg = server_config::load_from_path(&self.server_path);
         self.manager.update_server_config(cfg);
         self.prefs = app_prefs::load_from_path(&self.prefs_path);
+        rc_client_core::proxy::set_global_proxy_config(self.prefs.proxy.clone());
+        rc_client_core::debug_log::set_debug_log_enabled(self.prefs.debug_log_enabled);
         self.host_enabled = AgentState::load_from(&self.state_path).host_enabled;
 
         let session = match self.manager.reload_from_disk() {

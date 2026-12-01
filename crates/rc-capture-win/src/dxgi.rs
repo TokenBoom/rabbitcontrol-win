@@ -68,8 +68,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rc_capture::{
-    CaptureBackend, CapturedFrame, DisplayInfo, FrameTexture, InvalidationReason,
-    StillSnapshotSource,
+    CaptureBackend, CaptureDiagCounters, CapturedFrame, DisplayInfo, FrameTexture,
+    InvalidationReason, StillSnapshotSource,
 };
 use rc_d3d11::SharedDevice;
 use rc_types::{CpuFrame, DisplayId, Error, PixelFormat, Rect, Resolution, Result};
@@ -311,6 +311,7 @@ impl DuplicationSource {
         timeout: Duration,
         invalidation: &mut Option<InvalidationReason>,
         pointer_frames: bool,
+        diag: &CaptureDiagCounters,
     ) -> Result<Option<AcquiredFrame>> {
         let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -335,6 +336,7 @@ impl DuplicationSource {
             // 「显示输出重置」（platform.windows.dxgi_lost），界面才知道该说「正在自动重建」
             return Err(recoverable(format!("DXGI AcquireNextFrame 失败：{err}")));
         }
+        diag.callbacks_total.fetch_add(1, Ordering::Relaxed);
 
         let pointer = PointerSample {
             visible: info.PointerPosition.Visible.as_bool(),
@@ -349,6 +351,7 @@ impl DuplicationSource {
         let _ = unsafe { self.duplication.ReleaseFrame() };
         let Some(size) = copied? else {
             if !pointer_frames {
+                diag.filtered_empty_dirty.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
             // 桌面还是中转纹理里那一张；指针的状态照实带回去，画不画由上层定
@@ -713,6 +716,8 @@ pub struct DxgiBackend {
     /// 变化区域的链条还连着：上一帧取出来之后成功交出去了，所以这一帧的变化区域接得上。
     /// 中途有一帧取了没交出去，下一帧的元数据是相对那一帧的，就不能信。
     change_chain_ok: bool,
+    /// 采集层无锁诊断计数器（core v0.2.26：供 1 秒帧级对账调试日志读取）。
+    diag: Arc<CaptureDiagCounters>,
 }
 
 impl DxgiBackend {
@@ -748,6 +753,7 @@ impl DxgiBackend {
             awaiting_first_frame: true,
             last_dirty_rects: Vec::new(),
             change_chain_ok: false,
+            diag: Arc::new(CaptureDiagCounters::default()),
         };
         backend.refresh_suspension();
         Ok(backend)
@@ -1201,9 +1207,12 @@ impl CaptureBackend for DxgiBackend {
             return Ok(None);
         }
         let mut access_lost = None;
-        let acquired =
-            self.source
-                .acquire_into_relay(timeout, &mut access_lost, self.cfg.shows_cursor);
+        let acquired = self.source.acquire_into_relay(
+            timeout,
+            &mut access_lost,
+            self.cfg.shows_cursor,
+            &self.diag,
+        );
         if let Some(reason) = access_lost {
             self.invalidation = Some(reason);
         }
@@ -1249,6 +1258,9 @@ impl CaptureBackend for DxgiBackend {
         // 桌面没动、指针也没变样：这一帧和上一帧一个像素都不差，不交（铁律 2）。指针帧不交
         // 不算断链——下一帧桌面的元数据对的是上一个桌面帧，和它无关
         if !desktop_updated && now_drawn == self.drawn {
+            self.diag
+                .filtered_empty_dirty
+                .fetch_add(1, Ordering::Relaxed);
             self.change_chain_ok = change_chain_ok;
             self.serve_still_snapshot()?;
             return Ok(None);
@@ -1283,6 +1295,7 @@ impl CaptureBackend for DxgiBackend {
         let now_us = rc_win32core::host_time_us();
         let origin = self.cfg.origin_us.unwrap_or(0);
         let ts = now_us.saturating_sub(origin.min(now_us)) as u32;
+        self.diag.delivered_frames.fetch_add(1, Ordering::Relaxed);
         Ok(Some(CapturedFrame {
             texture: FrameTexture::D3D11(Interface::as_raw(&nv12)),
             timestamp: rc_types::Timestamp(ts),
@@ -1333,6 +1346,17 @@ impl CaptureBackend for DxgiBackend {
     /// 静止快照的来源（core v0.2.17 的静止无损补帧）：抓帧在采集线程上做，见 [`StillSnapshot`]。
     fn still_snapshot_source(&self) -> Option<Arc<dyn StillSnapshotSource>> {
         Some(self.still.clone())
+    }
+
+    /// DXGI 桌面复制由真实显示刷新节拍驱动（`AcquireNextFrame` 阻塞等下一帧），
+    /// 允许 core v0.2.22 的 `CapMailbox` 在消费端短时抖动时用最新帧覆盖陈旧帧。
+    fn is_realtime_source(&self) -> bool {
+        true
+    }
+
+    /// 采集层无锁诊断计数器（core v0.2.26：1 秒帧级对账调试日志）。
+    fn diag_counters(&self) -> Option<Arc<CaptureDiagCounters>> {
+        Some(Arc::clone(&self.diag))
     }
 }
 
