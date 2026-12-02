@@ -1,4 +1,5 @@
-//! 系统网络信息（FFI 边界模块）：Windows 的系统代理设置与本机主网卡 MAC 地址。
+//! 系统网络信息（FFI 边界模块）：Windows 的系统代理设置、本机主网卡 MAC 地址，
+//! 以及 core v0.2.28 Route C P2P 需要的出向网卡绑定与默认路由探测。
 //!
 //! 主界面与后台被控进程共用这一份实现：
 //!
@@ -8,6 +9,11 @@
 //!   这里不解析，返回 `None` 交给 core 回退到环境变量。
 //! - [`primary_mac_address`]：本机主网卡（在用、有默认网关，有线优先于无线）的单播 MAC，
 //!   供「远程开机」上报。
+//! - [`interface_index_for_ip`] / [`bind_outbound_unicast_iface`]：把出向套接字绑到
+//!   指定网卡（`IP_UNICAST_IF` / `IPV6_UNICAST_IF`）——TUN/VPN 虚拟接口劫持默认路由时，
+//!   core 的打洞与探测套接字靠它绕回真实物理网卡（Route C 的 Track B 旁路）。
+//! - [`default_route_interface`]：现在默认路由走哪块网卡（`GetBestInterface`，不发包、
+//!   不开套接字）；没有路由是 `None`，网络变化的「断网不触发」靠它判断。
 //!
 //! 安全性：`unsafe` 仅限 windows-rs 投影调用点。`GetAdaptersAddresses` 的缓冲区用
 //! `u64` 数组承载（结构体要求 8 字节对齐），只在同一次调用的作用域内读取，
@@ -16,15 +22,19 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
-    IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH,
+    GetAdaptersAddresses, GetBestInterface, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH,
 };
 use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_IF_CONNECTION_DEDICATED};
-use windows::Win32::Networking::WinSock::AF_UNSPEC;
+use windows::Win32::Networking::WinSock::{
+    setsockopt, AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
+    IP_UNICAST_IF, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
+};
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
@@ -212,9 +222,156 @@ unsafe fn pick_mac(head: *const IP_ADAPTER_ADDRESSES_LH) -> Option<String> {
     None
 }
 
+/// 解析这个 IP 所在网卡的接口索引（Windows 的接口索引与 `route print` 的 ifindex 一致）。
+///
+/// core 的 `net_iface` 在 Windows 上靠解析 `ipconfig` 输出识别网卡，拿不到索引；
+/// 这里按 IP 地址反查 `GetAdaptersAddresses`（core 给的 `LocalInterface.ipv4 / ipv6`
+/// 就是从 ipconfig 读的，一定能对回去）。
+pub fn interface_index_for_ip(ip: IpAddr) -> Option<u32> {
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let family = AF_UNSPEC.0 as u32;
+    let mut size: u32 = 0;
+    // SAFETY: 第一次调用只传 `size`，用来问缓冲区要多大（系统返回 ERROR_BUFFER_OVERFLOW）。
+    unsafe {
+        GetAdaptersAddresses(family, flags, None, None, &mut size);
+    }
+    for _ in 0..3 {
+        if size == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let head = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // SAFETY: 缓冲区按系统刚才报的大小分配，且 `u64` 数组保证 8 字节对齐。
+        let status = unsafe { GetAdaptersAddresses(family, flags, None, Some(head), &mut size) };
+        if status == ERROR_SUCCESS.0 {
+            // SAFETY: 上一次 `GetAdaptersAddresses` 刚以 ERROR_SUCCESS 写满 `buffer`。
+            return unsafe { find_index_for_ip(head, ip) };
+        }
+        if status != ERROR_BUFFER_OVERFLOW.0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// 在 `GetAdaptersAddresses` 刚写好的链表里找拥有这个 IP 的网卡索引。
+///
+/// # Safety
+///
+/// `head` 必须指向一次**成功**的 `GetAdaptersAddresses` 写入的缓冲区开头；
+/// 链表节点都在这块缓冲区里、以空指针结尾。
+unsafe fn find_index_for_ip(head: *const IP_ADAPTER_ADDRESSES_LH, ip: IpAddr) -> Option<u32> {
+    let mut current = head;
+    while !current.is_null() {
+        // SAFETY: 见函数的安全约定：节点都在刚写入的缓冲区里；这里只读。
+        let adapter = unsafe { &*current };
+        current = adapter.Next;
+        let mut unicast = adapter.FirstUnicastAddress;
+        while !unicast.is_null() {
+            // SAFETY: 同一缓冲区里的链表节点。
+            let address = unsafe { &*unicast };
+            unicast = address.Next;
+            let sockaddr = address.Address.lpSockaddr;
+            if sockaddr.is_null() {
+                continue;
+            }
+            // SAFETY: `lpSockaddr` 指向缓冲区内的一个地址结构，按它的 family 读地址。
+            let Some(found) = (unsafe { sockaddr_ip(sockaddr) }) else {
+                continue;
+            };
+            if found == ip && adapter.OperStatus == IfOperStatusUp {
+                // `Anonymous1` 是「新 / 旧结构体」的联合，两个成员的 IfIndex 同位同宽
+                return Some(unsafe { adapter.Anonymous1.Anonymous.IfIndex });
+            }
+        }
+    }
+    None
+}
+
+/// 读一个 Win32 地址结构里的 IP 地址（只认 IPv4 / IPv6）。
+///
+/// 通用的 `SOCKADDR` 只有 14 字节数据（装得下 IPv4），IPv6 的地址要按 `SOCKADDR_IN6`
+/// 读——不能拿 `SOCKADDR` 的数据段去切。
+///
+/// # Safety
+///
+/// `sa` 必须指向一个完整的地址结构，且它的长度与 `sa_family` 相符
+/// （`AF_INET` → `SOCKADDR_IN`，`AF_INET6` → `SOCKADDR_IN6`）。
+unsafe fn sockaddr_ip(sa: *const SOCKADDR) -> Option<IpAddr> {
+    if (*sa).sa_family == AF_INET {
+        // SAFETY: 调用方保证 family 为 AF_INET 时它是一个完整的 SOCKADDR_IN。
+        let v4 = &*(sa.cast::<SOCKADDR_IN>());
+        let bytes = &v4.sin_addr.S_un.S_un_b;
+        return Some(IpAddr::V4(Ipv4Addr::new(
+            bytes.s_b1, bytes.s_b2, bytes.s_b3, bytes.s_b4,
+        )));
+    }
+    if (*sa).sa_family == AF_INET6 {
+        // SAFETY: 调用方保证 family 为 AF_INET6 时它是一个完整的 SOCKADDR_IN6。
+        let v6 = &*(sa.cast::<SOCKADDR_IN6>());
+        return Some(IpAddr::V6(Ipv6Addr::from(v6.sin6_addr.u.Byte)));
+    }
+    None
+}
+
+/// 现在默认路由走哪块网卡（`GetBestInterface`，不发包也不开套接字）；没有路由是 `None`。
+///
+/// 目标用 TEST-NET-1（RFC 5737 保留段）：它不会被路由到任何真实主机，
+/// 但「有没有路由」的判断是真实的——没有默认路由时系统直接报错。
+/// 信令与会话的「断网不触发 / 恢复联网立即触发」靠它区分。只看 IPv4：
+/// 只有 IPv6 能出网的机器会被当成「没路由」，切网后不主动触发（靠 core 自己的心跳超时恢复）。
+pub fn default_route_interface() -> Option<u32> {
+    let octets = Ipv4Addr::new(192, 0, 2, 1).octets();
+    let mut ifindex: u32 = 0;
+    // `GetBestInterface` 收的是 IPv4 的 DWORD，按网络字节序（大端）装进去
+    let dest = u32::from_be_bytes(octets);
+    // SAFETY: 输出指针有效；这个调用不开套接字也不发包。
+    let rc = unsafe { GetBestInterface(dest, &mut ifindex) };
+    (rc == ERROR_SUCCESS.0 && ifindex != 0).then_some(ifindex)
+}
+
+/// 把出向套接字绑到指定网卡（core v0.2.28 Route C 的 Track B 旁路）。
+///
+/// TUN / VPN 虚拟接口劫持默认路由时，core 会把打洞与探测套接字重新指回真实物理网卡：
+/// IPv4 用 `IP_UNICAST_IF`、IPv6 用 `IPV6_UNICAST_IF`。
+///
+/// **两个选项的字节序正相反（2026-12-02 在本机实测，不是照抄文档）**：
+///
+/// - IPv4 的 `IP_UNICAST_IF`：写**网络**字节序。写成主机序时系统把它当成一个不存在的
+///   索引，`setsockopt` 直接报 `WSAEADDRNOTAVAIL`（本机回环索引 1 被当成 16777216）。
+///   选对了是真的生效：把出口钉在回环网卡上之后，往公网地址 `connect` 报「网络不可达」。
+/// - IPv6 的 `IPV6_UNICAST_IF`：写**主机**字节序。写成网络序报 `WSAEINVAL`。
+/// - 两个选项 `getsockopt` 读回来都是主机字节序。
+///
+/// 只影响出向流量，不改变套接字的本地绑定地址。写错了不会「悄悄不生效」，而是直接报错，
+/// 所以调用方看到 `Err` 就是没绑上，由 core 退回默认路由。
+pub fn bind_outbound_unicast_iface(
+    raw_socket: u64,
+    iface_index: u32,
+    is_ipv6: bool,
+) -> std::io::Result<()> {
+    let socket = SOCKET(raw_socket as usize);
+    let (level, optname, value) = if is_ipv6 {
+        (IPPROTO_IPV6.0, IPV6_UNICAST_IF, iface_index.to_ne_bytes())
+    } else {
+        (IPPROTO_IP.0, IP_UNICAST_IF, iface_index.to_be_bytes())
+    };
+    // SAFETY: 套接字有效，optval 是 4 字节的接口索引。
+    let rc = unsafe { setsockopt(socket, level, optname, Some(&value)) };
+    if rc == SOCKET_ERROR {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_proxy_server, primary_mac_address, system_proxy};
+    use super::{
+        bind_outbound_unicast_iface, default_route_interface, interface_index_for_ip,
+        parse_proxy_server, primary_mac_address, system_proxy, SOCKET,
+    };
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows::Win32::Networking::WinSock::ADDRESS_FAMILY;
 
     fn proxy(text: &str) -> Option<(bool, String, u16)> {
         parse_proxy_server(text).map(|p| (p.socks5, p.host, p.port))
@@ -285,5 +442,163 @@ mod tests {
                 "MAC 只能是冒号分隔的十六进制：{mac}"
             );
         }
+    }
+
+    #[test]
+    fn loopback_addresses_resolve_to_a_real_interface_index() {
+        // 回环网卡在任何 Windows 上都在、都是「在用」：不用联网就能核对 IPv4 / IPv6 两种地址的解析
+        let v4 = interface_index_for_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let v6 = interface_index_for_ip(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let v4 = v4.expect("127.0.0.1 所在的网卡应该找得到");
+        if let Some(v6) = v6 {
+            assert_eq!(v4, v6, "两个回环地址在同一块回环网卡上");
+        }
+        // 不属于任何网卡的地址：找不到
+        assert_eq!(
+            interface_index_for_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 250))),
+            None
+        );
+    }
+
+    /// 起一个**不绑定、不监听**的 UDP 套接字（不碰任何端口，不会触发防火墙确认），顺带初始化 WinSock。
+    fn unbound_udp(family: ADDRESS_FAMILY) -> std::io::Result<SOCKET> {
+        use windows::Win32::Networking::WinSock::{
+            socket, WSAStartup, IPPROTO_UDP, SOCK_DGRAM, WSADATA,
+        };
+        let mut wsa = WSADATA::default();
+        // SAFETY: 按 WinSock 约定先初始化（测试进程不配对清理，退出时系统收）。
+        assert_eq!(
+            unsafe { WSAStartup(0x0202, &mut wsa) },
+            0,
+            "WinSock 初始化失败"
+        );
+        // SAFETY: 参数是三个常量；建出来的是一个没有绑定任何地址的 UDP 套接字。
+        unsafe { socket(i32::from(family.0), SOCK_DGRAM, IPPROTO_UDP.0) }
+            .map_err(std::io::Error::other)
+    }
+
+    /// `connect` 一个地址，回报系统为它挑的出口。UDP 的 `connect` 只选路、不发包；
+    /// 套接字的所有权交进来，用完就关。
+    fn outbound_after_connect(sock: SOCKET, target: &str) -> std::io::Result<std::net::SocketAddr> {
+        use std::os::windows::io::FromRawSocket;
+        // SAFETY: 调用方把刚建的套接字交进来，所有权转给 std，drop 时关闭。
+        let udp = unsafe { std::net::UdpSocket::from_raw_socket(sock.0 as u64) };
+        udp.connect(target)?;
+        udp.local_addr()
+    }
+
+    /// 实机：IPv4 的 `IP_UNICAST_IF`——写网络字节序、读回主机字节序、而且真的生效。
+    ///
+    /// 生效的证据：把出口钉在回环网卡上之后，往公网地址 `connect` 报「网络不可达」
+    /// （对照组：不设选项时同一个 `connect` 是通的）。写主机序系统不认，直接报错。
+    #[test]
+    fn ipv4_outbound_interface_binding_takes_network_order_and_takes_effect() {
+        use windows::core::PSTR;
+        use windows::Win32::Networking::WinSock::{
+            getsockopt, setsockopt, AF_INET, IPPROTO_IP, IP_UNICAST_IF, SOCKET_ERROR,
+        };
+        const PUBLIC: &str = "192.0.2.1:9";
+        let Some(loopback) = interface_index_for_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)) else {
+            return; // 连回环网卡都找不到的机器上没什么可验的
+        };
+        // 有默认路由的机器上才做对照（没路由时 connect 本来就不通，证明不了是选项的功劳）
+        let has_route = default_route_interface().is_some();
+
+        let sock = unbound_udp(AF_INET).expect("建 IPv4 UDP 套接字");
+        bind_outbound_unicast_iface(sock.0 as u64, loopback, false)
+            .expect("IP_UNICAST_IF 应当设得上");
+        let mut value = [0u8; 4];
+        let mut len = 4i32;
+        // SAFETY: 套接字有效，缓冲区 4 字节且长度如实。
+        let rc = unsafe {
+            getsockopt(
+                sock,
+                IPPROTO_IP.0,
+                IP_UNICAST_IF,
+                PSTR(value.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(IP_UNICAST_IF) 失败");
+        assert_eq!(
+            u32::from_ne_bytes(value),
+            loopback,
+            "读回来是主机字节序，应当正是写进去的索引"
+        );
+        let pinned =
+            outbound_after_connect(sock, PUBLIC).expect_err("出口钉在回环网卡上，connect 不该成功");
+        if has_route {
+            assert_eq!(
+                pinned.kind(),
+                std::io::ErrorKind::NetworkUnreachable,
+                "{pinned}"
+            );
+            let plain = unbound_udp(AF_INET).expect("建 IPv4 UDP 套接字");
+            outbound_after_connect(plain, PUBLIC)
+                .expect("对照组：不设选项时有默认路由就应当连得上");
+        }
+
+        // 写主机序：系统当成一个不存在的索引，不认
+        let sock = unbound_udp(AF_INET).expect("建 IPv4 UDP 套接字");
+        // SAFETY: 套接字有效，optval 是 4 字节。
+        let rc = unsafe {
+            setsockopt(
+                sock,
+                IPPROTO_IP.0,
+                IP_UNICAST_IF,
+                Some(&loopback.to_ne_bytes()),
+            )
+        };
+        assert_eq!(rc, SOCKET_ERROR, "IPv4 的 IP_UNICAST_IF 只认网络字节序");
+    }
+
+    /// 实机：IPv6 的 `IPV6_UNICAST_IF` 和 IPv4 正相反——**写**也是主机字节序
+    /// （写网络序报 `WSAEINVAL`）；读回同样是主机字节序。关了 IPv6 的机器自动跳过。
+    #[test]
+    fn ipv6_outbound_interface_binding_takes_host_order() {
+        use windows::core::PSTR;
+        use windows::Win32::Networking::WinSock::{
+            getsockopt, setsockopt, AF_INET6, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKET_ERROR,
+        };
+        let Some(loopback) = interface_index_for_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)) else {
+            return; // 这台机器的回环网卡上没有 ::1（IPv6 关着）
+        };
+        let Ok(sock) = unbound_udp(AF_INET6) else {
+            return; // 建不了 IPv6 套接字
+        };
+        bind_outbound_unicast_iface(sock.0 as u64, loopback, true)
+            .expect("IPV6_UNICAST_IF 应当设得上");
+        let mut value = [0u8; 4];
+        let mut len = 4i32;
+        // SAFETY: 套接字有效，缓冲区 4 字节且长度如实。
+        let rc = unsafe {
+            getsockopt(
+                sock,
+                IPPROTO_IPV6.0,
+                IPV6_UNICAST_IF,
+                PSTR(value.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(IPV6_UNICAST_IF) 失败");
+        assert_eq!(u32::from_ne_bytes(value), loopback, "读回来是主机字节序");
+
+        // 写网络序：系统不认
+        let Ok(sock) = unbound_udp(AF_INET6) else {
+            return;
+        };
+        // SAFETY: 套接字有效，optval 是 4 字节。
+        let rc = unsafe {
+            setsockopt(
+                sock,
+                IPPROTO_IPV6.0,
+                IPV6_UNICAST_IF,
+                Some(&loopback.to_be_bytes()),
+            )
+        };
+        assert_eq!(
+            rc, SOCKET_ERROR,
+            "IPv6 的 IPV6_UNICAST_IF 只认主机字节序（和 IPv4 相反）"
+        );
     }
 }

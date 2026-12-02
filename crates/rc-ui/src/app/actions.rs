@@ -196,6 +196,8 @@ pub(crate) enum Event {
     ClipboardRead(std::result::Result<String, String>),
     /// 工具面板分隔条：按下 / 拖动（相对按下点的横向位移，逻辑像素）/ 松开。
     ToolSplitter(Option<f64>),
+    /// 系统网络接口 / 路由变化（`NotifyIpInterfaceChange`，切网快恢复用）。
+    NetworkChanged,
     /// 轻提示淡出完了，可以收起来（见 `motion.rs`）。
     ToastFaded,
 }

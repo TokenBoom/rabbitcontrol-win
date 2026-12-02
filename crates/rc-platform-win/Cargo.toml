@@ -25,3 +25,5 @@ rc-render-win = { path = "../rc-render-win" }
 rc-input-win = { path = "../rc-input-win" }
 rc-audio-win = { path = "../rc-audio-win" }
 rc-clipboard-win = { path = "../rc-clipboard-win" }
+# core v0.2.28 Route C 的出向网卡绑定钩子收 `socket2::Socket`；版本与 core（0.6.5）对齐
+socket2 = "0.6"

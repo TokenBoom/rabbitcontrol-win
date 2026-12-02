@@ -40,6 +40,7 @@ mod com;
 pub mod cursor;
 pub mod mf;
 pub mod net;
+pub mod net_monitor;
 pub mod power;
 pub mod sysinfo;
 pub mod thread;

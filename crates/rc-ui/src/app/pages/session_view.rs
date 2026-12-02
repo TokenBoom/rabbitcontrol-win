@@ -178,6 +178,32 @@ impl App {
         }
     }
 
+    /// 系统网络接口 / 路由变化（对齐 macOS v0.2.26）：信令快重连、活跃会话复探、
+    /// 等待中的自动重连提前到下一拍。断网不触发；恢复联网立即触发；抖动按 3 秒
+    /// 冷却窗合并（`rc_appcore::net_debounce`）。走到下面的一定是「现在有路由」。
+    pub(crate) fn on_network_changed(&mut self) -> Result<()> {
+        let online = rc_win32core::net::default_route_interface().is_some();
+        if !self
+            .net_debounce
+            .should_trigger(online, std::time::Instant::now())
+        {
+            return Ok(());
+        }
+        tracing::info!("[net] 系统网络变化：信令快重连与活跃会话复探");
+        if let Some(client) = self.runtime.signal_client() {
+            client.trigger_reconnect("network_route_changed");
+        }
+        if let Some(active) = self.session.as_ref() {
+            // 复位路径监控的退避并预约快速直连复探（core 的 RuntimePathMonitor）
+            active.handle.notify_network_changed();
+        }
+        // 自动重连在等待的话，把下一次尝试提前到下一拍
+        if self.pending_reconnect_tick.is_some() {
+            self.pending_reconnect_tick = Some(self.tick + 1);
+        }
+        Ok(())
+    }
+
     pub(crate) fn release_pressed_input(&mut self) {
         let Some(active) = self.session.as_ref() else {
             self.pressed_keys.clear();
@@ -400,6 +426,8 @@ impl App {
         if let Some(host) = self.session_host.take() {
             host.close();
         }
+        // 先撤掉系统网络变化监听：它的回调还挂着往事件通道发消息，得赶在界面框架收尾之前
+        self.net_monitor.take();
         self.session_close_prompt = false;
         Ok(())
     }

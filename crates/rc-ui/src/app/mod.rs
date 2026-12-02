@@ -75,6 +75,10 @@ pub struct App {
     /// 小屏适配系数（1.0 = 按设计尺寸原样显示）：工作区装不下 1000×660 时窗口和内容一起等比缩小。
     fit: f64,
     events: Events,
+    /// 系统网络接口 / 路由变化监听器（活着就行，事件经 events 通道进来）。
+    net_monitor: Option<rc_win32core::net_monitor::NetworkChangeMonitor>,
+    /// 网络变化的合并窗口（断网不触发、恢复立即触发、抖动 3 秒冷却）。
+    net_debounce: rc_appcore::net_debounce::NetworkDebounce,
     inbox: Receiver<Event>,
     auth: AuthRuntime,
     runtime: Arc<SignalRuntime>,
@@ -281,6 +285,15 @@ impl App {
         // 已保存的出站代理与帧级对账调试日志必须先于登录 / 信令 / 会话生效
         rc_client_core::proxy::set_global_proxy_config(prefs.proxy.clone());
         rc_client_core::debug_log::set_debug_log_enabled(prefs.debug_log_enabled);
+        // 系统网络变化监听：切网后信令快重连、活跃会话快速复探（macOS v0.2.26 对齐）
+        let events_for_net = Events {
+            tx: tx.clone(),
+            notifier: notifier.clone(),
+        };
+        let net_monitor = rc_win32core::net_monitor::NetworkChangeMonitor::spawn(move || {
+            events_for_net.send(Event::NetworkChanged);
+        })
+        .ok();
         let allow_file_transfer = prefs.allow_assist_file_transfer;
         let local_prefs = local_prefs::LocalPrefs::load_from(&local_prefs::LocalPrefs::path());
         let history_store = TargetHistory::load_from(&history::default_history_path());
@@ -291,6 +304,8 @@ impl App {
             last_dpi: unsafe { GetDpiForWindow(shell.hwnd()) },
             fit: 1.0,
             events: Events { tx, notifier },
+            net_monitor,
+            net_debounce: rc_appcore::net_debounce::NetworkDebounce::new(),
             inbox,
             auth,
             runtime,
@@ -1243,6 +1258,7 @@ impl App {
                 }
                 Event::SessionPointer(pointer) => self.on_session_pointer(pointer)?,
                 Event::SessionKey(key) => self.on_session_key(key)?,
+                Event::NetworkChanged => self.on_network_changed()?,
                 Event::Terminal(event) => self.on_terminal_event(event)?,
                 Event::ClipboardRead(result) => self.on_clipboard_read(result)?,
                 Event::ToolSplitter(delta) => self.on_tool_splitter(delta)?,

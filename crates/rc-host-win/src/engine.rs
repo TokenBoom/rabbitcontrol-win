@@ -12,6 +12,7 @@
 //! 有界退避自动重连，续到主界面刚接管的服务上。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -176,19 +177,39 @@ pub struct Engine {
     host_restart_at: Option<Instant>,
     /// 主界面经管道申请的 P2P UDP 端口租约（本进程持有探测端口、对方的打洞要用时）。
     p2p_port_leases: P2pPortLeases,
+    /// 系统网络变化的落地标志（监听线程置位、`tick` 里消费）。
+    net_changed: Arc<AtomicBool>,
+    /// 网络变化的合并窗口（断网不触发、恢复立即触发、抖动 3 秒冷却）。
+    net_debounce: rc_appcore::net_debounce::NetworkDebounce,
+    /// 系统网络接口 / 路由变化监听器（活着就行，事件经标志位进来）。
+    net_monitor: Option<rc_win32core::net_monitor::NetworkChangeMonitor>,
 }
 
 impl Engine {
     /// 用默认路径（与主界面共用同一份配置）创建。
     pub fn new() -> Result<Self, String> {
-        Self::with_paths(
+        let mut engine = Self::with_paths(
             &server_config::default_config_path(),
             &auth_client::default_auth_path(),
             None,
             &app_prefs::default_prefs_path(),
             &AgentState::path(),
             Box::new(|| false),
-        )
+        )?;
+        engine.spawn_net_monitor();
+        Ok(engine)
+    }
+
+    /// 挂上系统网络变化监听：切网后信令快重连（对齐 macOS v0.2.26）。
+    ///
+    /// 监听线程只置标志位，`tick` 里消费——引擎不是线程安全的，回调里碰不到它。
+    /// 单测路径（`with_paths`）不挂，免得测试进程注册系统回调。
+    fn spawn_net_monitor(&mut self) {
+        let flag = Arc::clone(&self.net_changed);
+        self.net_monitor = rc_win32core::net_monitor::NetworkChangeMonitor::spawn(move || {
+            flag.store(true, Ordering::Release);
+        })
+        .ok();
     }
 
     /// 用指定路径创建（单测用临时目录，保证不触碰真实用户配置）。
@@ -245,7 +266,29 @@ impl Engine {
             last_error: None,
             host_restart_at: None,
             p2p_port_leases: P2pPortLeases::default(),
+            net_changed: Arc::new(AtomicBool::new(false)),
+            net_debounce: rc_appcore::net_debounce::NetworkDebounce::new(),
+            net_monitor: None,
         })
+    }
+
+    /// 系统网络接口 / 路由变化（对齐 macOS v0.2.26 的后台进程）：信令快重连。
+    ///
+    /// 断网不触发（没路由时重连注定失败，还会打乱退避）；抖动按 3 秒冷却窗合并
+    /// （`rc_appcore::net_debounce`）。`tick` 每拍开头消费监听线程置的标志，让位 / 空闲
+    /// 状态下也会走到——那时没有信令客户端，什么都不发生。被控端的直连复探由 core 的
+    /// 被控会话自己跟着信令重连走，没有对外的通知口。
+    fn on_network_changed(&mut self) {
+        if !self.net_debounce.should_trigger(
+            rc_win32core::net::default_route_interface().is_some(),
+            Instant::now(),
+        ) {
+            return;
+        }
+        diag_log!("系统网络变化：信令快重连");
+        if let Some(client) = self.runtime.signal_client() {
+            client.trigger_reconnect("network_route_changed");
+        }
     }
 
     /// 替换主界面探测函数。
@@ -345,6 +388,9 @@ impl Engine {
     /// 周期驱动（引擎线程每 ~100ms 调一次）：轮询信令与被控事件、处理状态迁移。
     pub fn tick(&mut self) -> Vec<EngineEvent> {
         let mut events = Vec::new();
+        if self.net_changed.swap(false, Ordering::AcqRel) {
+            self.on_network_changed();
+        }
         // 过期的跨进程端口租约：归还探测端口
         for (id, port) in self.p2p_port_leases.prune_expired() {
             diag_log!("跨进程 P2P UDP 端口租约已过期释放：lease_id={id}，端口 {port}");

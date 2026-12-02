@@ -12,8 +12,10 @@ tracing.workspace = true
 
 rc-types.workspace = true
 # 比工作区清单多要几个命名空间：电源请求与电源通知（Power）、锁屏查询（RemoteDesktop）、
-# 锁定桌面（Shutdown）、物理内存总量（SystemInformation）、REASON_CONTEXT（Threading）、
-# 系统代理设置 / CPU 型号 / 系统版本（Registry）、网卡列表（IpHelper / Ndis / WinSock）。
+# 锁定桌面（Shutdown）、物理内存总量（SystemInformation）、REASON_CONTEXT 与事件
+# （Threading + Security：CreateEventW 的参数引用 SECURITY_ATTRIBUTES）、
+# 系统代理设置 / CPU 型号 / 系统版本（Registry）、网卡列表与网络变化监听
+# （IpHelper / Ndis / WinSock）。
 # 工作区清单里的 feature 不会自动并入，原有用到的要一并列出。
 windows = { version = "0.58", features = [
     "Win32_Foundation",
@@ -31,5 +33,6 @@ windows = { version = "0.58", features = [
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
 ] }
