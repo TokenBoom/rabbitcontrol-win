@@ -1,46 +1,114 @@
-# M6 发布流水线：v* tag 触发，windows-latest 构建 --locked --release
-# 并上传 zip 到 GitHub Release（客户端后续可做 release 更新检测）。
-name: release
+# Windows 发布流水线：
+# - push v* tag：构建 --locked --release、生成 SHA256 与 SHA256SUMS.txt 并幂等发布 GitHub Release；
+# - workflow_dispatch：不打 tag 直接构建并上传 zip + sha256 到 Actions Artifact（保留 3 天）供真机测试。
+name: Windows Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build-windows:
+  build:
+    name: Build ZIP (x86_64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-x86_64-pc-windows-msvc
+
       - name: Build (locked release)
-        # 主界面 + 后台被控进程 + 守护服务：三个可执行文件必须一起发布
+        # 主界面 + 启动器 + 后台被控进程 + 守护服务：四个可执行文件必须一起发布
         run: cargo build --locked --release -p rc-ui -p rc-daemon -p rc-host-win
         shell: pwsh
 
-      - name: Stage dist
+      - name: Stage dist and generate SHA256 checksum
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          $stage = "rabbitcontrol-win-$tag"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $ErrorActionPreference = "Stop"
+          if ($env:GITHUB_REF -like "refs/tags/*") {
+            $ver = $env:GITHUB_REF_NAME
+          } else {
+            $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+            $ver = "0.0.0-dev-$shortSha"
+          }
+          $stageName = "rabbitcontrol-win-$ver"
+          $distDir = "dist"
+          $stageDir = Join-Path $distDir $stageName
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
           # rabbitcontrol.exe 是给用户双击的启动器（无窗口地拉起主程序），要和主程序放在一起
           foreach ($exe in @("rabbitcontrol.exe", "rabbitcontrol-win.exe", "rc-host-agent.exe", "rc-daemon.exe")) {
-            if (-not (Test-Path "target/release/$exe")) { throw "missing $exe" }
-            Copy-Item "target/release/$exe" $stage
+            $src = Join-Path "target/release" $exe
+            if (-not (Test-Path $src)) { throw "missing $src" }
+            Copy-Item $src $stageDir
           }
-          if (Test-Path README.md) { Copy-Item README.md $stage }
-          if (Test-Path LICENSE) { Copy-Item LICENSE $stage }
-          Compress-Archive -Path $stage -DestinationPath "$stage.zip"
-          Write-Host "staged $stage.zip"
+          if (Test-Path "README.md") { Copy-Item "README.md" $stageDir }
+          if (Test-Path "LICENSE") { Copy-Item "LICENSE" $stageDir }
 
-      - name: Upload to GitHub Release
-        uses: softprops/action-gh-release@v2
+          $zipName = "$stageName.zip"
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
+          Remove-Item -Recurse -Force $stageDir
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaLine = "$hash  $zipName`n"
+          $shaPath = Join-Path $distDir "$zipName.sha256"
+          [System.IO.File]::WriteAllText($shaPath, $shaLine, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "staged $zipPath ($hash)"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
         with:
-          files: rabbitcontrol-win-*.zip
-          generate_release_notes: true
+          name: dist-x86_64
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          retention-days: 3
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Build combined SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          LC_ALL=C sort -k2 dist/*.zip.sha256 > dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "RabbitControl Windows ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
