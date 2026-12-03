@@ -86,6 +86,28 @@ pub struct MenuState {
     pub temp_code: Option<String>,
     /// 状态行文案。
     pub status: String,
+    /// 当前活跃控制端简要标签列表。
+    pub active_controllers: Vec<String>,
+}
+
+/// 将活跃控制端会话格式化为托盘菜单展示文案（与 macOS 状态栏对齐）。
+pub fn format_controller_menu_label(
+    session: &rc_client_core::host_bridge::ActiveControllerSession,
+) -> String {
+    let base = if !session.controller_device_name.trim().is_empty() {
+        session.controller_device_name.trim().to_string()
+    } else if !session.controller_device_id.trim().is_empty() {
+        format!("设备 {}", session.controller_device_id.trim())
+    } else {
+        "未知控制端".to_string()
+    };
+    let role = if session.is_owner { "本人" } else { "协助" };
+    let mode_label = match session.mode.as_str() {
+        "watch_only" => "仅观看",
+        "tools" => "工具箱",
+        _ => "远控",
+    };
+    format!("{base} · {role} · {mode_label}")
 }
 
 /// 菜单顶部两行码的文案与是否可点（可点 = 复制）。
@@ -301,6 +323,9 @@ pub fn show_menu(hwnd: HWND, at: Option<(i32, i32)>, state: &MenuState) -> Optio
         0,
         &format!("状态：{}", state.status),
     );
+    for ctrl in &state.active_controllers {
+        append(menu, MF_STRING | MF_GRAYED, 0, &format!("  • {ctrl}"));
+    }
     append(menu, MF_SEPARATOR, 0, "");
     append(menu, MF_STRING, CMD_OPEN_GUI, "打开主界面");
     append(menu, MF_SEPARATOR, 0, "");
@@ -324,7 +349,11 @@ pub fn show_menu(hwnd: HWND, at: Option<(i32, i32)>, state: &MenuState) -> Optio
                 MF_GRAYED
             },
         CMD_DISCONNECT,
-        "断开连接",
+        if state.active_controllers.len() > 1 {
+            "断开所有远控"
+        } else {
+            "断开当前会话"
+        },
     );
     append(menu, MF_SEPARATOR, 0, "");
     append(menu, MF_STRING, CMD_QUIT, "退出 RabbitControl");

@@ -16,6 +16,8 @@ pub const PIPE_PREFIX: &str = r"\\.\pipe\rabbitcontrol-agent-s";
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// 主界面顶层窗口的类名：后台进程据此判断主界面是否在运行（与 `rc-ui` 共用）。
 pub const GUI_WINDOW_CLASS: &str = "RabbitControlWindow";
+/// 后台进程向主界面窗口投递的「整应用退出」自定义消息（等于 `WM_APP + 0x77`）。
+pub const GUI_QUIT_MSG: u32 = 0x8000 + 0x77;
 /// 后台被控进程的可执行文件名（与主界面、守护服务同目录）。
 pub const AGENT_EXE: &str = "rc-host-agent.exe";
 
@@ -52,6 +54,14 @@ pub enum Request {
     },
     /// 断开当前正在控制本机的远端。
     DisconnectClient,
+    /// 按会话断开指定控制端，或为空时断开全部活跃控制端。
+    DisconnectControllers {
+        /// 目标会话 ID；为空时断开所有活跃远控。
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    /// 通知后台进程热重载磁盘偏好（代理、日志、协助开关、目录与密码）。
+    ReloadPrefs,
     /// 请求后台打开或激活主界面。
     OpenGui,
     /// 整体退出后台进程（并请求守护服务暂不再拉起）。
@@ -96,6 +106,9 @@ pub struct AgentSnapshot {
     pub session_active: bool,
     /// 正在控制本机的远端描述。
     pub connected_peer: Option<String>,
+    /// 当前正在控制本机的活跃会话详细列表。
+    #[serde(default)]
+    pub active_controllers: Vec<rc_client_core::host_bridge::ActiveControllerSession>,
     /// 有连接请求等待审批。
     pub pending_approval: Option<PendingApproval>,
     /// 后台已让位（主界面正在托管信令与被控）。
@@ -207,6 +220,13 @@ mod tests {
                 r#"{"op":"respond-approval","generation":7,"accept":false}"#,
             ),
             (Request::DisconnectClient, r#"{"op":"disconnect-client"}"#),
+            (
+                Request::DisconnectControllers {
+                    session_id: Some("s-1".into()),
+                },
+                r#"{"op":"disconnect-controllers","session_id":"s-1"}"#,
+            ),
+            (Request::ReloadPrefs, r#"{"op":"reload-prefs"}"#),
             (Request::OpenGui, r#"{"op":"open-gui"}"#),
             (Request::Quit, r#"{"op":"quit"}"#),
             (

@@ -6,7 +6,110 @@
 //! 接在目录文案后面。
 
 use rc_client_core::auth_client::AuthClientError;
+use rc_client_core::session_bridge::SessionUpdate;
 use rc_client_core::ui_error::{self, codes, ErrorPlatform, IntoUiError, UiError};
+
+/// 将会话或信令报错归类为 Windows 平台的结构化错误对象。
+pub fn classify_session_or_signal_error(raw: &str) -> UiError {
+    let session_err = ui_error::classify_session_reason(raw, ErrorPlatform::Windows);
+    if session_err.code != codes::COMMON_UNKNOWN {
+        session_err
+    } else {
+        ui_error::classify_signal_error(raw, ErrorPlatform::Windows)
+    }
+}
+
+/// 构造输入校验失败的结构化错误对象。
+pub fn validation_ui_error(raw: &str) -> UiError {
+    ui_error::resolve_ui_error(
+        codes::VALIDATION_INVALID_INPUT,
+        ErrorPlatform::Windows,
+        &[],
+        None,
+        Some(raw.to_string()),
+    )
+}
+
+/// 构造启动门禁认证失败的结构化错误对象。
+pub fn auth_gate_ui_error(raw: &str) -> UiError {
+    let code = if raw.contains("修改密码") {
+        codes::AUTH_PASSWORD_CHANGE_REQUIRED
+    } else if raw.contains("服务器") {
+        codes::VALIDATION_INVALID_CONFIG
+    } else {
+        codes::AUTH_UNAUTHORIZED
+    };
+    ui_error::resolve_ui_error(
+        code,
+        ErrorPlatform::Windows,
+        &[],
+        None,
+        Some(raw.to_string()),
+    )
+}
+
+/// 构造文件传输工具失败的结构化错误对象，对被控端禁用工具权限做专项归类。
+pub fn file_tool_ui_error(raw: &str, allow_file_transfer: bool) -> UiError {
+    let forbidden_msg = ui_error::tool_forbidden_ui_error(
+        rc_session::TOOL_CHANNEL_FILE,
+        ErrorPlatform::Windows,
+        None,
+    )
+    .message;
+    let is_forbidden = !allow_file_transfer
+        || raw == forbidden_msg
+        || raw.contains(codes::TOOL_FORBIDDEN)
+        || raw.contains("TOOL_FORBIDDEN")
+        || raw.contains("已禁用工具");
+    if is_forbidden {
+        ui_error::tool_forbidden_ui_error(
+            rc_session::TOOL_CHANNEL_FILE,
+            ErrorPlatform::Windows,
+            Some(raw.to_string()),
+        )
+    } else {
+        ui_error::resolve_ui_error(
+            codes::TOOL_FILE_TRANSFER_FAILED,
+            ErrorPlatform::Windows,
+            &[],
+            None,
+            Some(raw.to_string()),
+        )
+    }
+}
+
+/// 构造携带结构化错误对象的会话终止事件。
+pub fn session_ended_with_error(reason: impl Into<String>, recoverable: bool) -> SessionUpdate {
+    let reason = reason.into();
+    let ui_error = classify_session_or_signal_error(&reason);
+    SessionUpdate::Ended {
+        reason,
+        recoverable,
+        ui_error: Some(ui_error),
+    }
+}
+
+/// 组装包含标题、详细说明与恢复建议的可读错误文本。
+pub fn ui_error_full_text(ui: &UiError) -> String {
+    let mut parts = Vec::new();
+    let title = ui.title.trim();
+    let msg = ui.message.trim();
+    let sug = ui.suggestion.trim();
+    if !title.is_empty() {
+        parts.push(title.to_string());
+    }
+    if !msg.is_empty() && msg != title {
+        parts.push(msg.to_string());
+    }
+    let head = parts.join("：");
+    if sug.is_empty() {
+        head
+    } else if head.is_empty() {
+        sug.to_string()
+    } else {
+        format!("{head}（{sug}）")
+    }
+}
 
 /// core 结构化错误 → 界面文案：标题 +（恢复建议）。
 pub fn ui_error_text(ui: &UiError) -> String {

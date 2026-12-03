@@ -14,10 +14,19 @@ use crate::ui::ShellNotifier;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Page {
+    DeviceDetail,
     Devices,
     Assist,
     Favorites,
     Settings,
+}
+
+/// 被控端验证方式的三档界面状态（与 macOS 设置页/P2 本设备卡片对齐）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HostVerifyUiMode {
+    TempCode,
+    CustomPassword,
+    ApprovalOnly,
 }
 
 #[derive(Clone)]
@@ -160,20 +169,182 @@ pub(crate) enum Action {
     /// 关于弹窗里的两个链接（开源仓库 / 问题反馈）。「问题反馈」与 [`Action::OpenFeedback`] 是同一件事。
     OpenRepo,
     OpenIssues,
+    /// 门禁 1：检测连接预检（预览 Root CA 指纹与注册策略）。
+    GateProbe,
+    /// 门禁 1：展开/收起高级端口与 HTTPS 设置。
+    GateAdvToggle,
+    /// 门禁 1：服务器输入变更后使旧探测结果失效。
+    GateInputChanged,
+    /// 门禁 2：切换登录 / 注册选项卡（`true` = 注册）。
+    GateAuthTab(bool),
+    /// 门禁 2：提交自助注册。
+    GateRegister,
+    /// 门禁 2b：提交强制修改初始密码。
+    GateForcePasswordSubmit,
+    /// 门禁 2b：放弃强制改密并退出登录。
+    GateForcePasswordLogout,
+    /// 侧栏：折叠或展开分组（`false` = 我的设备，`true` = 远程协助）。
+    SidebarGroupToggle(bool),
+    /// 侧栏：选中某台设备行。
+    SidebarSelectDevice(String),
+    /// 全局「本机被控中」横幅：展开/收起控制端详情抽屉。
+    BannerExpandToggle,
+    /// 全局「本机被控中」横幅抽屉：断开指定会话的控制端。
+    BannerDisconnectSession(String),
+    /// 后台更新就绪横幅：立即重启应用。
+    UpdateRestartNow,
+    /// 后台更新就绪横幅：暂不提醒。
+    UpdateRestartDismiss,
+    /// P1 被控端横幅：折叠/展开详情列表。
+    P1BannerToggle,
+    /// P1 被控端横幅：断开目标设备全部远控会话。
+    P1DisconnectAll,
+    /// P1 被控端横幅：断开指定控制端会话 `(target_id, controller_id, session_id)`。
+    P1DisconnectController(String, String, String),
+    /// P1 主操作：进入桌面。
+    P1EnterDesktop,
+    /// P1 离线唤醒按钮。
+    P1WolWake,
+    /// P1 工具栏：以观看模式发起桌面会话。
+    P1WatchOnly,
+    /// P1 工具栏：按 Tab 索引打开远端工具（`0` 终端 / `1` 文件传输 / `2` 端口映射）。
+    P1Tool(u8),
+    /// 打开 O1「更多工具」弹窗。
+    OpenMoreTools,
+    /// 执行 O1「更多工具」弹窗中的某项操作。
+    MoreToolsPick(u8),
+    /// 聚焦/唤起当前远程会话窗口。
+    FocusSessionWindow,
+    /// P3 全设备列表：折叠或展开分组（`false` = 电脑，`true` = 手机/平板）。
+    P3GroupToggle(bool),
+    /// 设备行快捷入口：针对指定设备打开工具面板 (`0` 终端 / `1` 文件 / `2` 端口映射)。
+    DeviceOpenTool(String, u8),
+    /// 设备信息弹窗内点「修改备注」。
+    DeviceInfoRename,
+    /// 设备信息弹窗内点「移除设备」。
+    DeviceInfoRemove,
+    /// 移除设备确认弹窗点「确认移除」。
+    RemoveDeviceConfirm,
+    /// P2 协助页：更换新的设备 ID。
+    AssistRefreshId,
+    /// P2 活跃会话快捷栏：切换到工具面板 Tab。
+    P2SessionTool(u8),
+    /// 会话 S2：展开或收起安全状态浮层。
+    SessionShieldToggle,
+    /// 会话 S1：展开或收起网络与媒体 4 段式详情浮层。
+    SessionNetToggle,
+    /// 会话 S1/S2：点击外部空白关闭浮层。
+    SessionPopoversDismiss,
+    /// 会话 S1：点击顶栏「+」创建虚拟显示器。
+    SessionAddVirtualDisplay,
+    /// 会话 S1/S3：切换到指定显示器 ID。
+    SessionSwitchDisplay(u32),
+    /// 会话 S1：移除指定虚拟显示器 ID。
+    SessionRemoveVirtualDisplay(u32),
+    /// 会话 S3：一键消除黑边，等比缩放贴合画面。
+    SessionFitWindow,
+    /// 会话 S3：切换画质模式（自动均衡 / 办公清晰 / 游戏模式）。
+    SessionCodecPrefPicked(rc_client_core::codec_selector::CodecSelectionPref),
+    /// 会话 S3 / 舞台：切换连接模式（自动 / 仅 P2P / TCP 中继）并重连。
+    SessionConnectionModePicked(rc_client_core::app_prefs::ConnectionMode),
+    /// 会话 S3：开关静止画面无损文字锐化。
+    SessionStillRefinementToggle,
+    /// 会话 S3：切换观看模式（仅观看不控）。
+    SessionWatchOnlyToggle,
+    /// 会话 S3：立即锁定被控端屏幕。
+    SessionLockRemoteNow,
+    /// 会话 S3：切换退出后自动锁屏。
+    SessionAutoLockExitToggle,
+    /// 会话 S2：自动锁屏开关拨动。
+    SessionSecAutoLockToggled(bool),
+    /// 会话 S3：切换被控端静音运行。
+    SessionHostMuteToggle,
+    /// 会话 S2：被控静音开关拨动。
+    SessionSecHostMuteToggled(bool),
+    /// 会话 S3：切换退出后恢复被控端声音设置。
+    SessionHostRestoreAudioToggle,
+    /// 会话 S3：设置被控端防窥模式（`"off"` | `"privacy"` | `"black"`）。
+    SessionPrivacyModePicked(String),
+    /// 会话 S2：防窥模式下拉框切换。
+    SessionSecPrivacyComboChanged,
+    /// 打开隐私屏保设置弹窗。
+    SessionPrivacyOpenModal,
+    /// 关闭隐私屏保设置弹窗。
+    SessionPrivacyCloseModal,
+    /// 选中隐私屏保内置预设或自定义项。
+    SessionPrivacySelectPreset(String),
+    /// 选择本地自定义隐私屏保图片。
+    SessionPrivacyPickCustom,
+    /// 确认保存并启用隐私屏保。
+    SessionPrivacyConfirm,
+    /// 会话 S3：切换发送系统快捷键到被控端。
+    SessionSendSysShortcutsToggle,
+    /// 打开系统快捷键例外弹窗。
+    SessionShortcutsOpenModal,
+    /// 关闭系统快捷键例外弹窗。
+    SessionShortcutsCloseModal,
+    /// 重置系统快捷键例外列表为默认。
+    SessionShortcutsReset,
+    /// 保存系统快捷键例外列表。
+    SessionShortcutsSave,
+    /// 会话 S3：发送快捷组合键（索引对应 `sess::QUICK_COMBOS`）。
+    SessionSendCombo(usize),
+    /// 会话 S3：切换剪贴板双向同步。
+    SessionToggleClipboard,
+    /// 会话 S3：切换性能 HUD 显示状态。
+    SessionToggleHud,
+    /// 会话 S3：手动请求关键帧 (IDR)。
+    SessionRequestIdr,
+    /// 会话 S3：从工具菜单打开对应 Tab（0 终端 / 1 文件 / 2 端口）。
+    SessionOpenToolPanelTab(u8),
+    /// 会话舞台：连接中取消等待（发送 `ConnectCancel`）。
+    SessionCancelConnect,
+    /// 会话舞台：重连中立即重试。
+    SessionRetryNow,
+    /// 会话舞台：断线/被接管常驻面板触发重连或接管。
+    SessionStageReconnect,
+    /// 会话舞台：关闭当前会话窗口。
+    SessionStageClose,
+    /// 会话舞台：从纯工具模式原地热升级为完整远程桌面。
+    SessionUpgradeToDesktop,
+    /// 设置页：默认画质偏好变更。
+    DefaultCodecPrefChanged,
+    /// 设置页：保持唤醒时长模式变更。
+    KeepAwakeChanged,
+    /// 设置页：关闭主窗口策略变更（隐藏托盘 / 退出应用）。
+    CloseWindowPolicyChanged,
+    /// 设置页：选择文件传输保存目录。
+    ChooseFileTransferDir,
+    /// 设置页：恢复默认文件传输保存目录。
+    ResetFileTransferDir,
+    /// 设置页：默认连接模式变更。
+    DefaultConnModeChanged,
+    /// 设置页：UPnP / NAT-PMP 自动端口映射开关。
+    UpnpToggled(bool),
+    /// 设置页：保存更新镜像加速前缀。
+    UpdateMirrorSave,
+    /// 菜单/设置页：完全退出整套应用（含后台托管进程）。
+    QuitApp,
+    /// 占位按钮统一轻提示。
+    PlaceholderToast(&'static str),
 }
 
 pub(crate) enum Event {
     Click(Action),
     RestoreFinished(std::result::Result<Option<AccountSession>, String>),
     LoginFinished(std::result::Result<AccountSession, String>),
+    RegisterFinished(std::result::Result<AccountSession, String>),
+    ForcePasswordChanged(std::result::Result<AccountSession, String>),
     LogoutFinished(std::result::Result<(), String>),
-    SaveServerFinished(std::result::Result<(), String>),
+    SaveServerFinished(std::result::Result<bool, String>),
+    GateProbeFinished(std::result::Result<crate::biz::settings::ProbePreview, String>),
+    AuthConfigFetched(std::result::Result<bool, String>),
     DevicesFinished(std::result::Result<Vec<MyDeviceInfo>, String>),
     /// 静默刷新设备列表的结果（信令重新连上 / 回到前台时触发；不置忙碌，失败不打扰）。
     DevicesRefreshed(std::result::Result<Vec<MyDeviceInfo>, String>),
     DeviceActionFinished(std::result::Result<(), String>),
-    /// 「断开远程连接」请求发出去的结果（后台线程）；失败时带原因。
-    DeviceDisconnectFinished(String, std::result::Result<(), String>),
+    /// 「断开远程连接」请求发出去的结果（后台线程，附带本地递增序号用于抑制乱序晚到结果）。
+    DeviceDisconnectFinished(String, u64, std::result::Result<(), String>),
     SessionLaunched(Box<SessionLaunchOutcome>, String, String),
     SessionPointer(SessionPointerEvent),
     SessionKey(SessionKeyEvent),
@@ -192,6 +363,8 @@ pub(crate) enum Event {
     WolFinished(String, std::result::Result<String, String>),
     /// 设备证书续签结果（后台线程）。
     CertRenewFinished(std::result::Result<String, String>),
+    /// P2 更换本机设备 ID 结果（后台线程，返回新设备码与刷新后的设备列表）。
+    AssistRefreshIdFinished(std::result::Result<(String, Vec<MyDeviceInfo>), String>),
     /// 剪贴板文本读回来了（终端粘贴用）。
     ClipboardRead(std::result::Result<String, String>),
     /// 工具面板分隔条：按下 / 拖动（相对按下点的横向位移，逻辑像素）/ 松开。
@@ -209,6 +382,12 @@ pub(crate) struct SessionLaunchOutcome {
     pub(crate) target_name: String,
     /// 发起这次连接时带没带「接管」。
     pub(crate) takeover: bool,
+    /// 发起连接时的本地代次，用于丢弃已被取消或过期的回调。
+    pub(crate) attempt_id: u64,
+    /// 本次连接是否为仅工具模式（不启动桌面视频流）。
+    pub(crate) tools_only: bool,
+    /// 本次连接是否处于仅观看模式。
+    pub(crate) watch_only: bool,
 }
 
 /// 会话舞台鼠标事件（纯值）。
@@ -305,6 +484,9 @@ impl Action {
             Action::UpdateAutoCheckToggled(_) => Some(Action::UpdateAutoCheckToggled(on)),
             Action::LockAutoAssistToggled(_) => Some(Action::LockAutoAssistToggled(on)),
             Action::LockAutoStartToggled(_) => Some(Action::LockAutoStartToggled(on)),
+            Action::SessionSecHostMuteToggled(_) => Some(Action::SessionSecHostMuteToggled(on)),
+            Action::SessionSecAutoLockToggled(_) => Some(Action::SessionSecAutoLockToggled(on)),
+            Action::UpnpToggled(_) => Some(Action::UpnpToggled(on)),
             _ => None,
         }
     }
@@ -326,6 +508,9 @@ impl Action {
                 | Action::WolToggled(_)
                 | Action::LogToggled(_)
                 | Action::DebugLogToggled(_)
+                | Action::SessionSecHostMuteToggled(_)
+                | Action::SessionSecAutoLockToggled(_)
+                | Action::UpnpToggled(_)
         )
     }
 
@@ -350,6 +535,15 @@ impl Action {
                 | Action::EncryptToggled(_)
                 | Action::AutoStartToggled(_)
                 | Action::QualityChanged
+                | Action::DefaultCodecPrefChanged
+                | Action::KeepAwakeChanged
+                | Action::CloseWindowPolicyChanged
+                | Action::ChooseFileTransferDir
+                | Action::ResetFileTransferDir
+                | Action::DefaultConnModeChanged
+                | Action::UpnpToggled(_)
+                | Action::UpdateMirrorSave
+                | Action::QuitApp
                 | Action::ProxyApply
                 | Action::ProbeServer
                 | Action::SaveServer
@@ -361,6 +555,7 @@ impl Action {
                 | Action::DebugLogToggled(_)
                 | Action::LogLevelChanged
                 | Action::LogRetentionChanged
+                | Action::AssistRefreshId
         )
     }
 }

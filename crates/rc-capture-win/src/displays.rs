@@ -78,6 +78,7 @@ struct CurrentMode {
     y: i32,
     width: u32,
     height: u32,
+    refresh_hz: u32,
 }
 
 /// 接入桌面的 DXGI 输出（枚举的中间结果，[`list_online_displays`] 与 [`open_output`] 共用）。
@@ -214,7 +215,69 @@ fn current_mode(device_name: &str) -> Option<CurrentMode> {
         y,
         width: mode.dmPelsWidth,
         height: mode.dmPelsHeight,
+        refresh_hz: mode.dmDisplayFrequency,
     })
+}
+
+/// 将 Windows 显示模式刷新率归一化到合法区间（0/1 表示系统默认硬件频率，视为无效）。
+fn normalize_refresh_hz(hz: u32) -> Option<u32> {
+    (24..=380).contains(&hz).then_some(hz)
+}
+
+/// 查询指定显示器的物理刷新率上限（Hz）；找不到指定显示器时返回 `None`，当前模式缺失时兜底 `60`。
+pub fn display_max_refresh_hz(display_id: Option<u32>) -> Option<u32> {
+    let device_name = match display_id {
+        None | Some(0) => primary_device_name()?,
+        Some(target_id) => {
+            let attached = enumerate_attached().ok()?;
+            let names: Vec<String> = attached.iter().map(|o| o.device_name.clone()).collect();
+            let ids = assign_ids(&names);
+            attached
+                .into_iter()
+                .zip(ids)
+                .find(|(_, id)| *id == target_id)
+                .map(|(output, _)| output.device_name)?
+        }
+    };
+    let current = current_mode(&device_name);
+    if let Some(hz) = current.and_then(|m| normalize_refresh_hz(m.refresh_hz)) {
+        return Some(hz);
+    }
+    let wide_name: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut best: Option<u32> = None;
+    let mut index = 0u32;
+    loop {
+        let mut mode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let more = unsafe {
+            EnumDisplaySettingsW(
+                windows::core::PCWSTR(wide_name.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(index),
+                &mut mode,
+            )
+        };
+        if !more.as_bool() {
+            break;
+        }
+        index += 1;
+        if mode.dmBitsPerPel != 32 {
+            continue;
+        }
+        if let Some(cur) = current {
+            if mode.dmPelsWidth != cur.width || mode.dmPelsHeight != cur.height {
+                continue;
+            }
+        }
+        if let Some(hz) = normalize_refresh_hz(mode.dmDisplayFrequency) {
+            best = Some(best.map_or(hz, |prev| prev.max(hz)));
+        }
+    }
+    Some(best.unwrap_or(60))
 }
 
 /// 当前接入桌面的显示器，主显示器排最前。

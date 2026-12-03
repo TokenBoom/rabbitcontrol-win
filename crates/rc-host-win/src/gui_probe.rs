@@ -12,8 +12,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow,
-    SW_RESTORE,
+    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
+    ShowWindow, SW_RESTORE, SW_SHOW,
 };
 
 use crate::diag_log;
@@ -93,7 +93,10 @@ fn launch_in_flight() -> Option<u32> {
 pub fn open_main_gui(owner: HWND) -> Result<(), String> {
     if let Some(hwnd) = find_gui_window() {
         unsafe {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
             let foreground = SetForegroundWindow(hwnd).as_bool();
             diag_log!("打开主界面：主界面已开着，激活（到前台={foreground}）");
         }

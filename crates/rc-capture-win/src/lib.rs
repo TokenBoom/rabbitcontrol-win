@@ -30,8 +30,9 @@ pub mod probe;
 mod dirty;
 
 pub use displays::{
-    list_main_display_modes, list_online_displays, main_display_backing_resolution,
-    main_display_logical_resolution, DisplayModePreset, OnlineDisplay,
+    display_max_refresh_hz, list_main_display_modes, list_online_displays,
+    main_display_backing_resolution, main_display_logical_resolution, DisplayModePreset,
+    OnlineDisplay,
 };
 pub use dxgi::{
     conversion_gpu_ms, pointer_overlay_self_check, relay_self_check, still_snapshot_self_check,
@@ -133,12 +134,28 @@ pub fn main_display_info() -> Option<DisplayInfo> {
     })
 }
 
-/// 主屏壁纸 JPEG 截图（缩放到 `max_width`×`max_height` 内）；当前未实装，恒为 `None`。
+/// 主屏壁纸 JPEG 缩略图（等比缩放到 `max_width`×`max_height` 内，控制体积在 60 KiB 以内）。
 ///
-/// 实装要点：`SystemParametersInfoW(SPI_GETDESKWALLPAPER)` 读壁纸源文件，经 WIC 缩放
-/// 转码 JPEG；纯色 / 幻灯片目录回退为桌面截图。
-pub fn main_display_wallpaper_jpeg(_max_width: u32, _max_height: u32) -> Option<Vec<u8>> {
-    None
+/// 通过 Windows 系统壁纸路径读取文件并由 WIC 缩放与编码为 JPEG；若当前为纯色壁纸、文件不可读或
+/// 体积超过协议上限则返回 `None`。
+pub fn main_display_wallpaper_jpeg(max_width: u32, max_height: u32) -> Option<Vec<u8>> {
+    const MAX_WALLPAPER_BYTES: usize = 60 * 1024;
+    const TARGET_SOFT_BYTES: usize = 48 * 1024;
+
+    if max_width == 0 || max_height == 0 {
+        return None;
+    }
+    let path = rc_win32core::image::system_wallpaper_path()?;
+    let mut jpeg = rc_win32core::image::scale_file_to_jpeg(&path, max_width, max_height)?;
+    if jpeg.len() > TARGET_SOFT_BYTES {
+        let retry_w = max_width.min(480);
+        let retry_h = max_height.min(300);
+        jpeg = rc_win32core::image::scale_file_to_jpeg(&path, retry_w, retry_h)?;
+    }
+    if jpeg.is_empty() || jpeg.len() > MAX_WALLPAPER_BYTES {
+        return None;
+    }
+    Some(jpeg)
 }
 
 #[cfg(test)]

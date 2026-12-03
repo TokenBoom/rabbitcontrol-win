@@ -92,9 +92,9 @@ pub fn find_menu_item(root: &FrameworkElement, name: &str) -> Result<MenuFlyoutI
 }
 
 /// 设备行模板。内部命名控件：
-/// `RowName`/`RowCode`/`RowDot`/`RowState`/`RowLocal`/`RowLan`/`RowControlled`/
-/// `RowConnect`/`RowMore`/`RowInfoItem`/`RowFavItem`/`RowRenameItem`/`RowWolItem`/
-/// `RowDisconnectItem`/`RowUnbindItem`。
+/// `RowName`/`RowCode`/`RowDot`/`RowState`/`RowOsIcon`/`RowLocal`/`RowDisabled`/`RowLan`/`RowControlled`/
+/// `RowInfoBtn`/`RowConnect`/`RowEnter`/`RowMore`/`RowFilesItem`/`RowTerminalItem`/`RowPortmapItem`/
+/// `RowInfoItem`/`RowFavItem`/`RowRenameItem`/`RowWolItem`/`RowDisconnectItem`/`RowUnbindItem`。
 ///
 /// 结构：白底细描边的卡片，内容下面压着一层悬停底色（平时透明）；描边是行自己的一支画刷，
 /// 悬停时它的颜色才能做动画（主题资源里的画刷是共享的，动不了）。
@@ -113,14 +113,17 @@ pub const DEVICE_ROW_XAML_STR: &str = concat!(
       <ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
     <Border Width="44" Height="44" CornerRadius="12" Background="{ThemeResource AccentSoftBrush}">
-      <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="18" Foreground="{ThemeResource AccentStrongBrush}"
+      <FontIcon x:Name="RowOsIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="18" Foreground="{ThemeResource AccentStrongBrush}"
                 HorizontalAlignment="Center" VerticalAlignment="Center"/>
     </Border>
     <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
       <StackPanel Orientation="Horizontal" Spacing="8">
-        <TextBlock x:Name="RowName" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="240" TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="RowName" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="220" TextTrimming="CharacterEllipsis"/>
         <Border x:Name="RowLocal" Background="{ThemeResource AccentSoftBrush}" CornerRadius="5" Padding="6,1" Visibility="Collapsed">
           <TextBlock Text="本机" FontSize="11" Foreground="{ThemeResource AccentStrongBrush}"/>
+        </Border>
+        <Border x:Name="RowDisabled" Background="#FFF4E5" CornerRadius="5" Padding="6,1" Visibility="Collapsed">
+          <TextBlock Text="未开启远控" FontSize="11" Foreground="#B25E09"/>
         </Border>
         <Border x:Name="RowLan" Background="#E7F8F0" CornerRadius="5" Padding="6,1" Visibility="Collapsed">
           <TextBlock Text="局域网" FontSize="11" Foreground="{ThemeResource SuccessBrush}"/>
@@ -136,11 +139,26 @@ pub const DEVICE_ROW_XAML_STR: &str = concat!(
       </StackPanel>
     </StackPanel>
     <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+      <Button x:Name="RowInfoBtn" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="查看设备信息" ToolTipService.ToolTip="设备信息" Visibility="Collapsed">
+        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE946;" FontSize="14"/>
+      </Button>
       <Button x:Name="RowConnect" Content="连接" Style="{StaticResource AccentSoftButton}"/>
+      <Button x:Name="RowEnter" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="进入设备控制页" ToolTipService.ToolTip="进入控制页" Visibility="Collapsed">
+        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE76C;" FontSize="13"/>
+      </Button>
       <Button x:Name="RowMore" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="更多操作" ToolTipService.ToolTip="更多">
         <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE712;" FontSize="14"/>
         <Button.Flyout>
           <MenuFlyout Placement="BottomEdgeAlignedRight" MenuFlyoutPresenterStyle="{StaticResource AppMenuPresenter}">
+            <MenuFlyoutItem x:Name="RowFilesItem" Text="文件传输" Visibility="Collapsed">
+              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8B7;"/></MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
+            <MenuFlyoutItem x:Name="RowTerminalItem" Text="远程终端" Visibility="Collapsed">
+              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE756;"/></MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
+            <MenuFlyoutItem x:Name="RowPortmapItem" Text="端口映射" Visibility="Collapsed">
+              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE968;"/></MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
             <MenuFlyoutItem x:Name="RowInfoItem" Text="设备信息">
               <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE946;"/></MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
@@ -445,6 +463,203 @@ pub fn empty_hint(title: &str, caption: &str) -> Result<FrameworkElement> {
     Ok(root)
 }
 
+/// 侧栏我的设备行模板：状态圆点 + 设备图标 + 名称 + 被控数徽标。
+pub const SIDEBAR_DEVICE_ROW_XAML: &str = r##"<ToggleButton
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    x:Name="RowToggle" Style="{StaticResource NavItem}" Height="36" FontSize="13">
+  <Grid ColumnSpacing="8">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
+    </Grid.ColumnDefinitions>
+    <Ellipse x:Name="RowDot" Width="7" Height="7" Fill="#C2CBD9" VerticalAlignment="Center"/>
+    <FontIcon x:Name="RowOsIcon" Grid.Column="1" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="14" Foreground="#4E5969" VerticalAlignment="Center"/>
+    <TextBlock x:Name="RowName" Grid.Column="2" Text="" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="112"/>
+    <Border x:Name="RowCtrlBadge" Grid.Column="3" Background="#EDF2FF" CornerRadius="9" Padding="6,1" Visibility="Collapsed" VerticalAlignment="Center">
+      <StackPanel Orientation="Horizontal" Spacing="3">
+        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="10" Foreground="#2A5BE6" VerticalAlignment="Center"/>
+        <TextBlock x:Name="RowCtrlCount" Text="1" FontSize="11" FontWeight="SemiBold" Foreground="#2A5BE6" VerticalAlignment="Center"/>
+      </StackPanel>
+    </Border>
+  </Grid>
+</ToggleButton>"##;
+
+/// 创建侧栏「我的设备」动态行，返回根元素与可点选按钮。
+pub fn sidebar_device_row(
+    name: &str,
+    tooltip_text: &str,
+    os_glyph: &str,
+    online: bool,
+    controller_count: usize,
+    selected: bool,
+) -> Result<(
+    FrameworkElement,
+    windows::UI::Xaml::Controls::Primitives::ToggleButton,
+)> {
+    let root: FrameworkElement = XamlReader::Load(SIDEBAR_DEVICE_ROW_XAML)?.cast()?;
+    let toggle: windows::UI::Xaml::Controls::Primitives::ToggleButton = root.clone().cast()?;
+    let checked_ref: windows::Foundation::IReference<bool> =
+        windows::Foundation::PropertyValue::CreateBoolean(selected)?.cast()?;
+    toggle.SetIsChecked(&checked_ref)?;
+    named::<TextBlock>(&root, "RowName")?.SetText(HSTRING::from(name))?;
+    set_glyph(&root, "RowOsIcon", os_glyph)?;
+    let dot_hex = if online { "#22B573" } else { "#C2CBD9" };
+    named::<Ellipse>(&root, "RowDot")?
+        .cast::<windows::UI::Xaml::Shapes::Shape>()?
+        .SetFill(&solid_brush(dot_hex)?)?;
+    paint_foreground(
+        &root,
+        "RowOsIcon",
+        if selected { "#346CFF" } else { "#4E5969" },
+    )?;
+    if controller_count > 0 {
+        show(&root, "RowCtrlBadge", true)?;
+        named::<TextBlock>(&root, "RowCtrlCount")?
+            .SetText(HSTRING::from(controller_count.to_string()))?;
+    }
+    ToolTipService::SetToolTip(
+        &root.clone().cast::<UIElement>()?,
+        windows::Foundation::PropertyValue::CreateString(HSTRING::from(tooltip_text))?,
+    )?;
+    Ok((root, toggle))
+}
+
+/// 被控详情抽屉中的单个控制端卡片模板。
+pub const CONTROLLER_CARD_XAML: &str = r##"<Border
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Background="#2BFFFFFF" BorderBrush="#44FFFFFF" BorderThickness="1"
+    CornerRadius="8" Padding="12,8">
+  <Grid ColumnSpacing="10">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
+    </Grid.ColumnDefinitions>
+    <Border Width="28" Height="28" CornerRadius="7" Background="#28FFFFFF" VerticalAlignment="Center">
+      <FontIcon x:Name="CardOsIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="14" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Border>
+    <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+      <TextBlock x:Name="CardName" Text="" FontSize="13" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis"/>
+      <TextBlock x:Name="CardMeta" Text="" FontSize="12" Foreground="#DCE7FF" FontFamily="Consolas"/>
+    </StackPanel>
+    <Button x:Name="CardDisconnect" Grid.Column="2" Content="断开远控" Height="28" Padding="12,0" FontSize="12"
+            Style="{StaticResource SecondaryButton}" Background="#33FFFFFF" BorderBrush="#55FFFFFF" Foreground="White" VerticalAlignment="Center"/>
+  </Grid>
+</Border>"##;
+
+/// 创建被控详情抽屉内的分组容器（含分组标题与卡片列表）。
+pub fn controller_group(
+    title: &str,
+) -> Result<(FrameworkElement, windows::UI::Xaml::Controls::StackPanel)> {
+    let xaml = r##"<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Spacing="6">
+  <TextBlock x:Name="GroupTitle" Text="" FontSize="12" FontWeight="SemiBold" Foreground="#DCE7FF"/>
+  <StackPanel x:Name="GroupItems" Spacing="6"/>
+</StackPanel>"##;
+    let root: FrameworkElement = XamlReader::Load(xaml)?.cast()?;
+    named::<TextBlock>(&root, "GroupTitle")?.SetText(HSTRING::from(title))?;
+    let items: windows::UI::Xaml::Controls::StackPanel = named(&root, "GroupItems")?;
+    Ok((root, items))
+}
+
+/// 创建被控详情抽屉中的单条控制端卡片，返回卡片根元素、时长文本控件与断开按钮。
+pub fn controller_card(
+    os_glyph: &str,
+    name: &str,
+    meta: &str,
+    busy: bool,
+) -> Result<(FrameworkElement, TextBlock, ButtonBase)> {
+    let root: FrameworkElement = XamlReader::Load(CONTROLLER_CARD_XAML)?.cast()?;
+    set_glyph(&root, "CardOsIcon", os_glyph)?;
+    named::<TextBlock>(&root, "CardName")?.SetText(HSTRING::from(name))?;
+    let meta_block: TextBlock = named(&root, "CardMeta")?;
+    meta_block.SetText(HSTRING::from(meta))?;
+    let disconnect: ButtonBase = named(&root, "CardDisconnect")?;
+    let ctrl: windows::UI::Xaml::Controls::Control = disconnect.clone().cast()?;
+    ctrl.SetIsEnabled(!busy)?;
+    if busy {
+        disconnect
+            .clone()
+            .cast::<windows::UI::Xaml::Controls::ContentControl>()?
+            .SetContent(&windows::Foundation::PropertyValue::CreateString(
+                HSTRING::from("断开中…"),
+            )?)?;
+    }
+    Ok((root, meta_block, disconnect))
+}
+
+/// P1 单设备详情页被控端横幅的控制者行模板（浅色主题 + 角色徽标 + 单个断开按钮）。
+pub const P1_CONTROLLER_ROW_XAML: &str = r##"<Border
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="1"
+    CornerRadius="8" Padding="12,8">
+  <Grid ColumnSpacing="10">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
+    </Grid.ColumnDefinitions>
+    <FontIcon x:Name="RowOsIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="14" Foreground="#475569" VerticalAlignment="Center"/>
+    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+      <TextBlock x:Name="RowName" Text="" FontSize="13" FontWeight="SemiBold" Foreground="#0F172A" TextTrimming="CharacterEllipsis" MaxWidth="200"/>
+      <Border x:Name="RowRolePill" Background="#EDF2FF" CornerRadius="5" Padding="6,1" VerticalAlignment="Center">
+        <TextBlock x:Name="RowRoleText" Text="本账号" FontSize="11" Foreground="#2A5BE6"/>
+      </Border>
+      <TextBlock x:Name="RowModeText" Text="" FontSize="12" Foreground="#64748B" VerticalAlignment="Center"/>
+    </StackPanel>
+    <Button x:Name="RowDisconnectBtn" Grid.Column="2" Content="断开" Style="{StaticResource SecondaryButton}" Height="28" Padding="10,0" FontSize="12" VerticalAlignment="Center"/>
+  </Grid>
+</Border>"##;
+
+/// 构建 P1 被控详情折叠面板内的控制端条目。
+pub fn p1_controller_row(
+    os_glyph: &str,
+    name: &str,
+    is_owner: bool,
+    mode_label: &str,
+    busy: bool,
+) -> Result<(FrameworkElement, ButtonBase)> {
+    let root: FrameworkElement = XamlReader::Load(P1_CONTROLLER_ROW_XAML)?.cast()?;
+    set_glyph(&root, "RowOsIcon", os_glyph)?;
+    named::<TextBlock>(&root, "RowName")?.SetText(HSTRING::from(name))?;
+    let role_text: TextBlock = named(&root, "RowRoleText")?;
+    if is_owner {
+        role_text.SetText(HSTRING::from("本账号"))?;
+        role_text.SetForeground(&solid_brush("#2A5BE6")?)?;
+        paint_background(&root, "RowRolePill", "#EDF2FF")?;
+    } else {
+        role_text.SetText(HSTRING::from("访客"))?;
+        role_text.SetForeground(&solid_brush("#B25E09")?)?;
+        paint_background(&root, "RowRolePill", "#FFF4E5")?;
+    }
+    named::<TextBlock>(&root, "RowModeText")?.SetText(HSTRING::from(mode_label))?;
+    let btn: ButtonBase = named(&root, "RowDisconnectBtn")?;
+    btn.clone()
+        .cast::<windows::UI::Xaml::Controls::Control>()?
+        .SetIsEnabled(!busy)?;
+    Ok((root, btn))
+}
+
+/// 更新设备行图标、禁控标记与进入按钮可见性（不破坏仅有在线态调用的页面）。
+pub fn set_device_row_p3_meta(
+    root: &FrameworkElement,
+    os_glyph: &str,
+    show_disabled_badge: bool,
+    can_enter_control: bool,
+    show_connect_btn: bool,
+) -> Result<()> {
+    set_glyph(root, "RowOsIcon", os_glyph)?;
+    show(root, "RowDisabled", show_disabled_badge)?;
+    show(root, "RowInfoBtn", true)?;
+    show(root, "RowEnter", can_enter_control)?;
+    show(root, "RowConnect", show_connect_btn)?;
+    Ok(())
+}
+
 /// 按名字取行内的控件。
 fn named<T: Interface>(root: &FrameworkElement, name: &str) -> Result<T> {
     root.FindName(name)?.cast()
@@ -497,4 +712,121 @@ fn paint_foreground(root: &FrameworkElement, name: &str, hex: &str) -> Result<()
     named::<FontIcon>(root, name)?
         .cast::<IconElement>()?
         .SetForeground(&solid_brush(hex)?)
+}
+
+/// S1 顶部显示器选项卡模板（支持物理多屏切换与虚拟屏关闭按钮）。
+pub const SESSION_DISPLAY_TAB_XAML: &str = r##"<Border
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    x:Name="TabPill" Background="#1E2530" BorderBrush="#2E3848" BorderThickness="1"
+    CornerRadius="6" Height="26" VerticalAlignment="Center">
+  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+    <Button x:Name="TabSelectBtn" Style="{StaticResource DarkTextGhostButton}" Height="24" Padding="8,0" CornerRadius="6" Background="Transparent">
+      <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+        <FontIcon x:Name="TabIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="12" Foreground="#D4DCE8" VerticalAlignment="Center"/>
+        <TextBlock x:Name="TabName" Text="" FontSize="11.5" FontWeight="SemiBold" Foreground="#E7ECF4" MaxWidth="148" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+      </StackPanel>
+    </Button>
+    <Button x:Name="TabCloseBtn" Style="{StaticResource GhostSmallButton}" Width="20" Height="24" Padding="0" Margin="0,0,2,0" Visibility="Collapsed" ToolTipService.ToolTip="移除此虚拟屏">
+      <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE711;" FontSize="9" Foreground="#94A3B8"/>
+    </Button>
+  </StackPanel>
+</Border>"##;
+
+/// 创建 S1 顶栏显示器选项卡。
+pub fn session_display_tab(
+    name: &str,
+    active: bool,
+    is_virtual: bool,
+    tooltip: &str,
+) -> Result<(FrameworkElement, ButtonBase, Option<ButtonBase>)> {
+    let root: FrameworkElement = XamlReader::Load(SESSION_DISPLAY_TAB_XAML)?.cast()?;
+    paint_background(&root, "TabPill", if active { "#2B3648" } else { "#181E27" })?;
+    named::<windows::UI::Xaml::Controls::Border>(&root, "TabPill")?
+        .SetBorderBrush(&solid_brush(if active { "#4B7BFF" } else { "#2A3240" })?)?;
+    paint_foreground(&root, "TabIcon", if active { "#FFFFFF" } else { "#8D9AB0" })?;
+    let name_block: TextBlock = named(&root, "TabName")?;
+    name_block.SetText(HSTRING::from(name))?;
+    name_block.SetForeground(&solid_brush(if active { "#FFFFFF" } else { "#AEB8C8" })?)?;
+    let select_btn: ButtonBase = named(&root, "TabSelectBtn")?;
+    ToolTipService::SetToolTip(
+        &select_btn.clone().cast::<UIElement>()?,
+        windows::Foundation::PropertyValue::CreateString(HSTRING::from(tooltip))?,
+    )?;
+    let close_btn = if is_virtual {
+        show(&root, "TabCloseBtn", true)?;
+        Some(named::<ButtonBase>(&root, "TabCloseBtn")?)
+    } else {
+        None
+    };
+    Ok((root, select_btn, close_btn))
+}
+
+/// 快捷键配置弹窗中的单条例外快捷键勾选行模板。
+pub const SESSION_SHORTCUT_ROW_XAML: &str = r##"<Border
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Background="#1A212B" BorderBrush="#293342" BorderThickness="1" CornerRadius="8" Padding="12,8">
+  <Grid ColumnSpacing="10">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="Auto"/>
+    </Grid.ColumnDefinitions>
+    <TextBlock x:Name="ShortcutLabel" Text="" FontSize="12.5" Foreground="#E7ECF4" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+    <Border Grid.Column="1" Background="#252E3D" CornerRadius="5" Padding="8,2" VerticalAlignment="Center">
+      <TextBlock x:Name="ShortcutKeyText" Text="" FontFamily="Consolas" FontSize="11.5" Foreground="#A9B7CC"/>
+    </Border>
+    <CheckBox x:Name="ShortcutCheck" Grid.Column="2" MinWidth="24" Padding="0" VerticalAlignment="Center"/>
+  </Grid>
+</Border>"##;
+
+/// 构建一条系统快捷键保留选项行，返回根元素与复选框控件。
+pub fn session_shortcut_row(
+    label: &str,
+    key_text: &str,
+    checked: bool,
+) -> Result<(FrameworkElement, windows::UI::Xaml::Controls::CheckBox)> {
+    let root: FrameworkElement = XamlReader::Load(SESSION_SHORTCUT_ROW_XAML)?.cast()?;
+    named::<TextBlock>(&root, "ShortcutLabel")?.SetText(HSTRING::from(label))?;
+    named::<TextBlock>(&root, "ShortcutKeyText")?.SetText(HSTRING::from(key_text))?;
+    let cb: windows::UI::Xaml::Controls::CheckBox = named(&root, "ShortcutCheck")?;
+    let checked_ref: windows::Foundation::IReference<bool> =
+        windows::Foundation::PropertyValue::CreateBoolean(checked)?.cast()?;
+    cb.clone()
+        .cast::<windows::UI::Xaml::Controls::Primitives::ToggleButton>()?
+        .SetIsChecked(&checked_ref)?;
+    Ok((root, cb))
+}
+
+/// 隐私屏保弹窗中的单个主题预设卡片模板。
+pub const SESSION_PRIVACY_PRESET_XAML: &str = r##"<Button
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Width="136" Height="78" Padding="6" CornerRadius="8" Background="#1A212B" BorderBrush="#2B3442" BorderThickness="1">
+  <Grid RowSpacing="5">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <Border x:Name="PresetArt" CornerRadius="5" Background="#1D3557">
+      <FontIcon x:Name="PresetCheck" FontFamily="Segoe MDL2 Assets" Glyph="&#xE73E;" FontSize="14" Foreground="White" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="5" Visibility="Collapsed"/>
+    </Border>
+    <TextBlock x:Name="PresetTitle" Grid.Row="1" Text="" FontSize="11.5" Foreground="#D4DCE8" HorizontalAlignment="Center"/>
+  </Grid>
+</Button>"##;
+
+/// 构建隐私屏保弹窗内置预设按钮。
+pub fn session_privacy_preset(
+    title: &str,
+    color_hex: &str,
+    selected: bool,
+) -> Result<(FrameworkElement, ButtonBase)> {
+    let root: FrameworkElement = XamlReader::Load(SESSION_PRIVACY_PRESET_XAML)?.cast()?;
+    paint_background(&root, "PresetArt", color_hex)?;
+    named::<TextBlock>(&root, "PresetTitle")?.SetText(HSTRING::from(title))?;
+    show(&root, "PresetCheck", selected)?;
+    let btn: windows::UI::Xaml::Controls::Control = root.clone().cast()?;
+    btn.SetBorderBrush(&solid_brush(if selected { "#4B7BFF" } else { "#2B3442" })?)?;
+    Ok((root.clone(), root.cast()?))
 }

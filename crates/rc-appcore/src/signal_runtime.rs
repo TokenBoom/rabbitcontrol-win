@@ -7,7 +7,7 @@
 //! 递增代计数器；后台结果落地前必须校验代数一致，避免旧信令的事件
 //! 窜入新会话。GUI-free：不引用任何 windows 类型，可单测。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -91,6 +91,16 @@ impl SignalRuntime {
     /// 返回新代数；服务器未配置时同样成功（信令保持 Disabled 态、不启动
     /// 局域网发现，`snapshot` 可探测到）。
     pub fn sync(&self, allow_remote_assist: bool) -> Result<u64, String> {
+        self.sync_with_options(allow_remote_assist, true, true)
+    }
+
+    /// 按完整的被控总开关与端口映射偏好重建信令客户端与局域网发现。
+    pub fn sync_with_options(
+        &self,
+        allow_remote_assist: bool,
+        allow_remote_control: bool,
+        upnp_enabled: bool,
+    ) -> Result<u64, String> {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let cfg = self.manager.server_config();
         // 与 core 信令客户端判定「启用」的条件一致：不满足时信令本就不建连。
@@ -124,10 +134,9 @@ impl SignalRuntime {
                 token_refresher: Some(token_refresher),
                 device_pubkey,
                 allow_remote_assist,
-                // v0.1.23 双权限模型：同账号控制与远程协助分开开关。
-                allow_remote_control: Some(true),
+                allow_remote_control: Some(allow_remote_control),
                 dynamic_lan_discovery: true,
-                upnp_enabled: true,
+                upnp_enabled,
             },
             |_| {},
         );
@@ -268,6 +277,81 @@ impl SignalRuntime {
             Some(signal) => signal.request_connect_with_takeover(target_id, timeout, takeover),
             None => Err("信令未运行，请先登录".into()),
         }
+    }
+
+    /// 携带连接路由模式发起连接凭据请求（`tcp_relay` 走纯中继分配）。
+    pub fn request_connect_with_mode(
+        &self,
+        target_id: &str,
+        timeout: Duration,
+        takeover: bool,
+        mode: rc_client_core::app_prefs::ConnectionMode,
+    ) -> Result<ConnectGrant, String> {
+        let never_cancel = AtomicBool::new(false);
+        self.request_connect_with_mode_cancellable(
+            target_id,
+            timeout,
+            takeover,
+            mode,
+            &never_cancel,
+        )
+    }
+
+    /// 携带取消标志的连接凭据请求：若等待前或拿到凭据后发现已取消，则主动发送 `ConnectCancel`。
+    pub fn request_connect_with_mode_cancellable(
+        &self,
+        target_id: &str,
+        timeout: Duration,
+        takeover: bool,
+        mode: rc_client_core::app_prefs::ConnectionMode,
+        cancel: &AtomicBool,
+    ) -> Result<ConnectGrant, String> {
+        if cancel.load(Ordering::Acquire) {
+            return Err("已取消连接".into());
+        }
+        let signal = {
+            let inner = self.inner.lock().expect("信令运行时锁");
+            inner
+                .signal
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "信令未运行，请先登录".to_string())?
+        };
+        let result = if mode == rc_client_core::app_prefs::ConnectionMode::TcpRelay {
+            signal.request_relay_with_takeover(target_id, timeout, takeover)
+        } else {
+            signal.request_connect_with_options(target_id, timeout, takeover, Some(mode.as_str()))
+        };
+        if cancel.load(Ordering::Acquire) {
+            if let Ok(grant) = &result {
+                signal.send_connect_cancel(&grant.session_id, Some(target_id.to_string()));
+            }
+            return Err("已取消连接".into());
+        }
+        result
+    }
+
+    /// 实时切换是否允许本机作为同账号被控端接受远控。
+    pub fn set_allow_remote_control(&self, allow: bool) -> Result<(), String> {
+        let inner = self.inner.lock().expect("信令运行时锁");
+        match inner.signal.as_ref() {
+            Some(signal) => signal.set_allow_remote_control(allow),
+            None => Err("信令未运行，请先登录".into()),
+        }
+    }
+
+    /// 动态开启或关闭 UPnP / NAT-PMP / PCP 自动端口映射。
+    pub fn set_upnp_enabled(&self, enabled: bool) {
+        let inner = self.inner.lock().expect("信令运行时锁");
+        if let Some(signal) = inner.signal.as_ref() {
+            signal.set_upnp_enabled(enabled);
+        }
+    }
+
+    /// 查询当前 UPnP / NAT-PMP / PCP 自动端口映射状态快照。
+    pub fn upnp_status(&self) -> Option<rc_client_core::upnp::UpnpStatus> {
+        let inner = self.inner.lock().expect("信令运行时锁");
+        inner.signal.as_ref().map(|signal| signal.upnp_status())
     }
 
     /// 请求同账号的一台设备断开远程控制（`controller` / `session` 都为 `None` = 断开全部）。
@@ -443,6 +527,23 @@ mod tests {
     fn lan_peers_empty_when_stopped() {
         let (runtime, dir) = test_runtime("lan");
         assert!(runtime.lan_peers().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_connect_aborts_immediately_before_signaling() {
+        let (runtime, dir) = test_runtime("cancel-connect");
+        let cancel = super::AtomicBool::new(true);
+        let err = runtime
+            .request_connect_with_mode_cancellable(
+                "419450905",
+                Duration::from_secs(1),
+                false,
+                rc_client_core::app_prefs::ConnectionMode::Auto,
+                &cancel,
+            )
+            .expect_err("预取消令牌应立即中止请求");
+        assert!(err.contains("已取消连接"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

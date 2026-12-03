@@ -1402,7 +1402,9 @@ impl MfEncoder {
         // E5：预算 = deadline_ts - 帧时间戳（同一注入时间域），从进入本函数起算
         let budget_us = deadline_ts.0.saturating_sub(frame.timestamp.0);
         if budget_us == 0 {
-            return Err(Error::Timeout(Duration::ZERO));
+            return Err(encoder_overload_drop(
+                "MF 编码入口实时预算耗尽，丢弃未提交帧",
+            ));
         }
         let started = Instant::now();
         let deadline = started + Duration::from_micros(u64::from(budget_us));
@@ -1415,10 +1417,10 @@ impl MfEncoder {
             self.take_output()?;
         }
 
-        // NeedInput → ProcessInput。等不到输入机会说明 MFT 还没消化完：这帧没被吃掉，
-        // 参考链无损，直接超时返回即可。
+        // NeedInput → ProcessInput。等不到输入机会说明 MFT 还没消化完：本帧从未进入编码器参考链，
+        // 返回非致命过载丢帧以触发上层 Compute-BWE 自适应调整，而不破坏参考链或污染硬错误熔断计数。
         self.wait_event(METransformNeedInput, deadline)
-            .map_err(|_| Error::Timeout(started.elapsed()))?;
+            .map_err(|_| encoder_overload_drop("MF 编码器输入队列繁忙，丢弃未提交帧"))?;
 
         let sample = self.make_input_sample(frame)?;
         if force_idr {
@@ -1479,6 +1481,13 @@ impl MfEncoder {
             },
             detected,
         ))
+    }
+}
+
+/// 构造非致命的编码入口过载丢帧错误（未进入参考链，供上层 Compute-BWE 识别）。
+fn encoder_overload_drop(reason: &str) -> Error {
+    Error::EncoderDroppedFrame {
+        msg: reason.to_string(),
     }
 }
 
@@ -4323,5 +4332,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn overload_drop_error_is_non_fatal_for_compute_bwe() {
+        let err = super::encoder_overload_drop("MF 编码入口繁忙");
+        assert!(matches!(err, rc_types::Error::EncoderDroppedFrame { .. }));
+        assert!(!err.is_fatal());
     }
 }

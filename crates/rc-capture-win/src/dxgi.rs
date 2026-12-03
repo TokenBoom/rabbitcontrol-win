@@ -1358,6 +1358,10 @@ impl CaptureBackend for DxgiBackend {
     fn diag_counters(&self) -> Option<Arc<CaptureDiagCounters>> {
         Some(Arc::clone(&self.diag))
     }
+
+    fn backend_name(&self) -> &'static str {
+        "DXGI"
+    }
 }
 
 /// 诊断：验证「抓静止快照」这条路径——桌面经视频处理器缩到一半、输出成 BGRA、读回。纯灰 128

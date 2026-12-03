@@ -44,10 +44,14 @@ pub(crate) enum Modal {
     Takeover,
     /// 设备信息：硬件、系统版本、正在控制它的设备。
     DeviceInfo,
+    /// 移除设备二次确认弹窗。
+    RemoveConfirm,
+    /// O1 更多工具弹窗（单设备控制快捷菜单）。
+    MoreTools,
 }
 
 /// 模态框的面板与它的名字（XAML 里同名的 `StackPanel`）。
-const MODAL_PANELS: [(&str, Modal); 9] = [
+const MODAL_PANELS: [(&str, Modal); 11] = [
     ("ModalAccount", Modal::Account),
     ("ModalChangePassword", Modal::ChangePassword),
     ("ModalUpdate", Modal::Update),
@@ -57,6 +61,8 @@ const MODAL_PANELS: [(&str, Modal); 9] = [
     ("ModalNotice", Modal::Notice),
     ("ModalTakeover", Modal::Takeover),
     ("ModalDeviceInfo", Modal::DeviceInfo),
+    ("ModalRemoveConfirm", Modal::RemoveConfirm),
+    ("ModalMoreTools", Modal::MoreTools),
 ];
 
 /// 关模态框时顺手清空的密码框（不清的话下次打开还留着上次输到一半的）。
@@ -104,11 +110,17 @@ impl App {
     pub(crate) fn wire_chrome(&mut self) -> Result<()> {
         self.click("TitleAccount", Action::OpenAccount)?;
         self.click("TitleUpdate", Action::OpenUpdate)?;
+        self.click("TitleCopyWindow", Action::PlaceholderToast("功能开发中"))?;
+        self.click("TitleBell", Action::PlaceholderToast("功能开发中"))?;
         self.click("ModalClose", Action::ModalClose)?;
         self.menu_item("MenuSecurityLock", Action::OpenSecurityLock)?;
+        self.menu_item("MenuSettings", Action::Nav(Page::Settings))?;
         self.menu_item("MenuFeedback", Action::OpenFeedback)?;
         self.menu_item("MenuCheckUpdate", Action::CheckUpdate)?;
         self.menu_item("MenuAbout", Action::OpenAbout)?;
+        self.menu_item("MenuQuitApp", Action::QuitApp)?;
+        self.click("UpdateRestartNowBtn", Action::UpdateRestartNow)?;
+        self.click("UpdateRestartDismissBtn", Action::UpdateRestartDismiss)?;
         // 账号弹窗（退出登录按钮也在这里，沿用原来的接线和名字）
         self.click("AccountChangePassword", Action::OpenChangePassword)?;
         self.click("PasswordChangeCancel", Action::ChangePasswordCancel)?;
@@ -125,8 +137,19 @@ impl App {
         // 接管确认（流程在 session_view.rs）
         self.click("TakeoverCancel", Action::TakeoverCancel)?;
         self.click("TakeoverConfirm", Action::TakeoverConfirm)?;
-        // 设备信息
+        // 设备信息、移除确认与 O1 更多工具
         self.click("DeviceInfoClose", Action::ModalClose)?;
+        self.click("DeviceInfoRenameBtn", Action::DeviceInfoRename)?;
+        self.click("DeviceInfoRemoveBtn", Action::DeviceInfoRemove)?;
+        self.click("RemoveDeviceCancel", Action::ModalClose)?;
+        self.click("RemoveDeviceConfirm", Action::RemoveDeviceConfirm)?;
+        self.click("MoreToolFilesBtn", Action::MoreToolsPick(0))?;
+        self.click("MoreToolWatchBtn", Action::MoreToolsPick(1))?;
+        self.click("MoreToolTerminalBtn", Action::MoreToolsPick(2))?;
+        self.click("MoreToolPortmapBtn", Action::MoreToolsPick(3))?;
+        self.click("MoreToolInfoBtn", Action::MoreToolsPick(4))?;
+        self.click("MoreToolRenameBtn", Action::MoreToolsPick(5))?;
+        self.click("MoreToolRemoveBtn", Action::MoreToolsPick(6))?;
         // 安全锁定（流程在 client_lock.rs）
         self.switch_toggled("LockAutoAssistToggle", Action::LockAutoAssistToggled(true))?;
         self.switch_toggled("LockAutoStartToggle", Action::LockAutoStartToggled(true))?;
@@ -172,8 +195,14 @@ impl App {
 
     pub(crate) fn close_modal(&mut self) -> Result<()> {
         self.chrome.modal = None;
-        // 接管确认框关掉（取消、右上角 ×、或者被别的弹窗顶替）就不接管了
-        self.takeover_target = None;
+        // 接管确认框关掉（取消、右上角 ×、或者被别的弹窗顶替）就清掉接管目标、观看模式和待开工具栏
+        if self.takeover_target.take().is_some() {
+            self.pending_tool_tab = None;
+        }
+        self.takeover_watch_only = None;
+        self.device_info_target = None;
+        self.remove_target = None;
+        self.more_tools_target = None;
         for name in MODAL_SECRETS {
             if let Some(box_) = self.find_opt::<PasswordBox>(name) {
                 box_.SetPassword("")?;
@@ -190,7 +219,8 @@ impl App {
         self.set_visible("ModalOverlay", false)
     }
 
-    /// 「设备信息」弹窗：这台设备登录时上报的硬件与系统版本、此刻正在控制它的设备。
+    /// 「设备信息」弹窗：这台设备登录时上报的硬件与系统版本、此刻正在控制它的设备，
+    /// 并内嵌「修改备注」与「移除设备」动作入口。
     pub(crate) fn open_device_info(&mut self, device_id: &str) -> Result<()> {
         let Some(device) = self
             .devices
@@ -200,6 +230,8 @@ impl App {
         else {
             return Ok(());
         };
+        self.device_info_target = Some(device_id.to_string());
+        let is_local = self.auth.server_config().cached_device_id.as_deref() == Some(device_id);
         let or_dash = |text: &str| {
             let text = text.trim();
             if text.is_empty() {
@@ -208,6 +240,7 @@ impl App {
                 text.to_string()
             }
         };
+        let clean_mac = rc_win32core::net::sanitize_mac_address(&device.mac_address);
         self.label("DeviceInfoName", &self.device_name_of(&device))?;
         self.label(
             "DeviceInfoCode",
@@ -223,12 +256,13 @@ impl App {
             "DeviceInfoOs",
             &crate::biz::session::os_text(&device.os, &device.os_version),
         )?;
-        self.label("DeviceInfoMac", &or_dash(&device.mac_address))?;
+        self.label("DeviceInfoMac", &or_dash(clean_mac))?;
         self.label(
             "DeviceInfoVersion",
             &crate::biz::session::app_version_text(&device.app_version, &device.arch),
         )?;
-        // 正在被谁控制：以信令实时推送的名单为准，没有就退到拉设备列表时的快照
+        // 本机不可在详情弹窗内自我移除
+        self.set_visible("DeviceInfoRemoveBtn", !is_local)?;
         let controllers = self
             .controlled
             .get(device_id)
@@ -246,6 +280,66 @@ impl App {
             self.set_visible("DeviceInfoControllers", true)?;
         }
         self.open_modal(Modal::DeviceInfo, "设备信息")
+    }
+
+    /// 打开「移除设备」二次确认框。
+    pub(crate) fn open_remove_confirm(&mut self, device_id: &str) -> Result<()> {
+        let is_local = self.auth.server_config().cached_device_id.as_deref() == Some(device_id);
+        if is_local {
+            return self.show_toast("不能移除当前正在使用的本机设备");
+        }
+        let name = self
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .map(|d| self.device_name_of(d))
+            .unwrap_or_else(|| rc_client_core::server_config::format_device_id(device_id));
+        self.remove_target = Some(device_id.to_string());
+        self.label(
+            "RemoveDeviceMessage",
+            &format!("确定要从当前账号下移除「{name}」吗？"),
+        )?;
+        self.open_modal(Modal::RemoveConfirm, "移除设备")
+    }
+
+    /// 打开 O1「更多工具」模态菜单，按设备在线状态与桌面会话规则刷新可用项。
+    pub(crate) fn open_more_tools(&mut self, device_id: &str) -> Result<()> {
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let online = self
+            .online_override
+            .get(device_id)
+            .copied()
+            .unwrap_or(device.online);
+        let is_local = self.auth.server_config().cached_device_id.as_deref() == Some(device_id);
+        let name = self.device_name_of(&device);
+        let active_on_device = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.target_id == device_id && s.handle.is_running());
+        let watch_forbid = active_on_device;
+        self.more_tools_target = Some(device_id.to_string());
+        self.label(
+            "MoreToolsDeviceLabel",
+            &format!(
+                "{} · {}（{}）",
+                name,
+                rc_client_core::server_config::format_device_id(device_id),
+                if online { "在线" } else { "离线" }
+            ),
+        )?;
+        self.set_enabled("MoreToolFilesBtn", online)?;
+        self.set_enabled("MoreToolWatchBtn", online && !watch_forbid)?;
+        self.set_enabled("MoreToolTerminalBtn", online)?;
+        self.set_enabled("MoreToolPortmapBtn", online)?;
+        self.set_visible("MoreToolRemoveBtn", !is_local)?;
+        self.open_modal(Modal::MoreTools, "更多工具")
     }
 
     /// 按 core 错误目录建议的形式显示一个结构化错误（#3 统一错误回显）。
@@ -309,6 +403,8 @@ impl App {
         for name in [
             "AppTitle",
             "TitleLogo",
+            "TitleCopyWindow",
+            "TitleBell",
             "TitleMore",
             "TitleAccount",
             "TitleDivider",
@@ -330,14 +426,14 @@ impl App {
 
     /// 导航项图标：选中品牌蓝，其余深灰（底色与竖条由模板的选中态负责）。
     pub(crate) fn paint_nav_icons(&self, page: Page) -> Result<()> {
-        for (name, target) in [
-            ("NavDevicesIcon", Page::Devices),
-            ("NavAssistIcon", Page::Assist),
-            ("NavFavoritesIcon", Page::Favorites),
-            ("NavSettingsIcon", Page::Settings),
+        let all_selected = page == Page::Devices && self.sidebar_selected_device.is_none();
+        for (name, active) in [
+            ("NavDevicesIcon", all_selected),
+            ("NavAssistIcon", page == Page::Assist),
+            ("NavFavoritesIcon", page == Page::Favorites),
         ] {
             if let Some(icon) = self.find_opt::<IconElement>(name) {
-                let brush = widgets::solid_brush(if page == target {
+                let brush = widgets::solid_brush(if active {
                     NAV_ICON_ACTIVE
                 } else {
                     NAV_ICON_IDLE

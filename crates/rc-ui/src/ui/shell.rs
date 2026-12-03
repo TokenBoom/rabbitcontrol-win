@@ -39,10 +39,32 @@ pub fn take_foreground_gained() -> bool {
 /// 客户端安全锁定期间，关窗被拦下：App 把它变成解锁弹窗，而不是退出。
 static CLOSE_GUARD: AtomicBool = AtomicBool::new(false);
 static CLOSE_BLOCKED: AtomicBool = AtomicBool::new(false);
+/// 关闭主窗口时是否隐藏到系统托盘而不终止进程。
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
+/// 是否由用户或托盘触发「整应用强制退出」。
+static FORCE_EXIT: AtomicBool = AtomicBool::new(false);
 
 /// 开 / 关「关窗拦截」（客户端安全锁定用）。
 pub fn set_close_guard(on: bool) {
     CLOSE_GUARD.store(on, Ordering::SeqCst);
+}
+
+/// 同步「关闭主窗口时隐藏到系统托盘」策略开关。
+pub fn set_close_to_tray(on: bool) {
+    CLOSE_TO_TRAY.store(on, Ordering::SeqCst);
+}
+
+/// 主动请求整应用退出（跳过隐藏到托盘逻辑并置位整应用退出标志）。
+pub fn request_force_exit(hwnd: HWND) {
+    FORCE_EXIT.store(true, Ordering::SeqCst);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_CLOSE, None, None);
+    }
+}
+
+/// 查询当前消息循环是否以「整应用强制退出」方式结束（用于同步退出后台代理）。
+pub fn is_force_exit() -> bool {
+    FORCE_EXIT.load(Ordering::SeqCst)
 }
 
 /// 取出并清除「刚才有人想关窗但被拦下了」标记。
@@ -712,13 +734,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             PostMessageW(hwnd, UI_EVENT, None, None);
         }
         WM_CLOSE => {
-            if CLOSE_GUARD.load(Ordering::SeqCst) {
-                // 客户端安全锁定中：不退出，唤醒 App 去弹解锁框
+            if FORCE_EXIT.load(Ordering::SeqCst) {
+                PostQuitMessage(0);
+            } else if CLOSE_GUARD.load(Ordering::SeqCst) {
+                // 客户端安全锁定中：不隐藏/退出，唤醒 App 去弹解锁框
                 CLOSE_BLOCKED.store(true, Ordering::SeqCst);
                 PostMessageW(hwnd, UI_EVENT, None, None);
+            } else if CLOSE_TO_TRAY.load(Ordering::SeqCst) {
+                let _ = ShowWindow(hwnd, SW_HIDE);
             } else {
+                FORCE_EXIT.store(true, Ordering::SeqCst);
                 PostQuitMessage(0);
             }
+        }
+        _ if msg == rc_appcore::agent_ipc::GUI_QUIT_MSG => {
+            FORCE_EXIT.store(true, Ordering::SeqCst);
+            PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hwnd, msg, w, l),
     }

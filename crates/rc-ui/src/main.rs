@@ -11,7 +11,8 @@ use std::error::Error;
 use std::os::windows::process::CommandExt;
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, SW_RESTORE,
+    FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, SW_RESTORE,
+    SW_SHOW,
 };
 
 use windows::core::{HSTRING, PCWSTR};
@@ -21,14 +22,16 @@ use rc_appcore::agent_ipc::{self, GUI_WINDOW_CLASS as WINDOW_CLASS};
 /// 与后台被控进程握手的超时（它可能正在收尾一个远端会话）。
 const AGENT_HANDSHAKE_MS: u32 = 5_000;
 
-/// 进程级单实例守卫：已存在实例时唤起其窗口并返回 false。
+/// 进程级单实例守卫：已存在实例时唤起其窗口（含隐藏到托盘的状态）并返回 false。
 fn acquire_single_instance() -> bool {
     let class = HSTRING::from(WINDOW_CLASS);
     let existing = unsafe { FindWindowW(PCWSTR(class.as_wide().as_ptr()), None) };
     if existing.0 != 0 {
-        // 已有实例：激活窗口并退出。
         unsafe {
-            let _ = ShowWindow(existing, SW_RESTORE);
+            let _ = ShowWindow(existing, SW_SHOW);
+            if IsIconic(existing).as_bool() {
+                let _ = ShowWindow(existing, SW_RESTORE);
+            }
             let _ = SetForegroundWindow(existing);
         }
         return false;
@@ -136,6 +139,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     // （事件日志里是 InputHost.dll、0xc0000409）。
     if let Err(err) = app.shutdown() {
         tracing::warn!("[ui] 退出收尾出错：{err}");
+    }
+    if ui::shell::is_force_exit() {
+        let _ = agent_ipc::call(&agent_ipc::Request::Quit, 1500);
+        let _ = rc_appcore::daemon_ipc::standdown();
     }
     Ok(())
 }

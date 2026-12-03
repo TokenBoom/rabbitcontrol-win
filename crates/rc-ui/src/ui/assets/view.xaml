@@ -170,15 +170,46 @@
     </Storyboard>
   </Grid.Resources>
 
-  <!-- ===== 自绘标题栏（登录浮层覆盖时隐藏）：左边品牌；右边「更多 / 账号 / 新版本提醒 | 最小化 / 关闭」 ===== -->
+  <!-- ===== 自绘标题栏（登录浮层覆盖时隐藏）：左边品牌或 P1 设备上下文；右边「更多 / 账号 / 新版本提醒 | 最小化 / 关闭」 ===== -->
   <Grid>
     <Border x:Name="DragRegion" Background="Transparent"/>
-    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0" Spacing="8" IsHitTestVisible="False">
+    <StackPanel x:Name="TitleBrandRow" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0" Spacing="8" IsHitTestVisible="False">
       <Image x:Name="TitleLogo" Width="22" Height="22" Stretch="Uniform"/>
       <TextBlock x:Name="AppTitle" Text="RabbitControl" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}"/>
     </StackPanel>
+    <StackPanel x:Name="TitleP1Context" Orientation="Horizontal" VerticalAlignment="Center" Margin="44,0,0,0" Spacing="8" Visibility="Collapsed">
+      <Border x:Name="P1TitlePill" Background="#E7F8F0" CornerRadius="10" Padding="8,2" VerticalAlignment="Center" IsHitTestVisible="False">
+        <StackPanel Orientation="Horizontal" Spacing="5">
+          <Ellipse x:Name="P1TitleDot" Width="6" Height="6" Fill="#22B573" VerticalAlignment="Center"/>
+          <TextBlock x:Name="P1TitleStatus" Text="在线" FontSize="11" FontWeight="SemiBold" Foreground="#178A56" VerticalAlignment="Center"/>
+        </StackPanel>
+      </Border>
+      <TextBlock x:Name="P1TitleName" Text="" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="260" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" IsHitTestVisible="False"/>
+      <Border x:Name="P1TitleVerPill" Background="{ThemeResource FieldFillBrush}" CornerRadius="6" Padding="6,2" VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False">
+        <TextBlock x:Name="P1TitleVer" Text="" FontSize="11" FontFamily="Consolas" Foreground="{ThemeResource TextSecondaryBrush}"/>
+      </Border>
+      <Button x:Name="P1TitleMore" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" AutomationProperties.Name="设备更多操作" ToolTipService.ToolTip="更多工具">
+        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE712;" FontSize="13"/>
+      </Button>
+    </StackPanel>
     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,4,0">
-      <Button x:Name="TitleMore" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="更多" ToolTipService.ToolTip="更多">
+      <!-- 新版本提醒：有新版本时才出现，点了打开更新弹窗 -->
+      <Button x:Name="TitleUpdate" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="有新版本可用" ToolTipService.ToolTip="发现新版本，点击查看" Visibility="Collapsed">
+        <Grid Width="20" Height="20">
+          <Ellipse Fill="#22C55E"/>
+          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74A;" FontSize="11" Foreground="White"/>
+        </Grid>
+      </Button>
+      <Button x:Name="TitleCopyWindow" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="复制窗口" ToolTipService.ToolTip="多窗口">
+        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8C8;" FontSize="15"/>
+      </Button>
+      <Button x:Name="TitleBell" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="通知" ToolTipService.ToolTip="通知">
+        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xEA8F;" FontSize="15"/>
+      </Button>
+      <Button x:Name="TitleAccount" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="账号" ToolTipService.ToolTip="账号">
+        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE77B;" FontSize="16"/>
+      </Button>
+      <Button x:Name="TitleMore" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="菜单" ToolTipService.ToolTip="菜单">
         <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE700;" FontSize="16"/>
         <Button.Flyout>
           <MenuFlyout Placement="BottomEdgeAlignedRight" MenuFlyoutPresenterStyle="{StaticResource AppMenuPresenter}">
@@ -187,14 +218,19 @@
                 <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72E;"/>
               </MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
-            <MenuFlyoutItem x:Name="MenuFeedback" Text="提交反馈">
+            <MenuFlyoutItem x:Name="MenuSettings" Text="设置">
               <MenuFlyoutItem.Icon>
-                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8BD;"/>
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE713;"/>
               </MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
             <MenuFlyoutItem x:Name="MenuCheckUpdate" Text="检查更新">
               <MenuFlyoutItem.Icon>
                 <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE895;"/>
+              </MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
+            <MenuFlyoutItem x:Name="MenuFeedback" Text="提交反馈">
+              <MenuFlyoutItem.Icon>
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8BD;"/>
               </MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
             <MenuFlyoutSeparator/>
@@ -203,18 +239,14 @@
                 <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE946;"/>
               </MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
+            <MenuFlyoutSeparator/>
+            <MenuFlyoutItem x:Name="MenuQuitApp" Text="完全退出应用">
+              <MenuFlyoutItem.Icon>
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7E8;"/>
+              </MenuFlyoutItem.Icon>
+            </MenuFlyoutItem>
           </MenuFlyout>
         </Button.Flyout>
-      </Button>
-      <Button x:Name="TitleAccount" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="账号" ToolTipService.ToolTip="账号">
-        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE77B;" FontSize="16"/>
-      </Button>
-      <!-- 新版本提醒：有新版本时才出现，点了打开更新弹窗 -->
-      <Button x:Name="TitleUpdate" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="有新版本可用" ToolTipService.ToolTip="发现新版本，点击查看" Visibility="Collapsed">
-        <Grid Width="20" Height="20">
-          <Ellipse Fill="#22C55E"/>
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74A;" FontSize="11" Foreground="White"/>
-        </Grid>
       </Button>
       <Rectangle x:Name="TitleDivider" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center" Margin="10,0,8,0"/>
       <Button x:Name="Minimize" AutomationProperties.Name="最小化" Content="&#xE921;" Style="{StaticResource CaptionButton}"/>
@@ -229,44 +261,72 @@
       <ColumnDefinition Width="*"/>
     </Grid.ColumnDefinitions>
 
-    <!-- 侧栏（对齐 UU）：悬停浅灰；选中 = 灰底 + 紧贴窗口左缘的蓝色竖条，文字始终深色 -->
+    <!-- 侧栏（对齐 macOS 折叠分组结构）：我的设备（设备行 + 全部设备） / 远程协助（开始协助 + 收藏设备） -->
     <Border Background="{ThemeResource SidebarBackgroundBrush}" BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,0,1,0">
       <Grid>
         <Grid.RowDefinitions>
           <RowDefinition Height="10"/>
-          <RowDefinition Height="Auto"/>
           <RowDefinition Height="*"/>
           <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="1" Spacing="2">
-          <ToggleButton x:Name="NavDevices" Style="{StaticResource NavItem}">
-            <StackPanel Orientation="Horizontal" Spacing="12">
-              <FontIcon x:Name="NavDevicesIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="16" VerticalAlignment="Center"/>
-              <TextBlock Text="我的设备" VerticalAlignment="Center"/>
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <StackPanel Spacing="6" Margin="0,0,0,12">
+            <!-- 分组 1：我的设备 -->
+            <Button x:Name="SidebarDevicesToggle" Style="{StaticResource SidebarGroupButton}" AutomationProperties.Name="折叠或展开我的设备">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="15" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                <TextBlock Grid.Column="1" Text="我的设备" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                <FontIcon x:Name="SidebarDevicesChevron" Grid.Column="2" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70E;" FontSize="11" Foreground="{ThemeResource TextTertiaryBrush}" VerticalAlignment="Center"/>
+              </Grid>
+            </Button>
+            <StackPanel x:Name="SidebarDevicesHost" Spacing="2">
+              <StackPanel x:Name="SidebarDeviceRows" Spacing="2"/>
+              <ToggleButton x:Name="NavDevices" Style="{StaticResource NavItem}" Height="36" FontSize="13">
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                  <FontIcon x:Name="NavDevicesIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE80A;" FontSize="15" VerticalAlignment="Center"/>
+                  <TextBlock Text="全部设备" VerticalAlignment="Center"/>
+                </StackPanel>
+              </ToggleButton>
             </StackPanel>
-          </ToggleButton>
-          <ToggleButton x:Name="NavAssist" Style="{StaticResource NavItem}">
-            <StackPanel Orientation="Horizontal" Spacing="12">
-              <FontIcon x:Name="NavAssistIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE720;" FontSize="16" VerticalAlignment="Center"/>
-              <TextBlock Text="远程协助" VerticalAlignment="Center"/>
+
+            <!-- 分组 2：远程协助 -->
+            <Button x:Name="SidebarAssistToggle" Style="{StaticResource SidebarGroupButton}" Margin="8,6,8,2" AutomationProperties.Name="折叠或展开远程协助">
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE716;" FontSize="15" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                <TextBlock Grid.Column="1" Text="远程协助" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                <FontIcon x:Name="SidebarAssistChevron" Grid.Column="2" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70E;" FontSize="11" Foreground="{ThemeResource TextTertiaryBrush}" VerticalAlignment="Center"/>
+              </Grid>
+            </Button>
+            <StackPanel x:Name="SidebarAssistHost" Spacing="2">
+              <ToggleButton x:Name="NavAssist" Style="{StaticResource NavItem}" Height="36" FontSize="13">
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                  <FontIcon x:Name="NavAssistIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE720;" FontSize="15" VerticalAlignment="Center"/>
+                  <TextBlock Text="开始协助" VerticalAlignment="Center"/>
+                </StackPanel>
+              </ToggleButton>
+              <ToggleButton x:Name="NavFavorites" Style="{StaticResource NavItem}" Height="36" FontSize="13">
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                  <FontIcon x:Name="NavFavoritesIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE735;" FontSize="15" VerticalAlignment="Center"/>
+                  <TextBlock Text="收藏设备" VerticalAlignment="Center"/>
+                </StackPanel>
+              </ToggleButton>
             </StackPanel>
-          </ToggleButton>
-          <ToggleButton x:Name="NavFavorites" Style="{StaticResource NavItem}">
-            <StackPanel Orientation="Horizontal" Spacing="12">
-              <FontIcon x:Name="NavFavoritesIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE735;" FontSize="16" VerticalAlignment="Center"/>
-              <TextBlock Text="收藏设备" VerticalAlignment="Center"/>
-            </StackPanel>
-          </ToggleButton>
-          <ToggleButton x:Name="NavSettings" Style="{StaticResource NavItem}">
-            <StackPanel Orientation="Horizontal" Spacing="12">
-              <FontIcon x:Name="NavSettingsIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE713;" FontSize="16" VerticalAlignment="Center"/>
-              <TextBlock Text="设置" VerticalAlignment="Center"/>
-            </StackPanel>
-          </ToggleButton>
-        </StackPanel>
-        <!-- 页脚只放服务连接状态；账号与退出登录在右上角的账号弹窗里 -->
-        <Border Grid.Row="3" BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,1,0,0" Padding="14,12">
+          </StackPanel>
+        </ScrollViewer>
+
+        <!-- 页脚放信令连接状态 -->
+        <Border Grid.Row="2" BorderBrush="{ThemeResource DividerBrush}" BorderThickness="0,1,0,0" Padding="14,12">
           <StackPanel Orientation="Horizontal" Spacing="8">
             <Ellipse x:Name="StatusDot" Width="7" Height="7" Fill="{ThemeResource OfflineBrush}" VerticalAlignment="Center"/>
             <TextBlock x:Name="StatusText" Text="信令连接中…" Style="{StaticResource CaptionText}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
@@ -275,55 +335,217 @@
       </Grid>
     </Border>
 
-    <!-- 内容区：比侧栏更浅的底；顶上留给安全锁定横幅（没锁定时收起，不占高度） -->
+    <!-- 内容区：顶部全局横幅堆叠 + 下方多页面切换 -->
     <Grid Grid.Column="1" Background="{ThemeResource PageBackgroundBrush}">
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto"/>
         <RowDefinition Height="*"/>
       </Grid.RowDefinitions>
 
-      <!-- 安全锁定横幅：锁定期间每个页面顶上都有一条，设置类控件全部禁用 -->
-      <Border x:Name="LockBanner" CornerRadius="12" Margin="24,16,24,0" Padding="16,10" Background="{ThemeResource AccentSoftBrush}" BorderBrush="#CFDDFF" BorderThickness="1" Visibility="Collapsed">
-        <Border.RenderTransform>
-          <CompositeTransform/>
-        </Border.RenderTransform>
-        <Grid ColumnSpacing="12">
-          <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*"/>
-            <ColumnDefinition Width="Auto"/>
-          </Grid.ColumnDefinitions>
-          <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72E;" FontSize="15" Foreground="{ThemeResource AccentStrongBrush}" VerticalAlignment="Center"/>
-            <TextBlock Text="客户端已安全锁定" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
-            <TextBlock Text="锁定期间不能修改设置、也不能退出客户端；发起远程控制不受影响" Style="{StaticResource CaptionText}" VerticalAlignment="Center"/>
-          </StackPanel>
-          <Button x:Name="LockBannerUnlock" Grid.Column="1" Content="立即解锁" Style="{StaticResource OutlineButton}" Height="30" VerticalAlignment="Center"/>
-        </Grid>
-      </Border>
+      <StackPanel Grid.Row="0">
+        <!-- 安全锁定横幅：锁定期间每个页面顶上都有一条，设置类控件全部禁用 -->
+        <Border x:Name="LockBanner" CornerRadius="12" Margin="24,12,24,0" Padding="16,10" Background="{ThemeResource AccentSoftBrush}" BorderBrush="#CFDDFF" BorderThickness="1" Visibility="Collapsed">
+          <Border.RenderTransform>
+            <CompositeTransform/>
+          </Border.RenderTransform>
+          <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72E;" FontSize="15" Foreground="{ThemeResource AccentStrongBrush}" VerticalAlignment="Center"/>
+              <TextBlock Text="客户端已安全锁定" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+              <TextBlock Text="锁定期间不能修改设置、也不能退出客户端；发起远程控制不受影响" Style="{StaticResource CaptionText}" VerticalAlignment="Center"/>
+            </StackPanel>
+            <Button x:Name="LockBannerUnlock" Grid.Column="1" Content="立即解锁" Style="{StaticResource OutlineButton}" Height="30" VerticalAlignment="Center"/>
+          </Grid>
+        </Border>
 
-      <!-- 我的设备：只有列表。本机的验证码 / 开关属于「远程协助」页（与 UU / ToDesk 一致） -->
+        <!-- 后台更新就绪重启提示横幅（存在活跃远控时不强退） -->
+        <Border x:Name="UpdateRestartBanner" CornerRadius="12" Margin="24,12,24,0" Padding="16,10" Background="#EEF7FF" BorderBrush="#BFD9FF" BorderThickness="1" Visibility="Collapsed">
+          <Grid ColumnSpacing="10">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72C;" FontSize="14" Foreground="{ThemeResource AccentStrongBrush}" VerticalAlignment="Center"/>
+              <TextBlock x:Name="UpdateRestartBannerText" Text="应用已在后台更新至新版，当前远控结束后重启即可生效" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <Button x:Name="UpdateRestartNowBtn" Content="立即重启" Style="{StaticResource PrimaryButton}" Height="28" Padding="12,0" FontSize="12"/>
+              <Button x:Name="UpdateRestartDismissBtn" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" AutomationProperties.Name="暂不提醒">
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE711;" FontSize="12"/>
+              </Button>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- 全局「本机被控中」状态横幅与可展开控制端详情抽屉 -->
+        <Border x:Name="HostBanner" Margin="24,12,24,0" CornerRadius="12" Background="{ThemeResource BannerGradient}" Padding="16,12" Visibility="Collapsed">
+          <Border.RenderTransform>
+            <CompositeTransform/>
+          </Border.RenderTransform>
+          <StackPanel>
+            <Grid ColumnSpacing="12">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <Ellipse Width="8" Height="8" Fill="{ThemeResource TextOnPrimaryBrush}" VerticalAlignment="Center"/>
+                <Border Background="#2DFFFFFF" CornerRadius="6" Padding="8,2" VerticalAlignment="Center">
+                  <TextBlock Text="本机被控中" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextOnPrimaryBrush}"/>
+                </Border>
+                <TextBlock x:Name="BannerTimer" Text="00:00:00" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource TextOnPrimaryBrush}" VerticalAlignment="Center" FontFamily="Consolas"/>
+                <TextBlock x:Name="BannerSub" Text="当前有 0 台设备正在控制此电脑" FontSize="12" Foreground="#DCE7FF" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+              </StackPanel>
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button x:Name="BannerExpand" Style="{StaticResource SecondaryButton}" Height="30" Padding="12,0" FontSize="12" Background="#28FFFFFF" BorderBrush="#44FFFFFF" Foreground="{ThemeResource TextOnPrimaryBrush}">
+                  <StackPanel Orientation="Horizontal" Spacing="6">
+                    <TextBlock x:Name="BannerExpandLabel" Text="详情" Foreground="White" VerticalAlignment="Center"/>
+                    <FontIcon x:Name="BannerExpandChevron" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70D;" FontSize="10" Foreground="White" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </Button>
+                <Button x:Name="BannerDisconnect" Content="断开所有远控" Style="{StaticResource SecondaryButton}" Height="30" Padding="12,0" FontSize="12" Background="#33FFFFFF" BorderBrush="#55FFFFFF" Foreground="{ThemeResource TextOnPrimaryBrush}"/>
+              </StackPanel>
+            </Grid>
+            <Border x:Name="HostBannerDrawer" Margin="0,10,0,0" Padding="12" CornerRadius="10" Background="#1D000000" Visibility="Collapsed">
+              <StackPanel x:Name="HostBannerGroups" Spacing="10"/>
+            </Border>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+
+      <!-- P1 单设备详情与控制主面 -->
+      <Grid x:Name="DeviceDetailPage" Grid.Row="1" Visibility="Collapsed">
+        <Grid.RenderTransform>
+          <CompositeTransform/>
+        </Grid.RenderTransform>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- 被控状态横幅（当选中设备正在被 1 台以上控制端接入时显示） -->
+        <Border x:Name="P1BannerWrap" Margin="24,16,24,0" CornerRadius="12" Background="#EEF4FF" BorderBrush="#C7D9FF" BorderThickness="1" Padding="14,10" Visibility="Collapsed">
+          <StackPanel Spacing="8">
+            <Grid ColumnSpacing="10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Ellipse Width="7" Height="7" Fill="{ThemeResource PrimaryBrush}" VerticalAlignment="Center"/>
+                <TextBlock x:Name="P1BannerText" Text="当前有 1 台设备正在控制此设备" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+              </StackPanel>
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button x:Name="P1BannerToggle" Style="{StaticResource SecondaryButton}" Height="28" Padding="10,0" FontSize="12">
+                  <StackPanel Orientation="Horizontal" Spacing="4">
+                    <TextBlock x:Name="P1BannerToggleLabel" Text="详情" VerticalAlignment="Center"/>
+                    <FontIcon x:Name="P1BannerChevron" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center"/>
+                  </StackPanel>
+                </Button>
+                <Button x:Name="P1BannerDisconnectAll" Content="断开全部远控" Style="{StaticResource OutlineButton}" Height="28" Padding="10,0" FontSize="12"/>
+              </StackPanel>
+            </Grid>
+            <StackPanel x:Name="P1ControllersPanel" Spacing="6" Visibility="Collapsed"/>
+          </StackPanel>
+        </Border>
+
+        <!-- 中央桌面预览卡 -->
+        <Grid Grid.Row="1" Padding="24,18">
+          <Border x:Name="P1PreviewCard" MaxWidth="660" Height="340" CornerRadius="16" Background="#0F172A" BorderBrush="#CBD5E1" BorderThickness="1" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <Grid>
+              <Image x:Name="P1WallpaperImage" Stretch="UniformToFill" Visibility="Collapsed"/>
+              <Border>
+                <Border.Background>
+                  <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#880F172A" Offset="0"/>
+                    <GradientStop Color="#CC0F172A" Offset="1"/>
+                  </LinearGradientBrush>
+                </Border.Background>
+              </Border>
+              <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12" Padding="28,20">
+                <Border x:Name="P1SessionActiveBadge" Background="#1E22B573" BorderBrush="#4422B573" BorderThickness="1" CornerRadius="12" Padding="12,4" HorizontalAlignment="Center" Visibility="Collapsed">
+                  <TextBlock Text="已建立远程连接" FontSize="12" FontWeight="SemiBold" Foreground="#86EFAC"/>
+                </Border>
+                <Border x:Name="P1PreviewIconBadge" Width="56" Height="56" CornerRadius="16" Background="#22FFFFFF" HorizontalAlignment="Center">
+                  <FontIcon x:Name="P1PreviewIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="24" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
+                <StackPanel Spacing="4">
+                  <TextBlock x:Name="P1Watermark" Text="" FontSize="18" FontWeight="SemiBold" Foreground="White" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="480"/>
+                  <TextBlock x:Name="P1PreviewHint" Text="尚未连接过该设备" FontSize="13" Foreground="#CBD5E1" HorizontalAlignment="Center"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" Margin="0,4,0,0">
+                  <Button x:Name="P1EnterDesktopBtn" Content="进入桌面 →" Style="{StaticResource PrimaryButton}" Height="40" MinWidth="148" CornerRadius="10"/>
+                  <Button x:Name="P1FocusSessionBtn" Content="显示远控窗口" Style="{StaticResource PrimaryButton}" Height="40" MinWidth="148" CornerRadius="10" Visibility="Collapsed"/>
+                  <Button x:Name="P1WolBtn" Content="唤醒此设备" Style="{StaticResource SecondaryButton}" Height="40" MinWidth="136" CornerRadius="10" Visibility="Collapsed"/>
+                </StackPanel>
+              </StackPanel>
+            </Grid>
+          </Border>
+        </Grid>
+
+        <!-- 底部 5 项工具快捷栏 -->
+        <Border Grid.Row="2" Style="{StaticResource CardBorder}" Margin="24,0,24,20" Padding="10,8" HorizontalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <Button x:Name="P1ToolFiles" Style="{StaticResource LightGhostIconButton}" Width="Auto" Height="38" Padding="14,0">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8B7;" FontSize="14"/>
+                <TextBlock Text="文件传输" FontSize="13" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <Button x:Name="P1ToolWatch" Style="{StaticResource LightGhostIconButton}" Width="Auto" Height="38" Padding="14,0">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE890;" FontSize="14"/>
+                <TextBlock Text="观看模式" FontSize="13" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <Button x:Name="P1ToolTerminal" Style="{StaticResource LightGhostIconButton}" Width="Auto" Height="38" Padding="14,0">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE756;" FontSize="14"/>
+                <TextBlock Text="远程终端" FontSize="13" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <Button x:Name="P1ToolPortmap" Style="{StaticResource LightGhostIconButton}" Width="Auto" Height="38" Padding="14,0">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE968;" FontSize="14"/>
+                <TextBlock Text="端口映射" FontSize="13" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+            <Button x:Name="P1ToolMore" Style="{StaticResource LightGhostIconButton}" Width="Auto" Height="38" Padding="14,0">
+              <StackPanel Orientation="Horizontal" Spacing="8">
+                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE712;" FontSize="14"/>
+                <TextBlock Text="更多工具" FontSize="13" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Button>
+          </StackPanel>
+        </Border>
+      </Grid>
+
+      <!-- P3 全部设备（电脑 / 手机平板折叠分组 + 严格禁跳守卫） -->
       <Grid x:Name="DevicesPage" Grid.Row="1" Visibility="Collapsed">
         <Grid.RenderTransform>
           <CompositeTransform/>
         </Grid.RenderTransform>
         <Grid.RowDefinitions>
           <RowDefinition Height="Auto"/>
-          <RowDefinition Height="Auto"/>
           <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
-        <!-- 页头：标题 + 状态；右边搜索与刷新（服务器地址只在登录页与设置页出现，首页不放） -->
+        <!-- 页头：标题 + 状态；右边搜索与刷新 -->
         <Grid Margin="24,20,24,12">
           <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-            <TextBlock Text="我的设备" Style="{StaticResource DisplayText}"/>
+            <TextBlock Text="全部设备" Style="{StaticResource DisplayText}"/>
             <TextBlock x:Name="DevicesStatus" VerticalAlignment="Center" Style="{StaticResource CaptionText}"
                        Foreground="{ThemeResource PrimaryBrush}" MaxWidth="380" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
           </StackPanel>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="8">
-            <!-- 文本框自己就是这个药丸（图标叠在左侧留白上）：聚焦描边沿圆角画一圈，清除按钮也落在框内 -->
             <Grid Width="220">
               <TextBox x:Name="DeviceSearch" Style="{StaticResource SoftTextBox}" PlaceholderText="搜索设备名或 ID" FontSize="13"
                        Padding="33,0,7,0" AutomationProperties.Name="搜索设备"/>
-              <!-- 图标必须放在 TextBox 之后，否则会被 TextBox 的填充背景遮住 -->
               <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" FontSize="13" Foreground="{ThemeResource TextTertiaryBrush}"
                         VerticalAlignment="Center" HorizontalAlignment="Left" Margin="12,0,0,0" IsHitTestVisible="False"/>
             </Grid>
@@ -333,31 +555,34 @@
           </StackPanel>
         </Grid>
 
-        <!-- 被控中横幅（M5：被控会话进行中展开） -->
-        <Border x:Name="HostBanner" Grid.Row="1" Margin="24,0,24,12" CornerRadius="12" Background="{ThemeResource BannerGradient}" Padding="20,12" Visibility="Collapsed">
-          <Border.RenderTransform>
-            <CompositeTransform/>
-          </Border.RenderTransform>
-          <Grid>
-            <Grid.ColumnDefinitions>
-              <ColumnDefinition Width="*"/>
-              <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
-            <StackPanel Orientation="Horizontal" Spacing="14">
-              <Ellipse Width="8" Height="8" Fill="{ThemeResource TextOnPrimaryBrush}" VerticalAlignment="Center"/>
-              <TextBlock Text="本机被控中" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextOnPrimaryBrush}" VerticalAlignment="Center"/>
-              <TextBlock x:Name="BannerTimer" Text="00:00:00" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextOnPrimaryBrush}" VerticalAlignment="Center" FontFamily="Consolas"/>
-              <TextBlock x:Name="BannerSub" Text="" FontSize="12" Foreground="#D8E4FF" VerticalAlignment="Center"/>
-            </StackPanel>
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-              <Button x:Name="BannerDisconnect" Content="断开所有远程" Style="{StaticResource SecondaryButton}" Height="32" Background="#33FFFFFF" BorderBrush="#55FFFFFF" Foreground="{ThemeResource TextOnPrimaryBrush}"/>
-            </StackPanel>
-          </Grid>
-        </Border>
-
-        <Grid Grid.Row="2">
+        <Grid Grid.Row="1">
           <ScrollViewer Padding="24,0,24,24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-            <StackPanel x:Name="DeviceListHost" Spacing="10"/>
+            <StackPanel x:Name="DeviceListHost" Spacing="14">
+              <StackPanel x:Name="P3DesktopGroup" Spacing="8" Visibility="Collapsed">
+                <Button x:Name="P3DesktopToggle" Style="{StaticResource SidebarGroupButton}" Margin="0" Padding="4,4" AutomationProperties.Name="折叠或展开电脑设备分组">
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <FontIcon x:Name="P3DesktopChevron" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70E;" FontSize="11" Foreground="{ThemeResource TextTertiaryBrush}" VerticalAlignment="Center"/>
+                    <TextBlock Text="电脑" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                    <Border Background="{ThemeResource FieldFillBrush}" CornerRadius="9" Padding="7,1" VerticalAlignment="Center">
+                      <TextBlock x:Name="P3DesktopCount" Text="0" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}"/>
+                    </Border>
+                  </StackPanel>
+                </Button>
+                <StackPanel x:Name="P3DesktopList" Spacing="10"/>
+              </StackPanel>
+              <StackPanel x:Name="P3MobileGroup" Spacing="8" Visibility="Collapsed">
+                <Button x:Name="P3MobileToggle" Style="{StaticResource SidebarGroupButton}" Margin="0" Padding="4,4" AutomationProperties.Name="折叠或展开手机与平板设备分组">
+                  <StackPanel Orientation="Horizontal" Spacing="8">
+                    <FontIcon x:Name="P3MobileChevron" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70E;" FontSize="11" Foreground="{ThemeResource TextTertiaryBrush}" VerticalAlignment="Center"/>
+                    <TextBlock Text="手机 / 平板" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                    <Border Background="{ThemeResource FieldFillBrush}" CornerRadius="9" Padding="7,1" VerticalAlignment="Center">
+                      <TextBlock x:Name="P3MobileCount" Text="0" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}"/>
+                    </Border>
+                  </StackPanel>
+                </Button>
+                <StackPanel x:Name="P3MobileList" Spacing="10"/>
+              </StackPanel>
+            </StackPanel>
           </ScrollViewer>
           <StackPanel x:Name="DevicesEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" IsHitTestVisible="False">
             <Border Style="{StaticResource EmptyStateIcon}" HorizontalAlignment="Center">
@@ -382,6 +607,27 @@
         <ScrollViewer Grid.Row="1" Padding="24,0,24,24" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
           <StackPanel Spacing="14">
 
+            <!-- 活跃会话快捷栏（P2 远控连接建立后显示） -->
+            <Border x:Name="P2SessionBar" CornerRadius="12" Background="#EEF4FF" BorderBrush="#C7D9FF" BorderThickness="1" Padding="14,10" Visibility="Collapsed">
+              <Grid ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                  <Ellipse Width="7" Height="7" Fill="#22B573" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="P2SessionPeerText" Text="已建立远程会话" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                  <Button x:Name="P2BarFilesBtn" Content="文件传输" Style="{StaticResource SecondaryButton}" Height="28" Padding="10,0" FontSize="12"/>
+                  <Button x:Name="P2BarTerminalBtn" Content="终端" Style="{StaticResource SecondaryButton}" Height="28" Padding="10,0" FontSize="12"/>
+                  <Button x:Name="P2BarPortmapBtn" Content="端口映射" Style="{StaticResource SecondaryButton}" Height="28" Padding="10,0" FontSize="12"/>
+                  <Button x:Name="P2BarFocusBtn" Content="显示远控窗口" Style="{StaticResource PrimaryButton}" Height="28" Padding="10,0" FontSize="12"/>
+                  <Button x:Name="P2BarDisconnectBtn" Content="断开远控" Style="{StaticResource DangerLinkButton}" Height="28" Padding="8,0" FontSize="12"/>
+                </StackPanel>
+              </Grid>
+            </Border>
+
             <!-- 本设备：标题行（总开关在右）+ 分隔线 + 设备 ID / 验证方式 / 复制并分享 -->
             <Border Style="{StaticResource SectionCardBorder}">
               <StackPanel>
@@ -402,14 +648,21 @@
                   </Grid.ColumnDefinitions>
                   <StackPanel Spacing="4" VerticalAlignment="Center">
                     <TextBlock Text="本设备ID" Style="{StaticResource CaptionText}"/>
-                    <TextBlock x:Name="LocalIdText" Text="··· ··· ···" FontSize="30" FontWeight="Bold" Foreground="{ThemeResource TextPrimaryBrush}"/>
+                    <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                      <TextBlock x:Name="LocalIdText" Text="··· ··· ···" FontSize="30" FontWeight="Bold" Foreground="{ThemeResource TextPrimaryBrush}"/>
+                      <Button x:Name="AssistRefreshIdBtn" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="刷新设备 ID" ToolTipService.ToolTip="更换新的设备 ID">
+                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72C;" FontSize="14"/>
+                      </Button>
+                    </StackPanel>
+                    <TextBlock x:Name="P2LanSub" Text="" FontFamily="Consolas" Style="{StaticResource CaptionText}" Visibility="Collapsed"/>
                   </StackPanel>
-                  <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Center" MinWidth="236">
+                  <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Center" MinWidth="248">
                     <StackPanel Orientation="Horizontal" Spacing="10">
                       <TextBlock Text="验证方式" Style="{StaticResource CaptionText}" VerticalAlignment="Center"/>
-                      <ComboBox x:Name="HostVerifyMode" Width="168" SelectedIndex="0" Style="{StaticResource SoftComboBox}" FontSize="13">
+                      <ComboBox x:Name="HostVerifyMode" Width="184" SelectedIndex="0" Style="{StaticResource SoftComboBox}" FontSize="13">
                         <ComboBoxItem Content="仅使用临时验证码"/>
                         <ComboBoxItem Content="仅使用自定义密码"/>
+                        <ComboBoxItem Content="无密码（仅机主审批）"/>
                       </ComboBox>
                     </StackPanel>
                     <StackPanel Orientation="Horizontal" Spacing="2">
@@ -433,18 +686,18 @@
               </StackPanel>
             </Border>
 
-            <!-- 远控伙伴设备：标题 + 说明 + 分隔线 + 伙伴 ID 与连接 -->
+            <!-- 远控伙伴设备：标题 + 说明 + 分隔线 + 伙伴 ID 或 IP:端口 与连接 -->
             <Border Style="{StaticResource SectionCardBorder}">
               <StackPanel>
                 <StackPanel Padding="20,12" Spacing="2">
                   <TextBlock Text="远控伙伴设备" FontSize="16" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}"/>
-                  <TextBlock Text="通过伙伴设备的设备 ID 发起远程控制" Style="{StaticResource CaptionText}"/>
+                  <TextBlock Text="通过 9 位设备码或局域网/公网 IP:端口发起远程控制" Style="{StaticResource CaptionText}"/>
                 </StackPanel>
                 <Border Height="1" Background="{ThemeResource DividerBrush}"/>
                 <StackPanel Padding="20,14" Spacing="8">
-                  <TextBlock Text="伙伴的设备ID" Style="{StaticResource CaptionText}"/>
+                  <TextBlock Text="目标设备码或 IP:端口" Style="{StaticResource CaptionText}"/>
                   <StackPanel Orientation="Horizontal" Spacing="12">
-                    <TextBox x:Name="PeerCodeBox" Style="{StaticResource SoftTextBox}" PlaceholderText="请输入设备 ID" MaxLength="11" Width="260" Height="42" FontSize="15" FontFamily="Consolas"/>
+                    <TextBox x:Name="PeerCodeBox" Style="{StaticResource SoftTextBox}" PlaceholderText="请输入 9 位设备码或 IP:端口" MaxLength="64" Width="280" Height="42" FontSize="15" FontFamily="Consolas"/>
                     <Button x:Name="ConnectPeerButton" Content="连接" Style="{StaticResource PrimaryButton}" Height="42" MinWidth="112" CornerRadius="10" IsEnabled="False"/>
                     <Button x:Name="PeerAdvancedButton" Content="高级选项" Style="{StaticResource LinkButton}" Height="42"/>
                   </StackPanel>
@@ -591,6 +844,23 @@
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <StackPanel Spacing="2">
+                  <TextBlock Text="默认画质模式" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="控制远程端时的编解码与帧率偏好策略（自动均衡 / 办公清晰 / 游戏模式）" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ComboBox x:Name="DefaultCodecPrefBox" Grid.Column="1" Width="150" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
+                  <ComboBoxItem Content="自动均衡"/>
+                  <ComboBoxItem Content="办公清晰"/>
+                  <ComboBoxItem Content="游戏模式"/>
+                </ComboBox>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
                   <TextBlock Text="开机自动启动（后台服务）" Style="{StaticResource BodyText}"/>
                   <TextBlock x:Name="AutoStartCaption" Text="注册系统服务实现开机自启与提权代理；开启时弹 UAC 授权" Style="{StaticResource CaptionText}"/>
                 </StackPanel>
@@ -608,6 +878,69 @@
                   <TextBlock x:Name="WolCaption" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
                 </StackPanel>
                 <ToggleSwitch x:Name="WolToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="让本机保持唤醒状态" Style="{StaticResource BodyText}"/>
+                  <TextBlock x:Name="KeepAwakeCaption" Text="定时阻止电脑进入睡眠状态，确保设置时长内可随时远程访问" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ComboBox x:Name="KeepAwakeBox" Grid.Column="1" Width="150" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
+                  <ComboBoxItem Content="永不"/>
+                  <ComboBoxItem Content="10 分钟"/>
+                  <ComboBoxItem Content="30 分钟"/>
+                  <ComboBoxItem Content="1 小时"/>
+                </ComboBox>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="关闭主窗口时" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="隐藏到系统托盘可维持活跃会话；托盘菜单可随时「退出」" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ComboBox x:Name="CloseWindowBox" Grid.Column="1" Width="150" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
+                  <ComboBoxItem Content="隐藏到系统托盘"/>
+                  <ComboBoxItem Content="完全退出应用"/>
+                </ComboBox>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2" VerticalAlignment="Center">
+                  <TextBlock Text="文件传输存储目录" Style="{StaticResource BodyText}"/>
+                  <TextBlock x:Name="FileTransferDirCaption" Text="默认下载目录" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                  <Button x:Name="ChooseFileTransferDirBtn" Content="选择目录…" Style="{StaticResource SecondaryButton}" Height="32"/>
+                  <Button x:Name="ResetFileTransferDirBtn" Content="恢复默认" Style="{StaticResource SecondaryButton}" Height="32"/>
+                </StackPanel>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2" VerticalAlignment="Center">
+                  <TextBlock Text="完全退出 RabbitControl" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="同时停止主界面、后台托管服务与全部活跃远控会话" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <Button x:Name="SettingsQuitAppBtn" Grid.Column="1" Content="完全退出" Style="{StaticResource SecondaryButton}" Height="32"/>
               </Grid>
             </Border>
             <!-- 日志：开关 / 级别 / 保留时间，加打开目录、导出、清空。设置落在 ui-prefs.json，
@@ -885,6 +1218,54 @@
                 <TextBlock x:Name="ProxyStatus" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
               </StackPanel>
             </Border>
+            <TextBlock Text="连接策略与更新加速" Style="{StaticResource CaptionText}" Margin="0,8,0,6"/>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="默认连接模式" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="新建远控连接时默认采用的链路传输策略" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ComboBox x:Name="DefaultConnModeBox" Grid.Column="1" Width="150" SelectedIndex="0" Style="{StaticResource SoftComboBox}">
+                  <ComboBoxItem Content="自动"/>
+                  <ComboBoxItem Content="仅 P2P"/>
+                  <ComboBoxItem Content="TCP 中继"/>
+                </ComboBox>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="UPnP / NAT-PMP 自动端口映射" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="自动请求路由器映射本机端口，提升跨网 P2P 直连成功率" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="UpnpToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <StackPanel Spacing="10">
+                <StackPanel Spacing="2">
+                  <TextBlock Text="更新镜像加速前缀" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="可选 HTTPS 镜像前缀（如 https://gh-proxy.com/）；留空则直连 GitHub" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <Grid ColumnSpacing="8">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <TextBox x:Name="UpdateMirrorUrlBox" Style="{StaticResource SoftTextBox}" Height="36" FontSize="13" PlaceholderText="留空为直连 GitHub"/>
+                  <Button x:Name="UpdateMirrorSaveBtn" Grid.Column="1" Content="保存" Style="{StaticResource SecondaryButton}" Height="36"/>
+                </Grid>
+                <TextBlock x:Name="UpdateMirrorStatus" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+              </StackPanel>
+            </Border>
             <TextBlock x:Name="CurrentServerCaption" Style="{StaticResource CaptionText}" Margin="0,2"/>
           </StackPanel>
         </StackPanel>
@@ -1116,7 +1497,36 @@
                 <TextBlock x:Name="DeviceInfoVersion" Grid.Row="5" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
               </Grid>
               <TextBlock Text="硬件信息在设备上次登录时上报；旧版客户端显示为「—」" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
-              <Button x:Name="DeviceInfoClose" Content="关闭" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Right" MinWidth="88"/>
+              <Grid Margin="0,4,0,0">
+                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
+                  <Button x:Name="DeviceInfoRenameBtn" Content="修改备注" Style="{StaticResource SecondaryButton}"/>
+                  <Button x:Name="DeviceInfoRemoveBtn" Content="移除设备" Style="{StaticResource DangerLinkButton}" Height="36" Padding="12,0"/>
+                </StackPanel>
+                <Button x:Name="DeviceInfoClose" Content="关闭" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right" MinWidth="88"/>
+              </Grid>
+            </StackPanel>
+
+            <!-- 移除设备确认 -->
+            <StackPanel x:Name="ModalRemoveConfirm" Spacing="12" Visibility="Collapsed">
+              <TextBlock x:Name="RemoveDeviceMessage" Text="" FontSize="14" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" MaxWidth="380"/>
+              <TextBlock Text="移除后将解除与当前账号的绑定关系，可在该设备重新登录后恢复。" Style="{StaticResource CaptionText}" TextWrapping="Wrap" MaxWidth="380"/>
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,6,0,0">
+                <Button x:Name="RemoveDeviceCancel" Content="取消" Style="{StaticResource SecondaryButton}" MinWidth="88"/>
+                <Button x:Name="RemoveDeviceConfirm" Content="确认移除" Style="{StaticResource PrimaryButton}" MinWidth="104"/>
+              </StackPanel>
+            </StackPanel>
+
+            <!-- O1 更多工具弹窗 -->
+            <StackPanel x:Name="ModalMoreTools" Spacing="10" Visibility="Collapsed">
+              <TextBlock x:Name="MoreToolsDeviceLabel" Text="" Style="{StaticResource CaptionText}" TextTrimming="CharacterEllipsis"/>
+              <Button x:Name="MoreToolFilesBtn" Content="文件传输" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
+              <Button x:Name="MoreToolWatchBtn" Content="观看模式" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
+              <Button x:Name="MoreToolTerminalBtn" Content="远程终端" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
+              <Button x:Name="MoreToolPortmapBtn" Content="端口映射" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
+              <Border Height="1" Background="{ThemeResource DividerBrush}" Margin="0,2"/>
+              <Button x:Name="MoreToolInfoBtn" Content="设备详情" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
+              <Button x:Name="MoreToolRenameBtn" Content="修改备注" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
+              <Button x:Name="MoreToolRemoveBtn" Content="移除设备" Style="{StaticResource DangerLinkButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="36"/>
             </StackPanel>
 
             <!-- 关于 -->
@@ -1171,71 +1581,168 @@
         <Ellipse x:Name="StartupDot3" Width="6" Height="6" Fill="{ThemeResource PrimaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,1,0" Opacity="0.3"/>
       </Grid>
     </StackPanel>
-    <!-- 登录视图：定宽居中（窗口恒 1000×660 逻辑尺寸，内容必容纳，无需滚动） -->
-    <StackPanel x:Name="LoginView" Width="360" HorizontalAlignment="Center" VerticalAlignment="Center">
+    <!-- 门禁 2：账号登录 / 注册 -->
+    <StackPanel x:Name="LoginView" Width="380" HorizontalAlignment="Center" VerticalAlignment="Center">
       <!-- 品牌 logo 区域 -->
-      <StackPanel HorizontalAlignment="Center" Margin="0,0,0,24">
-        <Image x:Name="BrandLogo" Width="80" Height="80" HorizontalAlignment="Center" Margin="0,0,0,4"/>
-        <TextBlock Text="RabbitControl" FontSize="24" FontWeight="Bold" Foreground="{ThemeResource TextPrimaryBrush}" HorizontalAlignment="Center"/>
-        <TextBlock Text="远程桌面 · 账号登录" HorizontalAlignment="Center" Foreground="{ThemeResource TextTertiaryBrush}" FontSize="13" Margin="0,6,0,0"/>
+      <StackPanel HorizontalAlignment="Center" Margin="0,0,0,14">
+        <Image x:Name="BrandLogo" Width="64" Height="64" HorizontalAlignment="Center" Margin="0,0,0,4"/>
+        <TextBlock Text="RabbitControl" FontSize="22" FontWeight="Bold" Foreground="{ThemeResource TextPrimaryBrush}" HorizontalAlignment="Center"/>
+        <TextBlock Text="登录后将自动签发 mTLS 设备证书并同步您的设备" HorizontalAlignment="Center" Foreground="{ThemeResource TextTertiaryBrush}" FontSize="12" Margin="0,4,0,0"/>
       </StackPanel>
       <!-- 表单卡片 -->
-      <Border Style="{StaticResource CardBorder}" Width="360" HorizontalAlignment="Center" Padding="24,24">
+      <Border Style="{StaticResource CardBorder}" Width="380" HorizontalAlignment="Center" Padding="22,20">
         <StackPanel Spacing="0">
-          <TextBlock Text="账号邮箱" Style="{StaticResource FieldLabel}"/>
-          <TextBox x:Name="Email" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="账号邮箱" PlaceholderText="请输入邮箱地址"
-                   Height="40" Margin="0,6,0,14" FontSize="14" InputScope="EmailSmtpAddress"/>
-          <TextBlock Text="密码" Style="{StaticResource FieldLabel}"/>
-          <PasswordBox x:Name="Password" Style="{StaticResource SoftPasswordBox}" AutomationProperties.Name="密码" PlaceholderText="请输入密码"
-                       Height="40" Margin="0,6,0,0" FontSize="14"/>
-          <TextBlock x:Name="LoginError" Foreground="{ThemeResource DangerBrush}" TextWrapping="Wrap" FontSize="12" Margin="0,8,0,0"/>
-          <Button x:Name="SignIn" Content="登录" Style="{StaticResource PrimaryButton}" Height="42" CornerRadius="10" Margin="0,16,0,0"
-                  HorizontalAlignment="Stretch"/>
+          <!-- 当前服务器栏 -->
+          <Grid Background="#F4F6FA" CornerRadius="8" Padding="10,6" Margin="0,0,0,12">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE774;" FontSize="12" Foreground="{ThemeResource TextTertiaryBrush}"/>
+              <TextBlock x:Name="ServerCaption" MaxWidth="220" TextTrimming="CharacterEllipsis" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}"/>
+            </StackPanel>
+            <Button x:Name="ServerLink" HorizontalAlignment="Right" Content="修改服务器" Style="{StaticResource LinkButton}" FontSize="12" Padding="8,2"/>
+          </Grid>
+
+          <!-- 登录 / 注册 选项卡 -->
+          <Border x:Name="GateAuthTabs" Background="#EFF2F7" CornerRadius="8" Padding="3" Margin="0,0,0,12">
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <ToggleButton x:Name="GateTabLogin" Grid.Column="0" Content="账号登录" IsChecked="True" Style="{StaticResource SegmentTabLight}" HorizontalAlignment="Stretch" Margin="0,0,2,0"/>
+              <ToggleButton x:Name="GateTabRegister" Grid.Column="1" Content="注册新账号" IsChecked="False" Style="{StaticResource SegmentTabLight}" HorizontalAlignment="Stretch" Margin="2,0,0,0"/>
+            </Grid>
+          </Border>
+          <Border x:Name="GateRegDisabledNotice" Background="#F4F6FA" CornerRadius="8" Padding="10,8" Margin="0,0,0,10" Visibility="Collapsed">
+            <TextBlock Text="管理员已关闭自助注册，请联系管理员开通" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap"/>
+          </Border>
+
+          <!-- 登录表单 -->
+          <StackPanel x:Name="GateLoginForm" Spacing="0">
+            <TextBlock Text="账号邮箱" Style="{StaticResource FieldLabel}"/>
+            <TextBox x:Name="Email" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="账号邮箱" PlaceholderText="请输入邮箱地址"
+                     Height="38" Margin="0,6,0,12" FontSize="14" InputScope="EmailSmtpAddress"/>
+            <TextBlock Text="密码" Style="{StaticResource FieldLabel}"/>
+            <PasswordBox x:Name="Password" Style="{StaticResource SoftPasswordBox}" AutomationProperties.Name="密码" PlaceholderText="请输入密码"
+                         Height="38" Margin="0,6,0,0" FontSize="14"/>
+            <TextBlock x:Name="LoginError" Foreground="{ThemeResource DangerBrush}" TextWrapping="Wrap" FontSize="12" Margin="0,8,0,0"/>
+            <Button x:Name="SignIn" Content="登录" Style="{StaticResource PrimaryButton}" Height="40" CornerRadius="10" Margin="0,14,0,0"
+                    HorizontalAlignment="Stretch"/>
+          </StackPanel>
+
+          <!-- 注册表单 -->
+          <StackPanel x:Name="GateRegForm" Spacing="0" Visibility="Collapsed">
+            <TextBlock Text="邮箱" Style="{StaticResource FieldLabel}"/>
+            <TextBox x:Name="RegEmail" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="注册邮箱" PlaceholderText="name@company.com"
+                     Height="36" Margin="0,4,0,10" FontSize="13" InputScope="EmailSmtpAddress"/>
+            <TextBlock Text="显示名称（可选）" Style="{StaticResource FieldLabel}"/>
+            <TextBox x:Name="RegName" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="显示名称" PlaceholderText="例如 张三的 Windows"
+                     Height="36" Margin="0,4,0,10" FontSize="13"/>
+            <TextBlock Text="密码" Style="{StaticResource FieldLabel}"/>
+            <PasswordBox x:Name="RegPassword" Style="{StaticResource SoftPasswordBox}" AutomationProperties.Name="注册密码" PlaceholderText="至少 8 位密码"
+                         Height="36" Margin="0,4,0,10" FontSize="13"/>
+            <TextBlock Text="确认密码" Style="{StaticResource FieldLabel}"/>
+            <PasswordBox x:Name="RegConfirm" Style="{StaticResource SoftPasswordBox}" AutomationProperties.Name="确认注册密码" PlaceholderText="再次输入密码"
+                         Height="36" Margin="0,4,0,0" FontSize="13"/>
+            <TextBlock x:Name="RegError" Foreground="{ThemeResource DangerBrush}" TextWrapping="Wrap" FontSize="12" Margin="0,8,0,0"/>
+            <Button x:Name="RegSubmit" Content="注册并登录" Style="{StaticResource PrimaryButton}" Height="40" CornerRadius="10" Margin="0,12,0,0"
+                    HorizontalAlignment="Stretch"/>
+          </StackPanel>
         </StackPanel>
       </Border>
-      <!-- 底部服务器信息 -->
-      <Grid Margin="0,14,0,0">
-        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE774;" FontSize="13" Foreground="{ThemeResource TextTertiaryBrush}"/>
-          <TextBlock x:Name="ServerCaption" MaxWidth="220" TextTrimming="CharacterEllipsis" FontSize="12" Foreground="{ThemeResource TextTertiaryBrush}"/>
-        </StackPanel>
-        <Button x:Name="ServerLink" HorizontalAlignment="Right" Content="服务器设置" Style="{StaticResource LinkButton}"/>
-      </Grid>
     </StackPanel>
 
-    <!-- 服务器设置视图 -->
-    <StackPanel x:Name="ServerSettingsView" Visibility="Collapsed" Width="360" HorizontalAlignment="Center" VerticalAlignment="Center">
-      <Button x:Name="BackToLogin" Style="{StaticResource LinkButton}" Margin="-10,0,0,16" AutomationProperties.Name="返回登录">
-        <StackPanel Orientation="Horizontal" Spacing="6">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE76B;" FontSize="12" VerticalAlignment="Center"/>
-          <TextBlock Text="返回登录" VerticalAlignment="Center"/>
-        </StackPanel>
-      </Button>
-      <Border Style="{StaticResource CardBorder}" Padding="24,24">
+    <!-- 门禁 1：连接并锚定服务器 -->
+    <StackPanel x:Name="ServerSettingsView" Visibility="Collapsed" Width="420" HorizontalAlignment="Center" VerticalAlignment="Center">
+      <Border Style="{StaticResource CardBorder}" Padding="24,22">
         <StackPanel Spacing="0">
-          <TextBlock Text="服务器设置" Style="{StaticResource SubtitleText}"/>
-          <TextBlock Text="连接时将自动探测服务器并校验 Root CA 证书。" FontSize="13" Foreground="{ThemeResource TextTertiaryBrush}" Margin="0,8,0,20" TextWrapping="Wrap"/>
+          <TextBlock Text="连接 RabbitControl 服务器" Style="{StaticResource SubtitleText}"/>
+          <TextBlock Text="首次使用请填写服务器地址并验证 Root CA 指纹。" FontSize="12" Foreground="{ThemeResource TextTertiaryBrush}" Margin="0,6,0,16" TextWrapping="Wrap"/>
           <TextBlock Text="服务器地址" Style="{StaticResource FieldLabel}"/>
-          <TextBox x:Name="Origin" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="服务器地址" PlaceholderText="https://主机:端口" FontSize="14"
-                   Height="40" Margin="0,6,0,6"/>
-          <TextBlock Text="仅填主机名时使用 HTTPS 和端口 21118，也可输入完整地址。信令与中继端口默认 21116 / 21117。" FontSize="12" Foreground="{ThemeResource TextTertiaryBrush}" TextWrapping="Wrap"/>
-          <Grid ColumnSpacing="10" Margin="0,12,0,0">
+          <TextBox x:Name="Origin" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="服务器地址" PlaceholderText="例如 192.168.1.10 或 rc.example.com" FontSize="14"
+                   Height="38" Margin="0,6,0,8"/>
+
+          <Grid Margin="0,2,0,0">
+            <Button x:Name="GateAdvToggle" Content="高级端口与 HTTPS 设置" Style="{StaticResource LinkButton}" FontSize="12" Padding="4,2" HorizontalAlignment="Left"/>
+            <CheckBox x:Name="GateUseHttps" Content="启用 HTTPS (TLS)" IsChecked="True" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" HorizontalAlignment="Right"/>
+          </Grid>
+
+          <Grid x:Name="GateAdvPanel" ColumnSpacing="8" Margin="0,10,0,0" Visibility="Collapsed">
             <Grid.ColumnDefinitions>
               <ColumnDefinition Width="*"/>
               <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
-            <StackPanel Spacing="6">
-              <TextBlock Text="信令端口" Style="{StaticResource FieldLabel}"/>
-              <TextBox x:Name="SignalPort" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="信令端口" PlaceholderText="21116" FontSize="14" MaxLength="5" Height="40"/>
+            <StackPanel Grid.Column="0" Spacing="4">
+              <TextBlock Text="API 端口" Style="{StaticResource FieldLabel}" FontSize="12"/>
+              <TextBox x:Name="GateApiPort" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="API 端口" PlaceholderText="21118" FontSize="13" MaxLength="5" Height="36"/>
             </StackPanel>
-            <StackPanel Grid.Column="1" Spacing="6">
-              <TextBlock Text="中继端口" Style="{StaticResource FieldLabel}"/>
-              <TextBox x:Name="RelayPort" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="中继端口" PlaceholderText="21117" FontSize="14" MaxLength="5" Height="40"/>
+            <StackPanel Grid.Column="1" Spacing="4">
+              <TextBlock Text="信令端口" Style="{StaticResource FieldLabel}" FontSize="12"/>
+              <TextBox x:Name="SignalPort" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="信令端口" PlaceholderText="21116" FontSize="13" MaxLength="5" Height="36"/>
+            </StackPanel>
+            <StackPanel Grid.Column="2" Spacing="4">
+              <TextBlock Text="中继端口" Style="{StaticResource FieldLabel}" FontSize="12"/>
+              <TextBox x:Name="RelayPort" Style="{StaticResource SoftTextBox}" AutomationProperties.Name="中继端口" PlaceholderText="21117" FontSize="13" MaxLength="5" Height="36"/>
             </StackPanel>
           </Grid>
+
+          <!-- 探测预检结果（未保存前预览 Root CA 指纹与注册策略） -->
+          <Border x:Name="GateProbeResult" Background="#F4F6FA" BorderBrush="#D9E2F2" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,12,0,0" Visibility="Collapsed">
+            <StackPanel Spacing="6">
+              <Grid>
+                <Border Background="#E6F7EC" CornerRadius="4" Padding="6,2" HorizontalAlignment="Left">
+                  <TextBlock x:Name="GateProbeBadge" Text="连接正常" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource SuccessBrush}"/>
+                </Border>
+                <TextBlock x:Name="GateProbeMeta" Text="" FontSize="11" Foreground="{ThemeResource TextTertiaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+              </Grid>
+              <TextBlock Text="Root CA 证书 SHA-256 指纹" FontSize="11" Foreground="{ThemeResource TextSecondaryBrush}"/>
+              <TextBlock x:Name="GateCaFingerprint" Text="--" FontFamily="Consolas" FontSize="11" Foreground="{ThemeResource TextPrimaryBrush}" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+              <TextBlock x:Name="GateProbeReg" Text="" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}"/>
+            </StackPanel>
+          </Border>
+
           <TextBlock x:Name="SettingsError" Foreground="{ThemeResource DangerBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0"/>
-          <Button x:Name="SaveServer" Content="保存地址" Style="{StaticResource PrimaryButton}" Height="42" CornerRadius="10" Margin="0,16,0,0"
-                  HorizontalAlignment="Stretch"/>
+
+          <Grid ColumnSpacing="8" Margin="0,14,0,0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <Button x:Name="BackToLogin" Grid.Column="0" Content="返回登录" Style="{StaticResource SecondaryButton}" Height="38" Padding="14,0" Visibility="Collapsed"/>
+            <Button x:Name="GateProbeBtn" Grid.Column="1" Content="检测连接" Style="{StaticResource OutlineButton}" Height="38" HorizontalAlignment="Stretch"/>
+            <Button x:Name="SaveServer" Grid.Column="2" Content="确认并进入登录" Style="{StaticResource PrimaryButton}" Height="38" Padding="16,0"/>
+          </Grid>
+        </StackPanel>
+      </Border>
+    </StackPanel>
+
+    <!-- 门禁 2b：首次登录强制修改初始密码 -->
+    <StackPanel x:Name="PasswordChangeView" Visibility="Collapsed" Width="380" HorizontalAlignment="Center" VerticalAlignment="Center">
+      <StackPanel HorizontalAlignment="Center" Margin="0,0,0,16">
+        <TextBlock Text="首次登录修改密码" FontSize="22" FontWeight="Bold" Foreground="{ThemeResource TextPrimaryBrush}" HorizontalAlignment="Center"/>
+        <TextBlock Text="请为您的账号设置新密码以完成安全激活" HorizontalAlignment="Center" Foreground="{ThemeResource TextTertiaryBrush}" FontSize="12" Margin="0,6,0,0"/>
+      </StackPanel>
+      <Border Style="{StaticResource CardBorder}" Padding="24,22">
+        <StackPanel Spacing="0">
+          <Border Background="#FFF7E6" BorderBrush="#FFE1A6" BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,0,0,14">
+            <TextBlock Text="检测到当前账号为初始密码，必须修改密码后才能签发设备证书并进入客户端。" FontSize="12" Foreground="#945B00" TextWrapping="Wrap"/>
+          </Border>
+          <TextBlock Text="当前密码" Style="{StaticResource FieldLabel}"/>
+          <PasswordBox x:Name="GateCpCurrent" Style="{StaticResource SoftPasswordBox}" AutomationProperties.Name="当前密码" Height="38" Margin="0,6,0,12"/>
+          <TextBlock Text="新密码（至少 8 位）" Style="{StaticResource FieldLabel}"/>
+          <PasswordBox x:Name="GateCpNew" Style="{StaticResource SoftPasswordBox}" AutomationProperties.Name="新密码" Height="38" Margin="0,6,0,12"/>
+          <TextBlock Text="确认新密码" Style="{StaticResource FieldLabel}"/>
+          <PasswordBox x:Name="GateCpConfirm" Style="{StaticResource SoftPasswordBox}" AutomationProperties.Name="确认新密码" Height="38" Margin="0,6,0,0"/>
+          <TextBlock x:Name="GateCpError" Foreground="{ThemeResource DangerBrush}" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0"/>
+          <Grid ColumnSpacing="10" Margin="0,16,0,0">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <Button x:Name="GateCpLogoutBtn" Grid.Column="0" Content="退出登录" Style="{StaticResource SecondaryButton}" Height="40" Padding="16,0"/>
+            <Button x:Name="GateCpSubmitBtn" Grid.Column="1" Content="确认修改并进入" Style="{StaticResource PrimaryButton}" Height="40" HorizontalAlignment="Stretch"/>
+          </Grid>
         </StackPanel>
       </Border>
     </StackPanel>

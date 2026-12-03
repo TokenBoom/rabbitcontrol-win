@@ -96,6 +96,7 @@ fn handle(
     match request {
         Request::Ping => Response::ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
+            "app_version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
         })),
         Request::Snapshot => {
@@ -123,6 +124,16 @@ fn handle(
         }
         Request::DisconnectClient => {
             engine.disconnect_client();
+            Response::ok(serde_json::Value::Null)
+        }
+        Request::DisconnectControllers { session_id } => {
+            let matched = engine.disconnect_controllers(session_id.as_deref());
+            publish(&engine, vec![EngineEvent::StateChanged]);
+            Response::ok(json!({ "matched": matched }))
+        }
+        Request::ReloadPrefs => {
+            let events = engine.reload_prefs();
+            publish(&engine, events);
             Response::ok(serde_json::Value::Null)
         }
         Request::OpenGui => {

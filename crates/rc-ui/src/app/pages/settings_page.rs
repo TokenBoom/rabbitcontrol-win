@@ -16,17 +16,22 @@ use windows::core::Result;
 
 use crate::biz::proxy_cfg;
 use crate::biz::settings as biz_settings;
-use rc_client_core::app_prefs::{self, AppPrefs, SecurityPrefsPatch};
+use rc_client_core::app_prefs::{
+    self, AppPrefs, ConnectionMode, SecurityPrefsPatch, StreamPrefsPatch,
+};
 use rc_client_core::cert_manager::DeviceCertMetadata;
+use rc_client_core::codec_selector::CodecSelectionPref;
 use rc_client_core::proxy::ProxyMode;
-use windows::core::{Interface, HSTRING};
-use windows::UI::Xaml::Controls::Primitives::{Selector, ToggleButton};
-use windows::UI::Xaml::Controls::{ComboBox, PasswordBox, TextBox, ToggleSwitch};
+use windows::core::HSTRING;
+use windows::UI::Xaml::Controls::Primitives::ToggleButton;
+use windows::UI::Xaml::Controls::{PasswordBox, TextBox, ToggleSwitch};
 
 /// 「被控验证方式」下拉：临时验证码。
 const VERIFY_MODE_TEMP: i32 = 0;
 /// 「被控验证方式」下拉：自定义密码。
 const VERIFY_MODE_CUSTOM: i32 = 1;
+/// 「被控验证方式」下拉：无密码（仅机主审批）。
+const VERIFY_MODE_APPROVAL_ONLY: i32 = 2;
 
 /// 代理下拉的三个选项对应的 core 代理模式。
 fn proxy_mode_of(mode: u8) -> ProxyMode {
@@ -135,10 +140,7 @@ impl App {
             .iter()
             .position(|preset| preset.name == prefs.bitrate_preset.as_str())
             .unwrap_or(0);
-        if let Some(combo) = self.find_opt::<ComboBox>("QualityBox") {
-            let selector: Selector = combo.cast()?;
-            selector.SetSelectedIndex(index as i32)?;
-        }
+        self.set_combo_index("QualityBox", index as i32)?;
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("HudToggle") {
             toggle.SetIsOn(prefs.show_hud)?;
         }
@@ -163,44 +165,84 @@ impl App {
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("DebugLogToggle") {
             toggle.SetIsOn(prefs.debug_log_enabled)?;
         }
+        // W1 常规扩展项：默认画质偏好 / 保持唤醒 / 关闭窗口策略 / 文件存储路径
+        let codec_idx = match prefs.codec_selection_pref.sanitize_user_pref() {
+            CodecSelectionPref::OfficeClear => 1,
+            CodecSelectionPref::UltraLowLatency => 2,
+            CodecSelectionPref::Auto | CodecSelectionPref::Manual(_) => 0,
+        };
+        self.set_combo_index("DefaultCodecPrefBox", codec_idx)?;
+        let awake_idx = match prefs.keep_awake_mode.as_str() {
+            "10m" => 1,
+            "30m" => 2,
+            "1h" => 3,
+            _ => 0,
+        };
+        self.set_combo_index("KeepAwakeBox", awake_idx)?;
+        self.apply_keep_awake_state(&prefs.keep_awake_mode)?;
+        self.set_combo_index("CloseWindowBox", if prefs.close_to_tray { 0 } else { 1 })?;
+        crate::ui::shell::set_close_to_tray(prefs.close_to_tray);
+        let transfer_dir_label = prefs.resolved_file_transfer_dir().display().to_string();
+        let _ = self.label("FileTransferDirCaption", &transfer_dir_label);
+        // W1 网络扩展项：默认连接模式 / UPnP / 更新镜像
+        let conn_idx = match prefs.connection_mode {
+            ConnectionMode::P2pOnly => 1,
+            ConnectionMode::TcpRelay => 2,
+            ConnectionMode::Auto => 0,
+        };
+        self.set_combo_index("DefaultConnModeBox", conn_idx)?;
+        if let Some(toggle) = self.find_opt::<ToggleSwitch>("UpnpToggle") {
+            toggle.SetIsOn(prefs.upnp_enabled)?;
+        }
+        if let Some(box_) = self.find_opt::<TextBox>("UpdateMirrorUrlBox") {
+            let _ = box_.SetText(HSTRING::from(prefs.update_mirror_url.as_str()));
+        }
         self.render_wol_caption()?;
         // 代理：下拉指到已保存的模式，地址只显示不含密码的形式
-        if let Some(combo) = self.find_opt::<ComboBox>("ProxyModeBox") {
-            let selector: Selector = combo.cast()?;
-            selector.SetSelectedIndex(i32::from(proxy_cfg::mode_index(&prefs.proxy)))?;
-        }
+        self.set_combo_index(
+            "ProxyModeBox",
+            i32::from(proxy_cfg::mode_index(&prefs.proxy)),
+        )?;
         if let Some(box_) = self.find_opt::<TextBox>("ProxyUrl") {
             box_.SetText(HSTRING::from(proxy_cfg::display(&prefs.proxy)))?;
         }
         self.sync_proxy_mode_ui()?;
-        // 自定义访问密码（留空 = 使用临时码）：后台被控进程接管时沿用同一份偏好
-        let custom_password = prefs
-            .custom_host_password
-            .clone()
-            .filter(|password| !password.is_empty());
-        self.sync_host_password_box(custom_password.as_deref())?;
-        self.show_host_verify_mode(custom_password.is_some())?;
+        // 验证方式与自定义访问密码（None=临时验证码，Some("")=无密码仅机主审批，Some(pw)=自定义密码）
+        let (verify_mode, custom_pw) =
+            match rc_appcore::host::parse_host_password_mode(prefs.custom_host_password.as_deref())
+            {
+                rc_appcore::host::HostPasswordMode::TempCode => (HostVerifyUiMode::TempCode, None),
+                rc_appcore::host::HostPasswordMode::ApprovalOnly => {
+                    (HostVerifyUiMode::ApprovalOnly, None)
+                }
+                rc_appcore::host::HostPasswordMode::Custom(pw) => {
+                    (HostVerifyUiMode::CustomPassword, Some(pw))
+                }
+            };
+        self.sync_host_password_box(custom_pw.as_deref())?;
+        self.show_host_verify_mode(verify_mode)?;
         self.sync_log_settings_ui()?;
         self.refresh_cert_status()
     }
 
     /// 把「被控验证方式」下拉与随附控件摆成指定模式（下拉在本设备卡片上，自定义密码的编辑在设置页）。
     /// 同时记住为当前模式——载入设置时用，免得下拉的变更事件被当成用户操作。
-    fn show_host_verify_mode(&mut self, custom: bool) -> Result<()> {
-        self.host_verify_custom = Some(custom);
-        if let Some(combo) = self.find_opt::<ComboBox>("HostVerifyMode") {
-            let selector: Selector = combo.cast()?;
-            selector.SetSelectedIndex(if custom {
-                VERIFY_MODE_CUSTOM
-            } else {
-                VERIFY_MODE_TEMP
-            })?;
-        }
-        self.set_visible("HostVerifyCustomPanel", custom)?;
-        self.set_visible("HostRotateCodeButton", !custom)?;
-        // 本设备卡片：临时验证码才有「换一个」，自定义密码只有「去设置里改」
-        self.set_visible("AssistRotateCode", !custom)?;
-        self.set_visible("AssistVerifySettings", custom)?;
+    fn show_host_verify_mode(&mut self, mode: HostVerifyUiMode) -> Result<()> {
+        self.host_verify_mode = Some(mode);
+        self.set_combo_index(
+            "HostVerifyMode",
+            match mode {
+                HostVerifyUiMode::TempCode => VERIFY_MODE_TEMP,
+                HostVerifyUiMode::CustomPassword => VERIFY_MODE_CUSTOM,
+                HostVerifyUiMode::ApprovalOnly => VERIFY_MODE_APPROVAL_ONLY,
+            },
+        )?;
+        let is_custom = mode == HostVerifyUiMode::CustomPassword;
+        let is_temp = mode == HostVerifyUiMode::TempCode;
+        self.set_visible("HostVerifyCustomPanel", is_custom)?;
+        self.set_visible("HostRotateCodeButton", is_temp)?;
+        self.set_visible("AssistRotateCode", is_temp)?;
+        self.set_visible("AssistVerifySettings", is_custom)?;
         self.client_lock.host_code_revealed = false;
         self.refresh_host_code()
     }
@@ -233,6 +275,7 @@ impl App {
             return Err(err);
         }
         drop(prefs);
+        notify_agent_reload_prefs();
         let _ = self.label("SecurityStatus", done);
         Ok(())
     }
@@ -258,6 +301,7 @@ impl App {
         };
         match saved {
             Ok(()) => {
+                notify_agent_reload_prefs();
                 let _ = self.label("SecurityStatus", done);
                 Ok(true)
             }
@@ -283,11 +327,9 @@ impl App {
 
     /// 代理下拉当前选的是哪一项（0 不使用 / 1 手动指定 / 2 跟随系统）。
     fn proxy_mode(&self) -> Result<u8> {
-        let Some(combo) = self.find_opt::<ComboBox>("ProxyModeBox") else {
-            return Ok(proxy_cfg::MODE_NONE);
-        };
-        let selector: Selector = combo.cast()?;
-        Ok(selector.SelectedIndex()?.clamp(0, 2) as u8)
+        Ok(self
+            .combo_index("ProxyModeBox")
+            .map_or(proxy_cfg::MODE_NONE, |idx| idx.min(2) as u8))
     }
 
     /// 「应用」：按下拉的模式 + 输入的地址得到新配置，立即生效并落盘（密码不回显）。
@@ -359,39 +401,63 @@ impl App {
         self.label("WolCaption", &wol_caption(on, mac.as_deref()))
     }
 
-    /// 「被控验证方式」下拉变了：临时验证码 ⇄ 自定义密码。
+    /// 「被控验证方式」下拉变了：临时验证码 / 自定义密码 / 无密码（仅机主审批）。
     pub(crate) fn on_host_verify_mode(&mut self) -> Result<()> {
-        let custom = self
-            .find_opt::<ComboBox>("HostVerifyMode")
-            .and_then(|combo| combo.cast::<Selector>().ok())
-            .and_then(|selector| selector.SelectedIndex().ok())
-            == Some(VERIFY_MODE_CUSTOM);
+        let selected = self.combo_index("HostVerifyMode").map(|i| i as i32);
+        let target = match selected {
+            Some(VERIFY_MODE_CUSTOM) => HostVerifyUiMode::CustomPassword,
+            Some(VERIFY_MODE_APPROVAL_ONLY) => HostVerifyUiMode::ApprovalOnly,
+            _ => HostVerifyUiMode::TempCode,
+        };
         // 载入设置时拨动下拉也会触发本事件：模式和记着的一样就不是用户操作
-        if self.host_verify_custom == Some(custom) {
+        if self.host_verify_mode == Some(target) {
             return Ok(());
         }
-        if custom {
-            // 选了自定义密码只是把输入框摆出来；密码要点「保存密码」才生效
-            return self.show_host_verify_mode(true);
+        let prev = self.host_verify_mode.unwrap_or(HostVerifyUiMode::TempCode);
+        match target {
+            HostVerifyUiMode::CustomPassword => {
+                // 选了自定义密码只是把输入框摆出来；密码要点「保存密码」才生效
+                self.show_host_verify_mode(HostVerifyUiMode::CustomPassword)
+            }
+            HostVerifyUiMode::ApprovalOnly => {
+                let patch = SecurityPrefsPatch {
+                    custom_host_password: Some(String::new()),
+                    ..Default::default()
+                };
+                if self
+                    .apply_security_patch(patch, "已切换为无密码（连接需经本机机主审批）")
+                    .is_err()
+                {
+                    return self.show_host_verify_mode(prev);
+                }
+                self.sync_host_password_box(None)?;
+                self.show_host_verify_mode(HostVerifyUiMode::ApprovalOnly)?;
+                if self.host_rt.handle.is_some() {
+                    self.host_rt.set_password_mode(Some(String::new()));
+                    self.refresh_host_code()?;
+                }
+                self.show_toast("已关闭访问密码，连接需经本机审批")
+            }
+            HostVerifyUiMode::TempCode => {
+                let patch = SecurityPrefsPatch {
+                    clear_custom_host_password: Some(true),
+                    ..Default::default()
+                };
+                if self
+                    .apply_security_patch(patch, "已切换为临时验证码（每次远控结束自动刷新）")
+                    .is_err()
+                {
+                    return self.show_host_verify_mode(prev);
+                }
+                self.sync_host_password_box(None)?;
+                self.show_host_verify_mode(HostVerifyUiMode::TempCode)?;
+                if self.host_rt.handle.is_some() {
+                    self.host_rt.set_password_mode(None);
+                    self.refresh_host_code()?;
+                }
+                self.show_toast("已切换为临时验证码")
+            }
         }
-        // 回到临时验证码：清掉自定义密码；被控服务在跑就立刻换一个新的临时码
-        let patch = SecurityPrefsPatch {
-            clear_custom_host_password: Some(true),
-            ..Default::default()
-        };
-        if self
-            .apply_security_patch(patch, "已切换为临时验证码（每次远控结束自动刷新）")
-            .is_err()
-        {
-            return self.show_host_verify_mode(true);
-        }
-        self.sync_host_password_box(None)?;
-        self.show_host_verify_mode(false)?;
-        if self.host_rt.handle.is_some() {
-            self.host_rt.set_password_mode(None);
-            self.refresh_host_code()?;
-        }
-        self.show_toast("已切换为临时验证码")
     }
 
     /// 设置页「保存密码」：写入偏好；被控服务在跑就对下一次握手生效。
@@ -404,7 +470,7 @@ impl App {
         if password.is_empty() {
             return self.label(
                 "SecurityStatus",
-                "自定义密码不能为空；不想用密码请把验证方式改回临时验证码",
+                "自定义密码不能为空；不想用密码请把验证方式改为临时验证码或无密码审批",
             );
         }
         let patch = SecurityPrefsPatch {
@@ -417,7 +483,7 @@ impl App {
         {
             return Ok(());
         }
-        self.host_verify_custom = Some(true);
+        self.host_verify_mode = Some(HostVerifyUiMode::CustomPassword);
         self.sync_host_password_box(Some(&password))?;
         if self.host_rt.handle.is_some() {
             self.host_rt.set_password_mode(Some(password.clone()));
@@ -430,6 +496,9 @@ impl App {
     pub(crate) fn on_host_rotate_code(&mut self) -> Result<()> {
         if self.host_rt.handle.is_none() {
             return self.show_toast("被控未开启，没有可刷新的临时验证码");
+        }
+        if self.host_verify_mode != Some(HostVerifyUiMode::TempCode) {
+            return self.show_toast("当前不是临时验证码模式");
         }
         self.host_rt.set_password_mode(None);
         self.refresh_host_code()?;
@@ -506,9 +575,255 @@ impl App {
         let path = app_prefs::default_prefs_path();
         if let Err(err) = app_prefs::save_to_path(&path, &prefs) {
             self.label("AssistError", &format!("写入设置失败：{err}"))?;
+        } else {
+            notify_agent_reload_prefs();
         }
         Ok(())
     }
+
+    pub(crate) fn on_default_codec_pref_changed(&mut self) -> Result<()> {
+        let Some(idx) = self.combo_index("DefaultCodecPrefBox") else {
+            return Ok(());
+        };
+        let pref = match idx {
+            1 => CodecSelectionPref::OfficeClear,
+            2 => CodecSelectionPref::UltraLowLatency,
+            _ => CodecSelectionPref::Auto,
+        };
+        let current = self
+            .prefs
+            .lock()
+            .unwrap()
+            .codec_selection_pref
+            .sanitize_user_pref();
+        if pref == current {
+            return Ok(());
+        }
+        self.save_prefs_patch(|prefs| {
+            prefs.apply_stream_patch(StreamPrefsPatch {
+                codec_selection_pref: Some(pref.as_user_mode_str().to_string()),
+                ..Default::default()
+            })
+        })?;
+        self.show_toast("已保存默认画质模式")
+    }
+
+    pub(crate) fn on_keep_awake_changed(&mut self) -> Result<()> {
+        let Some(idx) = self.combo_index("KeepAwakeBox") else {
+            return Ok(());
+        };
+        let mode = match idx {
+            1 => "10m",
+            2 => "30m",
+            3 => "1h",
+            _ => "never",
+        };
+        if self.prefs.lock().unwrap().keep_awake_mode == mode {
+            return Ok(());
+        }
+        self.apply_keep_awake_state(mode)?;
+        self.save_prefs_patch(|prefs| prefs.apply_keep_awake_mode(mode))?;
+        self.show_toast(match mode {
+            "10m" => "已开启定时唤醒（10 分钟）",
+            "30m" => "已开启定时唤醒（30 分钟）",
+            "1h" => "已开启定时唤醒（1 小时）",
+            _ => "已关闭定时保持唤醒",
+        })
+    }
+
+    pub(crate) fn apply_keep_awake_state(&mut self, mode: &str) -> Result<()> {
+        let Some(duration) = keep_awake_duration(mode) else {
+            self.keep_awake_guard = None;
+            self.keep_awake_until = None;
+            let _ = self.label(
+                "KeepAwakeCaption",
+                "定时阻止电脑进入睡眠状态，确保设置时长内可随时远程访问",
+            );
+            return Ok(());
+        };
+        match rc_win32core::PowerRequest::begin("RabbitControl 定时保持系统唤醒", false) {
+            Ok(guard) => {
+                self.keep_awake_guard = Some(guard);
+                self.keep_awake_until = Some(std::time::Instant::now() + duration);
+                let label = match mode {
+                    "10m" => "10 分钟",
+                    "30m" => "30 分钟",
+                    _ => "1 小时",
+                };
+                let _ = self.label(
+                    "KeepAwakeCaption",
+                    &format!("保持唤醒已生效（{label}）：当前期间阻止本机进入睡眠"),
+                );
+            }
+            Err(err) => {
+                self.keep_awake_guard = None;
+                self.keep_awake_until = None;
+                let _ = self.label("KeepAwakeCaption", &format!("申请系统保持唤醒失败：{err}"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tick_keep_awake(&mut self) -> Result<()> {
+        let expired = self
+            .keep_awake_until
+            .is_some_and(|due| std::time::Instant::now() >= due);
+        if !expired {
+            return Ok(());
+        }
+        self.keep_awake_guard = None;
+        self.keep_awake_until = None;
+        self.save_prefs_patch(|prefs| prefs.apply_keep_awake_mode("never"))?;
+        let _ = self.set_combo_index("KeepAwakeBox", 0);
+        let _ = self.label(
+            "KeepAwakeCaption",
+            "定时保持唤醒已到期，已恢复系统默认电源策略",
+        );
+        Ok(())
+    }
+
+    pub(crate) fn on_close_window_policy_changed(&mut self) -> Result<()> {
+        let Some(idx) = self.combo_index("CloseWindowBox") else {
+            return Ok(());
+        };
+        let hide_to_tray = idx == 0;
+        if self.prefs.lock().unwrap().close_to_tray == hide_to_tray {
+            return Ok(());
+        }
+        self.save_prefs_patch(|prefs| {
+            prefs.close_to_tray = hide_to_tray;
+            Ok(())
+        })?;
+        crate::ui::shell::set_close_to_tray(hide_to_tray);
+        self.show_toast(if hide_to_tray {
+            "关闭主窗口时将隐藏到系统托盘"
+        } else {
+            "关闭主窗口时将完全退出应用"
+        })
+    }
+
+    pub(crate) fn on_choose_file_transfer_dir(&mut self) -> Result<()> {
+        let Some(folder) = crate::ui::dialogs::pick_folder() else {
+            return Ok(());
+        };
+        self.apply_file_transfer_dir_setting(Some(folder))
+    }
+
+    pub(crate) fn on_reset_file_transfer_dir(&mut self) -> Result<()> {
+        self.apply_file_transfer_dir_setting(None)
+    }
+
+    fn apply_file_transfer_dir_setting(&mut self, raw: Option<String>) -> Result<()> {
+        let resolved = {
+            let mut prefs = self.prefs.lock().unwrap();
+            let resolved = match prefs.apply_file_transfer_dir(raw) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    drop(prefs);
+                    return self.show_toast(&format!("设置文件目录失败：{err}"));
+                }
+            };
+            if let Err(err) = app_prefs::save_to_path(&app_prefs::default_prefs_path(), &prefs) {
+                drop(prefs);
+                return self.show_toast(&format!("保存设置失败：{err}"));
+            }
+            resolved
+        };
+        notify_agent_reload_prefs();
+        self.host_rt.set_file_transfer_dir(Some(resolved.clone()));
+        let text = resolved.display().to_string();
+        let _ = self.label("FileTransferDirCaption", &text);
+        self.show_toast("已更新文件传输存储目录")
+    }
+
+    pub(crate) fn on_default_conn_mode_changed(&mut self) -> Result<()> {
+        let Some(idx) = self.combo_index("DefaultConnModeBox") else {
+            return Ok(());
+        };
+        let (mode, mode_str) = match idx {
+            1 => (ConnectionMode::P2pOnly, "p2p_only"),
+            2 => (ConnectionMode::TcpRelay, "tcp_relay"),
+            _ => (ConnectionMode::Auto, "auto"),
+        };
+        if self.prefs.lock().unwrap().connection_mode == mode {
+            return Ok(());
+        }
+        self.save_prefs_patch(|prefs| {
+            prefs.apply_stream_patch(StreamPrefsPatch {
+                connection_mode: Some(mode_str.to_string()),
+                ..Default::default()
+            })
+        })?;
+        let _ = self.sync_stage_conn_mode_buttons();
+        self.show_toast("已保存默认连接模式")
+    }
+
+    pub(crate) fn on_upnp_toggled(&mut self, on: bool) -> Result<()> {
+        if self.prefs.lock().unwrap().upnp_enabled == on {
+            return Ok(());
+        }
+        self.save_prefs_patch(|prefs| {
+            prefs.upnp_enabled = on;
+            Ok(())
+        })?;
+        self.show_toast(if on {
+            "已启用 UPnP / NAT-PMP 自动端口映射"
+        } else {
+            "已关闭 UPnP / NAT-PMP 自动端口映射"
+        })
+    }
+
+    pub(crate) fn on_update_mirror_save(&mut self) -> Result<()> {
+        let raw = self
+            .find_opt::<TextBox>("UpdateMirrorUrlBox")
+            .and_then(|b| b.Text().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let saved = {
+            let mut prefs = self.prefs.lock().unwrap();
+            match prefs.apply_update_mirror_url(&raw) {
+                Ok(()) => app_prefs::save_to_path(&app_prefs::default_prefs_path(), &prefs)
+                    .map(|_| prefs.update_mirror_url.clone()),
+                Err(err) => Err(err),
+            }
+        };
+        match saved {
+            Ok(clean) => {
+                notify_agent_reload_prefs();
+                if let Some(box_) = self.find_opt::<TextBox>("UpdateMirrorUrlBox") {
+                    let _ = box_.SetText(HSTRING::from(clean.as_str()));
+                }
+                let hint = if clean.is_empty() {
+                    "已恢复直连 GitHub 官方源"
+                } else {
+                    "已保存更新加速镜像前缀"
+                };
+                self.label("UpdateMirrorStatus", hint)?;
+                self.show_toast(hint)
+            }
+            Err(err) => {
+                self.label("UpdateMirrorStatus", &err)?;
+                self.show_toast(&err)
+            }
+        }
+    }
+}
+
+/// 将 `keep_awake_mode` 枚举值转换为持续时长，`never` 返回 `None`。
+fn keep_awake_duration(mode: &str) -> Option<std::time::Duration> {
+    match mode {
+        "10m" => Some(std::time::Duration::from_secs(10 * 60)),
+        "30m" => Some(std::time::Duration::from_secs(30 * 60)),
+        "1h" => Some(std::time::Duration::from_secs(60 * 60)),
+        _ => None,
+    }
+}
+
+/// 异步通知后台托管代理热重载偏好文件（无代理或超时时静默忽略）。
+fn notify_agent_reload_prefs() {
+    std::thread::spawn(|| {
+        let _ = rc_appcore::agent_ipc::call(&rc_appcore::agent_ipc::Request::ReloadPrefs, 800);
+    });
 }
 
 #[cfg(test)]
@@ -575,5 +890,23 @@ mod tests {
         ] {
             assert!(text.contains("WoL"), "前提条件每句话都要带：{text}");
         }
+    }
+
+    #[test]
+    fn keep_awake_duration_maps_known_modes() {
+        assert_eq!(keep_awake_duration("never"), None);
+        assert_eq!(keep_awake_duration("unknown"), None);
+        assert_eq!(
+            keep_awake_duration("10m"),
+            Some(std::time::Duration::from_secs(600))
+        );
+        assert_eq!(
+            keep_awake_duration("30m"),
+            Some(std::time::Duration::from_secs(1800))
+        );
+        assert_eq!(
+            keep_awake_duration("1h"),
+            Some(std::time::Duration::from_secs(3600))
+        );
     }
 }

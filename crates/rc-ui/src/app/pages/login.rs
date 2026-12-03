@@ -9,7 +9,8 @@ use crate::biz::auth::AccountSession;
 use crate::ui::widgets;
 use rc_client_core::server_config;
 use rc_client_core::server_config::ServerStatusSnapshot;
-use windows::UI::Xaml::Controls::{PasswordBox, TextBox};
+use windows::UI::Xaml::Controls::Primitives::ToggleButton;
+use windows::UI::Xaml::Controls::{CheckBox, PasswordBox, TextBox};
 use windows::UI::Xaml::Shapes::{Ellipse, Shape};
 
 /// 给界面操作的错误补上「是哪一步」（见 [`WithContext`]）。
@@ -20,12 +21,21 @@ pub(crate) fn ctx<T>(what: &str, result: windows::core::Result<T>) -> windows::c
 use crate::biz::{auth, settings};
 
 impl App {
+    /// 处理认证结果：若服务端要求修改初始密码，先进入门禁 2b 强制改密页，否则进入主界面。
+    pub(crate) fn complete_auth_gate(&mut self, account: AccountSession) -> Result<()> {
+        if account.must_change_password {
+            self.show_gate_password_change()?;
+            return Ok(());
+        }
+        self.open_main(&account)
+    }
+
     pub(crate) fn start_login(&mut self) -> Result<()> {
         if self.logged_in {
             return Ok(());
         }
         if !self.auth.server_config().is_configured() {
-            return self.label("LoginError", "请先点击「服务器设置」连接并保存服务器地址。");
+            return self.label("LoginError", "请先点击「修改服务器」连接并保存服务器地址。");
         }
         let email = self.find::<TextBox>("Email")?.Text()?.to_string();
         let email = email.trim().to_string();
@@ -58,6 +68,150 @@ impl App {
         Ok(())
     }
 
+    /// 门禁 2：切换登录 / 注册选项卡并清理错误文案。
+    pub(crate) fn set_gate_auth_mode(&mut self, register: bool) -> Result<()> {
+        let register = register && self.gate_allow_registration;
+        self.gate_register_mode = register;
+        if let Some(tab_login) = self.find_opt::<ToggleButton>("GateTabLogin") {
+            set_checked(&tab_login, !register)?;
+        }
+        if let Some(tab_reg) = self.find_opt::<ToggleButton>("GateTabRegister") {
+            set_checked(&tab_reg, register)?;
+        }
+        self.set_visible("GateLoginForm", !register)?;
+        self.set_visible("GateRegForm", register)?;
+        self.label("LoginError", "")?;
+        self.label("RegError", "")
+    }
+
+    /// 门禁 2：根据服务端注册策略更新注册入口与停用提示。
+    pub(crate) fn sync_gate_registration(&mut self, allow: bool) -> Result<()> {
+        self.gate_allow_registration = allow;
+        self.set_visible("GateTabRegister", allow)?;
+        self.set_visible("GateRegDisabledNotice", !allow)?;
+        if !allow && self.gate_register_mode {
+            self.set_gate_auth_mode(false)?;
+        }
+        Ok(())
+    }
+
+    /// 门禁 2：异步拉取服务端注册策略（仅在未登录门禁页面生效）。
+    pub(crate) fn refresh_auth_config_async(&self) {
+        if !self.auth.server_config().is_configured() {
+            return;
+        }
+        let manager = self.auth.manager();
+        let events = self.sender();
+        thread::spawn(move || {
+            events.send(Event::AuthConfigFetched(auth::fetch_allow_registration(
+                &manager,
+            )));
+        });
+    }
+
+    /// 门禁 2：提交自助注册。
+    pub(crate) fn start_register(&mut self) -> Result<()> {
+        if self.logged_in {
+            return Ok(());
+        }
+        if !self.auth.server_config().is_configured() {
+            return self.label("RegError", "请先配置并锚定服务器地址。");
+        }
+        let email = self.find::<TextBox>("RegEmail")?.Text()?.to_string();
+        let email = email.trim().to_string();
+        if !email
+            .split_once('@')
+            .is_some_and(|(name, host)| !name.is_empty() && !host.is_empty())
+        {
+            return self.label("RegError", "请输入有效的注册邮箱。");
+        }
+        let display_name = self.find::<TextBox>("RegName")?.Text()?.to_string();
+        let password = self
+            .find::<PasswordBox>("RegPassword")?
+            .Password()?
+            .to_string();
+        let confirm = self
+            .find::<PasswordBox>("RegConfirm")?
+            .Password()?
+            .to_string();
+        if password.len() < 8 {
+            return self.label("RegError", "密码长度至少需要 8 位字符。");
+        }
+        if password != confirm {
+            return self.label("RegError", "两次输入的密码不一致。");
+        }
+        self.set_busy(true)?;
+        self.label("RegError", "注册中…")?;
+        let manager = self.auth.manager();
+        let server_path = self.auth.server_path();
+        let events = self.sender();
+        thread::spawn(move || {
+            let name = if display_name.trim().is_empty() {
+                None
+            } else {
+                Some(display_name.as_str())
+            };
+            events.send(Event::RegisterFinished(auth::register(
+                &manager,
+                &server_path,
+                &email,
+                name,
+                &password,
+            )));
+        });
+        Ok(())
+    }
+
+    /// 门禁 2b：展示强制修改初始密码页。
+    pub(crate) fn show_gate_password_change(&mut self) -> Result<()> {
+        self.set_visible("StartupView", false)?;
+        self.set_visible("LoginView", false)?;
+        self.set_visible("ServerSettingsView", false)?;
+        self.set_visible("PasswordChangeView", true)?;
+        for id in ["GateCpCurrent", "GateCpNew", "GateCpConfirm"] {
+            if let Some(box_) = self.find_opt::<PasswordBox>(id) {
+                box_.SetPassword("")?;
+            }
+        }
+        self.label("GateCpError", "")
+    }
+
+    /// 门禁 2b：提交强制修改初始密码并完成设备绑定。
+    pub(crate) fn start_forced_password_change(&mut self) -> Result<()> {
+        let current = self
+            .find::<PasswordBox>("GateCpCurrent")?
+            .Password()?
+            .to_string();
+        let next = self
+            .find::<PasswordBox>("GateCpNew")?
+            .Password()?
+            .to_string();
+        let confirm = self
+            .find::<PasswordBox>("GateCpConfirm")?
+            .Password()?
+            .to_string();
+        if current.is_empty() || next.is_empty() {
+            return self.label("GateCpError", "请填写当前密码与新密码。");
+        }
+        if next.len() < 8 {
+            return self.label("GateCpError", "新密码至少需要 8 位字符。");
+        }
+        if next != confirm {
+            return self.label("GateCpError", "两次输入的新密码不一致。");
+        }
+        self.set_busy(true)?;
+        self.label("GateCpError", "正在提交修改…")?;
+        let manager = self.auth.manager();
+        let server_path = self.auth.server_path();
+        let events = self.sender();
+        thread::spawn(move || {
+            events.send(Event::ForcePasswordChanged(
+                auth::complete_forced_password_change(&manager, &server_path, &current, &next),
+            ));
+        });
+        Ok(())
+    }
+
     pub(crate) fn do_logout(&mut self) -> Result<()> {
         self.auth.stop_maintainer();
         self.stop_host_for_logout();
@@ -78,8 +232,20 @@ impl App {
             "清空密码框",
             self.find::<PasswordBox>("Password")?.SetPassword(""),
         )?;
+        for id in [
+            "RegPassword",
+            "RegConfirm",
+            "GateCpCurrent",
+            "GateCpNew",
+            "GateCpConfirm",
+        ] {
+            if let Some(box_) = self.find_opt::<PasswordBox>(id) {
+                let _ = box_.SetPassword("");
+            }
+        }
         ctx("清空登录提示", self.label("LoginError", ""))?;
         self.logged_in = true;
+        ctx("隐藏改密页", self.set_visible("PasswordChangeView", false))?;
         // 先恢复这个账号的安全锁定状态：后面的回填开关会发出 `Toggled` 回声，
         // 锁定状态下要在「静默窗口」里把它们丢掉，而不是当成有人在改设置
         ctx("恢复安全锁定状态", self.restore_client_lock())?;
@@ -96,8 +262,14 @@ impl App {
         ctx("记录 DPI", self.apply_scale())?;
         ctx("载入设置", self.load_prefs_into_ui())?;
         // 信令按保存的门控重建：注册帧第一次上报的就是用户设置的那一档
-        let allow_remote_assist = self.prefs.lock().unwrap().allow_remote_assist;
-        if let Err(err) = self.runtime.sync(allow_remote_assist) {
+        let (allow_remote_assist, upnp_enabled) = {
+            let prefs = self.prefs.lock().unwrap();
+            (prefs.allow_remote_assist, prefs.upnp_enabled)
+        };
+        if let Err(err) = self
+            .runtime
+            .sync_with_options(allow_remote_assist, true, upnp_enabled)
+        {
             ctx(
                 "信令启动失败提示",
                 self.label("AssistError", &format!("信令启动失败：{err}")),
@@ -110,8 +282,23 @@ impl App {
         self.sync_host_signal_client();
         ctx("渲染设备列表", self.render_devices())?;
         ctx("渲染历史记录", self.render_history())?;
-        self.page = Page::Devices;
-        ctx("切换到设备页", self.show_page(Page::Devices))?;
+        // 对齐 macOS 默认落点：有可用远端计算机时直达 P1 控制页，否则留在「全部设备」
+        let local_id = self.auth.server_config().cached_device_id;
+        if let Some(preferred) = super::devices::find_preferred_sidebar_device(
+            &self.devices,
+            local_id.as_deref(),
+            &self.online_override,
+        ) {
+            let preferred_id = preferred.device_id.clone();
+            self.p1_device_id = Some(preferred_id.clone());
+            self.sidebar_selected_device = Some(preferred_id);
+            self.pending_auto_p1_route = false;
+            ctx("切换到首台设备控制页", self.show_page(Page::DeviceDetail))?;
+        } else {
+            self.pending_auto_p1_route = true;
+            ctx("切换到设备页", self.show_page(Page::Devices))?;
+        }
+        ctx("刷新 P2 局域网地址", self.render_p2_lan_sub())?;
         ctx("刷新设备", self.on_click(Action::RefreshDevices))?;
         let events = self.sender();
         self.auth.start_maintainer(move |reason| {
@@ -137,6 +324,27 @@ impl App {
         self.signal_online = false;
         self.signal_device_id = None;
         self.devices_refreshing = false;
+        self.p1_device_id = None;
+        self.p1_banner_expanded = false;
+        self.p1_disconnect_busy = false;
+        self.p1_wallpaper_key = None;
+        self.wol_inflight.clear();
+        self.device_info_target = None;
+        self.remove_target = None;
+        self.more_tools_target = None;
+        self.pending_tool_tab = None;
+        self.pending_auto_p1_route = false;
+        self.host_banner_disconnect_seq = 0;
+        if let Some(cancel) = self.connect_cancel_flag.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
+        self.last_connect_target = None;
+        self.last_connect_tools_only = false;
+        self.keep_awake_guard = None;
+        self.keep_awake_until = None;
+        self.session_ended_busy_controlled = false;
+        self.session_toast_until = None;
         // 锁定状态只在登录期间有意义：回登录页就清掉，关窗也不再被拦
         self.reset_client_lock();
         let _ = self.close_modal();
@@ -144,13 +352,21 @@ impl App {
         self.set_visible("MainShell", false)?;
         self.set_visible("LoginOverlay", true)?;
         self.set_visible("ServerSettingsView", false)?;
-        self.show_login_form(&message)?;
+        self.set_visible("PasswordChangeView", false)?;
+        if !self.auth.server_config().is_configured() {
+            self.open_gate_server_view(false)?;
+        } else {
+            self.show_login_form(&message)?;
+            self.refresh_auth_config_async();
+        }
         self.set_busy(false)
     }
 
     /// 露出登录表单、收起启动视图：没有登录态、恢复登录失败、退出登录后回到这里时用。
     pub(crate) fn show_login_form(&mut self, error: &str) -> Result<()> {
         self.set_visible("StartupView", false)?;
+        self.set_visible("PasswordChangeView", false)?;
+        self.set_visible("ServerSettingsView", false)?;
         // 三点脉冲是循环动画，收起启动视图时停掉
         if let Some(pulse) =
             self.find_opt::<windows::UI::Xaml::Media::Animation::Storyboard>("StartupSpinnerPulse")
@@ -158,60 +374,236 @@ impl App {
             pulse.Stop()?;
         }
         self.set_visible("LoginView", true)?;
+        self.set_gate_auth_mode(false)?;
         self.label("LoginError", error)
     }
 
-    pub(crate) fn save_server_settings(&mut self, from_network_panel: bool) -> Result<()> {
-        let (origin_name, signal_name, relay_name, error_name) = if from_network_panel {
-            (
-                "NetworkOrigin",
-                "NetworkSignalPort",
-                "NetworkRelayPort",
-                "NetworkError",
-            )
+    /// 打开门禁 1 服务器连接表单（`allow_back` 为假时隐藏返回按钮）。
+    pub(crate) fn open_gate_server_view(&mut self, allow_back: bool) -> Result<()> {
+        self.set_busy(false)?;
+        self.gate_last_probe = None;
+        let cfg = self.auth.server_config();
+        let (signal_port, relay_port) = settings::effective_ports(&cfg);
+        let api_port = if cfg.api_port == 0 {
+            server_config::DEFAULT_API_PORT
         } else {
-            ("Origin", "SignalPort", "RelayPort", "SettingsError")
+            cfg.api_port
         };
+        let host_text = if cfg.server_host.trim().is_empty() {
+            String::new()
+        } else {
+            cfg.server_host.clone()
+        };
+        let _ = self
+            .find::<TextBox>("Origin")?
+            .SetText(windows::core::HSTRING::from(host_text));
+        let _ = self
+            .find::<TextBox>("GateApiPort")?
+            .SetText(windows::core::HSTRING::from(api_port.to_string()));
+        let _ = self
+            .find::<TextBox>("SignalPort")?
+            .SetText(windows::core::HSTRING::from(signal_port.to_string()));
+        let _ = self
+            .find::<TextBox>("RelayPort")?
+            .SetText(windows::core::HSTRING::from(relay_port.to_string()));
+        if let Some(cb) = self.find_opt::<CheckBox>("GateUseHttps") {
+            let https = if cfg.is_configured() {
+                cfg.use_https
+            } else {
+                true
+            };
+            set_checked(&cb.cast::<ToggleButton>()?, https)?;
+        }
+        self.set_visible("BackToLogin", allow_back)?;
+        self.set_visible("GateProbeResult", false)?;
+        self.set_visible("GateAdvPanel", self.gate_adv_open)?;
+        self.label("SettingsError", "")?;
+        self.set_visible("StartupView", false)?;
+        self.set_visible("LoginView", false)?;
+        self.set_visible("PasswordChangeView", false)?;
+        self.set_visible("ServerSettingsView", true)
+    }
 
-        let origin_input = self.find::<TextBox>(origin_name)?.Text()?.to_string();
-        let signal_input = self
-            .find_opt::<TextBox>(signal_name)
-            .map(|box_| box_.Text().unwrap_or_default().to_string())
-            .unwrap_or_default();
-        let relay_input = self
-            .find_opt::<TextBox>(relay_name)
-            .map(|box_| box_.Text().unwrap_or_default().to_string())
-            .unwrap_or_default();
+    /// 使门禁 1 先前的预检结果失效（用户改动了服务器地址或端口后调用）。
+    pub(crate) fn invalidate_gate_probe(&mut self) -> Result<()> {
+        self.gate_last_probe = None;
+        let _ = self.set_visible("GateProbeResult", false);
+        self.label("SettingsError", "")
+    }
 
-        let signal_port = match settings::parse_port(
+    /// 读取门禁 1 的服务器地址、端口与 HTTPS 勾选状态。
+    fn read_gate_server_inputs(
+        &self,
+    ) -> std::result::Result<(String, Option<u16>, u16, u16, bool), String> {
+        let origin_input = self.text_of("Origin");
+        let api_input = self.text_of("GateApiPort");
+        let signal_input = self.text_of("SignalPort");
+        let relay_input = self.text_of("RelayPort");
+        let use_https = self
+            .find_opt::<CheckBox>("GateUseHttps")
+            .and_then(|c| c.cast::<ToggleButton>().ok())
+            .and_then(|t| t.IsChecked().ok())
+            .and_then(|v| v.Value().ok())
+            .unwrap_or(true);
+        let api_port =
+            settings::parse_port(&api_input, server_config::DEFAULT_API_PORT, "API 端口")?;
+        let signal_port = settings::parse_port(
             &signal_input,
             server_config::DEFAULT_SIGNAL_PORT,
             "信令端口",
-        ) {
-            Ok(port) => port,
-            Err(err) => return self.label(error_name, &err),
-        };
+        )?;
         let relay_port =
-            match settings::parse_port(&relay_input, server_config::DEFAULT_RELAY_PORT, "中继端口")
-            {
+            settings::parse_port(&relay_input, server_config::DEFAULT_RELAY_PORT, "中继端口")?;
+        Ok((
+            origin_input,
+            Some(api_port),
+            signal_port,
+            relay_port,
+            use_https,
+        ))
+    }
+
+    /// 门禁 1：点击「检测连接」，预检服务器连通性与 CA 指纹。
+    pub(crate) fn start_gate_probe(&mut self) -> Result<()> {
+        let (origin_input, api_port, _, _, use_https) = match self.read_gate_server_inputs() {
+            Ok(v) => v,
+            Err(err) => return self.label("SettingsError", &err),
+        };
+        if origin_input.trim().is_empty() {
+            return self.label("SettingsError", "请输入服务器域名或 IP 地址。");
+        }
+        self.set_busy(true)?;
+        self.label("SettingsError", "正在检测服务器连接…")?;
+        let events = self.sender();
+        thread::spawn(move || {
+            events.send(Event::GateProbeFinished(settings::probe_server_only(
+                &origin_input,
+                api_port,
+                Some(use_https),
+            )));
+        });
+        Ok(())
+    }
+
+    /// 展示门禁 1 预检结果（状态、延迟、Root CA 指纹与注册策略）。
+    pub(crate) fn apply_gate_probe_result(
+        &mut self,
+        result: std::result::Result<settings::ProbePreview, String>,
+    ) -> Result<()> {
+        self.set_busy(false)?;
+        match result {
+            Ok(preview) => {
+                self.label("SettingsError", "")?;
+                let status_label = if preview.status == "ok" {
+                    "连接正常"
+                } else {
+                    preview.status.as_str()
+                };
+                self.label("GateProbeBadge", status_label)?;
+                let meta = if preview.version.is_empty() {
+                    format!("{} ms", preview.latency_ms)
+                } else {
+                    format!("v{} · {} ms", preview.version, preview.latency_ms)
+                };
+                self.label("GateProbeMeta", &meta)?;
+                let fp = preview
+                    .ca_fingerprint_sha256
+                    .as_deref()
+                    .or(preview.tls_leaf_fingerprint_sha256.as_deref())
+                    .unwrap_or("未启用 TLS（明文 HTTP）");
+                self.label("GateCaFingerprint", fp)?;
+                self.label(
+                    "GateProbeReg",
+                    if preview.allow_registration {
+                        "注册策略：开放自助注册"
+                    } else {
+                        "注册策略：管理员已关闭自助注册"
+                    },
+                )?;
+                self.gate_last_probe = Some(preview);
+                self.set_visible("GateProbeResult", true)
+            }
+            Err(err) => {
+                self.gate_last_probe = None;
+                self.set_visible("GateProbeResult", false)?;
+                self.label("SettingsError", &err)
+            }
+        }
+    }
+
+    pub(crate) fn save_server_settings(&mut self, from_network_panel: bool) -> Result<()> {
+        if from_network_panel {
+            let origin_input = self.find::<TextBox>("NetworkOrigin")?.Text()?.to_string();
+            let signal_input = self.text_of("NetworkSignalPort");
+            let relay_input = self.text_of("NetworkRelayPort");
+            let signal_port = match settings::parse_port(
+                &signal_input,
+                server_config::DEFAULT_SIGNAL_PORT,
+                "信令端口",
+            ) {
                 Ok(port) => port,
-                Err(err) => return self.label(error_name, &err),
+                Err(err) => return self.label("NetworkError", &err),
             };
+            let relay_port = match settings::parse_port(
+                &relay_input,
+                server_config::DEFAULT_RELAY_PORT,
+                "中继端口",
+            ) {
+                Ok(port) => port,
+                Err(err) => return self.label("NetworkError", &err),
+            };
+            self.set_busy(true)?;
+            self.label("NetworkError", "正在连接并校验服务器…")?;
+            let manager = self.auth.manager();
+            let server_path = self.auth.server_path();
+            let events = self.sender();
+            thread::spawn(move || {
+                let result = auth::probe_and_save_server_with_options(
+                    &manager,
+                    &server_path,
+                    &origin_input,
+                    None,
+                    Some(signal_port),
+                    Some(relay_port),
+                    None,
+                    None,
+                )
+                .map(|(_, allow_reg)| allow_reg);
+                events.send(Event::SaveServerFinished(result));
+            });
+            return Ok(());
+        }
+
+        let (origin_input, api_port, signal_port, relay_port, use_https) =
+            match self.read_gate_server_inputs() {
+                Ok(v) => v,
+                Err(err) => return self.label("SettingsError", &err),
+            };
+        if origin_input.trim().is_empty() {
+            return self.label("SettingsError", "请输入服务器域名或 IP 地址。");
+        }
+        let expected_ca = self
+            .gate_last_probe
+            .as_ref()
+            .and_then(|p| p.ca_fingerprint_sha256.clone());
 
         self.set_busy(true)?;
-        self.label(error_name, "正在连接并校验服务器…")?;
+        self.label("SettingsError", "正在检测并保存服务器…")?;
         let manager = self.auth.manager();
         let server_path = self.auth.server_path();
         let events = self.sender();
         thread::spawn(move || {
-            let result = auth::probe_and_save_server(
+            let result = auth::probe_and_save_server_with_options(
                 &manager,
                 &server_path,
                 &origin_input,
+                api_port,
                 Some(signal_port),
                 Some(relay_port),
+                Some(use_https),
+                expected_ca.as_deref(),
             )
-            .map(|_| ());
+            .map(|(_, allow_reg)| allow_reg);
             events.send(Event::SaveServerFinished(result));
         });
         Ok(())

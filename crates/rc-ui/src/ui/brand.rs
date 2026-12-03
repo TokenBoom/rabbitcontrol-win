@@ -113,10 +113,12 @@ pub fn decode_bmp32_for(bytes: &[u8], min_px: u32) -> Option<(u32, u32, Vec<u8>)
     decode_frame(bytes, select_frame(bytes, min_px)?)
 }
 
-/// 构建目标显示尺寸（物理像素）的图标位图；解码失败返回 `None`（调用方保留
-/// XAML 占位）。
-pub fn icon_bitmap(min_px: u32) -> Option<WriteableBitmap> {
-    let (w, h, pixels) = decode_bmp32_for(ICON_BYTES, min_px)?;
+/// 把 `32bppPBGRA` 像素缓冲同步写入 XAML [`WriteableBitmap`]；尺寸不匹配或创建失败返回 `None`。
+pub(crate) fn pbgra_bitmap(w: u32, h: u32, pixels: &[u8]) -> Option<WriteableBitmap> {
+    let expected = usize::try_from(w.checked_mul(h)?.checked_mul(4)?).ok()?;
+    if w == 0 || h == 0 || pixels.len() != expected {
+        return None;
+    }
     let bitmap = WriteableBitmap::CreateInstanceWithDimensions(w as i32, h as i32).ok()?;
     let buffer = bitmap.PixelBuffer().ok()?;
     let access: windows::Win32::System::WinRT::IBufferByteAccess = buffer.cast().ok()?;
@@ -125,6 +127,19 @@ pub fn icon_bitmap(min_px: u32) -> Option<WriteableBitmap> {
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), dst, pixels.len());
     }
     Some(bitmap)
+}
+
+/// 将内存图像字节（JPEG/PNG/BMP）同步解码为 XAML [`WriteableBitmap`]。
+pub fn decode_image_bitmap(bytes: &[u8]) -> Option<WriteableBitmap> {
+    let (w, h, pixels) = rc_win32core::image::decode_image_to_pbgra(bytes)?;
+    pbgra_bitmap(w, h, &pixels)
+}
+
+/// 构建目标显示尺寸（物理像素）的图标位图；解码失败返回 `None`（调用方保留
+/// XAML 占位）。
+pub fn icon_bitmap(min_px: u32) -> Option<WriteableBitmap> {
+    let (w, h, pixels) = decode_bmp32_for(ICON_BYTES, min_px)?;
+    pbgra_bitmap(w, h, &pixels)
 }
 
 #[cfg(test)]

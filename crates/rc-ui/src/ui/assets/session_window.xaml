@@ -2,19 +2,14 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       RequestedTheme="Dark" x:Name="SessionWindowRoot"
       Background="{ThemeResource DarkWindowBrush}">
-  <!-- ===== 独立会话窗口（M3.6：唯一允许自由缩放的窗口，min 640×400） =====
-       形态对齐主流远程桌面：画面占满，顶部只留一条 40 的状态条；不常驻任何带边框的按钮，
-       操作都是图标（悬停出薄雾、按下沉一下），说明靠 ToolTip。 -->
+  <!-- ===== 独立会话窗口（S1–S4 对齐 macOS 规格：40px 标题状态条 + 全幅舞台 + S2 安全状态 + S3 控制中心 + S4 HUD + 常驻重连/弹层） ===== -->
   <Grid.Resources>
-    <!-- 输入框的深色版：填充色与悬停 / 聚焦描边就近覆盖应用级字典里的浅色值
-         （这扇窗口是 Dark，锁定验证、端口映射、输入提示里的文本框要跟着变深） -->
     <Color x:Key="FieldFillColor">#1A2029</Color>
     <SolidColorBrush x:Key="FieldFillBrush" Color="{StaticResource FieldFillColor}"/>
     <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="{StaticResource FieldFillColor}"/>
     <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="{StaticResource FieldFillColor}"/>
     <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#2B3442"/>
     <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#5B86FF"/>
-    <!-- 下拉菜单的深色版（画质菜单）：面板与卡片同色，悬停抬一档，不用系统那种发灰的白 -->
     <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#171D27"/>
     <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#2B3442"/>
     <SolidColorBrush x:Key="MenuFlyoutItemBackground" Color="Transparent"/>
@@ -30,10 +25,8 @@
     <SolidColorBrush x:Key="MenuFlyoutSubItemChevronForeground" Color="#6C7A90"/>
     <SolidColorBrush x:Key="MenuFlyoutSeparatorBackground" Color="#1E2530"/>
     <SolidColorBrush x:Key="MenuFlyoutItemKeyboardAcceleratorTextForeground" Color="#6C7A90"/>
-    <!-- 实心按钮禁用时的底 / 字（应用级字典里是浅色版） -->
     <SolidColorBrush x:Key="ButtonDisabledBackground" Color="#262C36"/>
     <SolidColorBrush x:Key="ButtonDisabledForeground" Color="#5C6676"/>
-    <!-- 滚动条的深色版（应用级字典里是浅色版：浅灰的滑块压在深色面板上很扎眼） -->
     <SolidColorBrush x:Key="ScrollBarThumbFill" Color="#3A4454"/>
     <SolidColorBrush x:Key="ScrollBarThumbFillPointerOver" Color="#4A5668"/>
     <SolidColorBrush x:Key="ScrollBarThumbFillPressed" Color="#5A6880"/>
@@ -44,7 +37,6 @@
     <SolidColorBrush x:Key="ScrollBarButtonForegroundPointerOver" Color="#A9B4C4"/>
     <SolidColorBrush x:Key="ScrollBarButtonForegroundPressed" Color="#E7ECF4"/>
     <SolidColorBrush x:Key="ScrollBarButtonArrowForeground" Color="#6C7A90"/>
-    <!-- 关闭确认：遮罩淡入，卡片从 96% 放大到位 -->
     <Storyboard x:Name="SessionCloseCardIn">
       <DoubleAnimation Storyboard.TargetName="SessionCloseCard" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.14"/>
       <DoubleAnimation Storyboard.TargetName="SessionCloseCard" Storyboard.TargetProperty="(UIElement.RenderTransform).(CompositeTransform.ScaleX)" From="0.96" To="1" Duration="0:0:0.2">
@@ -54,7 +46,6 @@
         <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
       </DoubleAnimation>
     </Storyboard>
-    <!-- 工具面板滑入 -->
     <Storyboard x:Name="PanelIn">
       <DoubleAnimation Storyboard.TargetName="ToolPanelContent" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.18">
         <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
@@ -63,18 +54,15 @@
         <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
       </DoubleAnimation>
     </Storyboard>
-    <!-- 切 tab：内容区轻微淡入 -->
     <Storyboard x:Name="PaneIn">
       <DoubleAnimation Storyboard.TargetName="PaneHost" Storyboard.TargetProperty="Opacity" From="0.35" To="1" Duration="0:0:0.16"/>
     </Storyboard>
-    <!-- 终端轻提示落下 -->
     <Storyboard x:Name="ToastIn">
       <DoubleAnimation Storyboard.TargetName="TerminalToast" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.18"/>
       <DoubleAnimation Storyboard.TargetName="TerminalToast" Storyboard.TargetProperty="(UIElement.RenderTransform).(CompositeTransform.TranslateY)" From="-10" To="0" Duration="0:0:0.2">
         <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
       </DoubleAnimation>
     </Storyboard>
-    <!-- 连接中：三点脉冲（由代码 Begin / 停下） -->
     <Storyboard x:Name="SpinnerPulse">
       <DoubleAnimationUsingKeyFrames Storyboard.TargetName="Dot1" Storyboard.TargetProperty="Opacity" RepeatBehavior="Forever">
         <DiscreteDoubleKeyFrame KeyTime="0:0:0" Value="0.3"/>
@@ -99,46 +87,71 @@
     <RowDefinition Height="*"/>
   </Grid.RowDefinitions>
 
-  <!-- ===== 顶部状态条 = 标题栏：状态点 + 设备名 + 连接信息；右侧先是会话的图标，再是窗口按钮 =====
-       窗口没有系统标题栏（见 session_window.rs），整条都能拖动（SessionDragRegion），双击最大化；
-       上面的按钮自己处理按下，不会当成拖动。 -->
+  <!-- ===== 顶部状态条 = 标题栏：状态点 + 设备名 + S2安全盾 + 显示器选项卡/+虚拟屏 + 网络信号/计时器 + 工具/静音/S3控制中心/全屏/断开 + 窗口按钮 ===== -->
   <Border Background="{ThemeResource DarkChromeBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="0,0,0,1">
     <Grid x:Name="SessionDragRegion" Margin="12,0,0,0">
-      <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
         <Ellipse x:Name="SessionDot" Width="8" Height="8" Fill="{ThemeResource DarkPendingBrush}" VerticalAlignment="Center"/>
         <TextBlock x:Name="SessionStatus" Text="正在连接…" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"
-                   VerticalAlignment="Center" MaxWidth="420" TextTrimming="CharacterEllipsis"/>
-        <!-- 连接信息（分辨率 / 帧率 / 传输方式）：谈出来的才有，所以默认收着 -->
-        <Border x:Name="SessionBackendChip" Background="{ThemeResource DarkRaisedBrush}" CornerRadius="6" Padding="8,2" VerticalAlignment="Center" Visibility="Collapsed">
+                   VerticalAlignment="Center" MaxWidth="240" TextTrimming="CharacterEllipsis"/>
+        <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="2,0"/>
+        <!-- S2 安全盾：点击打开安全状态浮层（防窥模式、被控静音、自动锁屏、mTLS 链路指纹） -->
+        <Button x:Name="SessionShieldBtn" Style="{StaticResource GhostIconButton}" AutomationProperties.Name="安全状态" ToolTipService.ToolTip="安全状态">
+          <Grid>
+            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE83D;" FontSize="15"/>
+            <Ellipse x:Name="SessionShieldWarnDot" Width="6" Height="6" Fill="#F0B429" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,2,2,0" Visibility="Collapsed"/>
+          </Grid>
+        </Button>
+        <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="2,0"/>
+        <!-- S1 动态多屏选项卡与 + 创建虚拟屏 -->
+        <StackPanel x:Name="SessionDisplayTabs" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center"/>
+        <Button x:Name="SessionAddScreenBtn" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="创建虚拟屏" ToolTipService.ToolTip="创建虚拟屏">
+          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE710;" FontSize="12"/>
+        </Button>
+      </StackPanel>
+
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="2">
+        <!-- 3 柱网络信号强度按钮 → 4 段式网络/媒体详情浮层 -->
+        <Button x:Name="SessionNetBtn" Style="{StaticResource GhostIconButton}" AutomationProperties.Name="网络与媒体详情" ToolTipService.ToolTip="网络与媒体详情">
+          <StackPanel Orientation="Horizontal" Spacing="2" VerticalAlignment="Bottom" Margin="0,0,0,8">
+            <Rectangle x:Name="NetBar1" Width="3" Height="4" RadiusX="1" RadiusY="1" Fill="#64748B" VerticalAlignment="Bottom"/>
+            <Rectangle x:Name="NetBar2" Width="3" Height="7.5" RadiusX="1" RadiusY="1" Fill="#64748B" VerticalAlignment="Bottom"/>
+            <Rectangle x:Name="NetBar3" Width="3" Height="11" RadiusX="1" RadiusY="1" Fill="#64748B" VerticalAlignment="Bottom"/>
+          </StackPanel>
+        </Button>
+        <!-- 会话等宽计时器 -->
+        <TextBlock x:Name="SessionTimer" Text="00:00:00" FontFamily="Consolas" FontSize="11.5" Foreground="{ThemeResource DarkText2Brush}" VerticalAlignment="Center" Margin="2,0,6,0"/>
+        <!-- 协商参数胶囊（1080p · 60 fps · UDP LAN） -->
+        <Border x:Name="SessionBackendChip" Background="{ThemeResource DarkRaisedBrush}" CornerRadius="6" Padding="8,2" VerticalAlignment="Center" Visibility="Collapsed" Margin="0,0,6,0">
           <TextBlock x:Name="SessionBackend" Text="" FontSize="11" Foreground="{ThemeResource DarkText2Brush}" VerticalAlignment="Center"/>
         </Border>
-      </StackPanel>
-      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="2">
+        <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="2,0,4,0"/>
         <ToggleButton x:Name="ToolToggle" Style="{StaticResource GhostToggleButton}" AutomationProperties.Name="工具面板" ToolTipService.ToolTip="工具（终端 / 文件 / 端口映射）">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE90F;" FontSize="16"/>
+          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE90F;" FontSize="15"/>
         </ToggleButton>
-        <!-- 远端声音静音：选中 = 静音。对端不发声音时点它没有可听的变化，但状态照记 -->
         <ToggleButton x:Name="SessionMute" Style="{StaticResource GhostToggleButton}" AutomationProperties.Name="静音" ToolTipService.ToolTip="静音远端声音">
-          <FontIcon x:Name="SessionMuteGlyph" FontFamily="Segoe MDL2 Assets" Glyph="&#xE767;" FontSize="16"/>
+          <FontIcon x:Name="SessionMuteGlyph" FontFamily="Segoe MDL2 Assets" Glyph="&#xE767;" FontSize="15"/>
         </ToggleButton>
-        <Button x:Name="SessionQuality" Style="{StaticResource GhostIconButton}" AutomationProperties.Name="显示与画质" ToolTipService.ToolTip="显示与画质">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE714;" FontSize="16"/>
+        <!-- S3 控制中心：汇集显示/画质/编码模式/窗口/声音/安全/外设/工具/更多/退出 -->
+        <Button x:Name="SessionControlCenterBtn" Style="{StaticResource DarkTextGhostButton}" AutomationProperties.Name="控制中心" ToolTipService.ToolTip="控制中心">
+          <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xF0E2;" FontSize="13"/>
+            <TextBlock Text="控制中心" FontSize="12" VerticalAlignment="Center"/>
+          </StackPanel>
           <Button.Flyout>
-            <MenuFlyout x:Name="QualityMenu" Placement="BottomEdgeAlignedRight"/>
+            <MenuFlyout x:Name="ControlCenterMenu" Placement="BottomEdgeAlignedRight"/>
           </Button.Flyout>
         </Button>
         <Button x:Name="SessionFullscreen" Style="{StaticResource GhostIconButton}" AutomationProperties.Name="全屏" ToolTipService.ToolTip="全屏（Esc 退出）">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE740;" FontSize="16"/>
+          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE740;" FontSize="15"/>
         </Button>
-        <!-- 重新连接只在会话结束后出现 -->
         <Button x:Name="SessionReconnect" Style="{StaticResource GhostIconButton}" AutomationProperties.Name="重新连接" ToolTipService.ToolTip="重新连接" Visibility="Collapsed">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72C;" FontSize="16"/>
+          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72C;" FontSize="15"/>
         </Button>
         <Button x:Name="SessionDisconnect" Style="{StaticResource GhostDangerButton}" AutomationProperties.Name="断开连接" ToolTipService.ToolTip="断开连接">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7E8;" FontSize="16"/>
+          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7E8;" FontSize="15"/>
         </Button>
-        <!-- 会话操作和窗口操作之间一条细线；窗口按钮与主窗口标题栏同一种（深色版），最右一个贴着窗口边缘 -->
-        <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="8,0,6,0"/>
+        <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="6,0,4,0"/>
         <Button x:Name="SessionMinimize" AutomationProperties.Name="最小化" Content="&#xE921;" Style="{StaticResource DarkCaptionButton}"/>
         <Button x:Name="SessionMaximize" AutomationProperties.Name="最大化" Style="{StaticResource DarkCaptionButton}">
           <FontIcon x:Name="SessionMaximizeGlyph" FontFamily="Segoe MDL2 Assets" FontSize="10" Glyph="&#xE922;"/>
@@ -154,7 +167,7 @@
       <ColumnDefinition Width="*"/>
     </Grid.ColumnDefinitions>
 
-    <!-- ===== 工具面板（宽度随 tab 变化，右侧分隔条可拖） ===== -->
+    <!-- ===== 工具面板 ===== -->
     <Border x:Name="ToolPanel" Visibility="Collapsed" Width="340" Background="{ThemeResource DarkPanelBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="0,0,1,0">
       <Grid x:Name="ToolPanelContent">
         <Grid.RenderTransform>
@@ -165,7 +178,6 @@
           <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <!-- 面板头部：左边一条分段开关，右边是当前 tab 才用得上的操作 -->
         <Grid Margin="10,7,8,3">
           <Border Background="{ThemeResource DarkInsetBrush}" CornerRadius="8" Padding="2" HorizontalAlignment="Left">
             <StackPanel Orientation="Horizontal">
@@ -191,7 +203,6 @@
           </Border>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="2">
             <StackPanel x:Name="TerminalActions" Orientation="Horizontal" Spacing="2">
-              <!-- 结束只在终端开着时出现 -->
               <Button x:Name="TerminalClose" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="结束终端" ToolTipService.ToolTip="结束当前终端" Visibility="Collapsed">
                 <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE711;" FontSize="14"/>
               </Button>
@@ -211,16 +222,11 @@
         </Grid>
 
         <Grid x:Name="PaneHost" Grid.Row="1">
-          <!-- 终端：真终端（VT 屏幕模型 + 按列定位的自绘网格，见 terminal_view.rs）。
-               两层画布：TerminalBg 画底色条 / 选区 / 光标，TerminalFg 画文本；元素按行复用，不每帧重建。
-               TerminalIme 是一个透明的小输入框：承接可打印字符与输入法，其余按键在 PreviewKeyDown 里编码后直接发送。 -->
           <Grid x:Name="TerminalPane" Margin="4,0,4,4">
             <Border Background="{ThemeResource DarkTerminalBrush}" CornerRadius="8" Padding="8,6">
               <Grid x:Name="TerminalHost" Background="Transparent">
                 <Canvas x:Name="TerminalBg"/>
                 <Canvas x:Name="TerminalFg"/>
-                <!-- 滚动条滑块与输入框要按格子坐标定位，而 Canvas.Left / Top 只对 Canvas 的直接子元素生效：
-                     所以单独放一层与画面同大的 Canvas，两者都是它的直接子元素 -->
                 <Canvas x:Name="TerminalOverlay">
                   <Rectangle x:Name="TerminalThumb" Fill="{ThemeResource DarkStrokeStrongBrush}" RadiusX="2" RadiusY="2" Width="4" Visibility="Collapsed"/>
                   <TextBox x:Name="TerminalIme" Opacity="0" Width="2" Height="2" MinWidth="0" MinHeight="0" Padding="0" BorderThickness="0"
@@ -228,8 +234,6 @@
                            AcceptsReturn="True" TextWrapping="NoWrap" ScrollViewer.HorizontalScrollBarVisibility="Hidden" ScrollViewer.VerticalScrollBarVisibility="Hidden"
                            AutomationProperties.Name="终端输入"/>
                 </Canvas>
-
-                <!-- 空态：还没开终端时的引导，按钮就是唯一的下一步 -->
                 <StackPanel x:Name="TerminalEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="2">
                   <Border Width="52" Height="52" CornerRadius="14" Background="{ThemeResource DarkAccentTintBrush}" HorizontalAlignment="Center">
                     <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE756;" FontSize="22" Foreground="{ThemeResource DarkAccentBrush}"/>
@@ -238,8 +242,6 @@
                   <TextBlock Text="在远端设备上打开命令行，直接在这里敲命令" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" HorizontalAlignment="Center"/>
                   <Button x:Name="TerminalOpenCta" Content="打开终端" Style="{StaticResource DarkPrimaryButton}" Margin="0,14,0,0" HorizontalAlignment="Center"/>
                 </StackPanel>
-
-                <!-- 轻提示：只在有话要说时出现（打开失败、对方不允许用终端…） -->
                 <Border x:Name="TerminalToast" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,10,16,0" MaxWidth="480"
                         Background="{ThemeResource DarkCardBrush}" BorderBrush="{ThemeResource DarkStrokeStrongBrush}" BorderThickness="1" CornerRadius="8" Padding="12,6"
                         Visibility="Collapsed" Canvas.ZIndex="6">
@@ -248,12 +250,8 @@
                   </Border.RenderTransform>
                   <TextBlock x:Name="TerminalHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" MaxWidth="456"/>
                 </Border>
-
-                <!-- 翻看历史时下面又来了新输出：点一下回到底部 -->
                 <Button x:Name="TerminalBehind" Content="↓ 新输出" Style="{StaticResource DarkSoftButton}" Height="28" Padding="12,0" FontSize="12"
                         HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,18,8" Visibility="Collapsed" Canvas.ZIndex="5"/>
-
-                <!-- 被控端锁屏时：验证系统密码后才能用终端（只校验密码，不解锁屏幕） -->
                 <Border x:Name="TerminalLock" Background="{ThemeResource DarkCardBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="1" CornerRadius="8" Padding="18,16" Visibility="Collapsed" Canvas.ZIndex="8">
                   <StackPanel Spacing="8" VerticalAlignment="Center">
                     <StackPanel Orientation="Horizontal" Spacing="10">
@@ -276,22 +274,18 @@
             </Border>
           </Grid>
 
-          <!-- 文件传输：选择文件的入口在面板头部（↑ ↓），这里只有说明和队列 -->
           <Grid x:Name="FilesPane" Visibility="Collapsed" Margin="10,4,4,4">
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
               <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
-            <!-- 上传 / 下载的进度与结果；平时是空的（操作入口的说明在下面的空态卡片里） -->
             <TextBlock x:Name="FileHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap" Margin="0,0,10,0"/>
-            <!-- 对方不允许文件互传（或仅观看模式）：入口收起来，这里说明原因 -->
             <TextBlock x:Name="FilesDeniedHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" Margin="0,6,10,0" Visibility="Collapsed"/>
             <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,10,0,0">
               <StackPanel x:Name="TransferList" Spacing="6"/>
             </ScrollViewer>
           </Grid>
 
-          <!-- 端口映射 -->
           <Grid x:Name="PortmapPane" Visibility="Collapsed" Margin="10,4,4,4">
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
@@ -306,7 +300,6 @@
                 <TextBox x:Name="PortmapTargetPort" Style="{StaticResource SoftTextBox}" PlaceholderText="被控端目标端口"/>
                 <Button x:Name="PortmapAdd" Content="添加映射" Style="{StaticResource DarkPrimaryButton}" HorizontalAlignment="Right"/>
                 <TextBlock x:Name="PortmapError" FontSize="12" Foreground="{ThemeResource DarkDangerBrush}" TextWrapping="Wrap"/>
-                <!-- 对方不允许端口映射（或仅观看模式）：表单收起来，这里说明原因 -->
                 <TextBlock x:Name="PortmapDeniedHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" Visibility="Collapsed"/>
               </StackPanel>
             </Border>
@@ -317,27 +310,303 @@
         </Grid>
       </Grid>
     </Border>
-    <!-- 工具面板右缘的分隔条：拖动改面板宽度；悬停时亮起一根蓝线 -->
     <Border x:Name="ToolSplitter" Grid.Column="0" Width="8" HorizontalAlignment="Right" VerticalAlignment="Stretch" Background="Transparent" Visibility="Collapsed">
       <Border x:Name="ToolSplitterGlow" Width="2" HorizontalAlignment="Center" Background="{ThemeResource PrimaryBrush}" Opacity="0" CornerRadius="1"/>
     </Border>
 
-    <!-- ===== 远程画面 ===== -->
+    <!-- ===== 远程画面与覆盖层（S1 观看标签 / 常驻连接与异常重连面板 / S4 HUD / Toast） ===== -->
     <Grid Grid.Column="1" x:Name="SessionStage" Background="{ThemeResource DarkStageBrush}">
-    <SwapChainPanel x:Name="SessionPanel"/>
-    <StackPanel x:Name="SessionOverlay" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="16" IsHitTestVisible="False">
-      <!-- 连接中：三点脉冲（SpinnerPulse）；结束时收起，只留文字 -->
-      <Grid x:Name="SessionSpinner" Width="76" Height="16" HorizontalAlignment="Center">
-        <Ellipse x:Name="Dot1" Width="10" Height="10" Fill="{ThemeResource PrimaryBrush}" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="8,0,0,0" Opacity="0.3"/>
-        <Ellipse x:Name="Dot2" Width="10" Height="10" Fill="{ThemeResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.3"/>
-        <Ellipse x:Name="Dot3" Width="10" Height="10" Fill="{ThemeResource PrimaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Opacity="0.3"/>
-      </Grid>
-      <TextBlock x:Name="SessionOverlayText" Text="" Foreground="{ThemeResource DarkText2Brush}" FontSize="14" HorizontalAlignment="Center" MaxWidth="560" TextWrapping="Wrap" TextAlignment="Center"/>
-    </StackPanel>
-    <Border x:Name="SessionHudPanel" VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="10" Background="{ThemeResource DarkGlassBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="1" CornerRadius="8" Padding="10,7" IsHitTestVisible="False" Visibility="Collapsed">
-      <TextBlock x:Name="SessionHud" Text="" FontFamily="Consolas" FontSize="12" Foreground="#BFE8CB" LineHeight="17"/>
-    </Border>
+      <SwapChainPanel x:Name="SessionPanel"/>
+
+      <!-- 观看模式左上常驻标签 -->
+      <Border x:Name="SessionWatchPill" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="16"
+              Background="#CC1A2029" BorderBrush="#44FFFFFF" BorderThickness="1" CornerRadius="12" Padding="10,4"
+              IsHitTestVisible="False" Visibility="Collapsed">
+        <TextBlock Text="观看模式" FontSize="11.5" FontWeight="SemiBold" Foreground="#DCE7FF"/>
+      </Border>
+
+      <!-- S1 阶段常驻交互面板：连接中可取消 / 重连中可重试或断开 / 失败与被接管常驻保留且可切换连接模式或一键接管 -->
+      <Border x:Name="SessionOverlay" HorizontalAlignment="Center" VerticalAlignment="Center"
+              Background="#D9121721" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="1" CornerRadius="14" Padding="24,20"
+              MaxWidth="440">
+        <StackPanel Spacing="14" HorizontalAlignment="Center">
+          <Grid x:Name="SessionSpinner" Width="76" Height="16" HorizontalAlignment="Center">
+            <Ellipse x:Name="Dot1" Width="10" Height="10" Fill="{ThemeResource PrimaryBrush}" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="8,0,0,0" Opacity="0.3"/>
+            <Ellipse x:Name="Dot2" Width="10" Height="10" Fill="{ThemeResource PrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.3"/>
+            <Ellipse x:Name="Dot3" Width="10" Height="10" Fill="{ThemeResource PrimaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Opacity="0.3"/>
+          </Grid>
+          <TextBlock x:Name="SessionOverlayText" Text="" Foreground="{ThemeResource DarkTextBrush}" FontSize="15" FontWeight="SemiBold"
+                     HorizontalAlignment="Center" MaxWidth="380" TextWrapping="Wrap" TextAlignment="Center"/>
+          <TextBlock x:Name="SessionOverlayDesc" Text="" Foreground="{ThemeResource DarkText2Brush}" FontSize="12.5"
+                     HorizontalAlignment="Center" MaxWidth="380" TextWrapping="Wrap" TextAlignment="Center" Visibility="Collapsed"/>
+
+          <!-- 连接中操作区：发送 ConnectCancel -->
+          <StackPanel x:Name="SessionConnectingActions" Orientation="Horizontal" HorizontalAlignment="Center" Spacing="10" Visibility="Collapsed">
+            <Button x:Name="StageCancelConnectBtn" Content="取消连接" Style="{StaticResource DarkSoftButton}" MinWidth="104"/>
+          </StackPanel>
+
+          <!-- 自动重连操作区 -->
+          <StackPanel x:Name="SessionReconnectingActions" Orientation="Horizontal" HorizontalAlignment="Center" Spacing="10" Visibility="Collapsed">
+            <Button x:Name="StageRetryNowBtn" Content="立即重试" Style="{StaticResource DarkPrimaryButton}" MinWidth="96"/>
+            <Button x:Name="StageDisconnectBtn" Content="断开" Style="{StaticResource DarkSoftButton}" MinWidth="84"/>
+          </StackPanel>
+
+          <!-- 连接失败 / 断开 / 被接管 常驻操作区（永不自动关窗） -->
+          <StackPanel x:Name="SessionEndedPanel" Spacing="12" Visibility="Collapsed">
+            <StackPanel x:Name="StageConnModeWrap" Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
+              <TextBlock Text="连接模式" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" VerticalAlignment="Center"/>
+              <Border Background="{ThemeResource DarkInsetBrush}" CornerRadius="8" Padding="2">
+                <StackPanel Orientation="Horizontal" Spacing="2">
+                  <ToggleButton x:Name="StageConnAuto" Content="自动" Style="{StaticResource DarkSegmentedButton}" IsChecked="True"/>
+                  <ToggleButton x:Name="StageConnP2p" Content="仅 P2P" Style="{StaticResource DarkSegmentedButton}"/>
+                  <ToggleButton x:Name="StageConnRelay" Content="TCP 中继" Style="{StaticResource DarkSegmentedButton}"/>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="10">
+              <Button x:Name="StageReconnectBtn" Content="重新连接" Style="{StaticResource DarkPrimaryButton}" MinWidth="104"/>
+              <Button x:Name="StageCloseBtn" Content="关闭窗口" Style="{StaticResource DarkSoftButton}" MinWidth="96"/>
+            </StackPanel>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <!-- 纯工具会话待机面板（tools_only）：不占用音视频画面流，点击按钮原地热升级到桌面 -->
+      <Border x:Name="SessionToolsOnlyCard" HorizontalAlignment="Center" VerticalAlignment="Center"
+              Background="{ThemeResource DarkCardBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="1" CornerRadius="14" Padding="24,20"
+              MaxWidth="420" Visibility="Collapsed">
+        <StackPanel Spacing="14" HorizontalAlignment="Center">
+          <Border Width="48" Height="48" CornerRadius="12" Background="{ThemeResource DarkAccentTintBrush}" HorizontalAlignment="Center">
+            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE90F;" FontSize="20" Foreground="{ThemeResource DarkAccentBrush}"/>
+          </Border>
+          <TextBlock Text="纯工具会话已就绪" Foreground="{ThemeResource DarkTextBrush}" FontSize="15.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+          <TextBlock Text="当前仅启用终端、文件传输与端口映射通道，不传输视频与音频。可随时一键升级到完整远程桌面。"
+                     Foreground="{ThemeResource DarkText2Brush}" FontSize="12.5" TextWrapping="Wrap" TextAlignment="Center" MaxWidth="360"/>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="10">
+            <Button x:Name="StageUpgradeDesktopBtn" Content="进入远程桌面" Style="{StaticResource DarkPrimaryButton}" MinWidth="128"/>
+            <Button x:Name="StageDisconnectToolsBtn" Content="断开连接" Style="{StaticResource DarkSoftButton}" MinWidth="92"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+
+      <!-- S4 性能 HUD -->
+      <Border x:Name="SessionHudPanel" VerticalAlignment="Bottom" HorizontalAlignment="Right" Margin="16"
+              Background="{ThemeResource DarkGlassBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="1" CornerRadius="8" Padding="10,7"
+              IsHitTestVisible="False" Visibility="Collapsed">
+        <TextBlock x:Name="SessionHud" Text="" FontFamily="Consolas" FontSize="12" Foreground="#BFE8CB" LineHeight="17"/>
+      </Border>
+
+      <!-- 会话窗内底部单条居中 Toast -->
+      <Border x:Name="SessionToastBorder" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,24"
+              Background="#E61A2029" BorderBrush="{ThemeResource DarkStrokeStrongBrush}" BorderThickness="1" CornerRadius="10" Padding="14,7"
+              IsHitTestVisible="False" Visibility="Collapsed">
+        <TextBlock x:Name="SessionToastText" Text="" FontSize="12.5" Foreground="White" TextWrapping="Wrap" MaxWidth="460"/>
+      </Border>
     </Grid>
+  </Grid>
+
+  <!-- ===== S2 安全状态气泡浮层 ===== -->
+  <Grid x:Name="SecurityPopoverOverlay" Grid.RowSpan="2" Visibility="Collapsed">
+    <Button x:Name="SecBackdropCloseBtn" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Background="Transparent" BorderThickness="0" Padding="0"/>
+    <Border Width="312" Style="{StaticResource DarkCardBorder}" Padding="16" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="240,46,0,0">
+      <StackPanel Spacing="10">
+        <Grid>
+          <TextBlock Text="安全状态" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+          <Border x:Name="SecurityWarningPill" Background="#33F0B429" CornerRadius="6" Padding="8,2" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed">
+            <StackPanel Orientation="Horizontal" Spacing="4">
+              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7BA;" FontSize="11" Foreground="#F5C242" VerticalAlignment="Center"/>
+              <TextBlock Text="需关注" FontSize="11" FontWeight="SemiBold" Foreground="#F5C242" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Border>
+        </Grid>
+        <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}"/>
+        <Grid ColumnSpacing="8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Text="防窥模式" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+          <ComboBox x:Name="SecPrivacyCombo" Grid.Column="1" Width="124" SelectedIndex="2">
+            <ComboBoxItem Content="隐私屏保"/>
+            <ComboBoxItem Content="黑屏"/>
+            <ComboBoxItem Content="关闭"/>
+          </ComboBox>
+        </Grid>
+        <Grid ColumnSpacing="8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock x:Name="SecPrivacyDesc" Text="被控端屏幕内容当前可见" FontSize="11.5" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+          <Button x:Name="SecPrivacyCustomizeBtn" Grid.Column="1" Content="设置屏保" Style="{StaticResource DarkSoftButton}" Height="26" Padding="10,0" FontSize="11.5"/>
+        </Grid>
+        <Grid ColumnSpacing="8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Text="被控静音" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+          <TextBlock x:Name="SecHostMuteValue" Grid.Column="1" Text="已外放" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" VerticalAlignment="Center"/>
+          <ToggleSwitch x:Name="SecHostMuteToggle" Grid.Column="2" OnContent="" OffContent="" MinWidth="0"/>
+        </Grid>
+        <Grid ColumnSpacing="8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Text="自动锁屏" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+          <TextBlock x:Name="SecAutoLockValue" Grid.Column="1" Text="未开启" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" VerticalAlignment="Center"/>
+          <ToggleSwitch x:Name="SecAutoLockToggle" Grid.Column="2" OnContent="" OffContent="" MinWidth="0"/>
+        </Grid>
+        <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}"/>
+        <StackPanel Spacing="4">
+          <Grid>
+            <TextBlock Text="链路加密" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+            <Border Background="{ThemeResource DarkRaisedBrush}" CornerRadius="5" Padding="7,2" HorizontalAlignment="Right">
+              <TextBlock x:Name="SecTransportBadge" Text="UDP LAN" FontSize="11" FontFamily="Consolas" Foreground="{ThemeResource DarkText2Brush}"/>
+            </Border>
+          </Grid>
+          <TextBlock x:Name="SecMtlsStatus" Text="mTLS 1.3 双向证书已验证" FontSize="12" Foreground="#4ADE80"/>
+          <TextBlock x:Name="SecPeerFingerprint" Text="对端证书指纹：--" FontSize="11" FontFamily="Consolas" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
+        </StackPanel>
+      </StackPanel>
+    </Border>
+  </Grid>
+
+  <!-- ===== 4 段式网络与媒体详情浮层 ===== -->
+  <Grid x:Name="NetDetailPopoverOverlay" Grid.RowSpan="2" Visibility="Collapsed">
+    <Button x:Name="NetBackdropCloseBtn" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Background="Transparent" BorderThickness="0" Padding="0"/>
+    <Border Width="290" Style="{StaticResource DarkCardBorder}" Padding="16" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,46,240,0">
+      <StackPanel Spacing="8">
+        <!-- 段 1：网络信号与延时 -->
+        <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="2" VerticalAlignment="Bottom">
+            <Rectangle x:Name="PopNetBar1" Width="3" Height="4" RadiusX="1" RadiusY="1" Fill="#64748B" VerticalAlignment="Bottom"/>
+            <Rectangle x:Name="PopNetBar2" Width="3" Height="7.5" RadiusX="1" RadiusY="1" Fill="#64748B" VerticalAlignment="Bottom"/>
+            <Rectangle x:Name="PopNetBar3" Width="3" Height="11" RadiusX="1" RadiusY="1" Fill="#64748B" VerticalAlignment="Bottom"/>
+          </StackPanel>
+          <TextBlock Text="网络延时：" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"/>
+          <TextBlock x:Name="PopNetRtt" Text="--" FontFamily="Consolas" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"/>
+        </StackPanel>
+        <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}"/>
+        <!-- 段 2：帧延时 / 帧率 / 带宽 / 丢包 -->
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="帧延时：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetFrameMs" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="帧率：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetFps" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="带宽占用：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetBitrate" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="丢包率：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetLoss" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}"/>
+        <!-- 段 3：传输 / IP / 客户端版本与系统 -->
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="加密通道：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetChannel" Grid.Column="1" Text="--" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="被控端 IP：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetRemoteIp" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="控制端 IP：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetLocalIp" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="客户端版本：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetClientVer" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="客户端系统：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetClientOs" Grid.Column="1" Text="--" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}"/>
+        <!-- 段 4：编解码器 / 编码模式 / 采集方式 -->
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="编解码器：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetHwCodec" Grid.Column="1" Text="--" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="编码模式：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetCodec" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <TextBlock Text="采集方式：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetCapture" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
+        </Grid>
+      </StackPanel>
+    </Border>
+  </Grid>
+
+  <!-- ===== 设置隐私屏保弹窗 ===== -->
+  <Grid x:Name="PrivacyModalOverlay" Grid.RowSpan="2" Visibility="Collapsed" Background="{ThemeResource DarkScrimBrush}">
+    <Border Width="480" Style="{StaticResource DarkCardBorder}" Padding="20" HorizontalAlignment="Center" VerticalAlignment="Center">
+      <StackPanel Spacing="14">
+        <Grid>
+          <TextBlock Text="设置隐私屏保" Style="{StaticResource DarkSubtitleText}" VerticalAlignment="Center"/>
+          <Button x:Name="PrivacyModalClose" Style="{StaticResource GhostSmallButton}" HorizontalAlignment="Right" VerticalAlignment="Center" AutomationProperties.Name="关闭">
+            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8BB;" FontSize="11"/>
+          </Button>
+        </Grid>
+        <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}"/>
+        <Grid ColumnSpacing="10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <StackPanel Spacing="2" VerticalAlignment="Center">
+            <TextBlock Text="自定义屏保图片" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"/>
+            <TextBlock x:Name="PrivacyCustomStatus" Text="支持 JPG / PNG（自动压缩 ≤ 220 KiB）" FontSize="11.5" Foreground="{ThemeResource DarkText3Brush}" TextTrimming="CharacterEllipsis"/>
+          </StackPanel>
+          <Button x:Name="PrivacyPickCustomBtn" Grid.Column="1" Content="选择图片" Style="{StaticResource DarkSoftButton}" Height="30"/>
+          <Button x:Name="PrivacyUseCustomBtn" Grid.Column="2" Content="使用自定义" Style="{StaticResource DarkSoftButton}" Height="30" Visibility="Collapsed"/>
+        </Grid>
+        <Border x:Name="PrivacyCustomPreviewBox" Height="96" CornerRadius="8" Background="#161C25" BorderBrush="#2A3442" BorderThickness="1" Visibility="Collapsed">
+          <Image x:Name="PrivacyCustomPreviewImg" Stretch="UniformToFill"/>
+        </Border>
+        <TextBlock Text="内置预设" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource DarkText2Brush}"/>
+        <StackPanel x:Name="PrivacyPresetsPanel" Spacing="8"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10" Margin="0,4,0,0">
+          <Button x:Name="PrivacyCancelBtn" Content="取消" Style="{StaticResource DarkSoftButton}" MinWidth="84"/>
+          <Button x:Name="PrivacyConfirmBtn" Content="确定并启用隐私屏保" Style="{StaticResource DarkPrimaryButton}" MinWidth="148"/>
+        </StackPanel>
+      </StackPanel>
+    </Border>
+  </Grid>
+
+  <!-- ===== 配置系统快捷键例外弹窗 ===== -->
+  <Grid x:Name="ShortcutsModalOverlay" Grid.RowSpan="2" Visibility="Collapsed" Background="{ThemeResource DarkScrimBrush}">
+    <Border Width="440" Style="{StaticResource DarkCardBorder}" Padding="20" HorizontalAlignment="Center" VerticalAlignment="Center">
+      <StackPanel Spacing="12">
+        <Grid>
+          <TextBlock Text="配置系统快捷键" Style="{StaticResource DarkSubtitleText}" VerticalAlignment="Center"/>
+          <Button x:Name="ShortcutsModalClose" Style="{StaticResource GhostSmallButton}" HorizontalAlignment="Right" VerticalAlignment="Center" AutomationProperties.Name="关闭">
+            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8BB;" FontSize="11"/>
+          </Button>
+        </Grid>
+        <TextBlock Text="开启「发送系统快捷键到被控端」后，以下勾选的快捷键仍保留在本机响应，其余组合键直接发送到被控端。"
+                   FontSize="12" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
+        <ScrollViewer MaxHeight="280" VerticalScrollBarVisibility="Auto">
+          <StackPanel x:Name="ShortcutsListPanel" Spacing="6"/>
+        </ScrollViewer>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,4,0,0">
+          <Button x:Name="ShortcutsResetBtn" Content="恢复默认" Style="{StaticResource DarkSoftButton}"/>
+          <Button x:Name="ShortcutsCancelBtn" Content="取消" Style="{StaticResource DarkSoftButton}"/>
+          <Button x:Name="ShortcutsSaveBtn" Content="保存配置" Style="{StaticResource DarkPrimaryButton}"/>
+        </StackPanel>
+      </StackPanel>
+    </Border>
   </Grid>
 
   <!-- 输入提示浮层（下载远端路径等） -->
@@ -354,8 +623,7 @@
     </Border>
   </Grid>
 
-  <!-- 关闭会话窗口的确认（窗口的关闭按钮 / Alt+F4 / 任务栏里的关闭）：系统对话框和深色界面不搭，自己做一张卡片。
-       按 Esc 或点「继续连接」收起；「断开连接」才真的关 -->
+  <!-- 关闭会话窗口的确认 -->
   <Grid x:Name="SessionCloseOverlay" Grid.RowSpan="2" Visibility="Collapsed" Background="{ThemeResource DarkScrimBrush}">
     <Border x:Name="SessionCloseCard" Width="400" Style="{StaticResource DarkCardBorder}" Padding="24" RenderTransformOrigin="0.5,0.5"
             HorizontalAlignment="Center" VerticalAlignment="Center">

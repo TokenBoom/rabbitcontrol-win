@@ -36,12 +36,15 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+pub mod auth_win;
 mod com;
 pub mod cursor;
+pub mod image;
 pub mod mf;
 pub mod net;
 pub mod net_monitor;
 pub mod power;
+pub mod privacy_curtain;
 pub mod sysinfo;
 pub mod thread;
 

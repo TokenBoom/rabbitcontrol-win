@@ -20,6 +20,8 @@ pub struct AccountSession {
     pub email: String,
     pub device_id: Option<String>,
     pub devices: Vec<MyDeviceInfo>,
+    /// 服务端标记需修改初始密码后再签发设备证书。
+    pub must_change_password: bool,
 }
 
 /// 进程内认证运行时，统一托管会话、设备证书与后台自动续期线程。
@@ -88,6 +90,18 @@ impl AuthRuntime {
             handle.stop();
         }
     }
+
+    /// 重新生成本机 `device_key` 并清空缓存的设备 ID 与设备证书，供 P2 刷新设备码。
+    pub fn reset_device_identity_for_refresh(&self) -> Result<(), String> {
+        let mut cfg = self.manager.server_config();
+        cfg.device_key = server_config::generate_device_key();
+        cfg.cached_device_id = None;
+        server_config::save_to_path(&self.server_path, &cfg)
+            .map_err(|err| format!("保存新设备配置失败：{err}"))?;
+        let _ = self.manager.cert_manager().clear_device_cert();
+        self.manager.update_server_config(cfg);
+        Ok(())
+    }
 }
 
 impl Drop for AuthRuntime {
@@ -107,9 +121,43 @@ pub fn probe_and_save_server(
     signal_port: Option<u16>,
     relay_port: Option<u16>,
 ) -> Result<ServerConfig, String> {
+    let (next, _) = probe_and_save_server_with_options(
+        manager,
+        server_path,
+        input,
+        None,
+        signal_port,
+        relay_port,
+        None,
+        None,
+    )?;
+    Ok(next)
+}
+
+/// 探测并保存服务器配置（支持显式端口、HTTPS 与期望 Root CA 指纹校验），返回新配置与允许注册标志。
+#[allow(clippy::too_many_arguments)]
+pub fn probe_and_save_server_with_options(
+    manager: &AuthSessionManager,
+    server_path: &Path,
+    input: &str,
+    api_port: Option<u16>,
+    signal_port: Option<u16>,
+    relay_port: Option<u16>,
+    use_https: Option<bool>,
+    expected_ca_fingerprint_sha256: Option<&str>,
+) -> Result<(ServerConfig, bool), String> {
     let current = manager.server_config();
-    let (next, endpoint_changed) =
-        settings::probe_and_save_server(&current, input, signal_port, relay_port, server_path)?;
+    let (next, endpoint_changed, allow_registration) =
+        settings::probe_and_save_server_with_options(
+            &current,
+            input,
+            api_port,
+            signal_port,
+            relay_port,
+            use_https,
+            expected_ca_fingerprint_sha256,
+            server_path,
+        )?;
     if endpoint_changed {
         let (old_cfg, prev_sess) = manager.take_logout_context_and_wipe();
         if prev_sess.is_some() {
@@ -126,7 +174,20 @@ pub fn probe_and_save_server(
         }
     }
     manager.update_server_config(next.clone());
-    Ok(next)
+    Ok((next, allow_registration))
+}
+
+/// 向当前锚定的服务器拉取公开认证策略，返回是否开放自助注册。
+pub fn fetch_allow_registration(manager: &AuthSessionManager) -> Result<bool, String> {
+    let cfg = manager.server_config();
+    if !cfg.is_configured() {
+        return Ok(true);
+    }
+    let client = AuthHttpClient::from_server_config(&cfg).map_err(format_auth_error)?;
+    client
+        .fetch_auth_config()
+        .map(|res| res.allow_registration)
+        .map_err(format_auth_error)
 }
 
 /// 启动时静默恢复磁盘会话，按需刷新 Token 并补齐设备绑定与 mTLS 证书。
@@ -151,8 +212,13 @@ pub fn restore_session(
     };
 
     if sess.must_change_password {
-        manager.wipe_local_credentials();
-        return Err("该账号需要先在 RabbitControl 管理网页修改初始密码。".to_string());
+        // 保留当前短效令牌以便在门禁 2b 页直接提交改密
+        return Ok(Some(AccountSession {
+            email: sess.email,
+            device_id: None,
+            devices: Vec::new(),
+            must_change_password: true,
+        }));
     }
 
     let device_id = match manager.server_config().cached_device_id {
@@ -170,6 +236,7 @@ pub fn restore_session(
         email: sess.email,
         device_id: Some(device_id),
         devices,
+        must_change_password: false,
     }))
 }
 
@@ -190,8 +257,12 @@ pub fn login(
         .map_err(format_credentials_error)?;
 
     if sess.must_change_password {
-        let _ = manager.logout(None);
-        return Err("该账号需要先在 RabbitControl 管理网页修改初始密码。".to_string());
+        return Ok(AccountSession {
+            email: sess.email,
+            device_id: None,
+            devices: Vec::new(),
+            must_change_password: true,
+        });
     }
 
     let device_id = match bind_device_and_ensure_cert(manager, server_path) {
@@ -206,6 +277,75 @@ pub fn login(
         email: sess.email,
         device_id: Some(device_id),
         devices,
+        must_change_password: false,
+    })
+}
+
+/// 自助注册新账号并完成设备绑定与证书签发。
+pub fn register(
+    manager: &AuthSessionManager,
+    server_path: &Path,
+    email: &str,
+    display_name: Option<&str>,
+    password: &str,
+) -> Result<AccountSession, String> {
+    if !manager.server_config().is_configured() {
+        return Err("请先配置并校验 RabbitControl 服务器地址。".to_string());
+    }
+    let hostname = local_hostname();
+    let clean_name = display_name.map(str::trim).filter(|name| !name.is_empty());
+    let sess = manager
+        .register(
+            email,
+            password,
+            clean_name,
+            Some(&hostname),
+            Some(std::env::consts::OS),
+        )
+        .map_err(format_auth_error)?;
+
+    if sess.must_change_password {
+        return Ok(AccountSession {
+            email: sess.email,
+            device_id: None,
+            devices: Vec::new(),
+            must_change_password: true,
+        });
+    }
+
+    let device_id = match bind_device_and_ensure_cert(manager, server_path) {
+        Ok(did) => did,
+        Err(err) => {
+            let _ = manager.logout(None);
+            return Err(err);
+        }
+    };
+    let devices = list_my_devices(manager).unwrap_or_default();
+    Ok(AccountSession {
+        email: sess.email,
+        device_id: Some(device_id),
+        devices,
+        must_change_password: false,
+    })
+}
+
+/// 门禁 2b 提交强制改密并完成首次设备绑定与证书签发。
+pub fn complete_forced_password_change(
+    manager: &AuthSessionManager,
+    server_path: &Path,
+    current_password: &str,
+    new_password: &str,
+) -> Result<AccountSession, String> {
+    let sess = manager
+        .change_password(current_password, new_password)
+        .map_err(format_credentials_error)?;
+    let device_id = bind_device_and_ensure_cert(manager, server_path)?;
+    let devices = list_my_devices(manager).unwrap_or_default();
+    Ok(AccountSession {
+        email: sess.email,
+        device_id: Some(device_id),
+        devices,
+        must_change_password: false,
     })
 }
 

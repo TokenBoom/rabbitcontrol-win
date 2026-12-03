@@ -29,3 +29,28 @@ pub fn pick_file() -> Option<String> {
         }
     }
 }
+
+/// 选择本地文件夹对话框；取消返回 `None`。
+pub fn pick_folder() -> Option<String> {
+    use windows58::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+    use windows58::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+
+    let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::SingleThreaded).ok();
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let opts = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        if dialog.Show(None).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let path_pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = path_pwstr.to_string().ok();
+        CoTaskMemFree(Some(path_pwstr.0.cast()));
+        path_str.filter(|s| !s.trim().is_empty())
+    }
+}

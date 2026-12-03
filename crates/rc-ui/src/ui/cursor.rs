@@ -47,8 +47,8 @@ thread_local! {
     static POLICY: Cell<CursorPolicy> = const { Cell::new(CursorPolicy::Default) };
     /// 指针此刻在不在舞台上（舞台的 PointerEntered / PointerExited / PointerCanceled 维护）。
     static HOVERING: Cell<bool> = const { Cell::new(false) };
-    /// 远端形状 → 系统光标。
-    static SHAPES: RefCell<HashMap<u64, rc_win32core::cursor::OwnedCursor>> =
+    /// 远端形状（按 `(shape_id, local_scale_pct)` 去重）→ 系统光标。
+    static SHAPES: RefCell<HashMap<(u64, u16), rc_win32core::cursor::OwnedCursor>> =
         RefCell::new(HashMap::new());
     /// 会话窗口（XAML 输入站点在它的子窗口里）；会话窗口还没建时为 0。
     static SESSION_WINDOW: Cell<isize> = const { Cell::new(0) };
@@ -63,6 +63,7 @@ fn arrow() -> HCURSOR {
 
 /// 此刻该显示的光标句柄（0 = 藏起来）。
 fn current_cursor() -> isize {
+    let scale_pct = rc_win32core::cursor::system_dpi_scale_pct();
     match POLICY.with(Cell::get) {
         CursorPolicy::Default => arrow().0,
         // 光标在画面里：本地的藏起来
@@ -72,7 +73,7 @@ fn current_cursor() -> isize {
             .with(|shapes| {
                 shapes
                     .borrow()
-                    .get(&shape_id)
+                    .get(&(shape_id, scale_pct))
                     .map(rc_win32core::cursor::OwnedCursor::raw)
             })
             .unwrap_or_else(|| arrow().0),
@@ -208,16 +209,22 @@ fn sync(was: bool) {
 /// 位图全透明的（`RemoteCursor::image` 给 `None`）不存：策略说是「远端形状」而形状表里没有，
 /// [`current_cursor`] 就退回系统箭头——被控端偶尔推来的「隐形」形状不会把本地的光标弄没。
 pub fn remember_shape(cursor: &RemoteCursor) {
-    let Some(image) = cursor.image() else {
+    let local_scale = rc_win32core::cursor::system_dpi_scale_pct();
+    let key = (cursor.shape_id, local_scale);
+    let already_cached = SHAPES.with(|shapes| shapes.borrow().contains_key(&key));
+    if already_cached {
+        return;
+    }
+    let Some(image) = cursor.scaled_image(local_scale) else {
         return;
     };
     SHAPES.with(|shapes| {
         let mut shapes = shapes.borrow_mut();
-        if shapes.contains_key(&cursor.shape_id) {
+        if shapes.contains_key(&key) {
             return;
         }
         if let Some(handle) = rc_win32core::cursor::OwnedCursor::new(&image) {
-            shapes.insert(cursor.shape_id, handle);
+            shapes.insert(key, handle);
         }
     });
 }
@@ -303,12 +310,14 @@ mod tests {
             height: 1,
             hotspot_x: 0,
             hotspot_y: 0,
+            scale_pct: 0,
             rgba_b64: Some(rc_client_core::display_ctrl::base64_encode(&[
                 255, 0, 0, 255,
             ])),
         };
         remember_shape(&cursor);
-        assert!(SHAPES.with(|shapes| shapes.borrow().contains_key(&42)));
+        let key = (42, rc_win32core::cursor::system_dpi_scale_pct());
+        assert!(SHAPES.with(|shapes| shapes.borrow().contains_key(&key)));
         HOVERING.with(|cell| cell.set(true));
         set_policy(CursorPolicy::RemoteShape { shape_id: 42 });
         assert!(takeover());
@@ -330,11 +339,13 @@ mod tests {
             height: 2,
             hotspot_x: 0,
             hotspot_y: 0,
+            scale_pct: 0,
             rgba_b64: Some(rc_client_core::display_ctrl::base64_encode(&[0; 16])),
         };
         assert!(cursor.image().is_none(), "全透明的位图当作没有形状");
         remember_shape(&cursor);
-        assert!(!SHAPES.with(|shapes| shapes.borrow().contains_key(&7)));
+        let key = (7, rc_win32core::cursor::system_dpi_scale_pct());
+        assert!(!SHAPES.with(|shapes| shapes.borrow().contains_key(&key)));
         POLICY.with(|cell| cell.set(CursorPolicy::RemoteShape { shape_id: 7 }));
         HOVERING.with(|cell| cell.set(true));
         assert_eq!(current_cursor(), arrow().0, "形状表里没有：退回箭头");

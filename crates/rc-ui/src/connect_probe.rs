@@ -86,6 +86,10 @@ fn sign_in(
         auth::probe_and_save_server(manager, server_path, origin, None, None)?;
     }
     if let Some(account) = auth::restore_session(manager, server_path)? {
+        if account.must_change_password {
+            manager.wipe_local_credentials();
+            return Err("该账号需要先修改初始密码后再使用无头探针。".to_string());
+        }
         eprintln!("[probe] 恢复登录：{}", account.email);
         return Ok(account);
     }
@@ -96,6 +100,10 @@ fn sign_in(
         .filter(|password| !password.is_empty())
         .ok_or("没有已保存的登录：请设置环境变量 RC_PROBE_PASSWORD")?;
     let account = auth::login(manager, server_path, email, &password)?;
+    if account.must_change_password {
+        let _ = manager.logout(None);
+        return Err("该账号需要先修改初始密码后再使用无头探针。".to_string());
+    }
     eprintln!(
         "[probe] 登录成功：{}，本机设备码 {}",
         account.email,
@@ -172,6 +180,9 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
         self_device_id: runtime.snapshot().and_then(|s| s.device_id),
         self_device_name: sess::local_device_name(),
         still_refinement_enabled: prefs.still_refinement_enabled,
+        codec_selection_pref: prefs.codec_selection_pref,
+        connection_mode: prefs.connection_mode,
+        tools_only: false,
     };
     let cfg = sess::build_session_config(&auth_runtime.manager(), grant, &params)?;
     let handle = SessionHandle::spawn(cfg);

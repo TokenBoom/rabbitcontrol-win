@@ -93,23 +93,17 @@ impl TargetHistory {
     }
 
     /// 收藏设备码（按加入顺序）。
-    // M1.4 收藏 tab 接线时移除该 allow。
-    #[allow(dead_code)]
     pub fn favorites(&self) -> &[String] {
         &self.favorites
     }
 
     /// 移除一条最近记录（设备解绑时同步清理）。
-    // M1.3 设备列表接线时移除该 allow。
-    #[allow(dead_code)]
     pub fn remove_recent(&mut self, device_id: &str) {
         self.recents.retain(|item| item.device_id != device_id);
     }
 }
 
 /// 默认历史文件路径：`<用户配置目录>/history.json`。
-// M1.4 接线时移除该 allow。
-#[allow(dead_code)]
 pub fn default_history_path() -> PathBuf {
     rc_client_core::config_paths::user_config_dir().join("history.json")
 }

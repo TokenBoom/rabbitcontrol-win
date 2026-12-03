@@ -16,17 +16,16 @@ use crate::biz::history;
 use crate::ui::widgets;
 
 impl App {
-    /// 「连接」按钮能不能点，跟着伙伴 ID 输入框走。
+    /// 「连接」按钮能不能点：接受 9 位设备码或 `ip:port` 直连目标。
     ///
-    /// `force` = 把视觉状态重新推一遍。自定义模板在「一加载就是禁用」时不会进 Disabled 状态，
-    /// 按钮会一直亮着像能点；所以每次进这一页都按当前可用态把状态机推到对应的状态。
+    /// `force` = 把视觉状态重新推一遍，防止自定义模板首屏禁用态未进入 `Disabled`。
     pub(crate) fn sync_connect_enabled(&self, force: bool) -> Result<()> {
-        let digits: String = self
+        let text = self
             .find_opt::<TextBox>("PeerCodeBox")
             .and_then(|box_| box_.Text().ok())
-            .map(|text| super::super::digit_of(&text.to_string()))
+            .map(|t| t.to_string())
             .unwrap_or_default();
-        let enabled = digits.len() == 9;
+        let enabled = rc_client_core::model::parse_connect_input(&text).is_ok();
         let connect: Control = self.find("ConnectPeerButton")?;
         connect.SetIsEnabled(enabled)?;
         if force {
@@ -34,6 +33,52 @@ impl App {
             VisualStateManager::GoToState(&connect, HSTRING::from(state), false)?;
         }
         Ok(())
+    }
+
+    /// 刷新 P2 顶部活跃远程会话快捷控制条（存在进行中远控会话时展示）。
+    pub(crate) fn render_p2_session_bar(&self) -> Result<()> {
+        let Some(active) = self
+            .session
+            .as_ref()
+            .filter(|s| s.handle.is_running() && self.session_host.is_some())
+        else {
+            return self.set_visible("P2SessionBar", false);
+        };
+        let label = format!("正在远控 {}（{}）", active.target_name, active.target_id);
+        self.label("P2SessionPeerText", &label)?;
+        self.set_visible("P2SessionBar", true)
+    }
+
+    /// 计算本机可用于局域网直连的地址展示串；被控未开启或无活跃私网 IPv4 时返回 `None`。
+    pub(crate) fn local_lan_listen_addr(&self) -> Option<String> {
+        self.host_rt.handle.as_ref()?;
+        let adapters = rc_win32core::net::discover_active_adapters();
+        let ip = adapters
+            .iter()
+            .filter(|a| !a.is_tunnel && a.is_physical_candidate)
+            .flat_map(|a| a.ipv4s.iter())
+            .chain(
+                adapters
+                    .iter()
+                    .filter(|a| !a.is_tunnel)
+                    .flat_map(|a| a.ipv4s.iter()),
+            )
+            .next()?;
+        Some(format!(
+            "{ip}:{}",
+            rc_appcore::host::DEFAULT_HOST_LISTEN.port()
+        ))
+    }
+
+    /// 刷新 P2 本设备卡片的局域网直连地址提示行。
+    pub(crate) fn render_p2_lan_sub(&self) -> Result<()> {
+        if let Some(addr) = self.local_lan_listen_addr() {
+            self.label("P2LanSub", &format!("局域网：{addr}"))?;
+            self.set_visible("P2LanSub", true)
+        } else {
+            self.label("P2LanSub", "")?;
+            self.set_visible("P2LanSub", false)
+        }
     }
 
     pub(crate) fn render_history(&mut self) -> Result<()> {

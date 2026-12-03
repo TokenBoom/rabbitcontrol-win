@@ -25,10 +25,69 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP,
     BITMAPINFO, BITMAPINFOHEADER, DIBSECTION, DIB_RGB_COLORS, HBITMAP, HGDIOBJ, RGBQUAD,
 };
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DestroyCursor, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING,
     HCURSOR, ICONINFO,
 };
+
+/// 查询当前进程上下文的系统 DPI 缩放百分比（96 DPI 对应 100）。
+pub fn system_dpi_scale_pct() -> u16 {
+    // 仅调用无参数只读查询接口，返回 0 时回退默认 100%
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi == 0 {
+        return 100;
+    }
+    ((dpi.saturating_mul(100) + 48) / 96).clamp(100, 800) as u16
+}
+
+/// 按远端与本机 DPI 缩放比调整光标位图与热点，防止高分屏光标跨端显示过大或过小。
+pub fn scale_cursor_image(
+    image: CursorImage,
+    remote_scale_pct: u16,
+    local_scale_pct: u16,
+) -> CursorImage {
+    if remote_scale_pct == 0 || local_scale_pct == 0 || remote_scale_pct == local_scale_pct {
+        return image;
+    }
+    let expected = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if expected != Some(image.bgra.len()) || image.width == 0 || image.height == 0 {
+        return image;
+    }
+    let ratio = f64::from(local_scale_pct) / f64::from(remote_scale_pct);
+    let dst_w = ((f64::from(image.width) * ratio).round() as i64).clamp(1, 512) as u32;
+    let dst_h = ((f64::from(image.height) * ratio).round() as i64).clamp(1, 512) as u32;
+    if dst_w == image.width && dst_h == image.height {
+        return image;
+    }
+    let mut bgra = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for dy in 0..dst_h {
+        let sy = ((u64::from(dy) * u64::from(image.height)) / u64::from(dst_h))
+            .min(u64::from(image.height - 1)) as u32;
+        for dx in 0..dst_w {
+            let sx = ((u64::from(dx) * u64::from(image.width)) / u64::from(dst_w))
+                .min(u64::from(image.width - 1)) as u32;
+            let src_idx = ((sy * image.width + sx) * 4) as usize;
+            let dst_idx = ((dy * dst_w + dx) * 4) as usize;
+            bgra[dst_idx..dst_idx + 4].copy_from_slice(&image.bgra[src_idx..src_idx + 4]);
+        }
+    }
+    let hx = ((f64::from(image.hotspot_x) * f64::from(dst_w) / f64::from(image.width)).round()
+        as i32)
+        .clamp(0, dst_w as i32 - 1);
+    let hy = ((f64::from(image.hotspot_y) * f64::from(dst_h) / f64::from(image.height)).round()
+        as i32)
+        .clamp(0, dst_h as i32 - 1);
+    CursorImage {
+        width: dst_w,
+        height: dst_h,
+        hotspot_x: hx,
+        hotspot_y: hy,
+        bgra,
+    }
+}
 
 /// 光标图像：BGRA8、直通 alpha，行从上到下紧密排列。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,5 +606,25 @@ mod tests {
     fn the_current_cursor_reads_or_reports_none_but_never_panics() {
         // 锁屏 / 无桌面时 `current_cursor` 允许返回 `None`，但不能出事
         let _ = current_cursor();
+    }
+
+    #[test]
+    fn scale_cursor_image_adjusts_dimensions_and_hotspot() {
+        let src = CursorImage {
+            width: 4,
+            height: 4,
+            hotspot_x: 2,
+            hotspot_y: 2,
+            bgra: vec![255; 4 * 4 * 4],
+        };
+        let half = scale_cursor_image(src.clone(), 200, 100);
+        assert_eq!(
+            (half.width, half.height, half.hotspot_x, half.hotspot_y),
+            (2, 2, 1, 1)
+        );
+        assert_eq!(half.bgra.len(), 2 * 2 * 4);
+        let unchanged = scale_cursor_image(src.clone(), 0, 100);
+        assert_eq!(unchanged, src);
+        assert!(system_dpi_scale_pct() >= 100);
     }
 }

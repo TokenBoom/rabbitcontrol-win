@@ -3,8 +3,16 @@
 use super::{super::actions::*, super::App};
 use windows::core::Result;
 
-use std::{sync::Arc, thread};
+use std::{
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+};
 
+use rc_client_core::app_prefs::{ConnectionMode, StreamPrefsPatch};
 use rc_client_core::platform::PreallocatedRenderSurface;
 use rc_client_core::session_bridge::SessionHandle;
 use rc_input::InputEvent;
@@ -13,12 +21,8 @@ use windows::core::HSTRING;
 use windows::System::VirtualKey;
 use windows::UI::Xaml::Controls::Control;
 use windows::UI::Xaml::Controls::Primitives::ToggleButton;
-use windows::UI::Xaml::Controls::{
-    FontIcon, IconElement, MenuFlyout, MenuFlyoutItem, MenuFlyoutItemBase, MenuFlyoutSubItem,
-    PasswordBox, SwapChainPanel,
-};
+use windows::UI::Xaml::Controls::{FontIcon, PasswordBox, SwapChainPanel};
 use windows::UI::Xaml::Media::Animation::Storyboard;
-use windows::UI::Xaml::RoutedEventHandler;
 use windows::UI::Xaml::{Controls::TextBlock, FrameworkElement, UIElement};
 
 use rc_client_core::session_bridge::SessionCommand;
@@ -107,29 +111,52 @@ impl App {
     }
 
     pub(crate) fn on_session_key(&mut self, event: SessionKeyEvent) -> Result<()> {
-        // 关闭确认卡片开着：按键不发远端（否则想按 Esc 收卡片，却把远端的窗口关了），Esc = 继续连接
+        // 关闭确认卡片开着：按键不发远端，Esc = 继续连接
         if self.session_close_prompt {
             if event.pressed && event.key == VirtualKey::Escape {
                 self.hide_session_close_prompt()?;
             }
             return Ok(());
         }
+        // S2/S4 模态弹窗或气泡开启时，Esc 本地消费关闭
+        if event.pressed && event.key == VirtualKey::Escape {
+            let mut consumed = false;
+            for name in [
+                "ShortcutsModalOverlay",
+                "PrivacyModalOverlay",
+                "SecurityPopoverOverlay",
+                "NetDetailPopoverOverlay",
+            ] {
+                if self
+                    .find_opt::<UIElement>(name)
+                    .and_then(|e| e.Visibility().ok())
+                    == Some(windows::UI::Xaml::Visibility::Visible)
+                {
+                    let _ = self.set_visible(name, false);
+                    consumed = true;
+                }
+            }
+            if consumed {
+                return Ok(());
+            }
+        }
         // Esc：全屏态下本地消费（退出全屏，不注入远端）
         if event.pressed && event.key == VirtualKey::Escape && self.exit_fullscreen_if_active() {
             return Ok(());
         }
-        let Some(active) = self.session.as_ref() else {
-            return Ok(());
-        };
-        if !matches!(self.session_view, SessionView::Negotiated { .. }) || active.watch_only {
+        let controlling = self
+            .session
+            .as_ref()
+            .is_some_and(|active| !active.watch_only)
+            && matches!(self.session_view, SessionView::Negotiated { .. });
+        if !controlling {
             return Ok(());
         }
-        let handle = &active.handle;
         // 修饰键跟踪（供其余按键携带位标志）。
         let mod_bit = match event.key {
-            VirtualKey::LeftControl | VirtualKey::RightControl => Some(0u8),
-            VirtualKey::LeftShift | VirtualKey::RightShift => Some(1),
-            VirtualKey::LeftMenu | VirtualKey::RightMenu => Some(2),
+            VirtualKey::LeftControl | VirtualKey::RightControl | VirtualKey::Control => Some(0u8),
+            VirtualKey::LeftShift | VirtualKey::RightShift | VirtualKey::Shift => Some(1),
+            VirtualKey::LeftMenu | VirtualKey::RightMenu | VirtualKey::Menu => Some(2),
             VirtualKey::LeftWindows | VirtualKey::RightWindows => Some(3),
             _ => None,
         };
@@ -143,6 +170,43 @@ impl App {
         let Some(code) = Self::vkey_to_dom(event.key) else {
             return Ok(());
         };
+        // 按系统快捷键策略决定是否在本地截留组合键
+        let (send_sys, exceptions) = {
+            let prefs = self.prefs.lock().unwrap();
+            (
+                prefs.send_system_shortcuts,
+                prefs.shortcut_exceptions.clone(),
+            )
+        };
+        if mod_bit.is_none() {
+            let sig = sess::normalize_shortcut_signature(self.pressed_modifiers, &code);
+            let is_catalog_sys = sess::SHORTCUT_CATALOG
+                .iter()
+                .any(|item| item.normalized_match == sig || item.id == sig);
+            let has_sys_mod = (self.pressed_modifiers & (4 | 8)) != 0;
+            let blocked_by_policy = if !send_sys {
+                is_catalog_sys || has_sys_mod
+            } else {
+                exceptions.iter().any(|ex_id| {
+                    sess::SHORTCUT_CATALOG
+                        .iter()
+                        .find(|item| item.id == ex_id || item.normalized_match == ex_id)
+                        .is_some_and(|item| item.normalized_match == sig)
+                        || ex_id == &sig
+                })
+            };
+            if blocked_by_policy {
+                if event.pressed {
+                    return Ok(());
+                }
+                let Some(scancode) = rc_client_core::input_bridge::scancode_for(&code) else {
+                    return Ok(());
+                };
+                if !self.pressed_keys.contains(&scancode) {
+                    return Ok(());
+                }
+            }
+        }
         let Some(scancode) = rc_client_core::input_bridge::scancode_for(&code) else {
             return Ok(());
         };
@@ -153,11 +217,13 @@ impl App {
         } else {
             self.pressed_keys.retain(|k| *k != scancode);
         }
-        handle.send_input(InputEvent::Key {
-            scancode,
-            pressed: event.pressed,
-            modifiers: self.pressed_modifiers,
-        });
+        if let Some(active) = self.session.as_ref() {
+            active.handle.send_input(InputEvent::Key {
+                scancode,
+                pressed: event.pressed,
+                modifiers: self.pressed_modifiers,
+            });
+        }
         Ok(())
     }
 
@@ -234,6 +300,11 @@ impl App {
             )?);
             self.wire_session_window()?;
         }
+        let _ = self.dismiss_session_popovers();
+        let _ = self.sync_session_timer();
+        let _ = self.render_display_tabs();
+        let _ = self.sync_stage_conn_mode_buttons();
+        let _ = self.sync_security_popover_ui();
         if let Some(host) = self.session_host.as_ref() {
             host.set_title(&format!("{title} - RabbitControl 远程"));
             host.show();
@@ -419,6 +490,10 @@ impl App {
     /// 会话窗口是独立的顶层窗口，必须在界面框架关闭之前自己销毁，否则进程会在系统的输入组件里
     /// 快速失败退出。
     pub fn shutdown(&mut self) -> Result<()> {
+        if let Some(cancel) = self.connect_cancel_flag.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
         self.release_pressed_input();
         if let Some(active) = self.session.take() {
             sess::disconnect(&active.handle);
@@ -437,121 +512,96 @@ impl App {
     /// 目标正被别的设备控制着时先问要不要接管：直接连会被服务端以「目标设备正在被控制」
     /// 拒绝；接管则把现有的控制端断开。名单过期、没拦住的情况在连接失败后补问
     /// （见 `Event::SessionLaunched`）。
-    pub(crate) fn start_session(&mut self, code: &str) -> Result<()> {
-        if !self.logged_in {
-            self.label("AssistError", "请先登录。")?;
-            return Ok(());
-        }
-        if self.runtime.snapshot().and_then(|s| s.device_id).is_none() {
-            self.label("AssistError", "信令尚未在线，请稍候重试。")?;
-            return Ok(());
+    fn prepare_controlled_launch(
+        &mut self,
+        code: &str,
+        watch_only_override: Option<bool>,
+        tool_tab: Option<u8>,
+    ) -> Result<bool> {
+        if !self.check_signaling_ready()? || !self.guard_remote_control_target(code)? {
+            self.pending_tool_tab = None;
+            return Ok(false);
         }
         let self_id = self.runtime.snapshot().and_then(|s| s.device_id);
         let controllers = self.controlled.get(code).map(Vec::as_slice).unwrap_or(&[]);
         if sess::takeover_needed(controllers, self_id.as_deref()) {
-            return self.open_takeover_prompt(code, None);
+            // 触发接管前同步记录工具 tab，确认接管后可按原模式继续
+            self.pending_tool_tab = tool_tab;
+            self.open_takeover_prompt(code, None, watch_only_override)?;
+            return Ok(false);
         }
-        self.launch_session(code, false)
+        self.pending_tool_tab = tool_tab;
+        Ok(true)
     }
 
-    /// 真正发起连接：建会话窗口，后台线程向服务端要连接凭据。
-    ///
-    /// `takeover`：带着「接管」去要凭据（目标正被控制时只有同账号带接管才放行）。
-    pub(crate) fn launch_session(&mut self, code: &str, takeover: bool) -> Result<()> {
-        // 接管确认框开着的时候登录态可能已经变了（登出、被顶下线）
+    pub(crate) fn start_session(&mut self, code: &str) -> Result<()> {
+        if let Some(active) = self.session.as_ref() {
+            if active.target_id == code && active.handle.is_running() {
+                if active.tools_only {
+                    return self.upgrade_current_session_to_desktop(Some(false));
+                }
+                return self.focus_session_window();
+            }
+        }
+        if !self.prepare_controlled_launch(code, None, None)? {
+            return Ok(());
+        }
+        self.launch_session_with_options(code, false, None, false)
+    }
+
+    /// 以仅观看模式连接指定设备（供 P1/O1 观看桌面入口调用）。
+    pub(crate) fn start_watch_session(&mut self, code: &str) -> Result<()> {
+        if let Some(active) = self.session.as_ref() {
+            if active.target_id == code && active.handle.is_running() {
+                if active.tools_only {
+                    return self.upgrade_current_session_to_desktop(Some(true));
+                }
+                return self.focus_session_window();
+            }
+        }
+        if !self.prepare_controlled_launch(code, Some(true), None)? {
+            return Ok(());
+        }
+        self.launch_session_with_options(code, false, Some(true), false)
+    }
+
+    /// 以 `ip:port` 直连目标发起会话（绕过信令中继授予，支持局域网或自定义端口直连）。
+    pub(crate) fn start_direct_session(&mut self, addr: SocketAddr) -> Result<()> {
+        self.pending_tool_tab = None;
         if !self.logged_in {
             self.label("AssistError", "请先登录。")?;
             return Ok(());
         }
-        if self.runtime.snapshot().and_then(|s| s.device_id).is_none() {
-            self.label("AssistError", "信令尚未在线，请稍候重试。")?;
-            return Ok(());
-        }
-        let password = self
-            .find_opt::<PasswordBox>("PeerPasswordBox")
-            .map(|box_| box_.Password().unwrap_or_default().to_string())
-            .filter(|p| !p.is_empty());
-        // M3.3：仅观看勾选框读取（ToggleButton.IsChecked → IReference<bool>）
-        let watch_only = self
-            .find_opt::<windows::UI::Xaml::Controls::CheckBox>("WatchOnlyCheck")
-            .and_then(|c| {
-                c.cast::<windows::UI::Xaml::Controls::Primitives::ToggleButton>()
-                    .ok()
-            })
-            .and_then(|t| t.IsChecked().ok())
-            .and_then(|v| v.Value().ok())
-            .unwrap_or(false);
-        self.peer_watch_only = watch_only;
-        let (bitrate_preset, encrypt_connection, still_refinement_enabled) = {
-            let prefs = self.prefs.lock().unwrap();
-            (
-                prefs.bitrate_preset.clone(),
-                prefs.default_encrypt_connection,
-                prefs.still_refinement_enabled,
-            )
-        };
-        let params = sess::ConnectParams {
-            password,
-            watch_only,
-            bitrate_bps: sess::bitrate_preset_to_bps(&bitrate_preset),
-            fps: 60,
-            lan_direct: self
-                .runtime
-                .lan_peers()
-                .iter()
-                .find(|p| p.device_id.as_deref() == Some(code))
-                .map(|p| p.addr.clone()),
-            signal_client: self.runtime.signal_client(),
-            encrypt_connection,
-            // core v0.2.8：告诉被控端是谁在控制（设备码 + 计算机名）
-            self_device_id: self.runtime.snapshot().and_then(|s| s.device_id),
-            self_device_name: sess::local_device_name(),
-            still_refinement_enabled,
-        };
-        let name = self
-            .devices
-            .iter()
-            .find(|d| d.device_id == code)
-            .map(|d| self.device_name_of(d))
-            .unwrap_or_else(|| code.to_string());
-        // M3.6：会话 UI 迁入独立窗口；主窗口留在当前页。
-        // 先把会话窗口建出来，再改它里面的元素（顺序反了查找会落空）。
-        self.host_screen_hint = None;
-        self.session_preempted = false;
-        // 新会话：远端还没推过光标形状，舞台上的光标先回系统默认
-        self.remote_cursor = None;
-        crate::ui::cursor::reset();
-        self.ensure_session_window(&name)?;
-        self.set_session_overlay(
-            if takeover {
-                "正在接管…"
-            } else {
-                "正在连接…"
-            },
-            true,
-        );
-        let _ = self.set_visible("SessionReconnect", false);
-        // 画面面板的交换链必须在界面线程创建，再随会话交给渲染器。不交的话，解码出来的
-        // 画面只会画在一个看不见的离屏表面上，会话窗口一直是黑的。
-        let surface = self.session_surface()?;
+        let params = self.build_connect_params(None, None, false);
+        let addr_text = addr.to_string();
+        let (attempt_id, cancel) =
+            self.begin_connect_attempt(addr_text.clone(), Some(addr), params.watch_only, false);
+        let surface = self.prepare_session_window(&addr_text, "正在直连…", false)?;
         let manager = self.auth.manager();
-        let runtime = Arc::clone(&self.runtime);
         let events = self.sender();
-        let code = code.to_string();
         thread::spawn(move || {
-            let result = runtime
-                .request_connect(&code, sess::CONNECT_TIMEOUT, takeover)
-                .and_then(|grant| sess::build_session_config(&manager, grant, &params));
-            let outcome = match result {
-                Ok(cfg) => Ok(SessionHandle::spawn_with_surface(cfg, Some(surface))),
-                Err(err) => Err(err),
+            let result = if cancel.load(Ordering::Relaxed) {
+                Err("已取消连接".to_string())
+            } else {
+                sess::build_direct_session_config(Some(&manager), addr, &params)
+            };
+            let outcome = if cancel.load(Ordering::Relaxed) {
+                Err("已取消连接".to_string())
+            } else {
+                match result {
+                    Ok(cfg) => Ok(SessionHandle::spawn_with_surface(cfg, surface)),
+                    Err(err) => Err(err),
+                }
             };
             events.send(Event::SessionLaunched(
                 Box::new(SessionLaunchOutcome {
                     result: outcome,
-                    target_id: code,
-                    target_name: name,
-                    takeover,
+                    target_id: addr_text.clone(),
+                    target_name: addr_text,
+                    takeover: false,
+                    attempt_id,
+                    tools_only: false,
+                    watch_only: params.watch_only,
                 }),
                 String::new(),
                 String::new(),
@@ -560,9 +610,488 @@ impl App {
         Ok(())
     }
 
+    /// 针对目标设备打开工具面板（已有会话直接聚焦并切 Tab，否则先建纯工具后台会话并随时支持原地升级桌面）。
+    pub(crate) fn start_tool_for_device(&mut self, code: &str, tab: u8) -> Result<()> {
+        let same_running = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.target_id == code && s.handle.is_running());
+        if same_running {
+            self.pending_tool_tab = None;
+            self.focus_session_window()?;
+            if !self.tool_panel_visible {
+                self.on_tool_toggle()?;
+            }
+            return self.on_tool_tab(tab);
+        }
+        if !self.prepare_controlled_launch(code, Some(false), Some(tab))? {
+            return Ok(());
+        }
+        self.launch_session_with_options(code, false, Some(false), true)
+    }
+
+    /// 将正在运行的纯工具会话原地热升级为完整远程桌面会话（不断开连接与现有工具）。
+    pub(crate) fn upgrade_current_session_to_desktop(
+        &mut self,
+        watch_only_override: Option<bool>,
+    ) -> Result<()> {
+        let can_upgrade = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.tools_only && s.handle.is_running());
+        if !can_upgrade {
+            return Ok(());
+        }
+        let surface = self.session_surface()?;
+        if let Some(active) = self.session.as_mut() {
+            if let Some(watch_only) = watch_only_override {
+                if active.watch_only != watch_only {
+                    active.watch_only = watch_only;
+                    active.handle.set_watch_only(watch_only);
+                }
+            }
+            let still_refinement = self.prefs.lock().unwrap().still_refinement_enabled;
+            if !still_refinement {
+                active.handle.set_still_refinement_enabled(false);
+            }
+            active.handle.upgrade_to_desktop(Some(surface));
+        }
+        self.last_connect_tools_only = false;
+        self.session_view = SessionView::Connecting("正在开启远程桌面画面…".to_string());
+        self.apply_session_view();
+        self.focus_session_window()?;
+        self.show_session_toast("正在无断开切换至远程桌面…")
+    }
+
+    /// 将当前会话窗口从最小化或后台恢复并聚焦到前台。
+    pub(crate) fn focus_session_window(&mut self) -> Result<()> {
+        let Some(host) = self.session_host.as_ref() else {
+            return Ok(());
+        };
+        host.show();
+        unsafe {
+            let hwnd = host.hwnd();
+            if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                );
+            }
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+        }
+        Ok(())
+    }
+
+    fn check_signaling_ready(&self) -> Result<bool> {
+        if !self.logged_in {
+            self.label("AssistError", "请先登录。")?;
+            return Ok(false);
+        }
+        if self.runtime.snapshot().and_then(|s| s.device_id).is_none() {
+            self.label("AssistError", "信令尚未在线，请稍候重试。")?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// 严格拦截本机与未开启「允许被远程控制」的设备，防止通过任何快捷入口强行连入。
+    fn guard_remote_control_target(&mut self, code: &str) -> Result<bool> {
+        let local_id = self.auth.server_config().cached_device_id;
+        let is_local = local_id.as_deref() == Some(code);
+        if is_local {
+            self.show_toast("不能远程控制当前本机设备")?;
+            return Ok(false);
+        }
+        if let Some(device) = self.devices.iter().find(|d| d.device_id == code) {
+            if !super::devices::can_enter_device_control_page(device, false) {
+                self.show_toast("该设备未开启「允许被远程控制」，无法发起连接")?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn build_connect_params(
+        &mut self,
+        lan_code: Option<&str>,
+        watch_only_override: Option<bool>,
+        tools_only: bool,
+    ) -> sess::ConnectParams {
+        let password = self
+            .find_opt::<PasswordBox>("PeerPasswordBox")
+            .map(|box_| box_.Password().unwrap_or_default().to_string())
+            .filter(|p| !p.is_empty());
+        // M3.3：仅观看勾选框读取（或由 P1/O1 入口显式覆写）
+        let watch_only = watch_only_override.unwrap_or_else(|| {
+            self.find_opt::<windows::UI::Xaml::Controls::CheckBox>("WatchOnlyCheck")
+                .and_then(|c| {
+                    c.cast::<windows::UI::Xaml::Controls::Primitives::ToggleButton>()
+                        .ok()
+                })
+                .and_then(|t| t.IsChecked().ok())
+                .and_then(|v| v.Value().ok())
+                .unwrap_or(false)
+        });
+        self.peer_watch_only = watch_only;
+        let (
+            bitrate_preset,
+            encrypt_connection,
+            still_refinement_enabled,
+            codec_selection_pref,
+            connection_mode,
+        ) = {
+            let prefs = self.prefs.lock().unwrap();
+            (
+                prefs.bitrate_preset.clone(),
+                prefs.default_encrypt_connection,
+                prefs.still_refinement_enabled,
+                prefs.codec_selection_pref,
+                prefs.connection_mode,
+            )
+        };
+        sess::ConnectParams {
+            password,
+            watch_only,
+            bitrate_bps: sess::bitrate_preset_to_bps(&bitrate_preset),
+            fps: 60,
+            lan_direct: lan_code.and_then(|code| {
+                self.runtime
+                    .lan_peers()
+                    .iter()
+                    .find(|p| p.device_id.as_deref() == Some(code))
+                    .map(|p| p.addr.clone())
+            }),
+            signal_client: self.runtime.signal_client(),
+            encrypt_connection,
+            // core v0.2.8：告诉被控端是谁在控制（设备码 + 计算机名）
+            self_device_id: self.runtime.snapshot().and_then(|s| s.device_id),
+            self_device_name: sess::local_device_name(),
+            still_refinement_enabled,
+            codec_selection_pref,
+            connection_mode,
+            tools_only,
+        }
+    }
+
+    fn begin_connect_attempt(
+        &mut self,
+        target_id: String,
+        direct_addr: Option<SocketAddr>,
+        watch_only: bool,
+        tools_only: bool,
+    ) -> (u64, Arc<AtomicBool>) {
+        if let Some(prev_cancel) = self.connect_cancel_flag.take() {
+            prev_cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(prev) = self.session.take() {
+            sess::disconnect(&prev.handle);
+        }
+        self.pending_reconnect_tick = None;
+        self.manual_disconnect = false;
+        self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.connect_cancel_flag = Some(Arc::clone(&cancel));
+        self.last_connect_target = Some((target_id, direct_addr, watch_only));
+        self.last_connect_tools_only = tools_only;
+        self.session_ended_busy_controlled = false;
+        self.session_preempted = false;
+        self.session_adaptive_notice_key.clear();
+        self.session_started_tick = 0;
+        self.session_clipboard_enabled = true;
+        {
+            let p = self.prefs.lock().unwrap();
+            self.session_privacy_mode = if p.privacy_mode.is_empty() {
+                "off".to_string()
+            } else {
+                p.privacy_mode.clone()
+            };
+            self.session_privacy_preset = if p.privacy_preset.is_empty() {
+                "default_dark".to_string()
+            } else {
+                p.privacy_preset.clone()
+            };
+            self.session_host_muted = p.host_mute_on_connect;
+            self.session_host_restore_audio = p.host_restore_audio_on_exit;
+        }
+        (self.connect_attempt_id, cancel)
+    }
+
+    fn prepare_session_window(
+        &mut self,
+        title: &str,
+        connecting_label: &str,
+        tools_only: bool,
+    ) -> Result<Option<PreallocatedRenderSurface>> {
+        // 新会话前清理上一次屏幕挂起与接管标记
+        self.host_screen_hint = None;
+        self.session_preempted = false;
+        self.session_ended_busy_controlled = false;
+        self.remote_cursor = None;
+        self.session_hud = None;
+        crate::ui::cursor::reset();
+        self.session_view = SessionView::Connecting(connecting_label.to_string());
+        self.ensure_session_window(title)?;
+        self.apply_session_view();
+        if tools_only {
+            Ok(None)
+        } else {
+            self.session_surface().map(Some)
+        }
+    }
+
+    /// 真正发起连接：建会话窗口，后台线程向服务端要连接凭据。
+    ///
+    /// `takeover`：带着「接管」去要凭据（目标正被控制时只有同账号带接管才放行）。
+    pub(crate) fn launch_session_with_options(
+        &mut self,
+        code: &str,
+        takeover: bool,
+        watch_only_override: Option<bool>,
+        tools_only: bool,
+    ) -> Result<()> {
+        // 接管确认框开着的时候登录态可能已经变了（登出、被顶下线）
+        if !self.check_signaling_ready()? {
+            return Ok(());
+        }
+        let params = self.build_connect_params(Some(code), watch_only_override, tools_only);
+        let name = self
+            .devices
+            .iter()
+            .find(|d| d.device_id == code)
+            .map(|d| self.device_name_of(d))
+            .unwrap_or_else(|| code.to_string());
+        let (attempt_id, cancel) =
+            self.begin_connect_attempt(code.to_string(), None, params.watch_only, tools_only);
+        let connecting_label = if takeover {
+            "正在接管…"
+        } else if tools_only {
+            "正在连接工具通道…"
+        } else {
+            "正在连接…"
+        };
+        let surface = self.prepare_session_window(&name, connecting_label, tools_only)?;
+        let manager = self.auth.manager();
+        let runtime = Arc::clone(&self.runtime);
+        let events = self.sender();
+        let code = code.to_string();
+        let connection_mode = params.connection_mode;
+        thread::spawn(move || {
+            let result = runtime
+                .request_connect_with_mode_cancellable(
+                    &code,
+                    sess::CONNECT_TIMEOUT,
+                    takeover,
+                    connection_mode,
+                    &cancel,
+                )
+                .and_then(|grant| sess::build_session_config(&manager, grant, &params));
+            let outcome = if cancel.load(Ordering::Relaxed) {
+                Err("已取消连接".to_string())
+            } else {
+                match result {
+                    Ok(cfg) => Ok(SessionHandle::spawn_with_surface(cfg, surface)),
+                    Err(err) => Err(err),
+                }
+            };
+            events.send(Event::SessionLaunched(
+                Box::new(SessionLaunchOutcome {
+                    result: outcome,
+                    target_id: code,
+                    target_name: name,
+                    takeover,
+                    attempt_id,
+                    tools_only,
+                    watch_only: params.watch_only,
+                }),
+                String::new(),
+                String::new(),
+            ));
+        });
+        Ok(())
+    }
+
+    /// 舞台「取消连接」：通知信令发送 `ConnectCancel`，并立即将等待面切换为可重连/关闭态。
+    pub(crate) fn cancel_pending_connect(&mut self) -> Result<()> {
+        if let Some(cancel) = self.connect_cancel_flag.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
+        self.pending_reconnect_tick = None;
+        self.manual_disconnect = true;
+        if let Some(active) = self.session.take() {
+            sess::disconnect(&active.handle);
+        }
+        self.session_ended_busy_controlled = false;
+        self.session_view = SessionView::Ended("已取消连接".to_string());
+        self.apply_session_view();
+        self.sync_stage_conn_mode_buttons()?;
+        self.render_p2_session_bar()?;
+        if self.page == super::super::Page::DeviceDetail {
+            self.render_p1()?;
+        }
+        Ok(())
+    }
+
+    /// 切换会话连接路由模式（自动 / 仅 P2P / TCP 中继）。
+    pub(crate) fn switch_session_connection_mode(&mut self, mode: ConnectionMode) -> Result<()> {
+        let mode_str = match mode {
+            ConnectionMode::Auto => "auto",
+            ConnectionMode::P2pOnly => "p2p_only",
+            ConnectionMode::TcpRelay => "tcp_relay",
+        }
+        .to_string();
+        self.save_prefs_patch(|prefs| {
+            prefs.apply_stream_patch(StreamPrefsPatch {
+                connection_mode: Some(mode_str.clone()),
+                ..Default::default()
+            })
+        })?;
+        self.sync_stage_conn_mode_buttons()?;
+        let _ = self.set_combo_index(
+            "DefaultConnModeBox",
+            match mode {
+                ConnectionMode::Auto => 0,
+                ConnectionMode::P2pOnly => 1,
+                ConnectionMode::TcpRelay => 2,
+            },
+        );
+        self.sync_quality_menu()?;
+        let label = match mode {
+            ConnectionMode::Auto => "自动",
+            ConnectionMode::P2pOnly => "仅 P2P",
+            ConnectionMode::TcpRelay => "TCP 中继",
+        };
+        if matches!(self.session_view, SessionView::Negotiated { .. }) {
+            self.show_session_toast(&format!("已切换连接模式：{label}，正在重新连接…"))?;
+            return self.trigger_stage_reconnect(Some(false));
+        }
+        self.show_session_toast(&format!("已选定连接模式：{label}"))
+    }
+
+    /// 舞台常驻重连 / 接管，或顶栏点击重连。
+    pub(crate) fn trigger_stage_reconnect(&mut self, force_takeover: Option<bool>) -> Result<()> {
+        let takeover =
+            force_takeover.unwrap_or(self.session_preempted || self.session_ended_busy_controlled);
+        if let Some((target_id, direct_addr, watch_only)) = self.last_connect_target.clone() {
+            if let Some(addr) = direct_addr {
+                return self.start_direct_session(addr);
+            }
+            return self.launch_session_with_options(
+                &target_id,
+                takeover,
+                Some(watch_only),
+                self.last_connect_tools_only,
+            );
+        }
+        if let Some(target_id) = self.session.as_ref().map(|s| s.target_id.clone()) {
+            return self.launch_session_with_options(
+                &target_id,
+                takeover,
+                None,
+                self.last_connect_tools_only,
+            );
+        }
+        Ok(())
+    }
+
+    /// 舞台常驻「关闭窗口」或系统关闭：释放输入、停止会话并销毁独立窗口。
+    pub(crate) fn stage_close_action(&mut self) -> Result<()> {
+        self.session_close_prompt = false;
+        self.pending_tool_tab = None;
+        self.release_pressed_input();
+        self.manual_disconnect = true;
+        self.pending_reconnect_tick = None;
+        if let Some(cancel) = self.connect_cancel_flag.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
+        if let Some(active) = self.session.take() {
+            sess::disconnect(&active.handle);
+        }
+        if let Some(host) = self.session_host.take() {
+            host.close();
+        }
+        self.reset_tools_state();
+        self.session_view = SessionView::Idle;
+        self.session_hud = None;
+        self.session_toast_until = None;
+        self.render_p2_session_bar()?;
+        if self.page == super::super::Page::DeviceDetail {
+            self.render_p1()?;
+        }
+        Ok(())
+    }
+
+    /// S2 安全气泡内防窥模式下拉变更回调。
+    pub(crate) fn on_sec_privacy_combo_changed(&mut self) -> Result<()> {
+        if self.session_syncing_security_ui {
+            return Ok(());
+        }
+        let Some(idx) = self.combo_index("SecPrivacyCombo") else {
+            return Ok(());
+        };
+        let mode = match idx {
+            0 => "privacy",
+            1 => "black",
+            _ => "off",
+        };
+        if mode == self.session_privacy_mode {
+            return Ok(());
+        }
+        self.apply_privacy_mode_and_send(mode, None)
+    }
+
+    /// S3 控制中心：切换本地/会话观看模式（只读不发送输入）。
+    pub(crate) fn toggle_session_watch_only(&mut self) -> Result<()> {
+        let Some(current) = self.session.as_ref().map(|s| s.watch_only) else {
+            return Ok(());
+        };
+        let started_watch_only = self.last_connect_target.as_ref().is_some_and(|t| t.2);
+        if current && started_watch_only {
+            if let Some((target_id, direct_addr, _)) = self.last_connect_target.clone() {
+                if direct_addr.is_some() {
+                    self.show_session_toast("直连仅观看会话不支持热切控制，请重新连接")?;
+                    return Ok(());
+                }
+                self.show_session_toast("正在切换为控制模式重新连接…")?;
+                return self.launch_session_with_options(
+                    &target_id,
+                    false,
+                    Some(false),
+                    self.last_connect_tools_only,
+                );
+            }
+        }
+        let next = !current;
+        if next {
+            self.release_pressed_input();
+        }
+        if let Some(active) = self.session.as_mut() {
+            active.watch_only = next;
+            active.handle.set_watch_only(next);
+        }
+        if let SessionView::Negotiated { watch_only, .. } = &mut self.session_view {
+            *watch_only = next;
+        }
+        self.apply_session_view();
+        self.sync_stage_cursor()?;
+        self.sync_quality_menu()?;
+        self.show_session_toast(if next {
+            "已进入仅观看模式（暂停键鼠输入）"
+        } else {
+            "已恢复远程控制输入"
+        })
+    }
+
     /// 「接管设备」确认框：`note` 是连接失败时服务端给的说法（连接前拦下的没有）。
-    pub(crate) fn open_takeover_prompt(&mut self, code: &str, note: Option<&str>) -> Result<()> {
+    pub(crate) fn open_takeover_prompt(
+        &mut self,
+        code: &str,
+        note: Option<&str>,
+        watch_only: Option<bool>,
+    ) -> Result<()> {
         self.takeover_target = Some(code.to_string());
+        self.takeover_watch_only = watch_only;
         let name = self
             .devices
             .iter()
@@ -607,13 +1136,40 @@ impl App {
             .session
             .as_ref()
             .map(|s| s.target_name.clone())
+            .or_else(|| self.last_connect_target.as_ref().map(|t| t.0.clone()))
             .unwrap_or_default();
         match &view {
-            SessionView::Idle => {}
+            SessionView::Idle => {
+                let _ = self.set_visible("SessionBackendChip", false);
+                let _ = self.set_visible("SessionWatchPill", false);
+                let _ = self.set_visible("SessionReconnect", false);
+                let _ = self.set_visible("SessionConnectingActions", false);
+                let _ = self.set_visible("SessionReconnectingActions", false);
+                let _ = self.set_visible("SessionEndedPanel", false);
+                let _ = self.set_visible("SessionToolsOnlyCard", false);
+                let _ = self.set_visible("SessionOverlayDesc", false);
+                let _ = self.set_visible("SessionHudPanel", false);
+                self.set_session_overlay("", false);
+            }
             SessionView::Connecting(text) => {
-                let _ = self.label("SessionStatus", text);
+                let _ = self.label(
+                    "SessionStatus",
+                    if target.is_empty() {
+                        text.as_str()
+                    } else {
+                        target.as_str()
+                    },
+                );
                 let _ = self.session_dot(PENDING_DOT);
                 let _ = self.set_visible("SessionBackendChip", false);
+                let _ = self.set_visible("SessionWatchPill", false);
+                let _ = self.set_visible("SessionReconnect", false);
+                let _ = self.set_visible("SessionConnectingActions", true);
+                let _ = self.set_visible("SessionReconnectingActions", false);
+                let _ = self.set_visible("SessionEndedPanel", false);
+                let _ = self.set_visible("SessionToolsOnlyCard", false);
+                let _ = self.set_visible("SessionOverlayDesc", false);
+                let _ = self.set_visible("SessionHudPanel", false);
                 self.set_session_overlay(text, true);
             }
             SessionView::Negotiated {
@@ -625,42 +1181,106 @@ impl App {
                 watch_only,
                 ..
             } => {
-                // 状态条：左边只放设备名，细节收进旁边的小标签
+                let is_tools_only = self.session.as_ref().is_some_and(|s| s.tools_only);
+                // 状态条：左边放设备名，参数详情收进胶囊与顶部浮层
                 let _ = self.label("SessionStatus", &target);
-                let _ = self.label(
-                    "SessionBackend",
-                    &sess::session_summary(*width, *height, *fps, transport, *watch_only),
-                );
+                let summary = if is_tools_only {
+                    format!("纯工具会话 · {transport}")
+                } else {
+                    sess::session_summary(*width, *height, *fps, transport, *watch_only)
+                };
+                let _ = self.label("SessionBackend", &summary);
                 let _ = self.set_visible("SessionBackendChip", true);
+                let _ = self.set_visible("SessionWatchPill", *watch_only && !is_tools_only);
+                let _ = self.set_visible("SessionReconnect", false);
+                let _ = self.set_visible("SessionConnectingActions", false);
+                let _ = self.set_visible("SessionReconnectingActions", false);
+                let _ = self.set_visible("SessionEndedPanel", false);
+                let _ = self.set_visible("SessionOverlayDesc", false);
                 let _ = self.session_dot(ONLINE_DOT);
-                match self.host_screen_hint {
-                    Some(hint) => self.set_session_overlay(hint, false),
-                    None => self.set_session_overlay("", false),
+                if is_tools_only {
+                    self.set_session_overlay("", false);
+                    let _ = self.set_visible("SessionToolsOnlyCard", true);
+                    let _ = self.set_visible("SessionHudPanel", false);
+                } else {
+                    let _ = self.set_visible("SessionToolsOnlyCard", false);
+                    match self.host_screen_hint {
+                        Some(hint) => self.set_session_overlay(hint, false),
+                        None => self.set_session_overlay("", false),
+                    }
+                    self.apply_hud();
                 }
-                self.apply_hud();
             }
             SessionView::Ended(reason) => {
-                let _ = self.label("SessionStatus", &format!("{target} · 已断开"));
+                let status_label = if target.is_empty() {
+                    "已断开".to_string()
+                } else {
+                    format!("{target} · 已断开")
+                };
+                let _ = self.label("SessionStatus", &status_label);
                 let _ = self.session_dot(ENDED_DOT);
                 let _ = self.set_visible("SessionBackendChip", false);
-                self.set_session_overlay(&format!("连接已断开：{reason}"), false);
-                let _ = self.set_visible("SessionReconnect", true);
-                // 被别的设备接管后不自动重连（core 的约定）：按钮改成「重新接管」，
-                // 点了会先问要不要顶掉对方
-                let _ = self.tooltip(
-                    "SessionReconnect",
-                    if self.session_preempted {
+                let _ = self.set_visible("SessionWatchPill", false);
+                let _ = self.set_visible("SessionToolsOnlyCard", false);
+                let _ = self.set_visible("SessionHudPanel", false);
+                if self.pending_reconnect_tick.is_some() {
+                    let _ = self.set_visible("SessionConnectingActions", false);
+                    let _ = self.set_visible("SessionReconnectingActions", true);
+                    let _ = self.set_visible("SessionEndedPanel", false);
+                    let _ = self.set_visible("SessionReconnect", false);
+                    let _ = self.set_visible("SessionOverlayDesc", false);
+                    let current = self.session_overlay_text();
+                    let label = if current.is_empty() {
+                        "正在自动重连…"
+                    } else {
+                        current.as_str()
+                    };
+                    self.set_session_overlay(label, true);
+                } else {
+                    let title = if self.session_ended_busy_controlled {
+                        "目标设备正在被控制"
+                    } else if self.session_preempted {
+                        "当前会话已被其他设备接管"
+                    } else {
+                        "远程连接已断开"
+                    };
+                    self.set_session_overlay(title, false);
+                    let trimmed = reason.trim();
+                    let _ = self.label("SessionOverlayDesc", trimmed);
+                    let _ = self.set_visible("SessionOverlayDesc", !trimmed.is_empty());
+                    let _ = self.set_visible("SessionConnectingActions", false);
+                    let _ = self.set_visible("SessionReconnectingActions", false);
+                    let _ = self.set_visible("SessionEndedPanel", true);
+                    let show_conn_mode = self
+                        .last_connect_target
+                        .as_ref()
+                        .map_or(true, |t| t.1.is_none());
+                    let _ = self.set_visible("StageConnModeWrap", show_conn_mode);
+                    let _ = self.sync_stage_conn_mode_buttons();
+                    let action_text = if self.session_ended_busy_controlled {
+                        "接管设备"
+                    } else if self.session_preempted {
                         "重新接管"
                     } else {
                         "重新连接"
-                    },
-                );
-                let _ = self.set_visible("SessionHudPanel", false);
+                    };
+                    if let Some(btn) = self.find_opt::<windows::UI::Xaml::Controls::ContentControl>(
+                        "StageReconnectBtn",
+                    ) {
+                        if let Ok(prop) = windows::Foundation::PropertyValue::CreateString(
+                            HSTRING::from(action_text),
+                        ) {
+                            let _ = btn.SetContent(&prop);
+                        }
+                    }
+                    let _ = self.set_visible("SessionReconnect", true);
+                    let _ = self.tooltip("SessionReconnect", action_text);
+                }
             }
         }
     }
 
-    /// HUD 快照 → 左下浮层（core 1s 节流；受设置页 show_hud 开关控制）。
+    /// HUD 快照 → 右下浮层（core 1s 节流；受设置页 show_hud 开关控制）。
     pub(crate) fn apply_hud(&mut self) {
         let negotiated = matches!(self.session_view, SessionView::Negotiated { .. });
         let show = self.prefs.lock().unwrap().show_hud;
@@ -671,112 +1291,17 @@ impl App {
         let Some(snap) = self.session_hud.clone() else {
             return;
         };
-        let _ = self.label("SessionHud", &sess::format_hud(&snap));
-        let _ = self.set_visible("SessionHudPanel", true);
-    }
-
-    /// 「显示与画质」菜单：候选只在被控端能力（预设 / 编解码 / 最高帧率）变化时重建；
-    /// 当前生效项每次都对齐（热切换后被控端回传权威值）。
-    pub(crate) fn sync_quality_menu(&mut self) -> Result<()> {
-        let bitrate_preset = self.prefs.lock().unwrap().bitrate_preset.clone();
-        let groups = sess::setting_groups(
-            &self.quality,
-            &self.quality_fps_options,
-            &bitrate_preset,
-            self.session
-                .as_ref()
-                .is_some_and(|active| active.watch_only),
+        let _ = self.label(
+            "SessionHud",
+            &sess::format_hud_rich(&snap, self.quality.codec.as_deref()),
         );
-        let signature: String = groups
-            .iter()
-            .map(|group| format!("{:?}|{:?}|{}", group.setting, group.options, group.enabled))
-            .collect();
-        if signature != self.quality_sig {
-            self.quality_sig = signature;
-            self.rebuild_quality_menu(&groups)?;
-        }
-        self.quality_menu = groups;
-        self.mark_quality_selection()?;
-        // 没谈下来之前没有可调的东西（演示窗口例外：值是摆的，菜单要能点）
-        if let Some(button) = self.find_opt::<Control>("SessionQuality") {
-            button.SetIsEnabled(self.quality_menu_interactive())?;
-        }
-        Ok(())
-    }
-
-    /// 画质菜单此刻能不能操作：谈成了，或者正在演示。
-    fn quality_menu_interactive(&self) -> bool {
-        if matches!(self.session_view, SessionView::Negotiated { .. }) {
-            return true;
-        }
-        #[cfg(debug_assertions)]
-        if self.in_terminal_demo() {
-            return true;
-        }
-        false
+        let _ = self.set_visible("SessionHudPanel", true);
     }
 
     /// 终端演示窗口（仅调试构建有）：没有会话，也没有真实被控端。
     #[cfg(debug_assertions)]
     pub(super) fn in_terminal_demo(&self) -> bool {
         self.terminal_demo.is_some()
-    }
-
-    /// 按选项组重建菜单：每组一个带图标的子菜单，选项点了发 `StreamSettingPicked`。
-    /// 菜单项元素留着：之后只改它们前面的勾，不重建。
-    fn rebuild_quality_menu(&mut self, groups: &[sess::SettingGroup]) -> Result<()> {
-        let Some(flyout) = self.find_opt::<MenuFlyout>("QualityMenu") else {
-            return Ok(());
-        };
-        let items = flyout.Items()?;
-        items.Clear()?;
-        self.quality_items.clear();
-        for group in groups {
-            // 只有一块显示器（或对端没报）：不摆「显示器」这一项
-            if group.setting == StreamSetting::Display && group.options.len() < 2 {
-                continue;
-            }
-            let submenu = MenuFlyoutSubItem::new()?;
-            // 0.37 投影不把 Text / Icon / Items 挂到基类上：设置用具体类型，入列表时再转基类
-            submenu.SetText(HSTRING::from(group.setting.title()))?;
-            submenu.SetIcon(&menu_icon(group.setting.icon(), 14.0)?)?;
-            submenu.cast::<Control>()?.SetIsEnabled(group.enabled)?;
-            let mut row = Vec::new();
-            for (index, option) in group.options.iter().enumerate() {
-                let item = MenuFlyoutItem::new()?;
-                item.SetText(HSTRING::from(option.as_str()))?;
-                let sender = self.sender();
-                let setting = group.setting;
-                item.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::StreamSettingPicked(setting, index)));
-                    Ok(())
-                }))?;
-                submenu
-                    .Items()?
-                    .Append(&item.clone().cast::<MenuFlyoutItemBase>()?)?;
-                row.push(item);
-            }
-            items.Append(&submenu.cast::<MenuFlyoutItemBase>()?)?;
-            self.quality_items.push(row);
-        }
-        Ok(())
-    }
-
-    /// 给当前生效项打勾（其它项留一个空图标占位，文案才对齐）。
-    fn mark_quality_selection(&self) -> Result<()> {
-        for (group, row) in self.quality_menu.iter().zip(&self.quality_items) {
-            for (index, item) in row.iter().enumerate() {
-                item.SetIcon(&menu_icon(
-                    if index == group.selected {
-                        "\u{E73E}"
-                    } else {
-                        " "
-                    },
-                    12.0,
-                )?)?;
-            }
-        }
-        Ok(())
     }
 
     /// 菜单里选了一项：预钳制后下发（与当前生效值一致时跳过，避免空切换）。
@@ -931,10 +1456,7 @@ impl App {
         if stream_changed {
             self.sync_auto_bitrate()?;
         }
-        if let Some(group) = self.quality_menu.iter_mut().find(|g| g.setting == setting) {
-            group.selected = index;
-        }
-        self.mark_quality_selection()
+        self.sync_quality_menu()
     }
 
     /// 状态条左侧的圆点：连接中琥珀色、已连上绿色、已断开红色。
@@ -1015,6 +1537,8 @@ impl App {
             V::Back => "Backspace",
             V::Tab => "Tab",
             V::Delete => "Delete",
+            V::Insert => "Insert",
+            V::CapitalLock => "CapsLock",
             V::Home => "Home",
             V::End => "End",
             V::PageUp => "PageUp",
@@ -1023,7 +1547,61 @@ impl App {
             V::Down => "ArrowDown",
             V::Left => "ArrowLeft",
             V::Right => "ArrowRight",
-            _ => return None,
+            V::LeftControl | V::Control => "ControlLeft",
+            V::RightControl => "ControlRight",
+            V::LeftShift | V::Shift => "ShiftLeft",
+            V::RightShift => "ShiftRight",
+            V::LeftMenu | V::Menu => "AltLeft",
+            V::RightMenu => "AltRight",
+            V::LeftWindows => "MetaLeft",
+            V::RightWindows => "MetaRight",
+            V::F1 => "F1",
+            V::F2 => "F2",
+            V::F3 => "F3",
+            V::F4 => "F4",
+            V::F5 => "F5",
+            V::F6 => "F6",
+            V::F7 => "F7",
+            V::F8 => "F8",
+            V::F9 => "F9",
+            V::F10 => "F10",
+            V::F11 => "F11",
+            V::F12 => "F12",
+            // 小键盘与标准 ANSI OEM 标点（兼容 Win32 原始 VK 值）
+            _ => match key.0 {
+                44 => "PrintScreen",
+                93 => "ContextMenu",
+                96 => "Numpad0",
+                97 => "Numpad1",
+                98 => "Numpad2",
+                99 => "Numpad3",
+                100 => "Numpad4",
+                101 => "Numpad5",
+                102 => "Numpad6",
+                103 => "Numpad7",
+                104 => "Numpad8",
+                105 => "Numpad9",
+                106 => "NumpadMultiply",
+                107 => "NumpadAdd",
+                109 => "NumpadSubtract",
+                110 => "NumpadDecimal",
+                111 => "NumpadDivide",
+                144 => "NumLock",
+                145 => "ScrollLock",
+                186 => "Semicolon",
+                187 => "Equal",
+                188 => "Comma",
+                189 => "Minus",
+                190 => "Period",
+                191 => "Slash",
+                192 => "Backquote",
+                219 => "BracketLeft",
+                220 => "Backslash",
+                221 => "BracketRight",
+                222 => "Quote",
+                226 => "IntlBackslash",
+                _ => return None,
+            },
         };
         Some(code.to_string())
     }
@@ -1056,16 +1634,3 @@ pub(super) const DEMO_DOT: windows::UI::Color = windows::UI::Color {
     G: 0xA6,
     B: 0xFF,
 };
-
-/// 菜单里的图标（Segoe MDL2 Assets）。
-fn menu_icon(glyph: &str, size: f64) -> Result<IconElement> {
-    let icon = FontIcon::new()?;
-    icon.SetFontFamily(
-        windows::UI::Xaml::Media::FontFamily::CreateInstanceWithName(HSTRING::from(
-            "Segoe MDL2 Assets",
-        ))?,
-    )?;
-    icon.SetGlyph(HSTRING::from(glyph))?;
-    icon.SetFontSize(size)?;
-    icon.cast()
-}

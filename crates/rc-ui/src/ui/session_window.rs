@@ -241,12 +241,76 @@ impl SessionWindow {
 
     /// 客户区宽度（逻辑像素，即 XAML 的单位）。
     pub fn client_width(&self) -> f64 {
+        self.client_logical_size().0
+    }
+
+    /// 客户区逻辑尺寸 `(width, height)`。
+    pub fn client_logical_size(&self) -> (f64, f64) {
         unsafe {
             let mut rect = RECT::default();
             if !GetClientRect(self.hwnd, &mut rect).as_bool() {
-                return 1024.0;
+                return (f64::from(DEFAULT_LOGICAL_W), f64::from(DEFAULT_LOGICAL_H));
             }
-            f64::from(rect.right - rect.left) * 96.0 / f64::from(GetDpiForWindow(self.hwnd).max(96))
+            let scale = 96.0 / f64::from(GetDpiForWindow(self.hwnd).max(96));
+            (
+                f64::from(rect.right - rect.left) * scale,
+                f64::from(rect.bottom - rect.top) * scale,
+            )
+        }
+    }
+
+    /// 将非全屏会话窗口等比缩放为与远端画面严密贴合，消除左右或上下黑边。
+    pub fn fit_to_video(&self, video_w: u32, video_h: u32, toolbar_h: f64) -> bool {
+        if video_w == 0 || video_h == 0 {
+            return false;
+        }
+        unsafe {
+            let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+            if style & WS_THICKFRAME.0 == 0 {
+                return false;
+            }
+            if IsZoomed(self.hwnd).as_bool() {
+                ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let dpi = GetDpiForWindow(self.hwnd).max(96);
+            let scale = f64::from(dpi) / 96.0;
+            let Some((left, top, right, bottom)) = crate::ui::shell::work_area(self.hwnd) else {
+                return false;
+            };
+            let mon_logical_w = f64::from(right - left) / scale;
+            let mon_logical_h = f64::from(bottom - top) / scale;
+            let current = self.client_logical_size();
+            let (target_w, target_h) = compute_fit_session_window_size(
+                video_w,
+                video_h,
+                mon_logical_w,
+                mon_logical_h,
+                Some(current),
+                toolbar_h,
+            );
+            let phys_w = (target_w * scale).round() as i32;
+            let phys_h = (target_h * scale).round() as i32;
+            let mut rect = RECT::default();
+            let (mut x, mut y) = if GetWindowRect(self.hwnd, &mut rect).as_bool() {
+                (rect.left, rect.top)
+            } else {
+                (
+                    left + (right - left - phys_w) / 2,
+                    top + (bottom - top - phys_h) / 2,
+                )
+            };
+            x = x.clamp(left, (right - phys_w).max(left));
+            y = y.clamp(top, (bottom - phys_h).max(top));
+            SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                phys_w,
+                phys_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .as_bool()
         }
     }
 
@@ -489,5 +553,121 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+/// 根据视频分辨率与显示器工作区计算贴合无黑边的逻辑窗口尺寸。
+pub(crate) fn compute_fit_session_window_size(
+    video_w: u32,
+    video_h: u32,
+    work_w: f64,
+    work_h: f64,
+    current_client: Option<(f64, f64)>,
+    toolbar_h: f64,
+) -> (f64, f64) {
+    let vw = f64::from(video_w.max(1));
+    let vh = f64::from(video_h.max(1));
+    let aspect = vw / vh;
+    let min_w = f64::from(MIN_LOGICAL_W);
+    let min_h = f64::from(MIN_LOGICAL_H);
+    let max_w = (work_w * 0.96).max(min_w);
+    let max_h = (work_h * 0.96).max(min_h);
+    let max_stage_w = max_w;
+    let max_stage_h = (max_h - toolbar_h).max(min_h - toolbar_h);
+    let min_stage_w = min_w;
+    let min_stage_h = (min_h - toolbar_h).max(1.0);
+
+    let (mut stage_w, mut stage_h) = match current_client {
+        Some((cw, ch)) if cw > 100.0 && ch > toolbar_h + 100.0 => {
+            let cur_stage_w = cw;
+            let cur_stage_h = ch - toolbar_h;
+            if cur_stage_w / cur_stage_h > aspect {
+                (cur_stage_h * aspect, cur_stage_h)
+            } else {
+                (cur_stage_w, cur_stage_w / aspect)
+            }
+        }
+        _ => {
+            let base_w = f64::from(DEFAULT_LOGICAL_W).min(max_stage_w);
+            (base_w, base_w / aspect)
+        }
+    };
+
+    if stage_w < min_stage_w {
+        let scale = min_stage_w / stage_w;
+        if stage_h * scale <= max_stage_h {
+            stage_w = min_stage_w;
+            stage_h *= scale;
+        }
+    }
+    if stage_h < min_stage_h {
+        let scale = min_stage_h / stage_h;
+        if stage_w * scale <= max_stage_w {
+            stage_h = min_stage_h;
+            stage_w *= scale;
+        }
+    }
+    if stage_w > max_stage_w {
+        let scale = max_stage_w / stage_w;
+        stage_w *= scale;
+        stage_h *= scale;
+    }
+    if stage_h > max_stage_h {
+        let scale = max_stage_h / stage_h;
+        stage_w *= scale;
+        stage_h *= scale;
+    }
+
+    if aspect >= 1.0 {
+        let mut win_h = (stage_h + toolbar_h).round().clamp(min_h, max_h);
+        let mut win_w = ((win_h - toolbar_h).max(1.0) * aspect).round();
+        if win_w > max_w {
+            win_h = ((max_w / aspect).floor() + toolbar_h).clamp(min_h, max_h);
+            win_w = ((win_h - toolbar_h).max(1.0) * aspect).round().min(max_w);
+        } else if win_w < min_w {
+            win_h = ((min_w / aspect).ceil() + toolbar_h).clamp(min_h, max_h);
+            win_w = ((win_h - toolbar_h).max(1.0) * aspect)
+                .round()
+                .clamp(min_w, max_w);
+        }
+        (win_w.clamp(min_w, max_w), win_h)
+    } else {
+        let mut win_w = stage_w.round().clamp(min_w, max_w);
+        let mut win_h = (win_w / aspect + toolbar_h).round();
+        if win_h > max_h {
+            win_w = ((max_h - toolbar_h).max(1.0) * aspect)
+                .floor()
+                .clamp(min_w, max_w);
+            win_h = (win_w / aspect + toolbar_h).round().min(max_h);
+        } else if win_h < min_h {
+            win_w = ((min_h - toolbar_h).max(1.0) * aspect)
+                .ceil()
+                .clamp(min_w, max_w);
+            win_h = (win_w / aspect + toolbar_h).round().clamp(min_h, max_h);
+        }
+        (win_w, win_h.clamp(min_h, max_h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_fit_session_window_size;
+
+    #[test]
+    fn fit_window_eliminates_aspect_mismatch_and_respects_bounds() {
+        let (w, h) = compute_fit_session_window_size(
+            1920,
+            1080,
+            1920.0,
+            1040.0,
+            Some((1280.0, 900.0)),
+            40.0,
+        );
+        assert_eq!((w, h), (1280.0, 760.0));
+        let stage_aspect = w / (h - 40.0);
+        assert!((stage_aspect - (16.0 / 9.0)).abs() < 0.01);
+
+        let (pw, ph) = compute_fit_session_window_size(1080, 1920, 1920.0, 1040.0, None, 40.0);
+        assert!(pw >= 640.0 && ph <= 1040.0 * 0.96 + 0.5);
     }
 }

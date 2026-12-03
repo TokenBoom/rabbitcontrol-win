@@ -343,7 +343,11 @@ impl Engine {
                 },
             ));
         }
-        if let Err(err) = self.runtime.sync(self.prefs.allow_remote_assist) {
+        if let Err(err) = self.runtime.sync_with_options(
+            self.prefs.allow_remote_assist,
+            true,
+            self.prefs.upnp_enabled,
+        ) {
             return self.go_idle(Some(format!("信令启动失败：{err}")));
         }
         // 「允许远程唤醒本机」按保存的偏好上报：值先记进信令客户端，连上后的注册帧会带上
@@ -644,6 +648,63 @@ impl Engine {
         }
     }
 
+    /// 断开指定或全部活跃控制端，返回是否命中活跃会话。
+    pub fn disconnect_controllers(&mut self, session_id: Option<&str>) -> bool {
+        self.host.disconnect_controller(session_id)
+    }
+
+    /// 热重载磁盘偏好并同步到当前运行的信令、被控服务及全局代理/日志。
+    pub fn reload_prefs(&mut self) -> Vec<EngineEvent> {
+        let next = app_prefs::load_from_path(&self.prefs_path);
+        let proxy_changed = next.proxy != self.prefs.proxy;
+        let upnp_changed = next.upnp_enabled != self.prefs.upnp_enabled;
+        let assist_changed = next.allow_remote_assist != self.prefs.allow_remote_assist;
+        let wol_changed = next.allow_wol != self.prefs.allow_wol;
+        let file_transfer_changed =
+            next.allow_assist_file_transfer != self.prefs.allow_assist_file_transfer;
+        let transfer_dir_changed = next.file_transfer_dir != self.prefs.file_transfer_dir;
+        let password_changed = next.custom_host_password != self.prefs.custom_host_password;
+        self.prefs = next;
+
+        rc_client_core::debug_log::set_debug_log_enabled(self.prefs.debug_log_enabled);
+        rc_client_core::proxy::set_global_proxy_config(self.prefs.proxy.clone());
+
+        if self.is_active() {
+            if proxy_changed {
+                let _ = self.runtime.set_proxy(self.prefs.proxy.clone());
+            }
+            if upnp_changed {
+                self.runtime.set_upnp_enabled(self.prefs.upnp_enabled);
+            }
+            if assist_changed {
+                let _ = self
+                    .runtime
+                    .set_allow_remote_assist(self.prefs.allow_remote_assist);
+                self.host
+                    .set_allow_remote_assist(self.prefs.allow_remote_assist);
+            }
+            if wol_changed {
+                let _ = self.runtime.set_wol_enabled(self.prefs.allow_wol);
+            }
+            if file_transfer_changed {
+                self.host
+                    .set_allow_assist_file_transfer(self.prefs.allow_assist_file_transfer);
+            }
+            if transfer_dir_changed {
+                self.host.set_file_transfer_dir(
+                    self.prefs.file_transfer_dir.as_deref().map(PathBuf::from),
+                );
+            }
+            if password_changed && self.host.handle.is_some() {
+                self.host
+                    .set_password_mode(self.prefs.custom_host_password.clone());
+                self.temp_code =
+                    (!self.host.temp_code.is_empty()).then(|| self.host.temp_code.clone());
+            }
+        }
+        vec![EngineEvent::StateChanged]
+    }
+
     /// 停止全部后台服务（退出前调用）。
     pub fn shutdown(&mut self) {
         self.stop_services();
@@ -705,6 +766,7 @@ impl Engine {
             temp_code: self.temp_code.clone(),
             session_active: self.host.session_active,
             connected_peer: self.connected_peer.clone(),
+            active_controllers: self.host.controllers().to_vec(),
             pending_approval: self.pending_approval.as_ref().map(|p| PendingApproval {
                 generation: p.generation,
                 remote_addr: p.remote_addr.clone(),
@@ -716,11 +778,7 @@ impl Engine {
     }
 
     fn start_host(&mut self) {
-        let password = self
-            .prefs
-            .custom_host_password
-            .clone()
-            .filter(|p| !p.is_empty());
+        let password = self.prefs.custom_host_password.clone();
         match HostRuntime::start(
             &self.manager,
             rc_appcore::host::HostOptions {
@@ -728,12 +786,13 @@ impl Engine {
                 allow_file_transfer: self.prefs.allow_assist_file_transfer,
                 allow_remote_assist: self.prefs.allow_remote_assist,
                 accept_mtls_lan: self.prefs.default_encrypt_connection,
+                file_transfer_dir: self.prefs.file_transfer_dir.as_deref().map(PathBuf::from),
                 signal_client: self.runtime.signal_client(),
             },
         ) {
             Ok(started) => {
-                // 首个访问密码（自定义密码或刚生成的临时码）
-                self.temp_code = Some(started.password.clone());
+                // 仅临时验证码模式写入可展示验证码；自定义/无密码模式置空
+                self.temp_code = (!started.password.is_empty()).then(|| started.password.clone());
                 self.host.install(started);
                 self.host_restart_at = None;
             }

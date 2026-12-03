@@ -8,9 +8,8 @@ use std::sync::Mutex;
 
 use rc_appcore::app_log::{self, LogLevel};
 use rc_appcore::local_prefs::{level_index, retention_index, retention_label, LocalPrefs};
-use windows::core::{Interface, Result};
-use windows::UI::Xaml::Controls::Primitives::Selector;
-use windows::UI::Xaml::Controls::{ComboBox, Control};
+use windows::core::Result;
+use windows::UI::Xaml::Controls::Control;
 
 use super::App;
 
@@ -23,14 +22,11 @@ impl App {
     pub(crate) fn sync_log_settings_ui(&self) -> Result<()> {
         let prefs = self.chrome.local_prefs.clone();
         self.set_switch_on("LogToggle", prefs.log_enabled)?;
-        if let Some(combo) = self.find_opt::<ComboBox>("LogLevelBox") {
-            let selector: Selector = combo.cast()?;
-            selector.SetSelectedIndex(level_index(prefs.log_level) as i32)?;
-        }
-        if let Some(combo) = self.find_opt::<ComboBox>("LogRetentionBox") {
-            let selector: Selector = combo.cast()?;
-            selector.SetSelectedIndex(retention_index(prefs.log_retention_days) as i32)?;
-        }
+        self.set_combo_index("LogLevelBox", level_index(prefs.log_level) as i32)?;
+        self.set_combo_index(
+            "LogRetentionBox",
+            retention_index(prefs.log_retention_days) as i32,
+        )?;
         // 关着日志时级别和保留时间不可改；客户端安全锁定期间同样不可改
         let editable = prefs.log_enabled && !self.client_lock.locked;
         for name in ["LogLevelBox", "LogRetentionBox"] {
@@ -138,14 +134,6 @@ impl App {
         app_log::reconfigure(&self.chrome.local_prefs.log_config());
         tracing::info!("日志保留时间改为「{}」", retention_label(days));
         self.show_toast(&format!("日志保留：{}", retention_label(days)))
-    }
-
-    /// 下拉框当前选中的下标（没选中或控件不存在时为 `None`）。
-    fn combo_index(&self, name: &str) -> Option<usize> {
-        let combo = self.find_opt::<ComboBox>(name)?;
-        let selector: Selector = combo.cast().ok()?;
-        let index = selector.SelectedIndex().ok()?;
-        usize::try_from(index).ok()
     }
 
     /// 下拉框当前选中的级别（选项与 [`LogLevel::ALL`] 同序）。

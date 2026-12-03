@@ -6,7 +6,6 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use rc_client_core::auth_client::AuthSessionManager;
 use rc_client_core::host_bridge::{
@@ -54,8 +53,42 @@ pub struct HostOptions {
     pub allow_remote_assist: bool,
     /// 局域网直连监听是否强制 mTLS（与「默认开启加密连接」同一个开关）。
     pub accept_mtls_lan: bool,
+    /// 移动端/对端上传文件的默认接收目录。
+    pub file_transfer_dir: Option<std::path::PathBuf>,
     /// 信令客户端句柄（core v0.2.6+：中继 → P2P 复探用）。
     pub signal_client: Option<Arc<SignalClientHandle>>,
+}
+
+/// 被控端验证模式（与 `AppPrefs::custom_host_password` 及 macOS 三档对齐）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostPasswordMode {
+    /// 每次远控结束自动刷新的 8 位临时验证码（`None`）。
+    TempCode,
+    /// 用户设置的固定访问密码（非空串）。
+    Custom(String),
+    /// 无密码，仅通过本机机主审批放行（空串 `""`）。
+    ApprovalOnly,
+}
+
+/// 将偏好中的 `custom_host_password` 规范化为三档被控验证模式。
+pub fn parse_host_password_mode(pref: Option<&str>) -> HostPasswordMode {
+    match pref {
+        None => HostPasswordMode::TempCode,
+        Some(pw) if pw.trim().is_empty() => HostPasswordMode::ApprovalOnly,
+        Some(pw) => HostPasswordMode::Custom(pw.to_string()),
+    }
+}
+
+/// 按验证模式生成 `(交给 core 的密码, 是否自动轮换, 界面可展示的临时码)`。
+fn resolve_host_password_config(password: Option<String>) -> (Option<String>, bool, String) {
+    match parse_host_password_mode(password.as_deref()) {
+        HostPasswordMode::TempCode => {
+            let code = generate_temp_code();
+            (Some(code.clone()), true, code)
+        }
+        HostPasswordMode::ApprovalOnly => (None, false, String::new()),
+        HostPasswordMode::Custom(pw) => (Some(pw), false, String::new()),
+    }
 }
 
 impl HostRuntime {
@@ -92,21 +125,22 @@ impl HostRuntime {
             allow_file_transfer,
             allow_remote_assist,
             accept_mtls_lan,
+            file_transfer_dir,
             signal_client,
         } = options;
         let mtls_config = build_mtls(manager)?;
         let owner_verifier = build_owner_verifier(manager);
-        let custom = password.is_some();
-        let password = password.unwrap_or_else(generate_temp_code);
+        let (core_password, auto_rotate_password, temp_code) =
+            resolve_host_password_config(password);
         let handle = HostHandle::spawn(UiHostConfig {
             listen_addr: DEFAULT_HOST_LISTEN,
-            password: Some(password.clone()),
+            password: core_password,
             approval_timeout_us: DEFAULT_AUTH_TIMEOUT_US,
             prefer_hardware: true,
             require_approval: true,
             auto_accept_with_password: true,
-            // 临时码每次远控结束换一个；自定义密码固定不变
-            auto_rotate_password: !custom,
+            // 仅临时验证码模式在每次远控结束后自动轮换
+            auto_rotate_password,
             clipboard_enabled: true,
             audio_enabled: true,
             allow_owner_control: true,
@@ -116,10 +150,13 @@ impl HostRuntime {
             mtls_config: Some(mtls_config),
             accept_mtls_lan,
             forbid_passwordless_auto_approve: false,
-            file_transfer_dir: None,
+            file_transfer_dir,
             signal_client,
         })?;
-        Ok(StartedHost { handle, password })
+        Ok(StartedHost {
+            handle,
+            password: temp_code,
+        })
     }
 
     /// 信令客户端换了一个（重建 / 停止）后同步给被控服务（core v0.2.6+）。
@@ -132,23 +169,42 @@ impl HostRuntime {
         }
     }
 
-    /// 切换访问密码模式：`password` 为 `None` 时换一个新的临时码（每次远控结束再换），
-    /// 否则用固定的自定义密码。对下一次新握手生效；core 不会为手动切换发事件，
-    /// 所以当前访问码在这里就地更新。
+    /// 切换被控验证模式：`None` 换新的临时码、`Some("")` 设为无密码（仅机主审批）、
+    /// 非空串设为自定义固定密码。对下一次新握手生效。
     pub fn set_password_mode(&mut self, password: Option<String>) {
         let Some(handle) = self.handle.as_ref() else {
             return;
         };
-        let custom = password.is_some();
-        let password = password.unwrap_or_else(generate_temp_code);
-        handle.set_password_mode(Some(password.clone()), !custom);
-        self.temp_code = password;
+        let (core_password, auto_rotate, temp_code) = resolve_host_password_config(password);
+        handle.set_password_mode(core_password, auto_rotate);
+        self.temp_code = temp_code;
     }
 
     /// 实时切换「允许他人远程协助」门控（被控服务未运行时什么都不做）。
     pub fn set_allow_remote_assist(&mut self, allow: bool) {
         if let Some(handle) = self.handle.as_ref() {
             handle.set_allow_remote_assist(allow);
+        }
+    }
+
+    /// 实时热更新他人远程协助时的文件互传门控。
+    pub fn set_allow_assist_file_transfer(&mut self, allow: bool) {
+        if let Some(handle) = self.handle.as_ref() {
+            handle.set_allow_assist_file_transfer(allow);
+        }
+    }
+
+    /// 实时更新远端文件传输接收目录。
+    pub fn set_file_transfer_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        if let Some(handle) = self.handle.as_ref() {
+            handle.set_file_transfer_dir(dir);
+        }
+    }
+
+    /// 实时切换是否允许本机被远程控制（含本人自控与协助）。
+    pub fn set_allow_owner_control(&mut self, allow: bool) {
+        if let Some(handle) = self.handle.as_ref() {
+            handle.set_allow_owner_control(allow);
         }
     }
 
@@ -350,10 +406,6 @@ pub fn bridge_relay_incoming(
     rc_client_core::relay_transport::reject_relay_incoming_fast(incoming, mtls);
 }
 
-/// 审批应答超时占位（对齐 core 常量语义）。
-#[allow(dead_code)]
-pub const APPROVAL_WAIT: Duration = Duration::from_secs(30);
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -448,5 +500,42 @@ mod tests {
         let anonymous = controller("  ", "", false, "tools");
         assert_eq!(controller_label(&anonymous), "s-1");
         assert_eq!(controller_mode_label(&anonymous.mode), "仅工具");
+    }
+
+    #[test]
+    fn password_mode_distinguishes_temp_custom_and_approval_only() {
+        assert_eq!(
+            super::parse_host_password_mode(None),
+            super::HostPasswordMode::TempCode
+        );
+        assert_eq!(
+            super::parse_host_password_mode(Some("")),
+            super::HostPasswordMode::ApprovalOnly
+        );
+        assert_eq!(
+            super::parse_host_password_mode(Some("  ")),
+            super::HostPasswordMode::ApprovalOnly
+        );
+        assert_eq!(
+            super::parse_host_password_mode(Some("123456")),
+            super::HostPasswordMode::Custom("123456".to_string())
+        );
+
+        let (temp_pw, temp_rotate, temp_display) = super::resolve_host_password_config(None);
+        assert!(temp_pw.is_some() && !temp_pw.as_deref().unwrap().is_empty());
+        assert!(temp_rotate);
+        assert_eq!(temp_pw.as_deref(), Some(temp_display.as_str()));
+
+        let (no_pw, no_rotate, no_display) =
+            super::resolve_host_password_config(Some(String::new()));
+        assert_eq!(no_pw, None);
+        assert!(!no_rotate);
+        assert!(no_display.is_empty());
+
+        let (custom_pw, custom_rotate, custom_display) =
+            super::resolve_host_password_config(Some("secret".to_string()));
+        assert_eq!(custom_pw.as_deref(), Some("secret"));
+        assert!(!custom_rotate);
+        assert!(custom_display.is_empty());
     }
 }

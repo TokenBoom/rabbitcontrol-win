@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crate::app::actions::HostVerifyUiMode;
 use rc_client_core::app_prefs::{self, AppPrefs};
 use rc_client_core::auth_client::MyDeviceInfo;
 
@@ -34,13 +35,28 @@ use windows::UI::Xaml::Controls::{SwapChainPanel, ToolTipService};
 use windows::UI::Xaml::Input::PointerEventHandler;
 
 /// 全局禁用控件清单（busy 态）；缺失的条目自动跳过。
-const BUSY_CONTROLS: [&str; 17] = [
+const BUSY_CONTROLS: &[&str] = &[
     "SignIn",
     "Email",
     "Password",
     "Origin",
+    "GateApiPort",
     "SignalPort",
     "RelayPort",
+    "GateUseHttps",
+    "GateProbeBtn",
+    "GateTabLogin",
+    "GateTabRegister",
+    "RegEmail",
+    "RegName",
+    "RegPassword",
+    "RegConfirm",
+    "RegSubmit",
+    "GateCpCurrent",
+    "GateCpNew",
+    "GateCpConfirm",
+    "GateCpSubmitBtn",
+    "GateCpLogoutBtn",
     "SaveServer",
     "RefreshDevices",
     "ConnectPeerButton",
@@ -60,6 +76,8 @@ struct ActiveSession {
     handle: SessionHandle,
     video: Option<(u32, u32)>,
     watch_only: bool,
+    /// 当前是否处于仅开启工具通道、暂不传输音视频的后台模式。
+    tools_only: bool,
     target_name: String,
     target_id: String,
     /// 「自适应」码率最近一次下发的值（0 = 这次会话还没下发过）：和推荐值一样就不重复下发。
@@ -104,6 +122,7 @@ pub struct App {
     >,
     /// 「接管设备」确认框要连的设备码。
     takeover_target: Option<String>,
+    takeover_watch_only: Option<bool>,
     lan_codes: Vec<String>,
     history_tab_fav: bool,
     tick: u64,
@@ -112,15 +131,45 @@ pub struct App {
     session_hud: Option<rc_client_core::hud::HudSnapshot>,
     /// 被控端锁屏 / 熄屏导致画面挂起时的提示；画面正常为 `None`。
     host_screen_hint: Option<&'static str>,
-    /// 设置页「被控验证方式」当前记着的模式（`true` = 自定义密码）；用来区分用户操作与载入设置时的拨动。
-    host_verify_custom: Option<bool>,
+    /// 设置页「被控验证方式」当前记着的模式；用来区分用户操作与载入设置时的拨动。
+    host_verify_mode: Option<HostVerifyUiMode>,
     quality: sess::QualityState,
     quality_fps_options: Vec<u32>,
-    /// 「显示与画质」菜单的签名（候选变了才重建菜单项）。
-    quality_sig: String,
-    /// 「显示与画质」菜单：每组的选项与当前生效项；菜单项元素留着，用来打勾。
-    quality_menu: Vec<sess::SettingGroup>,
-    quality_items: Vec<Vec<windows::UI::Xaml::Controls::MenuFlyoutItem>>,
+    /// 当前连接尝试序号（用于屏蔽已取消/过期连接请求的异步回传）。
+    connect_attempt_id: u64,
+    /// 正在进行的信令连接取消开关。
+    connect_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// 最近一次会话连接参数 `(目标标识, 直连地址, 是否仅观看)`，供舞台重连与接管复用。
+    last_connect_target: Option<(String, Option<std::net::SocketAddr>, bool)>,
+    /// 最近一次发起会话是否为纯工具模式。
+    last_connect_tools_only: bool,
+    /// 「保持电脑唤醒状态」系统电源请求守卫与截止时刻。
+    keep_awake_guard: Option<rc_win32core::PowerRequest>,
+    keep_awake_until: Option<std::time::Instant>,
+    /// 会话窗内底部 Toast 自动消失的 tick 截止时刻。
+    session_toast_until: Option<u64>,
+    /// 会话进入流畅传输时的起始 tick（HUD 缺省时推算计时器）。
+    session_started_tick: u64,
+    /// 会话结束原因是否属于目标正在被其它设备控制（舞台按钮切换为「接管设备」）。
+    session_ended_busy_controlled: bool,
+    /// 算力自适应降档提示去重签名。
+    session_adaptive_notice_key: String,
+    /// 当前会话已生效的防窥模式（`"off"` | `"privacy"` | `"black"`）。
+    session_privacy_mode: String,
+    /// 当前防窥屏保预设 ID。
+    session_privacy_preset: String,
+    /// 隐私屏保配置弹窗内的暂存预设选择。
+    session_privacy_draft_preset: String,
+    /// 当前会话被控端静音状态。
+    session_host_muted: bool,
+    /// 退出远控时是否自动恢复被控端声音设置。
+    session_host_restore_audio: bool,
+    /// 当前会话剪贴板双向同步开关状态。
+    session_clipboard_enabled: bool,
+    /// S2 安全气泡控件编程同步防抖标记。
+    session_syncing_security_ui: bool,
+    /// 系统快捷键例外弹窗内的复选框引用列表。
+    session_shortcut_checks: Vec<(String, windows::UI::Xaml::Controls::CheckBox)>,
     /// 被控端最近一次推来的光标形状状态（「智能跟踪」用；旧版被控端不推，为 `None`）。
     remote_cursor: Option<sess::RemoteCursor>,
     /// M3.7 自动重连：待触发的 tick / 目标设备 / 已尝试次数。
@@ -195,6 +244,56 @@ pub struct App {
     pressed_keys: Vec<u16>,
     pressed_buttons: Vec<u8>,
     pressed_modifiers: u8,
+    /// 门禁 1 高级端口展开态。
+    gate_adv_open: bool,
+    /// 门禁 2 当前处于注册选项卡。
+    gate_register_mode: bool,
+    /// 当前服务器是否开放自助注册。
+    gate_allow_registration: bool,
+    /// 门禁 1 最近一次连通性预检结果（供确认保存时校验 CA 指纹）。
+    gate_last_probe: Option<crate::biz::settings::ProbePreview>,
+    /// 侧栏「我的设备」分组是否展开。
+    sidebar_devices_expanded: bool,
+    /// 侧栏「远程协助」分组是否展开。
+    sidebar_assist_expanded: bool,
+    /// 侧栏当前高亮的设备 ID（为空表示选在全部设备或其他页面）。
+    sidebar_selected_device: Option<String>,
+    /// 全局被控横幅详情抽屉是否展开。
+    host_banner_expanded: bool,
+    /// 断开远控请求在途，按钮暂时置为不可点击。
+    host_banner_disconnect_busy: bool,
+    /// 断开请求 1.5 秒兜底复原 tick。
+    controller_fallback_tick: Option<u64>,
+    /// 全局被控抽屉内的会话时长文本框引用（用于每秒就地刷新）。
+    host_banner_timers: Vec<(u64, String, windows::UI::Xaml::Controls::TextBlock)>,
+    /// P1 当前聚焦的控制目标设备 ID。
+    p1_device_id: Option<String>,
+    /// P1 被控折叠面板是否展开。
+    p1_banner_expanded: bool,
+    /// P1 断开控制端请求在途标志。
+    p1_disconnect_busy: bool,
+    /// P1 当前已解码展示的壁纸缓存键，避免每拍重复解码。
+    p1_wallpaper_key: Option<(String, String)>,
+    /// 正在发送 WoL 请求的设备集合。
+    wol_inflight: std::collections::HashSet<String>,
+    /// P3 电脑分组展开状态。
+    p3_desktop_expanded: bool,
+    /// P3 手机平板分组展开状态。
+    p3_mobile_expanded: bool,
+    /// 「设备信息」弹窗当前关联的设备 ID。
+    device_info_target: Option<String>,
+    /// 「移除设备」二次确认弹窗目标设备 ID。
+    remove_target: Option<String>,
+    /// O1 「更多工具」弹窗目标设备 ID。
+    more_tools_target: Option<String>,
+    /// 工具快捷入口触发建连后，协商完成自动打开的目标 Tab。
+    pending_tool_tab: Option<u8>,
+    /// 登录首屏列表未命中远端计算机时，全量列表到位后再补一次 P1 落点判定。
+    pending_auto_p1_route: bool,
+    /// 断开控制端请求本地递增序号，防止后台乱序回调覆写状态。
+    host_banner_disconnect_seq: u64,
+    /// 更换设备 ID 前的被控开关状态，刷新完成后自动恢复。
+    assist_refresh_restore_host: bool,
     /// 走查用的视觉状态预览（仅调试构建，见 `preview.rs`）：命令文件上一次的修改时间。
     #[cfg(debug_assertions)]
     preview_stamp: Option<std::time::SystemTime>,
@@ -248,7 +347,6 @@ use crate::biz::{
     history::{self, TargetHistory},
     local_prefs,
     session::{self as sess, SessionView},
-    settings,
 };
 use crate::ui::{shell, Shell, DESIGN_HEIGHT, DESIGN_WIDTH};
 
@@ -295,6 +393,19 @@ impl App {
         })
         .ok();
         let allow_file_transfer = prefs.allow_assist_file_transfer;
+        let session_privacy_mode = if prefs.privacy_mode.is_empty() {
+            "off".to_string()
+        } else {
+            prefs.privacy_mode.clone()
+        };
+        let session_privacy_preset = if prefs.privacy_preset.is_empty() {
+            "default_dark".to_string()
+        } else {
+            prefs.privacy_preset.clone()
+        };
+        let session_privacy_draft_preset = session_privacy_preset.clone();
+        let session_host_muted = prefs.host_mute_on_connect;
+        let session_host_restore_audio = prefs.host_restore_audio_on_exit;
         let local_prefs = local_prefs::LocalPrefs::load_from(&local_prefs::LocalPrefs::path());
         let history_store = TargetHistory::load_from(&history::default_history_path());
         let mut app = Self {
@@ -322,6 +433,7 @@ impl App {
             online_override: std::collections::HashMap::new(),
             controlled: std::collections::HashMap::new(),
             takeover_target: None,
+            takeover_watch_only: None,
             lan_codes: Vec::new(),
             history_tab_fav: false,
             tick: 0,
@@ -329,12 +441,27 @@ impl App {
             session_view: SessionView::Idle,
             session_hud: None,
             host_screen_hint: None,
-            host_verify_custom: None,
+            host_verify_mode: None,
             quality: sess::QualityState::default(),
             quality_fps_options: Vec::new(),
-            quality_sig: String::new(),
-            quality_menu: Vec::new(),
-            quality_items: Vec::new(),
+            connect_attempt_id: 0,
+            connect_cancel_flag: None,
+            last_connect_target: None,
+            last_connect_tools_only: false,
+            keep_awake_guard: None,
+            keep_awake_until: None,
+            session_toast_until: None,
+            session_started_tick: 0,
+            session_ended_busy_controlled: false,
+            session_adaptive_notice_key: String::new(),
+            session_privacy_mode,
+            session_privacy_preset,
+            session_privacy_draft_preset,
+            session_host_muted,
+            session_host_restore_audio,
+            session_clipboard_enabled: true,
+            session_syncing_security_ui: false,
+            session_shortcut_checks: Vec::new(),
             remote_cursor: None,
             pending_reconnect_tick: None,
             reconnect_target: None,
@@ -387,6 +514,31 @@ impl App {
             pressed_keys: Vec::new(),
             pressed_buttons: Vec::new(),
             pressed_modifiers: 0,
+            gate_adv_open: false,
+            gate_register_mode: false,
+            gate_allow_registration: true,
+            gate_last_probe: None,
+            sidebar_devices_expanded: true,
+            sidebar_assist_expanded: true,
+            sidebar_selected_device: None,
+            host_banner_expanded: false,
+            host_banner_disconnect_busy: false,
+            controller_fallback_tick: None,
+            host_banner_timers: Vec::new(),
+            p1_device_id: None,
+            p1_banner_expanded: false,
+            p1_disconnect_busy: false,
+            p1_wallpaper_key: None,
+            wol_inflight: std::collections::HashSet::new(),
+            p3_desktop_expanded: true,
+            p3_mobile_expanded: true,
+            device_info_target: None,
+            remove_target: None,
+            more_tools_target: None,
+            pending_tool_tab: None,
+            pending_auto_p1_route: false,
+            host_banner_disconnect_seq: 0,
+            assist_refresh_restore_host: false,
             #[cfg(debug_assertions)]
             preview_stamp: None,
             #[cfg(debug_assertions)]
@@ -427,7 +579,10 @@ impl App {
         }
         app.update_caption()?;
         app.apply_scale()?;
-        if app.auth.has_saved_session() {
+        if !app.auth.server_config().is_configured() {
+            // 门禁 1：首次启动未锚定服务器时强制停留在服务器连接页
+            app.open_gate_server_view(false)?;
+        } else if app.auth.has_saved_session() {
             app.set_busy(true)?;
             // 恢复登录要等网络：这段时间显示「正在启动」，不露登录表单（以前每次启动都先闪一下表单）。
             // 必须赶在下面 set_content 之前切，窗口一出来看到的就是启动视图
@@ -443,6 +598,9 @@ impl App {
                     &server_path,
                 )));
             });
+        } else {
+            app.show_login_form("")?;
+            app.refresh_auth_config_async();
         }
         tracing::debug!("[App::new] pre-set_content");
         let canvas_root: FrameworkElement = app.canvas.clone().cast()?;
@@ -494,7 +652,6 @@ impl App {
             ("NavDevices", Page::Devices),
             ("NavAssist", Page::Assist),
             ("NavFavorites", Page::Favorites),
-            ("NavSettings", Page::Settings),
         ] {
             let sender = self.sender();
             // 0.37 投影下继承成员经 ButtonBase 接口访问。
@@ -504,21 +661,66 @@ impl App {
                 Ok(())
             }))?;
         }
-        // 登录流
+        self.click("SidebarDevicesToggle", Action::SidebarGroupToggle(false))?;
+        self.click("SidebarAssistToggle", Action::SidebarGroupToggle(true))?;
+        self.click("BannerExpand", Action::BannerExpandToggle)?;
+        // 门禁与登录流
         self.click("SignIn", Action::Login)?;
         self.click("ServerLink", Action::OpenServerSettings)?;
         self.click("SaveServer", Action::SaveServer)?;
+        self.click("GateProbeBtn", Action::GateProbe)?;
+        self.click("GateAdvToggle", Action::GateAdvToggle)?;
+        self.click("GateTabLogin", Action::GateAuthTab(false))?;
+        self.click("GateTabRegister", Action::GateAuthTab(true))?;
+        self.click("RegSubmit", Action::GateRegister)?;
+        self.click("GateCpSubmitBtn", Action::GateForcePasswordSubmit)?;
+        self.click("GateCpLogoutBtn", Action::GateForcePasswordLogout)?;
         self.key_enter("Password", Action::Login)?;
+        self.key_enter("RegConfirm", Action::GateRegister)?;
+        self.key_enter("GateCpConfirm", Action::GateForcePasswordSubmit)?;
         self.key_enter("Origin", Action::SaveServer)?;
+        self.key_enter("GateApiPort", Action::SaveServer)?;
         self.key_enter("SignalPort", Action::SaveServer)?;
         self.key_enter("RelayPort", Action::SaveServer)?;
-        // 主壳
+        for input_name in ["Origin", "GateApiPort", "SignalPort", "RelayPort"] {
+            let sender = self.sender();
+            let box_: TextBox = self.find(input_name)?;
+            box_.TextChanged(windows::UI::Xaml::Controls::TextChangedEventHandler::new(
+                move |_, _| {
+                    sender.send(Event::Click(Action::GateInputChanged));
+                    Ok(())
+                },
+            ))?;
+        }
+        self.click("GateUseHttps", Action::GateInputChanged)?;
+        // 主壳与标题栏
         self.click("LogoutButton", Action::Logout)?;
         self.click("RefreshDevices", Action::RefreshDevices)?;
+        self.click("P1TitleMore", Action::OpenMoreTools)?;
+        // P1 单设备控制页
+        self.click("P1BannerToggle", Action::P1BannerToggle)?;
+        self.click("P1BannerDisconnectAll", Action::P1DisconnectAll)?;
+        self.click("P1EnterDesktopBtn", Action::P1EnterDesktop)?;
+        self.click("P1FocusSessionBtn", Action::FocusSessionWindow)?;
+        self.click("P1WolBtn", Action::P1WolWake)?;
+        self.click("P1ToolFiles", Action::P1Tool(1))?;
+        self.click("P1ToolWatch", Action::P1WatchOnly)?;
+        self.click("P1ToolTerminal", Action::P1Tool(0))?;
+        self.click("P1ToolPortmap", Action::P1Tool(2))?;
+        self.click("P1ToolMore", Action::OpenMoreTools)?;
+        // P3 全部设备分组折叠
+        self.click("P3DesktopToggle", Action::P3GroupToggle(false))?;
+        self.click("P3MobileToggle", Action::P3GroupToggle(true))?;
         // 开始协助
         self.click("CopyIdButton", Action::CopyId)?;
         // 协助页上刷新临时验证码（与设置页的按钮是同一件事）
         self.click("AssistRotateCode", Action::HostRotateCode)?;
+        self.click("AssistRefreshIdBtn", Action::AssistRefreshId)?;
+        self.click("P2BarFilesBtn", Action::P2SessionTool(1))?;
+        self.click("P2BarTerminalBtn", Action::P2SessionTool(0))?;
+        self.click("P2BarPortmapBtn", Action::P2SessionTool(2))?;
+        self.click("P2BarFocusBtn", Action::FocusSessionWindow)?;
+        self.click("P2BarDisconnectBtn", Action::SessionDisconnect)?;
         self.click("ConnectPeerButton", Action::ConnectSubmit)?;
         self.click("PeerAdvancedButton", Action::AdvancedToggle)?;
         self.click("HistoryTabRecent", Action::HistoryTabFav(false))?;
@@ -534,7 +736,7 @@ impl App {
             }))?;
         }
         {
-            // 输入框：实时校验 9 位码并联动连接按钮可用态；回车直接发起。
+            // 输入框：实时校验 9 位设备码或 ip:port 直连目标；回车统一提交连接。
             let sender = self.sender();
             let box_: TextBox = self.root.FindName("PeerCodeBox")?.cast()?;
             let connect: Control = self.root.FindName("ConnectPeerButton")?.cast()?;
@@ -542,8 +744,9 @@ impl App {
             let box_for_changed = box_.clone();
             box_.TextChanged(windows::UI::Xaml::Controls::TextChangedEventHandler::new(
                 move |_, _| {
-                    let digits = digit_of(&box_for_changed.Text().unwrap_or_default().to_string());
-                    let _ = connect_ref.SetIsEnabled(digits.len() == 9);
+                    let text = box_for_changed.Text().unwrap_or_default().to_string();
+                    let valid = rc_client_core::model::parse_connect_input(&text).is_ok();
+                    let _ = connect_ref.SetIsEnabled(valid);
                     Ok(())
                 },
             ))?;
@@ -552,11 +755,11 @@ impl App {
             box_element.KeyDown(KeyEventHandler::new(move |_, args| {
                 if let Some(args) = args {
                     if args.Key()? == VirtualKey::Enter {
-                        let digits = digit_of(&box_for_key.Text().unwrap_or_default().to_string());
-                        if digits.len() == 9 {
+                        let text = box_for_key.Text().unwrap_or_default().to_string();
+                        if rc_client_core::model::parse_connect_input(&text).is_ok() {
                             args.SetHandled(true)?;
                             let sender = sender.clone();
-                            sender.send(Event::Click(Action::DeviceConnect(digits)));
+                            sender.send(Event::Click(Action::ConnectSubmit));
                         }
                     }
                 }
@@ -580,35 +783,12 @@ impl App {
         self.settings_tab("TabGeneral", 0)?;
         self.settings_tab("TabSecurity", 1)?;
         self.settings_tab("TabNetwork", 2)?;
-        {
-            let sender = self.sender();
-            let combo: windows::UI::Xaml::Controls::Primitives::Selector =
-                self.root.FindName("QualityBox")?.cast()?;
-            combo.SelectionChanged(
-                windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
-                    let sender = sender.clone();
-                    sender.send(Event::Click(Action::QualityChanged));
-                    Ok(())
-                }),
-            )?;
-        }
+        self.combo_changed("QualityBox", Action::QualityChanged)?;
         // 设置：日志（开关 / 帧级调试日志 / 级别 / 保留时间 / 打开目录 / 导出 / 清空）
         self.switch_toggled("LogToggle", Action::LogToggled(true))?;
         self.switch_toggled("DebugLogToggle", Action::DebugLogToggled(true))?;
-        for (name, action) in [
-            ("LogLevelBox", Action::LogLevelChanged),
-            ("LogRetentionBox", Action::LogRetentionChanged),
-        ] {
-            let sender = self.sender();
-            let combo: windows::UI::Xaml::Controls::Primitives::Selector =
-                self.root.FindName(name)?.cast()?;
-            combo.SelectionChanged(
-                windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(action.clone()));
-                    Ok(())
-                }),
-            )?;
-        }
+        self.combo_changed("LogLevelBox", Action::LogLevelChanged)?;
+        self.combo_changed("LogRetentionBox", Action::LogRetentionChanged)?;
         self.click("OpenLogDirButton", Action::OpenLogDir)?;
         self.click("ExportLogButton", Action::ExportLog)?;
         self.click("ClearLogButton", Action::ClearLog)?;
@@ -623,31 +803,23 @@ impl App {
         self.click("HostVerifySaveButton", Action::HostVerifySave)?;
         self.click("HostRotateCodeButton", Action::HostRotateCode)?;
         self.click("CertRenewButton", Action::CertRenew)?;
-        {
-            let sender = self.sender();
-            let combo: windows::UI::Xaml::Controls::Primitives::Selector = self
-                .find::<ComboBox>("HostVerifyMode")?
-                .cast::<windows::UI::Xaml::Controls::Primitives::Selector>()?;
-            combo.SelectionChanged(
-                windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::HostVerifyModeChanged));
-                    Ok(())
-                }),
-            )?;
-        }
+        self.combo_changed("HostVerifyMode", Action::HostVerifyModeChanged)?;
         self.click("ProxyApplyButton", Action::ProxyApply)?;
-        {
-            let sender = self.sender();
-            let combo: windows::UI::Xaml::Controls::Primitives::Selector = self
-                .find::<ComboBox>("ProxyModeBox")?
-                .cast::<windows::UI::Xaml::Controls::Primitives::Selector>()?;
-            combo.SelectionChanged(
-                windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::ProxyModeChanged));
-                    Ok(())
-                }),
-            )?;
+        for (name, action) in [
+            ("ProxyModeBox", Action::ProxyModeChanged),
+            ("DefaultCodecPrefBox", Action::DefaultCodecPrefChanged),
+            ("KeepAwakeBox", Action::KeepAwakeChanged),
+            ("CloseWindowBox", Action::CloseWindowPolicyChanged),
+            ("DefaultConnModeBox", Action::DefaultConnModeChanged),
+        ] {
+            self.combo_changed(name, action)?;
         }
+        self.click("ChooseFileTransferDirBtn", Action::ChooseFileTransferDir)?;
+        self.click("ResetFileTransferDirBtn", Action::ResetFileTransferDir)?;
+        self.click("SettingsQuitAppBtn", Action::QuitApp)?;
+        self.switch_toggled("UpnpToggle", Action::UpnpToggled(true))?;
+        self.click("UpdateMirrorSaveBtn", Action::UpdateMirrorSave)?;
+        self.key_enter("UpdateMirrorUrlBox", Action::UpdateMirrorSave)?;
         self.click("BackToLogin", Action::BackToLogin)?;
         self.click("HostApprove", Action::HostApprove)?;
         self.click("RenamePromptOk", Action::RenamePromptOk)?;
@@ -670,14 +842,65 @@ impl App {
             .as_ref()
             .map(|h| h.hwnd())
             .ok_or_else(windows::core::Error::from_win32)?;
-        // 顶部状态条（元素位于会话窗口根，find() 自动路由）。
-        // 「显示与画质」自己带弹出菜单（QualityMenu），菜单项在 sync_quality_menu 里建，不用接 Click
+        // 顶部状态条与控制中心接线（元素位于会话窗口根，find() 自动路由）。
+        self.click("SessionShieldBtn", Action::SessionShieldToggle)?;
+        self.click("SessionAddScreenBtn", Action::SessionAddVirtualDisplay)?;
+        self.click("SessionNetBtn", Action::SessionNetToggle)?;
         self.click("SessionDisconnect", Action::SessionDisconnect)?;
         self.click("SessionReconnect", Action::SessionReconnect)?;
         self.click("SessionFullscreen", Action::SessionFullscreen)?;
         // 远端声音静音（ToggleButton：选中 = 静音；点了之后状态由处理函数读）
         self.click("SessionMute", Action::SessionMuteClicked)?;
         self.sync_mute_button()?;
+        // 舞台常驻等待/重连/结束区按钮
+        self.click("StageCancelConnectBtn", Action::SessionCancelConnect)?;
+        self.click("StageRetryNowBtn", Action::SessionRetryNow)?;
+        self.click("StageDisconnectBtn", Action::SessionDisconnect)?;
+        self.click(
+            "StageConnAuto",
+            Action::SessionConnectionModePicked(rc_client_core::app_prefs::ConnectionMode::Auto),
+        )?;
+        self.click(
+            "StageConnP2p",
+            Action::SessionConnectionModePicked(rc_client_core::app_prefs::ConnectionMode::P2pOnly),
+        )?;
+        self.click(
+            "StageConnRelay",
+            Action::SessionConnectionModePicked(
+                rc_client_core::app_prefs::ConnectionMode::TcpRelay,
+            ),
+        )?;
+        self.click("StageReconnectBtn", Action::SessionStageReconnect)?;
+        self.click("StageCloseBtn", Action::SessionStageClose)?;
+        self.click("StageUpgradeDesktopBtn", Action::SessionUpgradeToDesktop)?;
+        self.click("StageDisconnectToolsBtn", Action::SessionDisconnect)?;
+        // S2 安全气泡与网络详情浮层
+        self.click("SecBackdropCloseBtn", Action::SessionPopoversDismiss)?;
+        self.click("NetBackdropCloseBtn", Action::SessionPopoversDismiss)?;
+        self.click("SecPrivacyCustomizeBtn", Action::SessionPrivacyOpenModal)?;
+        self.switch_toggled(
+            "SecHostMuteToggle",
+            Action::SessionSecHostMuteToggled(false),
+        )?;
+        self.switch_toggled(
+            "SecAutoLockToggle",
+            Action::SessionSecAutoLockToggled(false),
+        )?;
+        self.combo_changed_opt("SecPrivacyCombo", Action::SessionSecPrivacyComboChanged)?;
+        // 隐私屏保配置弹窗
+        self.click("PrivacyModalClose", Action::SessionPrivacyCloseModal)?;
+        self.click("PrivacyPickCustomBtn", Action::SessionPrivacyPickCustom)?;
+        self.click(
+            "PrivacyUseCustomBtn",
+            Action::SessionPrivacySelectPreset("custom".to_string()),
+        )?;
+        self.click("PrivacyCancelBtn", Action::SessionPrivacyCloseModal)?;
+        self.click("PrivacyConfirmBtn", Action::SessionPrivacyConfirm)?;
+        // 系统快捷键例外弹窗
+        self.click("ShortcutsModalClose", Action::SessionShortcutsCloseModal)?;
+        self.click("ShortcutsResetBtn", Action::SessionShortcutsReset)?;
+        self.click("ShortcutsCancelBtn", Action::SessionShortcutsCloseModal)?;
+        self.click("ShortcutsSaveBtn", Action::SessionShortcutsSave)?;
         // 状态条就是标题栏（窗口没有系统标题栏）：整条可拖、双击最大化；右端是最小化 / 最大化 · 还原 / 关闭
         {
             let root = self
@@ -987,6 +1210,66 @@ impl App {
         Ok(())
     }
 
+    fn combo_changed(&self, name: &str, action: Action) -> Result<()> {
+        let sender = self.sender();
+        let selector: windows::UI::Xaml::Controls::Primitives::Selector =
+            self.find::<ComboBox>(name)?.cast()?;
+        selector.SelectionChanged(
+            windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
+                sender.send(Event::Click(action.clone()));
+                Ok(())
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn combo_changed_opt(&self, name: &str, action: Action) -> Result<()> {
+        if let Some(combo) = self.find_opt::<ComboBox>(name) {
+            let sender = self.sender();
+            let selector: windows::UI::Xaml::Controls::Primitives::Selector = combo.cast()?;
+            selector.SelectionChanged(
+                windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
+                    sender.send(Event::Click(action.clone()));
+                    Ok(())
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn combo_index(&self, name: &str) -> Option<usize> {
+        let combo = self.find_opt::<ComboBox>(name)?;
+        let selector: windows::UI::Xaml::Controls::Primitives::Selector = combo.cast().ok()?;
+        let index = selector.SelectedIndex().ok()?;
+        usize::try_from(index).ok()
+    }
+
+    pub(crate) fn set_combo_index(&self, name: &str, index: i32) -> Result<()> {
+        if let Some(combo) = self.find_opt::<ComboBox>(name) {
+            let selector: windows::UI::Xaml::Controls::Primitives::Selector = combo.cast()?;
+            selector.SetSelectedIndex(index)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn text_of(&self, name: &str) -> String {
+        self.find_opt::<TextBox>(name)
+            .and_then(|b| b.Text().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn finish_disconnect_ui(&mut self) -> Result<()> {
+        self.host_banner_disconnect_busy = false;
+        self.p1_disconnect_busy = false;
+        self.controller_fallback_tick = None;
+        self.render_host_banner()?;
+        if self.page == Page::DeviceDetail {
+            self.render_p1()?;
+        }
+        Ok(())
+    }
+
     fn find_opt<T: Interface>(&self, name: &str) -> Option<T> {
         self.find_in(&self.root, name).or_else(|| {
             self.session_host
@@ -1118,17 +1401,46 @@ impl App {
                 Event::RestoreFinished(result) => {
                     self.set_busy(false)?;
                     match result {
-                        Ok(Some(account)) => self.open_main(&account)?,
+                        Ok(Some(account)) => self.complete_auth_gate(account)?,
                         // 没恢复出登录态 / 恢复失败：这才露出登录表单
-                        Ok(None) => self.show_login_form("")?,
-                        Err(message) => self.show_login_form(&message)?,
+                        Ok(None) => {
+                            self.show_login_form("")?;
+                            self.refresh_auth_config_async();
+                        }
+                        Err(message) => {
+                            self.show_login_form(&message)?;
+                            self.refresh_auth_config_async();
+                        }
                     }
                 }
                 Event::LoginFinished(result) => {
                     self.set_busy(false)?;
                     match result {
                         Err(message) => self.label("LoginError", &message)?,
-                        Ok(account) => self.open_main(&account)?,
+                        Ok(account) => self.complete_auth_gate(account)?,
+                    }
+                }
+                Event::RegisterFinished(result) => {
+                    self.set_busy(false)?;
+                    match result {
+                        Err(message) => self.label("RegError", &message)?,
+                        Ok(account) => self.complete_auth_gate(account)?,
+                    }
+                }
+                Event::ForcePasswordChanged(result) => {
+                    self.set_busy(false)?;
+                    match result {
+                        Err(message) => self.label("GateCpError", &message)?,
+                        Ok(account) => {
+                            self.complete_auth_gate(account)?;
+                            self.show_toast("密码修改成功，欢迎使用 RabbitControl")?;
+                        }
+                    }
+                }
+                Event::GateProbeFinished(result) => self.apply_gate_probe_result(result)?,
+                Event::AuthConfigFetched(result) => {
+                    if let Ok(allow) = result {
+                        self.sync_gate_registration(allow)?;
                     }
                 }
                 Event::LogoutFinished(result) => {
@@ -1142,23 +1454,22 @@ impl App {
                             self.label("SettingsError", &message)?;
                             self.label("NetworkError", &message)?;
                         }
-                        Ok(()) => {
+                        Ok(allow_reg) => {
+                            self.gate_last_probe = None;
                             self.find::<PasswordBox>("Password")?.SetPassword("")?;
                             self.update_caption()?;
                             self.label("SettingsError", "")?;
                             self.label("LoginError", "")?;
                             self.label("NetworkError", "服务器已保存并通过校验。")?;
+                            self.sync_gate_registration(allow_reg)?;
                             if !self.logged_in {
-                                self.set_visible("LoginView", true)?;
-                                self.set_visible("ServerSettingsView", false)?;
+                                self.show_login_form("")?;
                             } else if !self.auth.is_logged_in() {
                                 self.return_to_login("服务器地址已变更，请重新登录。".to_string())?;
                             } else {
                                 self.settings_tab_current()?;
-                                // 若仅调整了信令/中继端口，立即同步信令运行时使新端口生效
-                                let allow_remote_assist =
-                                    self.prefs.lock().unwrap().allow_remote_assist;
-                                let _ = self.runtime.sync(allow_remote_assist);
+                                // 端口或节点配置变化后同步完整信令与 WOL、被控连接句柄
+                                self.sync_signal_from_prefs();
                             }
                         }
                     }
@@ -1191,6 +1502,13 @@ impl App {
                     }
                 }
                 Event::SessionLaunched(launch, _t, _n) => {
+                    if launch.attempt_id != self.connect_attempt_id {
+                        if let Ok(handle) = launch.result {
+                            sess::disconnect(&handle);
+                        }
+                        return Ok(());
+                    }
+                    self.connect_cancel_flag = None;
                     let (target_id, target_name) =
                         (launch.target_id.clone(), launch.target_name.clone());
                     match launch.result {
@@ -1203,35 +1521,71 @@ impl App {
                                 handle,
                                 video: None,
                                 watch_only,
+                                tools_only: launch.tools_only,
                                 target_name,
                                 target_id,
                                 auto_bitrate_sent_bps: 0,
                             });
                             self.tool_perms = tool_perms;
-                            self.session_view = SessionView::Idle;
+                            self.session_view = SessionView::Connecting(if launch.tools_only {
+                                "正在建立纯工具通道…".to_string()
+                            } else {
+                                "正在建立媒体通道…".to_string()
+                            });
                             self.session_hud = None;
+                            self.session_started_tick = self.tick;
+                            self.session_ended_busy_controlled = false;
+                            self.session_preempted = false;
                             // 上次连完要是静着音走的，这次接着静音（core 的会话默认是出声的）
-                            if self.chrome.local_prefs.audio_muted {
+                            if self.chrome.local_prefs.audio_muted && !launch.tools_only {
                                 self.set_audio_muted(true)?;
                             }
                             self.apply_session_view();
+                            self.sync_quality_menu()?;
+                            self.sync_stage_conn_mode_buttons()?;
+                            self.sync_session_timer()?;
+                            self.render_p2_session_bar()?;
+                            if self.page == Page::DeviceDetail {
+                                self.render_p1()?;
+                            }
                         }
                         Err(message) => {
-                            // 目标正被别的设备控制、而我们手上的名单过期了没拦住：问要不要接管。
-                            // 带着接管还被拒就不再问（那是别的原因，照常报错）
+                            // 目标正被别的设备控制、而我们手上的名单过期了没拦住：直接切常驻接管面板或问要不要接管
                             if !launch.takeover && sess::is_target_in_session(&message) {
-                                self.open_takeover_prompt(&target_id, Some(&message))?;
                                 // 名单过期了：重新拉一遍，设备的「被控中」标记跟上
                                 self.refresh_devices_silently()?;
+                                if !launch.tools_only {
+                                    self.pending_tool_tab = None;
+                                }
+                                if self.session_host.is_some() {
+                                    self.pending_tool_tab = None;
+                                    self.session_ended_busy_controlled = true;
+                                    self.session_view = SessionView::Ended(message);
+                                    self.apply_session_view();
+                                } else {
+                                    self.open_takeover_prompt(
+                                        &target_id,
+                                        Some(&message),
+                                        if launch.tools_only {
+                                            Some(false)
+                                        } else {
+                                            Some(launch.watch_only)
+                                        },
+                                    )?;
+                                }
                             } else {
+                                self.pending_tool_tab = None;
                                 self.label("AssistError", &format!("连接失败：{message}"))?;
-                                self.set_session_overlay(&format!("连接失败：{message}"), false);
-                                self.set_visible("SessionReconnect", true)?;
+                                self.session_view = SessionView::Ended(message);
+                                self.apply_session_view();
                             }
                         }
                     }
                 }
-                Event::DeviceDisconnectFinished(target, result) => {
+                Event::DeviceDisconnectFinished(target, seq, result) => {
+                    if seq == self.host_banner_disconnect_seq {
+                        self.finish_disconnect_ui()?;
+                    }
                     let name = self
                         .devices
                         .iter()
@@ -1248,11 +1602,10 @@ impl App {
                             self.set_visible("DevicesStatus", true)?;
                         }
                         Err(err) => {
-                            self.label(
-                                "DevicesStatus",
-                                &format!("断开 {name} 的远程连接失败：{err}"),
-                            )?;
+                            let msg = format!("断开 {name} 的远程连接失败：{err}");
+                            self.label("DevicesStatus", &msg)?;
                             self.set_visible("DevicesStatus", true)?;
+                            self.show_toast(&msg)?;
                         }
                     }
                 }
@@ -1264,7 +1617,32 @@ impl App {
                 Event::ToolSplitter(delta) => self.on_tool_splitter(delta)?,
                 Event::ToastFaded => self.on_toast_faded()?,
                 Event::CertRenewFinished(result) => self.on_cert_renew_finished(result)?,
+                Event::AssistRefreshIdFinished(result) => {
+                    self.set_busy(false)?;
+                    let restore_host = std::mem::take(&mut self.assist_refresh_restore_host);
+                    self.sync_signal_from_prefs();
+                    match result {
+                        Ok((new_id, devices)) => {
+                            let _ = self.label(
+                                "LocalIdText",
+                                &rc_client_core::server_config::format_device_id(&new_id),
+                            );
+                            self.install_devices(devices)?;
+                            if restore_host {
+                                let _ = self.on_host_toggle(true);
+                            }
+                            self.refresh_host_code()?;
+                            self.render_p2_lan_sub()?;
+                            self.show_toast("已生成新设备 ID")?;
+                        }
+                        Err(err) => {
+                            self.label("AssistError", &format!("更换设备 ID 失败：{err}"))?;
+                            self.show_toast(&format!("更换设备 ID 失败：{err}"))?;
+                        }
+                    }
+                }
                 Event::WolFinished(target, result) => {
+                    self.wol_inflight.remove(&target);
                     let name = self
                         .devices
                         .iter()
@@ -1276,6 +1654,10 @@ impl App {
                         Err(err) => format!("{name} 唤醒失败：{err}"),
                     };
                     self.label("DevicesStatus", &text)?;
+                    self.show_toast(&text)?;
+                    if self.page == Page::DeviceDetail {
+                        self.render_p1()?;
+                    }
                 }
                 Event::UpdateAvailable(check) => self.on_update_available(check)?,
                 Event::UpdateCheckFinished(result) => self.on_update_check_finished(result)?,
@@ -1312,6 +1694,7 @@ impl App {
                         Ok(started) => {
                             self.host_rt.install(started);
                             self.set_host_error("")?;
+                            self.render_p2_lan_sub()?;
                         }
                         Err(err) => {
                             // 没起来就不能让开关显示为「开」：状态与落盘保持一致
@@ -1369,18 +1752,17 @@ impl App {
                     self.approval_generation = None;
                     self.set_visible("HostApprovalOverlay", false)?;
                     self.host_session_start_tick = self.tick;
-                    self.set_visible("HostBanner", true)?;
-                    self.refresh_host_banner()?;
+                    self.render_host_banner()?;
                     self.on_host_assist_active(true)?;
                 }
                 rc_client_core::host_bridge::HostUpdate::ClientDisconnected { .. } => {
                     // core 收尾时先清名单、后报断开：走到这里名单一定已经空了
-                    self.set_visible("HostBanner", false)?;
+                    self.finish_disconnect_ui()?;
                     self.on_host_assist_active(false)?;
                 }
-                // core 的权威名单：横幅上「是谁在控制」按它来
+                // core 的权威名单：横幅上「是谁在控制」与控制端详情抽屉按它来
                 rc_client_core::host_bridge::HostUpdate::ActiveControllersChanged { .. } => {
-                    self.refresh_host_banner()?
+                    self.finish_disconnect_ui()?;
                 }
                 rc_client_core::host_bridge::HostUpdate::Error { message, ui_error } => {
                     // 被控服务报的错（DXGI 输出重置、证书、超时…）：按错误目录建议的形式显示，
@@ -1394,45 +1776,29 @@ impl App {
                     self.show_ui_error(&ui, "HostError")?;
                 }
                 rc_client_core::host_bridge::HostUpdate::Stopped => {
-                    self.set_visible("HostBanner", false)?;
+                    self.finish_disconnect_ui()?;
+                    self.render_p2_lan_sub()?;
                     self.on_host_assist_active(false)?;
                     self.refresh_host_code()?;
                 }
             }
         }
-        // 横幅计时（每 ~1s 刷新一次；刚连上时立刻刷一次，从 00:00:00 起显示）
-        if self.host_rt.session_active
+        // 断开操作 1.5 秒兜底复原：防止底层无回调时按钮长期处于忙碌禁用态
+        if (self.host_banner_disconnect_busy || self.p1_disconnect_busy)
+            && self
+                .controller_fallback_tick
+                .is_some_and(|due| self.tick >= due)
+        {
+            self.finish_disconnect_ui()?;
+            self.show_toast("断开远控超时，请检查被控状态或重试")?;
+        }
+        // 横幅与抽屉计时（每 ~1s 刷新一次）
+        if (self.host_rt.session_active || !self.host_rt.controllers().is_empty())
             && (self.tick == self.host_session_start_tick || self.tick % 20 == 0)
         {
-            let secs = (self.tick.saturating_sub(self.host_session_start_tick)) * 50 / 1000;
-            let _ = self.label(
-                "BannerTimer",
-                &format!(
-                    "{:02}:{:02}:{:02}",
-                    secs / 3600,
-                    (secs % 3600) / 60,
-                    secs % 60
-                ),
-            );
+            self.tick_host_banner_timers();
         }
         Ok(())
-    }
-
-    /// 被控横幅上「是谁在控制」：有 core 的名单按名单（设备名 · 本账号 / 协助 · 模式），
-    /// 名单还没到就先显示对方地址。
-    fn refresh_host_banner(&mut self) -> Result<()> {
-        let controllers = self.host_rt.controllers();
-        let text = if controllers.is_empty() {
-            self.host_rt.connected_peer.clone().unwrap_or_default()
-        } else {
-            sess::controller_list_text(
-                &controllers
-                    .iter()
-                    .map(rc_client_core::signal_client::ActiveControllerSummary::from)
-                    .collect::<Vec<_>>(),
-            )
-        };
-        self.label("BannerSub", &text)
     }
 
     /// 「自适应」码率：流的尺寸或帧率变了，按像素率重算推荐码率并下发（与 macOS 的
@@ -1489,35 +1855,46 @@ impl App {
         if !on {
             self.host_rt.stop();
             self.refresh_host_code()?;
+            self.render_p2_lan_sub()?;
             self.set_visible("HostBanner", false)?;
             self.set_host_error("")?;
             return Ok(());
         }
-        // 自定义访问密码以设置页「保存密码」存下的那份为准（验证方式是临时验证码、或者没存过，
-        // 就用临时码）；后台被控进程接管时沿用同一份偏好
-        let password = if self.host_verify_custom.unwrap_or(false) {
-            self.prefs
+        // 按设置页三档验证方式决定启动被控服务时传递的访问凭据：
+        // None = 临时验证码，Some("") = 无密码（仅机主审批），Some(nonempty) = 自定义密码。
+        let password = match self.host_verify_mode {
+            Some(HostVerifyUiMode::CustomPassword) => self
+                .prefs
                 .lock()
                 .unwrap()
                 .custom_host_password
                 .clone()
-                .filter(|custom| !custom.is_empty())
-        } else {
-            None
+                .filter(|custom| !custom.is_empty()),
+            Some(HostVerifyUiMode::ApprovalOnly) => Some(String::new()),
+            Some(HostVerifyUiMode::TempCode) | None => None,
         };
         let manager = self.auth.manager();
         let events = self.sender();
         let signal_client = self.runtime.signal_client();
         // 先把两个值读出来：结构体字面量里的临时锁要活到整条语句结束，锁两次非重入互斥量会自己把自己锁死
-        let (allow_remote_assist, accept_mtls_lan) = {
+        let (allow_remote_assist, accept_mtls_lan, file_transfer_dir) = {
             let prefs = self.prefs.lock().unwrap();
-            (prefs.allow_remote_assist, prefs.default_encrypt_connection)
+            (
+                prefs.allow_remote_assist,
+                prefs.default_encrypt_connection,
+                prefs
+                    .file_transfer_dir
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(std::path::PathBuf::from),
+            )
         };
         let options = rc_appcore::host::HostOptions {
             password,
             allow_file_transfer: self.allow_file_transfer,
             allow_remote_assist,
             accept_mtls_lan,
+            file_transfer_dir,
             signal_client,
         };
         self.set_busy(true)?;
@@ -1547,16 +1924,7 @@ impl App {
             self.show_session_close_prompt()?;
         }
         if crate::ui::session_window::take_close_request() {
-            self.session_close_prompt = false;
-            self.release_pressed_input();
-            self.manual_disconnect = true;
-            self.pending_reconnect_tick = None;
-            if let Some(active) = self.session.as_ref() {
-                sess::disconnect(&active.handle);
-            }
-            if let Some(host) = self.session_host.take() {
-                host.close();
-            }
+            self.stage_close_action()?;
         }
         #[cfg(debug_assertions)]
         {
@@ -1570,9 +1938,18 @@ impl App {
         // 日志按保留时间清理：跨了天清一次（内部每 10 秒才看一眼日期）
         self.daily_log_cleanup();
         self.tick_toast()?;
-        // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走（双击标题栏、Win + 方向键、
-        // 拖到屏幕边缘都能改它，没有事件可接，每个 tick 看一眼，变了才动界面）
+        if self.session_toast_until.is_some_and(|due| self.tick >= due) {
+            self.session_toast_until = None;
+            let _ = self.set_visible("SessionToastBorder", false);
+        }
+        // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走，并每秒刷新等宽计时器
         self.sync_session_window_buttons()?;
+        if self.tick % 20 == 0 {
+            let _ = self.tick_keep_awake();
+            if self.session_host.is_some() {
+                let _ = self.sync_session_timer();
+            }
+        }
         // 工具面板开着时每半秒按窗口的可用范围重夹一次面板宽度（窗口拉大 / 缩小后跟上）
         if self.tool_panel_visible && self.tick % 10 == 0 {
             self.apply_tool_width()?;
@@ -1607,7 +1984,11 @@ impl App {
                     self.controlled.remove(&event.device_id);
                 }
             }
+            self.render_sidebar_devices()?;
             self.render_devices()?;
+            if self.page == Page::DeviceDetail {
+                self.render_p1()?;
+            }
         }
         // 同账号设备的「正在被谁控制」变了：更新标记；正要连的设备没人控制了，撤掉接管确认
         if !events.control_states.is_empty() {
@@ -1621,12 +2002,17 @@ impl App {
             {
                 self.close_modal()?;
             }
+            self.render_sidebar_devices()?;
             self.render_devices()?;
+            if self.page == Page::DeviceDetail {
+                self.render_p1()?;
+            }
         }
         // 会话更新排空（状态机 + HUD + 结束处理）。
         let mut session_updates = Vec::new();
         let mut session_running = false;
         let mut hud_dirty = false;
+        let mut chrome_dirty = false;
         // 鼠标模式 / 远端光标状态变了：排空之后重算一次舞台光标的策略
         let mut cursor_dirty = false;
         let view_before = self.session_view.clone();
@@ -1641,10 +2027,34 @@ impl App {
             if let SessionUpdate::Hud(snap) = &update {
                 self.session_hud = Some(snap.clone());
                 hud_dirty = true;
+                self.sync_net_signal_icon();
+                let _ = self.sync_session_timer();
+                if self
+                    .find_opt::<windows::UI::Xaml::UIElement>("NetDetailPopoverOverlay")
+                    .and_then(|e| e.Visibility().ok())
+                    == Some(windows::UI::Xaml::Visibility::Visible)
+                {
+                    let _ = self.render_net_detail_popover();
+                }
+            }
+            if let SessionUpdate::Wallpaper { data_url } = &update {
+                self.handle_session_wallpaper(data_url)?;
             }
             if let SessionUpdate::Negotiated { width, height, .. } = &update {
                 if let Some(active) = self.session.as_mut() {
                     active.video = Some((*width, *height));
+                }
+                self.session_started_tick = self.tick;
+                chrome_dirty = true;
+                self.render_p2_session_bar()?;
+                if self.page == Page::DeviceDetail {
+                    self.render_p1()?;
+                }
+                if let Some(tab) = self.pending_tool_tab.take() {
+                    if !self.tool_panel_visible {
+                        self.on_tool_toggle()?;
+                    }
+                    self.on_tool_tab(tab)?;
                 }
             }
             // M3.2：被控端显示能力（首次入流与每次热切换后回传）→ 画质工具条
@@ -1662,6 +2072,12 @@ impl App {
                 display_width,
                 display_height,
                 display_hidpi,
+                adaptive_reason,
+                requested_width,
+                requested_height,
+                requested_fps,
+                capture_backend,
+                encoder_hardware,
                 ..
             } = &update
             {
@@ -1680,20 +2096,35 @@ impl App {
                     codec: codec.clone(),
                     supported_codecs: supported_codecs.clone(),
                     client_supports_hevc: *client_supports_hevc,
+                    client_supports_av1: self.quality.client_supports_av1,
+                    peer_supports_still_refinement: self.quality.peer_supports_still_refinement,
                     // DisplayConfig 不携带鼠标模式/显示器列表，保留现值
                     mouse_mode: self.quality.mouse_mode.clone(),
                     displays: self.quality.displays.clone(),
+                    display_items: self.quality.display_items.clone(),
                     active_display_id: self.quality.active_display_id,
+                    adaptive_reason: adaptive_reason.clone(),
+                    requested_width: *requested_width,
+                    requested_height: *requested_height,
+                    requested_fps: *requested_fps,
+                    capture_backend: capture_backend.clone(),
+                    encoder_hardware: *encoder_hardware,
                 };
                 self.quality_fps_options = sess::fps_candidates(*max_fps);
-                self.sync_quality_menu()?;
+                chrome_dirty = true;
+                if let Some(notice) = sess::adaptive_advisory_notice(&self.quality) {
+                    if notice != self.session_adaptive_notice_key {
+                        self.session_adaptive_notice_key = notice.clone();
+                        let _ = self.show_session_toast(&notice);
+                    }
+                }
                 // 流尺寸 / 帧率变了：自适应码率跟着重算
                 self.sync_auto_bitrate()?;
             }
             // M3.3：鼠标模式回传 → 工具条选中态 + 舞台上的系统光标
             if let SessionUpdate::MouseModeState { mode } = &update {
                 self.quality.mouse_mode = Some(mode.clone());
-                self.sync_quality_menu()?;
+                chrome_dirty = true;
                 cursor_dirty = true;
             }
             // 智能跟踪：被控端推来的光标形状（新形状才带位图）。先把它做成系统光标存着，
@@ -1705,7 +2136,7 @@ impl App {
                 }
                 cursor_dirty = true;
             }
-            // M3.8：显示器列表回传 → 下拉重建
+            // M3.8：显示器列表回传 → 顶部多屏选项卡与控制中心菜单
             if let SessionUpdate::DisplaysState {
                 displays,
                 active_display_id,
@@ -1724,17 +2155,121 @@ impl App {
                         (d.id, format!("{} {}", d.name, tag))
                     })
                     .collect();
+                self.quality.display_items = displays.clone();
                 self.quality.active_display_id = *active_display_id;
-                self.sync_quality_menu()?;
+                chrome_dirty = true;
+            }
+            // S2 防窥模式回传状态
+            if let SessionUpdate::PrivacyState {
+                mode,
+                preset,
+                supported,
+            } = &update
+            {
+                self.session_privacy_mode = mode.clone();
+                if !preset.is_empty() {
+                    self.session_privacy_preset = preset.clone();
+                }
+                chrome_dirty = true;
+                if !*supported && mode == "off" {
+                    let _ = self.show_session_toast("被控端系统暂不支持物理防窥幕布");
+                }
+            }
+            // S2 被控端静音状态回传
+            if let SessionUpdate::HostMuteState { muted, supported } = &update {
+                self.session_host_muted = *muted;
+                chrome_dirty = true;
+                if !*supported {
+                    let _ = self.show_session_toast("被控端暂不支持远控静音控制");
+                }
+            }
+            // 虚拟屏操作失败提示
+            if let SessionUpdate::VirtualDisplayError { message } = &update {
+                let _ = self.show_session_toast(&format!("虚拟屏操作失败：{message}"));
+            }
+            // 纯工具会话暂停状态 / 从纯工具原地热升级恢复桌面画面
+            if let SessionUpdate::MediaState { paused } = &update {
+                if let Some(active) = self.session.as_mut() {
+                    active.tools_only = *paused;
+                }
+                chrome_dirty = true;
+            }
+            if let SessionUpdate::MediaResumed {
+                backend,
+                width,
+                height,
+                fps,
+            } = &update
+            {
+                if let Some(active) = self.session.as_mut() {
+                    active.tools_only = false;
+                    active.video = Some((*width, *height));
+                }
+                if self.chrome.local_prefs.audio_muted {
+                    let _ = self.set_audio_muted(true);
+                }
+                let (
+                    transport,
+                    mtls_active,
+                    watch_only,
+                    local_ip,
+                    remote_ip,
+                    peer_cert_fingerprint,
+                ) = match &self.session_view {
+                    SessionView::Negotiated {
+                        transport,
+                        mtls_active,
+                        watch_only,
+                        local_ip,
+                        remote_ip,
+                        peer_cert_fingerprint,
+                        ..
+                    } => (
+                        transport.clone(),
+                        *mtls_active,
+                        *watch_only,
+                        local_ip.clone(),
+                        remote_ip.clone(),
+                        peer_cert_fingerprint.clone(),
+                    ),
+                    _ => (
+                        "已连接".to_string(),
+                        false,
+                        self.session.as_ref().is_some_and(|s| s.watch_only),
+                        None,
+                        None,
+                        None,
+                    ),
+                };
+                self.session_view = SessionView::Negotiated {
+                    width: *width,
+                    height: *height,
+                    fps: *fps,
+                    backend: backend.clone(),
+                    transport,
+                    mtls_active,
+                    watch_only,
+                    local_ip,
+                    remote_ip,
+                    peer_cert_fingerprint,
+                };
+                chrome_dirty = true;
             }
             if matches!(update, SessionUpdate::Ended { .. }) {
                 session_running = false;
                 self.host_screen_hint = None;
+                chrome_dirty = true;
             }
-            // core 在 `Ended` 之前先给一条结构化的断开说明。被别的设备接管（顶掉）的会话
-            // 不自动重连，重连按钮改成「重新接管」
-            if let SessionUpdate::Disconnected { preempted, .. } = &update {
+            // core 在 `Ended` 之前先给一条结构化的断开说明。被别的设备接管或被占用拒连的会话不自动重连
+            if let SessionUpdate::Disconnected {
+                preempted,
+                busy_controlled,
+                ..
+            } = &update
+            {
                 self.session_preempted = *preempted;
+                self.session_ended_busy_controlled = *busy_controlled;
+                chrome_dirty = true;
             }
             // 被控端锁屏 / 熄屏 → 采集挂起、没有画面，说明原因而不是让人对着黑屏等
             if let SessionUpdate::HostScreenState {
@@ -1751,10 +2286,6 @@ impl App {
                 self.set_session_overlay(&format!("{reason}，自动重连中…"), true);
             }
             // M3.7：意外断线 → 最多 3 次自动重连，3s 间隔。
-            //
-            // 只重连 core 标了 `recoverable` 的：core 已经替我们排除了连接被别的设备接管、
-            // 目标正被控中、对端正常关闭、不可恢复的错误这几种。对端主动断开（被控端点了
-            // 「断开」）之后还自己连回去，等于不尊重对方的操作，还会在被控端再弹一次审批。
             if let SessionUpdate::Ended {
                 reason,
                 recoverable,
@@ -1785,6 +2316,11 @@ impl App {
         // 舞台上的系统光标：鼠标模式 / 远端光标状态变了，或者会话状态变了（连上、断开）
         if cursor_dirty || self.session_view != view_before {
             self.sync_stage_cursor()?;
+            chrome_dirty = true;
+        }
+        if chrome_dirty {
+            self.sync_quality_menu()?;
+            self.sync_session_timer()?;
         }
 
         // M3.7：到点触发自动重连（会话已结束时启动新连接）。
@@ -1800,6 +2336,12 @@ impl App {
             }
         }
         if self.session.is_some() {
+            if !session_running
+                && !matches!(self.session_view, SessionView::Ended(_))
+                && self.pending_reconnect_tick.is_none()
+            {
+                self.session_view = SessionView::Ended("连接已结束".to_string());
+            }
             self.apply_session_view();
             if hud_dirty {
                 self.apply_hud();
@@ -1809,14 +2351,18 @@ impl App {
             self.drain_file_events();
             self.finish_tools_render()?;
             if !session_running {
+                self.pending_tool_tab = None;
                 self.release_pressed_input();
-                let text = self.session_overlay_text();
-                self.set_session_overlay(&text, false);
+                self.sync_quality_menu()?;
                 self.reset_tools_state();
+                self.render_p2_session_bar()?;
+                if self.page == Page::DeviceDetail {
+                    self.render_p1()?;
+                }
             }
         }
 
-        // 每约 1s 刷新一次 LAN 直连候选。
+        // 每约 1s 刷新一次 LAN 直连候选与 P2 局域网地址提示。
         if self.tick % 20 == 0 {
             let codes = self
                 .runtime
@@ -1827,8 +2373,101 @@ impl App {
             if codes != self.lan_codes {
                 self.lan_codes = codes;
                 self.render_devices()?;
+                if self.page == Page::DeviceDetail {
+                    self.render_p1()?;
+                }
+            }
+            if self.page == Page::Assist {
+                self.render_p2_lan_sub()?;
             }
         }
+        Ok(())
+    }
+
+    /// 断开请求递增序号（用于抑制乱序返回的旧回调）。
+    pub(crate) fn next_disconnect_seq(&mut self) -> u64 {
+        self.host_banner_disconnect_seq = self.host_banner_disconnect_seq.wrapping_add(1).max(1);
+        self.host_banner_disconnect_seq
+    }
+
+    fn handle_session_wallpaper(&mut self, data_url: &str) -> Result<()> {
+        let Some(target_id) = self
+            .session
+            .as_ref()
+            .map(|s| s.target_id.clone())
+            .filter(|id| !id.is_empty() && !id.contains(':'))
+        else {
+            return Ok(());
+        };
+        let saved_file = {
+            let mut prefs = self.prefs.lock().unwrap();
+            let file = sess::save_device_wallpaper_snapshot(
+                &mut prefs,
+                &target_id,
+                data_url,
+                &app_prefs::default_wallpapers_dir(),
+            );
+            if file.is_some() {
+                if let Err(err) = app_prefs::save_to_path(&app_prefs::default_prefs_path(), &prefs)
+                {
+                    tracing::warn!("[wallpaper] 保存设备壁纸偏好失败：{err}");
+                }
+            }
+            file
+        };
+        if saved_file.is_some() {
+            self.p1_wallpaper_key = None;
+            if self.page == Page::DeviceDetail
+                && self.p1_device_id.as_deref() == Some(target_id.as_str())
+            {
+                self.render_p1()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_signal_from_prefs(&mut self) {
+        let (allow_remote_assist, upnp_enabled, allow_wol) = {
+            let prefs = self.prefs.lock().unwrap();
+            (
+                prefs.allow_remote_assist,
+                prefs.upnp_enabled,
+                prefs.allow_wol,
+            )
+        };
+        if let Err(err) = self
+            .runtime
+            .sync_with_options(allow_remote_assist, true, upnp_enabled)
+        {
+            let _ = self.label("AssistError", &format!("信令重启失败：{err}"));
+        }
+        let _ = self.runtime.set_wol_enabled(allow_wol);
+        self.sync_host_signal_client();
+    }
+
+    fn assist_refresh_device_id(&mut self) -> Result<()> {
+        if self.host_rt.session_active || !self.host_rt.controllers().is_empty() {
+            return self.show_toast("当前正处于被控会话中，请先断开连接后再更换设备 ID");
+        }
+        self.assist_refresh_restore_host = self.host_rt.handle.is_some();
+        self.host_rt.stop();
+        self.runtime.stop();
+        if let Err(err) = self.auth.reset_device_identity_for_refresh() {
+            self.assist_refresh_restore_host = false;
+            self.sync_signal_from_prefs();
+            return self.show_toast(&err);
+        }
+        self.set_busy(true)?;
+        let manager = self.auth.manager();
+        let server_path = self.auth.server_path();
+        let events = self.sender();
+        thread::spawn(move || {
+            let res = auth::renew_device_cert(&manager, &server_path).map(|id| {
+                let devices = auth::list_my_devices(&manager).unwrap_or_default();
+                (id, devices)
+            });
+            events.send(Event::AssistRefreshIdFinished(res));
+        });
         Ok(())
     }
 
@@ -1836,27 +2475,48 @@ impl App {
         match action {
             Action::Login => self.start_login(),
             Action::OpenServerSettings => {
-                // 导航操作：解除 busy（启动 restore 卡住时用户仍可查看/修改服务器设置）
-                self.set_busy(false)?;
-                let cfg = self.auth.server_config();
-                let (signal_port, relay_port) = settings::effective_ports(&cfg);
-                self.find::<TextBox>("Origin")?
-                    .SetText(HSTRING::from(&settings::editable_origin(&cfg)))?;
-                self.find::<TextBox>("SignalPort")?
-                    .SetText(HSTRING::from(&signal_port.to_string()))?;
-                self.find::<TextBox>("RelayPort")?
-                    .SetText(HSTRING::from(&relay_port.to_string()))?;
-                self.label("SettingsError", "")?;
-                self.set_visible("LoginView", false)?;
-                self.set_visible("ServerSettingsView", true)
+                self.open_gate_server_view(self.auth.server_config().is_configured())
             }
+            Action::GateProbe => self.start_gate_probe(),
+            Action::GateAdvToggle => {
+                self.gate_adv_open = !self.gate_adv_open;
+                self.set_visible("GateAdvPanel", self.gate_adv_open)
+            }
+            Action::GateInputChanged => self.invalidate_gate_probe(),
+            Action::GateAuthTab(register) => self.set_gate_auth_mode(register),
+            Action::GateRegister => self.start_register(),
+            Action::GateForcePasswordSubmit => self.start_forced_password_change(),
+            Action::GateForcePasswordLogout => self.do_logout(),
+            Action::SidebarGroupToggle(assist) => self.toggle_sidebar_group(assist),
+            Action::SidebarSelectDevice(id) => self.select_p1_device(&id),
+            Action::BannerExpandToggle => {
+                self.host_banner_expanded = !self.host_banner_expanded;
+                self.render_host_banner()
+            }
+            Action::BannerDisconnectSession(sid) => {
+                let _ = self.next_disconnect_seq();
+                self.host_banner_disconnect_busy = true;
+                self.controller_fallback_tick = Some(self.tick + 30);
+                self.render_host_banner()?;
+                self.host_rt.disconnect_controller(Some(&sid));
+                Ok(())
+            }
+            Action::UpdateRestartNow => {
+                self.set_visible("UpdateRestartBanner", false)?;
+                self.show_toast("请退出并重新启动应用以完成版本切换")
+            }
+            Action::UpdateRestartDismiss => self.set_visible("UpdateRestartBanner", false),
+            Action::PlaceholderToast(msg) => self.show_toast(msg),
             Action::WolWake(target) => {
                 // #7 远程开机：经信令转发（本机没有目标 MAC），阻塞请求放后台线程
+                self.wol_inflight.insert(target.clone());
+                if self.page == Page::DeviceDetail {
+                    let _ = self.render_p1();
+                }
                 self.label("DevicesStatus", "正在发送唤醒请求…")?;
                 self.set_visible("DevicesStatus", true)?;
                 let runtime = Arc::clone(&self.runtime);
                 let events = self.sender();
-                let target = target.clone();
                 thread::spawn(move || {
                     let result =
                         runtime.request_wol(&target, rc_appcore::signal_runtime::WOL_TIMEOUT);
@@ -1865,10 +2525,10 @@ impl App {
                 Ok(())
             }
             Action::BackToLogin => {
-                // 导航操作：解除 busy（restore 卡住时仍可返回登录页重试）
                 self.set_busy(false)?;
-                self.set_visible("LoginView", true)?;
-                self.set_visible("ServerSettingsView", false)
+                self.show_login_form("")?;
+                self.refresh_auth_config_async();
+                Ok(())
             }
             Action::SaveServer => self.save_server_settings(false),
             Action::ProbeServer => self.save_server_settings(true),
@@ -1876,8 +2536,7 @@ impl App {
                 if self.logged_in {
                     self.do_logout()?;
                 } else {
-                    self.set_visible("LoginView", true)?;
-                    self.set_visible("ServerSettingsView", false)?;
+                    self.show_login_form("")?;
                 }
                 Ok(())
             }
@@ -1894,20 +2553,39 @@ impl App {
                 Ok(())
             }
             Action::Nav(page) => {
+                if page == Page::Devices {
+                    self.sidebar_selected_device = None;
+                }
                 self.page = page;
                 self.show_page(page)
             }
             Action::CopyId => {
-                // 「复制并分享」：和托盘菜单同一份文案（设备 ID + 临时验证码），伙伴拿到就能直接连
-                match self.auth.server_config().cached_device_id {
-                    Some(id) => {
-                        copy_to_clipboard(&rc_appcore::share_code::share_text(
-                            &id,
-                            &self.host_rt.temp_code,
-                        ));
-                        self.show_toast("已复制 ID 与验证码")?;
+                // 「复制并分享」：兼容三档验证方式与局域网直连地址
+                let lan = self.local_lan_listen_addr();
+                if let Some(id) = self.auth.server_config().cached_device_id {
+                    let mut text = match self.host_verify_mode {
+                        Some(HostVerifyUiMode::TempCode) | None => {
+                            rc_appcore::share_code::share_text(&id, &self.host_rt.temp_code)
+                        }
+                        Some(HostVerifyUiMode::CustomPassword) => format!(
+                            "设备码：{}\n验证方式：自定义密码",
+                            rc_client_core::server_config::format_device_id(&id)
+                        ),
+                        Some(HostVerifyUiMode::ApprovalOnly) => format!(
+                            "设备码：{}\n验证方式：无密码（机主审批）",
+                            rc_client_core::server_config::format_device_id(&id)
+                        ),
+                    };
+                    if let Some(addr) = lan {
+                        text.push_str(&format!("\n局域网：{addr}"));
                     }
-                    None => self.show_toast("本机设备码尚未分配")?,
+                    copy_to_clipboard(&text);
+                    self.show_toast("已复制本机连接信息")?;
+                } else if let Some(addr) = lan {
+                    copy_to_clipboard(&addr);
+                    self.show_toast("已复制局域网直连地址")?;
+                } else {
+                    self.show_toast("本机设备码尚未分配")?;
                 }
                 Ok(())
             }
@@ -1949,26 +2627,40 @@ impl App {
                 self.play_enter("HistoryListHost");
                 Ok(())
             }
-            Action::DeviceConnect(code) => self.start_session(&code),
+            Action::DeviceConnect(code) => {
+                self.pending_tool_tab = None;
+                self.start_session(&code)
+            }
             Action::DeviceInfo(device_id) => self.open_device_info(&device_id),
             Action::DeviceDisconnect(device_id) => self.disconnect_device_control(&device_id),
             Action::TakeoverConfirm => {
-                // 先取出来：`close_modal` 会清掉它
+                // 先取出来：`close_modal` 会把接管意图连同待打开工具 tab 一起清掉
                 let target = self.takeover_target.take();
+                let watch_override = self.takeover_watch_only.take();
+                let tool_tab = self.pending_tool_tab.take();
                 self.close_modal()?;
                 match target {
-                    Some(code) => self.launch_session(&code, true),
+                    Some(code) => {
+                        self.pending_tool_tab = tool_tab;
+                        let tools_only = self.pending_tool_tab.is_some();
+                        self.launch_session_with_options(&code, true, watch_override, tools_only)
+                    }
                     None => Ok(()),
                 }
             }
             Action::TakeoverCancel => self.close_modal(),
             Action::ConnectSubmit => {
                 let text = self.find::<TextBox>("PeerCodeBox")?.Text()?.to_string();
-                let digits = digit_of(&text);
-                if digits.len() == 9 {
-                    self.start_session(&digits)?;
+                self.pending_tool_tab = None;
+                match rc_client_core::model::parse_connect_input(&text) {
+                    Ok(rc_client_core::model::ConnectTarget::DeviceId(digits)) => {
+                        self.start_session(&digits)
+                    }
+                    Ok(rc_client_core::model::ConnectTarget::Direct(addr)) => {
+                        self.start_direct_session(addr)
+                    }
+                    Err(_) => Ok(()),
                 }
-                Ok(())
             }
             Action::SessionDisconnect => {
                 self.manual_disconnect = true;
@@ -1984,13 +2676,7 @@ impl App {
                 }
                 Ok(())
             }
-            Action::SessionReconnect => {
-                let target = self.session.as_ref().map(|s| s.target_id.clone());
-                if let Some(target) = target {
-                    self.start_session(&target)?;
-                }
-                Ok(())
-            }
+            Action::SessionReconnect => self.trigger_stage_reconnect(None),
             Action::StreamSettingPicked(setting, index) => {
                 self.on_stream_setting_picked(setting, index)
             }
@@ -2092,11 +2778,7 @@ impl App {
                 self.set_visible("RenamePromptOverlay", true)
             }
             Action::RenamePromptOk => {
-                let value = self
-                    .find_opt::<windows::UI::Xaml::Controls::TextBox>("RenamePromptInput")
-                    .and_then(|b| b.Text().ok())
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
+                let value = self.text_of("RenamePromptInput");
                 self.set_visible("RenamePromptOverlay", false)?;
                 if let Some(device_id) = self.rename_target.take() {
                     let alias = value.trim().to_string();
@@ -2125,16 +2807,7 @@ impl App {
                 self.rename_target = None;
                 self.set_visible("RenamePromptOverlay", false)
             }
-            Action::DeviceUnbind(device_id) => {
-                self.set_busy(true)?;
-                let manager = self.auth.manager();
-                let events = self.sender();
-                thread::spawn(move || {
-                    let result = auth::remove_device(&manager, &device_id);
-                    events.send(Event::DeviceActionFinished(result));
-                });
-                Ok(())
-            }
+            Action::DeviceUnbind(device_id) => self.open_remove_confirm(&device_id),
             Action::RecentDelete(device_id) => {
                 self.history.lock().unwrap().remove_recent(&device_id);
                 self.persist_history()?;
@@ -2187,11 +2860,8 @@ impl App {
                 self.apply_settings_tab(1)
             }
             Action::QualityChanged => {
-                let selector: windows::UI::Xaml::Controls::Primitives::Selector =
-                    self.find::<ComboBox>("QualityBox")?.cast()?;
-                let index = selector.SelectedIndex()?;
-                let preset =
-                    sess::BITRATE_PRESETS[index.max(0) as usize % sess::BITRATE_PRESETS.len()];
+                let index = self.combo_index("QualityBox").unwrap_or(0);
+                let preset = sess::BITRATE_PRESETS[index % sess::BITRATE_PRESETS.len()];
                 self.save_prefs_patch(|prefs| {
                     prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
                         bitrate_preset: Some(preset.name.to_string()),
@@ -2207,12 +2877,19 @@ impl App {
             Action::OpenLogDir => self.on_open_log_dir(),
             Action::ExportLog => self.on_export_log(),
             Action::ClearLog => self.on_clear_log(),
-            Action::HudToggled(on) => self.save_prefs_patch(|prefs| {
-                prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
-                    show_hud: Some(on),
-                    ..Default::default()
-                })
-            }),
+            Action::HudToggled(on) => {
+                if on == self.prefs.lock().unwrap().show_hud {
+                    return Ok(());
+                }
+                self.save_prefs_patch(|prefs| {
+                    prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
+                        show_hud: Some(on),
+                        ..Default::default()
+                    })
+                })?;
+                self.apply_hud();
+                self.sync_quality_menu()
+            }
             // 「静止画面无损文字锐化」：记进偏好，会话中当场开关（core v0.2.17）
             Action::RefineToggled(on) => self.on_refine_toggled(on),
             // 安全 tab 的开关：写入偏好并落盘，成功后页内提示，失败把开关拨回原位
@@ -2251,8 +2928,373 @@ impl App {
             Action::HostRotateCode => self.on_host_rotate_code(),
             Action::CertRenew => self.on_cert_renew(),
             Action::BannerDisconnect => {
+                self.host_banner_disconnect_busy = true;
+                self.controller_fallback_tick = Some(self.tick + 30);
+                self.render_host_banner()?;
                 let local = self.local_device_id();
                 self.disconnect_device_control(&local)
+            }
+            Action::P1BannerToggle => {
+                self.p1_banner_expanded = !self.p1_banner_expanded;
+                self.render_p1()
+            }
+            Action::P1DisconnectAll => {
+                if let Some(target) = self.p1_device_id.clone() {
+                    self.disconnect_p1_controller(&target, None, None)
+                } else {
+                    Ok(())
+                }
+            }
+            Action::P1DisconnectController(did, cid, sid) => {
+                self.disconnect_p1_controller(&did, Some(&cid), Some(&sid))
+            }
+            Action::P1EnterDesktop => {
+                self.pending_tool_tab = None;
+                if let Some(target) = self.p1_device_id.clone() {
+                    self.start_session(&target)
+                } else {
+                    Ok(())
+                }
+            }
+            Action::P1WolWake => {
+                if let Some(target) = self.p1_device_id.clone() {
+                    self.on_click(Action::WolWake(target))
+                } else {
+                    Ok(())
+                }
+            }
+            Action::P1WatchOnly => {
+                if let Some(target) = self.p1_device_id.clone() {
+                    self.start_watch_session(&target)
+                } else {
+                    Ok(())
+                }
+            }
+            Action::P1Tool(tab) => {
+                if let Some(target) = self.p1_device_id.clone() {
+                    self.start_tool_for_device(&target, tab)
+                } else {
+                    Ok(())
+                }
+            }
+            Action::OpenMoreTools => {
+                if let Some(target) = self.p1_device_id.clone() {
+                    self.open_more_tools(&target)
+                } else {
+                    Ok(())
+                }
+            }
+            Action::MoreToolsPick(idx) => {
+                let target = self.more_tools_target.clone();
+                self.close_modal()?;
+                let Some(id) = target else {
+                    return Ok(());
+                };
+                match idx {
+                    0 => self.start_tool_for_device(&id, 1),
+                    1 => self.start_watch_session(&id),
+                    2 => self.start_tool_for_device(&id, 0),
+                    3 => self.start_tool_for_device(&id, 2),
+                    4 => self.open_device_info(&id),
+                    5 => self.on_click(Action::DeviceRename(id)),
+                    6 => self.open_remove_confirm(&id),
+                    _ => Ok(()),
+                }
+            }
+            Action::FocusSessionWindow => self.focus_session_window(),
+            Action::P3GroupToggle(mobile) => self.toggle_p3_group(mobile),
+            Action::DeviceOpenTool(id, tab) => self.start_tool_for_device(&id, tab),
+            Action::DeviceInfoRename => {
+                let target = self.device_info_target.clone();
+                self.close_modal()?;
+                if let Some(id) = target {
+                    self.on_click(Action::DeviceRename(id))?;
+                }
+                Ok(())
+            }
+            Action::DeviceInfoRemove => {
+                let target = self.device_info_target.clone();
+                self.close_modal()?;
+                if let Some(id) = target {
+                    self.open_remove_confirm(&id)?;
+                }
+                Ok(())
+            }
+            Action::RemoveDeviceConfirm => {
+                let target = self.remove_target.clone();
+                self.close_modal()?;
+                if let Some(device_id) = target {
+                    if self.p1_device_id.as_deref() == Some(device_id.as_str()) {
+                        self.p1_device_id = None;
+                        self.sidebar_selected_device = None;
+                        self.page = Page::Devices;
+                        let _ = self.show_page(Page::Devices);
+                    }
+                    self.set_busy(true)?;
+                    let manager = self.auth.manager();
+                    let events = self.sender();
+                    thread::spawn(move || {
+                        let result = auth::remove_device(&manager, &device_id);
+                        events.send(Event::DeviceActionFinished(result));
+                    });
+                }
+                Ok(())
+            }
+            Action::AssistRefreshId => self.assist_refresh_device_id(),
+            Action::P2SessionTool(tab) => {
+                let target = self.session.as_ref().map(|s| s.target_id.clone());
+                if let Some(id) = target {
+                    self.start_tool_for_device(&id, tab)
+                } else {
+                    Ok(())
+                }
+            }
+            Action::SessionShieldToggle => self.toggle_session_popover("SecurityPopoverOverlay"),
+            Action::SessionNetToggle => self.toggle_session_popover("NetDetailPopoverOverlay"),
+            Action::SessionPopoversDismiss => self.dismiss_session_popovers(),
+            Action::SessionAddVirtualDisplay => {
+                if let Some(active) = self.session.as_ref() {
+                    if active.watch_only {
+                        return self.show_session_toast("观看模式下不可创建虚拟显示器");
+                    }
+                    let width = if self.quality.display_width > 0 {
+                        self.quality.display_width
+                    } else {
+                        self.quality.width.max(1920)
+                    };
+                    let height = if self.quality.display_height > 0 {
+                        self.quality.display_height
+                    } else {
+                        self.quality.height.max(1080)
+                    };
+                    active.handle.send_display_ctrl(
+                        rc_client_core::display_ctrl::DisplayControlMsg::CreateVirtualDisplay {
+                            width,
+                            height,
+                            hidpi: self.quality.display_hidpi,
+                        },
+                    );
+                    self.show_session_toast("正在创建虚拟显示器…")?;
+                }
+                Ok(())
+            }
+            Action::SessionSwitchDisplay(display_id) => {
+                if let Some(active) = self.session.as_ref() {
+                    if display_id != self.quality.active_display_id {
+                        active.handle.send_display_ctrl(
+                            rc_client_core::display_ctrl::DisplayControlMsg::SwitchDisplay {
+                                display_id,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Action::SessionRemoveVirtualDisplay(display_id) => {
+                if let Some(active) = self.session.as_ref() {
+                    if active.watch_only {
+                        return self.show_session_toast("观看模式下不可移除虚拟显示器");
+                    }
+                    active.handle.send_display_ctrl(
+                        rc_client_core::display_ctrl::DisplayControlMsg::RemoveVirtualDisplay {
+                            display_id,
+                        },
+                    );
+                    self.show_session_toast("正在移除虚拟显示器…")?;
+                }
+                Ok(())
+            }
+            Action::SessionFitWindow => self.on_fit_session_window(),
+            Action::SessionCodecPrefPicked(pref) => self.on_codec_pref_picked(pref),
+            Action::SessionConnectionModePicked(mode) => self.switch_session_connection_mode(mode),
+            Action::SessionStillRefinementToggle => {
+                let next = !self.prefs.lock().unwrap().still_refinement_enabled;
+                self.on_refine_toggled(next)?;
+                let _ = self.set_switch_on("RefineToggle", next);
+                self.sync_quality_menu()?;
+                self.show_session_toast(if next {
+                    "已开启静止画面无损清晰增强"
+                } else {
+                    "已关闭静止画面无损清晰增强"
+                })
+            }
+            Action::SessionWatchOnlyToggle => self.toggle_session_watch_only(),
+            Action::SessionLockRemoteNow => {
+                if let Some(active) = self.session.as_ref() {
+                    if active.watch_only {
+                        return self.show_session_toast("观看模式下无法锁定远程屏幕");
+                    }
+                    active
+                        .handle
+                        .send(rc_client_core::session_bridge::SessionCommand::LockRemoteScreen);
+                    self.show_session_toast("已发送锁屏请求")?;
+                }
+                Ok(())
+            }
+            Action::SessionAutoLockExitToggle => {
+                let next = !self.prefs.lock().unwrap().lock_on_exit;
+                self.save_prefs_patch(|prefs| {
+                    prefs.apply_stream_patch(app_prefs::StreamPrefsPatch {
+                        lock_on_exit: Some(next),
+                        ..Default::default()
+                    })
+                })?;
+                let _ = self.set_switch_on("LockOnExitToggle", next);
+                self.sync_security_popover_ui()?;
+                self.sync_quality_menu()?;
+                self.show_session_toast(if next {
+                    "已开启退出后自动锁屏"
+                } else {
+                    "已关闭退出后自动锁屏"
+                })
+            }
+            Action::SessionSecAutoLockToggled(on) => {
+                if on == self.prefs.lock().unwrap().lock_on_exit {
+                    return Ok(());
+                }
+                self.save_prefs_patch(|prefs| {
+                    prefs.apply_stream_patch(app_prefs::StreamPrefsPatch {
+                        lock_on_exit: Some(on),
+                        ..Default::default()
+                    })
+                })?;
+                let _ = self.set_switch_on("LockOnExitToggle", on);
+                self.sync_security_popover_ui()?;
+                self.sync_quality_menu()
+            }
+            Action::SessionHostMuteToggle => {
+                let next = !self.session_host_muted;
+                let restore = self.session_host_restore_audio;
+                self.apply_host_mute_and_send(next, restore)
+            }
+            Action::SessionSecHostMuteToggled(on) => {
+                if on == self.session_host_muted {
+                    return Ok(());
+                }
+                let restore = self.session_host_restore_audio;
+                self.apply_host_mute_and_send(on, restore)
+            }
+            Action::SessionHostRestoreAudioToggle => {
+                let muted = self.session_host_muted;
+                let next_restore = !self.session_host_restore_audio;
+                self.apply_host_mute_and_send(muted, next_restore)?;
+                self.show_session_toast(if next_restore {
+                    "已开启退出时恢复被控端声音"
+                } else {
+                    "已关闭退出时恢复被控端声音"
+                })
+            }
+            Action::SessionPrivacyModePicked(mode) => self.apply_privacy_mode_and_send(&mode, None),
+            Action::SessionSecPrivacyComboChanged => self.on_sec_privacy_combo_changed(),
+            Action::SessionPrivacyOpenModal => self.open_privacy_modal(),
+            Action::SessionPrivacyCloseModal => self.set_visible("PrivacyModalOverlay", false),
+            Action::SessionPrivacySelectPreset(preset) => {
+                self.session_privacy_draft_preset = preset;
+                self.render_privacy_modal()
+            }
+            Action::SessionPrivacyPickCustom => self.pick_privacy_custom_image(),
+            Action::SessionPrivacyConfirm => {
+                let preset = self.session_privacy_draft_preset.clone();
+                self.set_visible("PrivacyModalOverlay", false)?;
+                self.apply_privacy_mode_and_send("privacy", Some(preset))
+            }
+            Action::SessionSendSysShortcutsToggle => {
+                let next = !self.prefs.lock().unwrap().send_system_shortcuts;
+                self.save_prefs_patch(|prefs| {
+                    prefs.apply_peripherals_patch(app_prefs::PeripheralsPrefsPatch {
+                        send_system_shortcuts: Some(next),
+                        ..Default::default()
+                    })
+                })?;
+                self.sync_quality_menu()?;
+                self.show_session_toast(if next {
+                    "已开启发送系统快捷键到被控端"
+                } else {
+                    "已关闭发送系统快捷键（仅本机响应系统热键）"
+                })
+            }
+            Action::SessionShortcutsOpenModal => self.open_shortcuts_modal(),
+            Action::SessionShortcutsCloseModal => self.set_visible("ShortcutsModalOverlay", false),
+            Action::SessionShortcutsReset => self.reset_shortcuts_modal(),
+            Action::SessionShortcutsSave => self.save_shortcuts_modal(),
+            Action::SessionSendCombo(index) => {
+                let Some((_, label, _, dom_keys)) = sess::QUICK_COMBOS.get(index) else {
+                    return Ok(());
+                };
+                if let Some(active) = self.session.as_ref() {
+                    if active.watch_only {
+                        return self.show_session_toast("观看模式下无法发送快捷组合键");
+                    }
+                    for ev in sess::build_combo_key_sequence(dom_keys) {
+                        active.handle.send_input(ev);
+                    }
+                    self.show_session_toast(&format!("已发送：{label}"))?;
+                }
+                Ok(())
+            }
+            Action::SessionToggleClipboard => {
+                let next = !self.session_clipboard_enabled;
+                self.session_clipboard_enabled = next;
+                if let Some(active) = self.session.as_ref() {
+                    active.handle.send(
+                        rc_client_core::session_bridge::SessionCommand::SetClipboardEnabled {
+                            enabled: next,
+                        },
+                    );
+                }
+                self.sync_quality_menu()?;
+                self.show_session_toast(if next {
+                    "已开启剪贴板双向同步"
+                } else {
+                    "已暂停剪贴板双向同步"
+                })
+            }
+            Action::SessionToggleHud => {
+                let next = !self.prefs.lock().unwrap().show_hud;
+                self.save_prefs_patch(|prefs| {
+                    prefs.apply_stream_patch(app_prefs::StreamPrefsPatch {
+                        show_hud: Some(next),
+                        ..Default::default()
+                    })
+                })?;
+                let _ = self.set_switch_on("HudToggle", next);
+                self.apply_hud();
+                self.sync_quality_menu()
+            }
+            Action::SessionRequestIdr => {
+                if let Some(active) = self.session.as_ref() {
+                    active
+                        .handle
+                        .send(rc_client_core::session_bridge::SessionCommand::RequestIdr);
+                    self.show_session_toast("已请求被控端刷新关键帧")?;
+                }
+                Ok(())
+            }
+            Action::SessionOpenToolPanelTab(tab) => {
+                if !self.tool_panel_visible {
+                    self.on_tool_toggle()?;
+                }
+                self.on_tool_tab(tab)
+            }
+            Action::SessionCancelConnect => self.cancel_pending_connect(),
+            Action::SessionRetryNow => {
+                self.pending_reconnect_tick = None;
+                self.trigger_stage_reconnect(Some(false))
+            }
+            Action::SessionStageReconnect => self.trigger_stage_reconnect(None),
+            Action::SessionStageClose => self.stage_close_action(),
+            Action::SessionUpgradeToDesktop => self.upgrade_current_session_to_desktop(None),
+            Action::DefaultCodecPrefChanged => self.on_default_codec_pref_changed(),
+            Action::KeepAwakeChanged => self.on_keep_awake_changed(),
+            Action::CloseWindowPolicyChanged => self.on_close_window_policy_changed(),
+            Action::ChooseFileTransferDir => self.on_choose_file_transfer_dir(),
+            Action::ResetFileTransferDir => self.on_reset_file_transfer_dir(),
+            Action::DefaultConnModeChanged => self.on_default_conn_mode_changed(),
+            Action::UpnpToggled(on) => self.on_upnp_toggled(on),
+            Action::UpdateMirrorSave => self.on_update_mirror_save(),
+            Action::QuitApp => {
+                crate::ui::shell::request_force_exit(self.hwnd);
+                Ok(())
             }
         }
     }
@@ -2370,10 +3412,6 @@ fn install_styles() -> Result<()> {
     Ok(())
 }
 
-fn digit_of(text: &str) -> String {
-    text.chars().filter(|c| c.is_ascii_digit()).collect()
-}
-
 pub(crate) fn copy_to_clipboard(text: &str) {
     use windows::ApplicationModel::DataTransfer::{Clipboard, DataPackage};
     let package = DataPackage::new().expect("创建剪贴板数据包");
@@ -2438,6 +3476,63 @@ mod parse_smoke_tests {
                 .map(|_| "ok".to_string())
                 .map_err(|e| e.to_string())
         );
+        let sidebar_row = XamlReader::Load(crate::ui::widgets::SIDEBAR_DEVICE_ROW_XAML);
+        println!(
+            "row[sidebar_device]: {:?}",
+            sidebar_row
+                .as_ref()
+                .map(|_| "ok".to_string())
+                .map_err(|e| e.to_string())
+        );
+        let ctrl_card = XamlReader::Load(crate::ui::widgets::CONTROLLER_CARD_XAML);
+        println!(
+            "card[controller]: {:?}",
+            ctrl_card
+                .as_ref()
+                .map(|_| "ok".to_string())
+                .map_err(|e| e.to_string())
+        );
+        let p1_ctrl_row = XamlReader::Load(crate::ui::widgets::P1_CONTROLLER_ROW_XAML);
+        println!(
+            "row[p1_controller]: {:?}",
+            p1_ctrl_row
+                .as_ref()
+                .map(|_| "ok".to_string())
+                .map_err(|e| e.to_string())
+        );
+        let session_win = XamlReader::Load(include_str!("../ui/assets/session_window.xaml"));
+        println!(
+            "session_window parse: {:?}",
+            session_win
+                .as_ref()
+                .map(|_| "ok".to_string())
+                .map_err(|e| e.to_string())
+        );
+        assert!(session_win.is_ok(), "session_window.xaml 解析失败");
+        for (name, tpl) in [
+            (
+                "session_display_tab",
+                crate::ui::widgets::SESSION_DISPLAY_TAB_XAML,
+            ),
+            (
+                "session_shortcut_row",
+                crate::ui::widgets::SESSION_SHORTCUT_ROW_XAML,
+            ),
+            (
+                "session_privacy_preset",
+                crate::ui::widgets::SESSION_PRIVACY_PRESET_XAML,
+            ),
+        ] {
+            let parsed = XamlReader::Load(tpl);
+            println!(
+                "row[{name}]: {:?}",
+                parsed
+                    .as_ref()
+                    .map(|_| "ok".to_string())
+                    .map_err(|e| e.to_string())
+            );
+            assert!(parsed.is_ok(), "{name} 模板解析失败");
+        }
         const NS: &str = "xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"";
         let variants: Vec<(&str, String)> = vec![
             ("b-rowlocal", format!("<Border {NS} x:Name=\"RowLocal\" Background=\"#EDF2FF\" CornerRadius=\"4\" Padding=\"6,1\" Visibility=\"Collapsed\"/>")),

@@ -15,9 +15,11 @@
 
 use std::time::Duration;
 
-use rc_client_core::app_prefs;
+use rc_client_core::app_prefs::{self, ConnectionMode};
 use rc_client_core::auth_client::AuthSessionManager;
-use rc_client_core::display_ctrl::DisplayPreset;
+use rc_client_core::codec_selector::CodecSelectionPref;
+use rc_client_core::display_ctrl::{base64_decode, DisplayDescriptor, DisplayPreset};
+use rc_client_core::hud::HudSnapshot;
 use rc_client_core::input_bridge::{self, UiInputEvent};
 use rc_client_core::relay_transport::SessionMtlsBundle;
 use rc_client_core::session_bridge::{SessionHandle, SessionUpdate, UiSessionConfig};
@@ -48,24 +50,27 @@ pub struct ConnectParams {
     pub self_device_name: Option<String>,
     /// 「静止画面无损文字锐化」（设置页开关，core v0.2.17）。
     pub still_refinement_enabled: bool,
+    /// 编解码选型偏好模式（自动 / 办公清晰 / 低延迟）。
+    pub codec_selection_pref: CodecSelectionPref,
+    /// 连接路由策略（自动 / 仅P2P / 强制中继）。
+    pub connection_mode: ConnectionMode,
+    /// 纯工具后台会话模式（不启动音视频画面流，可随时原地热升级桌面）。
+    pub tools_only: bool,
 }
 
 /// `request_connect` 阻塞上限。
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// 组装 `UiSessionConfig`：凭据 + mTLS 束 + Owner 免密签名器。
-///
-/// 语义对齐 iOS `SessionService.open`：
-/// - `encrypt_connection` 跟随设置页「默认开启加密连接」（服务端中继本身强制客户端证书，
-///   所以无论开关如何都要有设备证书）；
-/// - `mtls_config` 由设备证书 + 锚定 CA + 本账号 user_id 组装，
-///   `expected_peer_device_id` 留空由会话桥按 `grant.target_id` 填充；
-/// - `grant.owner_grant` 存在时构造 OwnerTicket 签名器（同账号免密）。
-pub fn build_session_config(
+fn build_mtls_and_signer(
     manager: &AuthSessionManager,
-    grant: ConnectGrant,
-    params: &ConnectParams,
-) -> Result<UiSessionConfig, String> {
+    owner_grant: Option<&rc_client_core::cert_manager::OwnerGrantPayload>,
+) -> Result<
+    (
+        SessionMtlsBundle,
+        Option<std::sync::Arc<dyn OwnerTicketSigner>>,
+    ),
+    String,
+> {
     let cfg = manager.server_config();
     let session = manager.current_session();
     let ca_cert_pem = cfg
@@ -91,12 +96,28 @@ pub fn build_session_config(
         expected_peer_user_id: None,
     };
 
-    let owner_signer = grant
-        .owner_grant
-        .clone()
+    let owner_signer = owner_grant
+        .cloned()
         .map(|grant| cert_manager.create_owner_ticket_signer(grant))
         .transpose()?
         .map(|signer| std::sync::Arc::new(signer) as std::sync::Arc<dyn OwnerTicketSigner>);
+    Ok((mtls_config, owner_signer))
+}
+
+/// 组装 `UiSessionConfig`：凭据 + mTLS 束 + Owner 免密签名器。
+///
+/// 语义对齐 iOS `SessionService.open`：
+/// - `encrypt_connection` 跟随设置页「默认开启加密连接」（服务端中继本身强制客户端证书，
+///   所以无论开关如何都要有设备证书）；
+/// - `mtls_config` 由设备证书 + 锚定 CA + 本账号 user_id 组装，
+///   `expected_peer_device_id` 留空由会话桥按 `grant.target_id` 填充；
+/// - `grant.owner_grant` 存在时构造 OwnerTicket 签名器（同账号免密）。
+pub fn build_session_config(
+    manager: &AuthSessionManager,
+    grant: ConnectGrant,
+    params: &ConnectParams,
+) -> Result<UiSessionConfig, String> {
+    let (mtls_config, owner_signer) = build_mtls_and_signer(manager, grant.owner_grant.as_ref())?;
 
     let target_device_id = grant.target_id.clone();
     Ok(UiSessionConfig {
@@ -116,15 +137,11 @@ pub fn build_session_config(
         bitrate_bps: params.bitrate_bps,
         prefer_hardware: true,
         // 真后端里再选一次：解码走不走显卡（core v0.2.16 把它和「用不用真后端」拆开了）。
-        // 这台机器解码走不走显卡是能力探测实测出来的，能走就用。
         prefer_hardware_decode: true,
-        // M3.4：rc-clipboard-win 已实装，默认开启（运行时经 SetClipboardEnabled 开关）
         clipboard_enabled: true,
-        connection_mode: Default::default(),
-        tools_only: false,
-        // 远端声音：rc-audio-win 的播放器早就实装了，这里却一直停在「等它落地」——控制端从来没
-        // 播过远端的声音。静音是会话状态条上的开关（SetAudioMuted），偏好记在 ui-prefs.json。
-        audio_enabled: true,
+        connection_mode: params.connection_mode,
+        tools_only: params.tools_only,
+        audio_enabled: !params.tools_only,
         encrypt_connection: params.encrypt_connection,
         mtls_config: Some(mtls_config),
         owner_grant: None,
@@ -133,13 +150,94 @@ pub fn build_session_config(
             .lan_direct
             .as_deref()
             .and_then(|addr| addr.parse().ok()),
+        force_relay: params.connection_mode == ConnectionMode::TcpRelay,
+        self_device_id: params.self_device_id.clone(),
+        self_device_name: params.self_device_name.clone(),
+        self_os: None,
+        still_refinement_enabled: params.still_refinement_enabled,
+        codec_selection_pref: params.codec_selection_pref,
+    })
+}
+
+/// 组装局域网/公网 `ip:port` 直连 `UiSessionConfig`（不经过信令中继授予，支持匿名或可选 mTLS）。
+pub fn build_direct_session_config(
+    manager: Option<&AuthSessionManager>,
+    addr: std::net::SocketAddr,
+    params: &ConnectParams,
+) -> Result<UiSessionConfig, String> {
+    let mtls_config = if params.encrypt_connection {
+        manager
+            .and_then(|mgr| build_mtls_and_signer(mgr, None).ok())
+            .map(|(mtls, _)| mtls)
+    } else {
+        None
+    };
+    Ok(UiSessionConfig {
+        signal_client: params.signal_client.clone(),
+        target_device_id: None,
+        connect_addr: addr,
+        relay_grant: None,
+        password: params.password.clone(),
+        watch_only: params.watch_only,
+        width: 0,
+        height: 0,
+        fps: params.fps,
+        bitrate_bps: params.bitrate_bps,
+        prefer_hardware: true,
+        prefer_hardware_decode: true,
+        clipboard_enabled: true,
+        connection_mode: ConnectionMode::Auto,
+        tools_only: params.tools_only,
+        audio_enabled: !params.tools_only,
+        encrypt_connection: mtls_config.is_some(),
+        mtls_config,
+        owner_grant: None,
+        owner_signer: None,
+        lan_direct_addr: None,
         force_relay: false,
         self_device_id: params.self_device_id.clone(),
         self_device_name: params.self_device_name.clone(),
-        // `None` 时 core 默认填 `std::env::consts::OS`（即 "windows"）
         self_os: None,
         still_refinement_enabled: params.still_refinement_enabled,
+        codec_selection_pref: params.codec_selection_pref,
     })
+}
+
+/// 解析 `data:image/...;base64,...` 图像载荷；非图像 MIME 或解码失败返回 `None`。
+pub fn parse_data_url_image(data_url: &str) -> Option<Vec<u8>> {
+    let rest = data_url.trim().strip_prefix("data:")?;
+    let (meta, body) = rest.split_once(',')?;
+    let meta_lower = meta.to_ascii_lowercase();
+    if !meta_lower.starts_with("image/") || !meta_lower.contains(";base64") {
+        return None;
+    }
+    let clean: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let decoded = base64_decode(&clean)?;
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+/// 解析并写入设备壁纸缩略图，返回落盘文件名（调用方负责保存 `AppPrefs`）。
+pub fn save_device_wallpaper_snapshot(
+    prefs: &mut app_prefs::AppPrefs,
+    device_key: &str,
+    data_url: &str,
+    wallpapers_dir: &std::path::Path,
+) -> Option<String> {
+    let bytes = parse_data_url_image(data_url)?;
+    let file = app_prefs::save_device_wallpaper(wallpapers_dir, device_key, &bytes).ok()?;
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let entry = prefs
+        .device_snapshots
+        .entry(device_key.to_string())
+        .or_default();
+    entry.wallpaper_file = Some(file.clone());
+    if now_ts > 0 {
+        entry.last_connected_ts = now_ts;
+    }
+    Some(file)
 }
 
 /// 本端设备名（计算机名）：被控端展示「谁在控制」用。取不到时为 `None`，不上报。
@@ -239,7 +337,7 @@ pub enum SessionView {
     Idle,
     /// 连接中（阶段文案）。
     Connecting(String),
-    /// 已协商（后端标签 / 传输方式 / 分辨率）。
+    /// 已协商（后端标签 / 传输方式 / 分辨率 / 链路 IP 与指纹）。
     Negotiated {
         width: u32,
         height: u32,
@@ -248,6 +346,9 @@ pub enum SessionView {
         transport: String,
         mtls_active: bool,
         watch_only: bool,
+        local_ip: Option<String>,
+        remote_ip: Option<String>,
+        peer_cert_fingerprint: Option<String>,
     },
     /// 已结束（原因）。
     Ended(String),
@@ -268,6 +369,9 @@ pub fn view_state_of(update: &SessionUpdate, current: &SessionView) -> SessionVi
             transport,
             mtls_active,
             watch_only,
+            local_ip,
+            remote_ip,
+            peer_cert_fingerprint,
             ..
         } => SessionView::Negotiated {
             width: *width,
@@ -277,6 +381,9 @@ pub fn view_state_of(update: &SessionUpdate, current: &SessionView) -> SessionVi
             transport: transport.clone(),
             mtls_active: *mtls_active,
             watch_only: *watch_only,
+            local_ip: local_ip.clone(),
+            remote_ip: remote_ip.clone(),
+            peer_cert_fingerprint: peer_cert_fingerprint.clone(),
         },
         SessionUpdate::Reconnecting {
             attempt,
@@ -341,12 +448,30 @@ pub struct QualityState {
     pub supported_codecs: Vec<String>,
     /// 控制端硬件解码路径是否支持 HEVC。
     pub client_supports_hevc: bool,
+    /// 控制端硬件解码路径是否支持 AV1。
+    pub client_supports_av1: bool,
+    /// 对端是否支持静止画面无损文字锐化。
+    pub peer_supports_still_refinement: Option<bool>,
     /// 当前生效鼠标模式（`"smart"` / `"remote"` / `"local"`；未上报时 `None`）。
     pub mouse_mode: Option<String>,
     /// 可用显示器列表 `(display_id, 展示名)`（M3.8）。
     pub displays: Vec<(u32, String)>,
+    /// 完整显示器描述列表（含原生、虚拟屏标记）。
+    pub display_items: Vec<DisplayDescriptor>,
     /// 当前采集的显示器 ID。
     pub active_display_id: u32,
+    /// 算力自适应降档原因码。
+    pub adaptive_reason: Option<String>,
+    /// 自适应降档前原始请求宽度。
+    pub requested_width: Option<u32>,
+    /// 自适应降档前原始请求高度。
+    pub requested_height: Option<u32>,
+    /// 自适应降档前原始请求帧率。
+    pub requested_fps: Option<u32>,
+    /// 被控端当前采集后端标签。
+    pub capture_backend: Option<String>,
+    /// 被控端当前编码器是否启用硬件加速。
+    pub encoder_hardware: Option<bool>,
 }
 
 /// 鼠标模式候选（固定顺序，与下拉框索引一一对应）。
@@ -375,6 +500,8 @@ pub struct RemoteCursor {
     pub hotspot_x: i32,
     /// 热点（像素，相对左上角）。
     pub hotspot_y: i32,
+    /// 远端位图相对逻辑点的缩放百分比（0 表示未上报）。
+    pub scale_pct: u16,
     /// 新形状的位图：RGBA8 的 Base64；形状没变时为 `None`。
     pub rgba_b64: Option<String>,
 }
@@ -431,6 +558,7 @@ impl RemoteCursor {
             height,
             hotspot_x,
             hotspot_y,
+            scale_pct,
             rgba_b64,
         } = update
         else {
@@ -444,6 +572,7 @@ impl RemoteCursor {
             height: *height,
             hotspot_x: *hotspot_x,
             hotspot_y: *hotspot_y,
+            scale_pct: *scale_pct,
             rgba_b64: rgba_b64.clone(),
         })
     }
@@ -476,6 +605,13 @@ impl RemoteCursor {
             hotspot_x: self.hotspot_x,
             hotspot_y: self.hotspot_y,
             bgra,
+        })
+    }
+
+    /// 按本地屏幕 DPI 缩放比例重采样后的系统光标位图。
+    pub fn scaled_image(&self, local_scale_pct: u16) -> Option<rc_win32core::cursor::CursorImage> {
+        self.image().map(|img| {
+            rc_win32core::cursor::scale_cursor_image(img, self.scale_pct, local_scale_pct)
         })
     }
 }
@@ -595,12 +731,18 @@ pub fn clamp_stream_request(
     Some((width, height, fps))
 }
 
-/// 按被控端 max_fps 生成帧率候选（30 / 60 / 90 / 120 / 144 / 240 过滤）。
+/// 按被控端最高帧率生成升序帧率候选；未上报时提供五档默认预设。
 pub fn fps_candidates(max_fps: u32) -> Vec<u32> {
-    [30u32, 60, 90, 120, 144, 240]
-        .into_iter()
-        .filter(|v| max_fps == 0 || *v <= max_fps)
-        .collect()
+    const BASE: [u32; 5] = [30, 60, 90, 120, 144];
+    if max_fps == 0 {
+        return BASE.to_vec();
+    }
+    let mut list: Vec<u32> = BASE.into_iter().filter(|&v| v <= max_fps).collect();
+    if !list.contains(&max_fps) {
+        list.push(max_fps);
+        list.sort_unstable();
+    }
+    list
 }
 
 /// 会话窗口「显示与画质」菜单里的哪一组。
@@ -618,32 +760,6 @@ pub enum StreamSetting {
     Mouse,
     /// 显示器。
     Display,
-}
-
-impl StreamSetting {
-    /// 菜单里的标题。
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Resolution => "分辨率",
-            Self::Fps => "帧率",
-            Self::Bitrate => "码率",
-            Self::Codec => "编解码",
-            Self::Mouse => "鼠标",
-            Self::Display => "显示器",
-        }
-    }
-
-    /// 菜单里的图标（Segoe MDL2 Assets 码点）。
-    pub fn icon(self) -> &'static str {
-        match self {
-            Self::Resolution => "\u{E772}",
-            Self::Fps => "\u{E916}",
-            Self::Bitrate => "\u{E945}",
-            Self::Codec => "\u{E714}",
-            Self::Mouse => "\u{E962}",
-            Self::Display => "\u{E7F4}",
-        }
-    }
 }
 
 /// 「显示与画质」菜单里的一组选项。
@@ -839,7 +955,8 @@ pub fn session_summary(
 ///
 /// 分辨率用 core 给的 `resolution_label`（v0.2.11）：控 Retina 被控端时显示成
 /// `1512×982 HiDPI (3024x1964)`，逻辑档位和实际流像素都在；旧 core 没有这个字段时退回 `resolution`。
-pub fn format_hud(s: &rc_client_core::hud::HudSnapshot) -> String {
+#[cfg(test)]
+fn format_hud(s: &rc_client_core::hud::HudSnapshot) -> String {
     let rate = if s.bitrate_kbps >= 1000.0 {
         format!("{:.1} Mbps", s.bitrate_kbps / 1000.0)
     } else {
@@ -863,6 +980,530 @@ pub fn format_hud(s: &rc_client_core::hud::HudSnapshot) -> String {
         "{} · {} · {}\n{:.1} fps · {} · RTT {} · 帧 {} · 丢包 {:.1}%",
         s.elapsed, s.transport, resolution, s.fps, rate, rtt, frame, s.loss_pct
     )
+}
+
+/// 分级格式化带宽文本（与 macOS HUD 一致）。
+pub fn format_hud_bitrate(bitrate_kbps: f64) -> String {
+    if bitrate_kbps >= 1000.0 {
+        format!("{:.1} Mbps", bitrate_kbps / 1000.0)
+    } else {
+        format!("{:.0} Kbps", bitrate_kbps.max(0.0))
+    }
+}
+
+/// 提取精简编码器角标。
+pub fn codec_hud_tag(codec: Option<&str>) -> &'static str {
+    match codec.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("hevc") | Some("h265") | Some("h.265") => "H265",
+        Some("h264") | Some("h.264") => "H264",
+        Some("av1") => "AV1",
+        _ => "",
+    }
+}
+
+/// 带编码器角标与 HiDPI 双分辨率拆分的两行富文本 HUD。
+pub fn format_hud_rich(s: &HudSnapshot, codec: Option<&str>) -> String {
+    let rate = format_hud_bitrate(s.bitrate_kbps);
+    let rtt = s
+        .rtt_ms
+        .map_or_else(|| "—".into(), |v| format!("{v:.1} ms"));
+    let frame = s
+        .frame_ms
+        .map_or_else(|| "—".into(), |v| format!("{v:.1} ms"));
+    let tag = codec_hud_tag(codec);
+    let raw_label = {
+        let lbl = s.resolution_label.trim();
+        if lbl.is_empty() {
+            s.resolution.as_str()
+        } else {
+            lbl
+        }
+    };
+    let line1_res = if let Some((logical, phys_rest)) = raw_label.split_once(" HiDPI ") {
+        let phys = phys_rest.trim_matches(|c| c == '(' || c == ')' || c == ' ');
+        if tag.is_empty() {
+            format!("{logical} HiDPI · {phys}")
+        } else {
+            format!("{logical} HiDPI · {phys} · {tag}")
+        }
+    } else if tag.is_empty() {
+        raw_label.to_string()
+    } else {
+        format!("{raw_label} · {tag}")
+    };
+    format!(
+        "{} · {} · {}\n{:.1} fps · {} · RTT {} · 帧 {} · 丢包 {:.1}%",
+        s.elapsed, s.transport, line1_res, s.fps, rate, rtt, frame, s.loss_pct
+    )
+}
+
+/// 网络信号强度评级（与 macOS `session-net-popover.js` 同一阈值）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkSignalLevel {
+    Good,
+    Warn,
+    Poor,
+    Offline,
+}
+
+/// 基于 RTT 与丢包率评定网络信号档位。
+pub fn compute_signal_level(
+    connected: bool,
+    disconnected_after_connect: bool,
+    rtt_ms: Option<f64>,
+    loss_pct: Option<f64>,
+) -> NetworkSignalLevel {
+    if !connected {
+        return if disconnected_after_connect {
+            NetworkSignalLevel::Poor
+        } else {
+            NetworkSignalLevel::Offline
+        };
+    }
+    let rtt = rtt_ms.filter(|v| v.is_finite());
+    let loss = loss_pct.filter(|v| v.is_finite());
+    if rtt.is_some_and(|r| r > 100.0) || loss.is_some_and(|l| l > 3.0) {
+        return NetworkSignalLevel::Poor;
+    }
+    if rtt.is_some_and(|r| r >= 40.0) || loss.is_some_and(|l| l >= 1.0) {
+        return NetworkSignalLevel::Warn;
+    }
+    NetworkSignalLevel::Good
+}
+
+/// 格式化加密传输通道名称。
+pub fn format_encrypted_channel(transport: &str, mtls_active: bool) -> String {
+    let raw = transport.trim();
+    if raw.is_empty() {
+        return "--".to_string();
+    }
+    let lower = raw.to_ascii_lowercase();
+    let suffix = if mtls_active { "" } else { " (未加密)" };
+    if lower.contains("relay") {
+        return "mTLS 中继".to_string();
+    }
+    if lower.contains("lan") {
+        return format!("UDP 局域网直连{suffix}");
+    }
+    if lower.contains("udp") {
+        return format!("UDP P2P 直连{suffix}");
+    }
+    if lower.contains("tcp") {
+        return format!("TCP P2P{suffix}");
+    }
+    format!("{raw}{suffix}")
+}
+
+/// 推算硬编/硬解状态描述标签（如 `"硬编/硬解"`）。
+pub fn format_hw_codec_label(encoder_hardware: Option<bool>, backend: &str) -> String {
+    let enc = match encoder_hardware {
+        Some(true) => Some("硬编"),
+        Some(false) => Some("软编"),
+        None => None,
+    };
+    let lower = backend.trim().to_ascii_lowercase();
+    let dec_hw = if lower.is_empty() || lower == "tools-only" {
+        None
+    } else if lower.contains("fake")
+        || lower.contains("降级")
+        || lower.contains("openh264")
+        || lower.contains("software")
+        || lower.contains("sw")
+    {
+        Some(false)
+    } else if lower.contains("d3d11")
+        || lower.contains("nvdec")
+        || lower.contains("mf")
+        || lower.contains("videotoolbox")
+        || lower.contains("metal")
+        || lower.contains("mediacodec")
+        || lower.contains("vaapi")
+        || lower.contains("hw")
+    {
+        Some(true)
+    } else {
+        None
+    };
+    let dec = match dec_hw {
+        Some(true) => Some("硬解"),
+        Some(false) => Some("软解"),
+        None => None,
+    };
+    match (enc, dec) {
+        (Some(e), Some(d)) => format!("{e}/{d}"),
+        (Some(e), None) => format!("{e}/--"),
+        (None, Some(d)) => format!("--/{d}"),
+        (None, None) => "--".to_string(),
+    }
+}
+
+/// 四段式网络与媒体详情浮层渲染模型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkPopoverModel {
+    pub level: NetworkSignalLevel,
+    pub rtt_text: String,
+    pub frame_ms_text: String,
+    pub fps_text: String,
+    pub bitrate_text: String,
+    pub loss_text: String,
+    pub channel_text: String,
+    pub remote_ip_text: String,
+    pub local_ip_text: String,
+    pub client_ver_text: String,
+    pub client_os_text: String,
+    pub hw_codec_text: String,
+    pub codec_mode_text: String,
+    pub capture_text: String,
+}
+
+/// 根据当前会话视图、HUD 快照与画质状态组装 4 段式网络/媒体详情面板。
+pub fn build_network_popover_model(
+    view: &SessionView,
+    hud: Option<&HudSnapshot>,
+    quality: &QualityState,
+) -> NetworkPopoverModel {
+    let (connected, ended, transport, mtls, backend, local_ip, remote_ip) = match view {
+        SessionView::Negotiated {
+            transport,
+            mtls_active,
+            backend,
+            local_ip,
+            remote_ip,
+            ..
+        } => (
+            true,
+            false,
+            transport.as_str(),
+            *mtls_active,
+            backend.as_str(),
+            local_ip.as_deref(),
+            remote_ip.as_deref(),
+        ),
+        SessionView::Ended(_) => (false, true, "", false, "", None, None),
+        SessionView::Idle | SessionView::Connecting(_) => (false, false, "", false, "", None, None),
+    };
+    let rtt = hud.and_then(|h| h.rtt_ms);
+    let loss = hud.map(|h| h.loss_pct);
+    let level = compute_signal_level(connected, ended, rtt, loss);
+    let or_dash = |s: Option<&str>| {
+        s.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("--")
+            .to_string()
+    };
+    let tag = codec_hud_tag(quality.codec.as_deref());
+    NetworkPopoverModel {
+        level,
+        rtt_text: rtt
+            .filter(|v| v.is_finite())
+            .map_or_else(|| "--".into(), |v| format!("{v:.1} ms")),
+        frame_ms_text: hud
+            .and_then(|h| h.frame_ms)
+            .filter(|v| v.is_finite())
+            .map_or_else(|| "--".into(), |v| format!("{v:.1} ms")),
+        fps_text: hud
+            .filter(|h| h.fps.is_finite())
+            .map_or_else(|| "--".into(), |h| format!("{} fps", h.fps.round() as u32)),
+        bitrate_text: hud
+            .filter(|h| h.bitrate_kbps.is_finite())
+            .map_or_else(|| "--".into(), |h| format_hud_bitrate(h.bitrate_kbps)),
+        loss_text: loss
+            .filter(|v| v.is_finite())
+            .map_or_else(|| "--".into(), |v| format!("{v:.1}%")),
+        channel_text: format_encrypted_channel(transport, mtls),
+        remote_ip_text: or_dash(remote_ip),
+        local_ip_text: or_dash(local_ip),
+        client_ver_text: format!("{} v{}", std::env::consts::OS, env!("CARGO_PKG_VERSION")),
+        client_os_text: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
+        hw_codec_text: format_hw_codec_label(quality.encoder_hardware, backend),
+        codec_mode_text: if tag.is_empty() {
+            "--".to_string()
+        } else {
+            tag.to_string()
+        },
+        capture_text: or_dash(quality.capture_backend.as_deref()),
+    }
+}
+
+/// 帧率候选项展示文案：命中被控端最高帧率时附加「 · 屏幕原生」。
+pub fn fps_option_label(fps: u32, max_fps: u32) -> String {
+    if max_fps > 0 && fps == max_fps {
+        format!("{fps} fps · 屏幕原生")
+    } else {
+        format!("{fps} fps")
+    }
+}
+
+/// 画质模式选项清单（自动均衡 / 办公清晰 / 游戏模式）。
+pub const CODEC_PREF_OPTIONS: [CodecSelectionPref; 3] = [
+    CodecSelectionPref::Auto,
+    CodecSelectionPref::OfficeClear,
+    CodecSelectionPref::UltraLowLatency,
+];
+
+/// 画质模式标题。
+pub fn codec_pref_label(pref: CodecSelectionPref) -> &'static str {
+    match pref {
+        CodecSelectionPref::OfficeClear => "办公清晰",
+        CodecSelectionPref::UltraLowLatency => "游戏模式",
+        CodecSelectionPref::Auto | CodecSelectionPref::Manual(_) => "自动均衡",
+    }
+}
+
+/// 画质模式说明副文。
+pub fn codec_pref_hint(pref: CodecSelectionPref) -> &'static str {
+    match pref {
+        CodecSelectionPref::OfficeClear => "优先文字清晰度，推荐开启静止画面无损锐化",
+        CodecSelectionPref::UltraLowLatency => {
+            "优先最低硬件延迟与满帧跟手，已自动暂停静止画面无损锐化"
+        }
+        CodecSelectionPref::Auto | CodecSelectionPref::Manual(_) => {
+            "按网络与刷新率自动平衡画质与延迟"
+        }
+    }
+}
+
+/// 高刷门槛与 H.264 硬编甜点像素率阈值（对齐 macOS）。
+const HIGH_REFRESH_FPS_THRESHOLD: u32 = 90;
+const H264_HIGH_REFRESH_MAX_PIXEL_RATE: u64 = 280_000_000;
+
+/// 判断目标流参数是否落在指定编码器的高刷甜点以内。
+pub fn is_within_high_refresh_sweet_spot(
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: Option<&str>,
+) -> bool {
+    if fps < HIGH_REFRESH_FPS_THRESHOLD || width == 0 || height == 0 {
+        return true;
+    }
+    let lower = codec.unwrap_or("h264").trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "hevc" | "h265" | "av1") {
+        return true;
+    }
+    u64::from(width) * u64::from(height) * u64::from(fps) <= H264_HIGH_REFRESH_MAX_PIXEL_RATE
+}
+
+/// 格式化分辨率预设在菜单中的标注后缀（原生 / 高刷推荐 / 建议 HEVC / 高负载）。
+pub fn preset_option_label(preset: &DisplayPreset, quality: &QualityState) -> String {
+    let mut text = preset.label.clone();
+    if preset.is_native && !text.contains("原生") {
+        text.push_str(" · 原生");
+    } else if quality.fps >= HIGH_REFRESH_FPS_THRESHOLD {
+        let cur_codec = quality.codec.as_deref();
+        if !is_within_high_refresh_sweet_spot(preset.width, preset.height, quality.fps, cur_codec) {
+            let can_hevc = quality
+                .supported_codecs
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("hevc"))
+                && quality.client_supports_hevc;
+            if matches!(cur_codec, Some("h264") | None) && can_hevc {
+                text.push_str(" · 建议 HEVC");
+            } else {
+                text.push_str(" · 高负载");
+            }
+        }
+    }
+    text
+}
+
+/// 结合 Compute-BWE 算力降档原因与 H.264 高刷甜点阈值生成提示语。
+pub fn adaptive_advisory_notice(quality: &QualityState) -> Option<String> {
+    if let Some(reason) = quality.adaptive_reason.as_deref().filter(|s| !s.is_empty()) {
+        if reason == "encode_overload_fps" {
+            return Some(match quality.requested_fps.filter(|&rf| rf > quality.fps) {
+                Some(rf) => format!(
+                    "被控端编码算力吃紧，帧率已自适应调整：{} fps → {} fps",
+                    rf, quality.fps
+                ),
+                None => format!("被控端编码算力吃紧，帧率已自适应调整至 {} fps", quality.fps),
+            });
+        }
+        if reason == "encode_overload_res" {
+            return Some(match (quality.requested_width, quality.requested_height) {
+                (Some(rw), Some(rh)) => format!(
+                    "被控端编码算力吃紧，流分辨率已自适应调整：{}×{} → {}×{}",
+                    rw, rh, quality.width, quality.height
+                ),
+                _ => format!(
+                    "被控端编码算力吃紧，流分辨率已自适应调整至 {}×{}",
+                    quality.width, quality.height
+                ),
+            });
+        }
+    }
+    if quality.width > 0
+        && quality.height > 0
+        && !is_within_high_refresh_sweet_spot(
+            quality.width,
+            quality.height,
+            quality.fps,
+            quality.codec.as_deref(),
+        )
+    {
+        let can_hevc = quality
+            .supported_codecs
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("hevc"))
+            && quality.client_supports_hevc;
+        return Some(if can_hevc {
+            "当前 H.264 超出高刷甜点，切换 HEVC 可跑满高刷帧率".to_string()
+        } else {
+            "当前 H.264 在此分辨率高刷下受硬编限制，追求满帧建议降低分辨率".to_string()
+        });
+    }
+    None
+}
+
+/// 内置 6 组防窥屏保预设（与 macOS `PRESET_LABELS` 一致）。
+pub const PRIVACY_PRESETS: [(&str, &str); 6] = [
+    ("preset-1", "守护深蓝"),
+    ("preset-2", "深邃星空"),
+    ("preset-3", "静谧森绿"),
+    ("preset-4", "极光紫夜"),
+    ("preset-5", "极简石墨"),
+    ("preset-6", "纯黑防窥"),
+];
+
+/// 系统快捷键例外项定义：开启全局转发时，勾选的键组仍保留在本地响应。
+pub struct ShortcutExceptionItem {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub key_display: &'static str,
+    pub normalized_match: &'static str,
+}
+
+/// Windows 控制端可配置保留在本地的系统快捷键目录。
+pub const SHORTCUT_CATALOG: [ShortcutExceptionItem; 8] = [
+    ShortcutExceptionItem {
+        id: "alt+tab",
+        label: "切换本机应用窗口",
+        key_display: "Alt + Tab",
+        normalized_match: "alt+tab",
+    },
+    ShortcutExceptionItem {
+        id: "win+tab",
+        label: "任务视图 / 虚拟桌面",
+        key_display: "Win + Tab",
+        normalized_match: "meta+tab",
+    },
+    ShortcutExceptionItem {
+        id: "win+d",
+        label: "显示或隐藏本机桌面",
+        key_display: "Win + D",
+        normalized_match: "meta+keyd",
+    },
+    ShortcutExceptionItem {
+        id: "win+l",
+        label: "锁定当前本机桌面",
+        key_display: "Win + L",
+        normalized_match: "meta+keyl",
+    },
+    ShortcutExceptionItem {
+        id: "alt+f4",
+        label: "关闭当前焦点窗口",
+        key_display: "Alt + F4",
+        normalized_match: "alt+f4",
+    },
+    ShortcutExceptionItem {
+        id: "win+r",
+        label: "打开本机运行框",
+        key_display: "Win + R",
+        normalized_match: "meta+keyr",
+    },
+    ShortcutExceptionItem {
+        id: "ctrl+shift+escape",
+        label: "打开本机任务管理器",
+        key_display: "Ctrl + Shift + Esc",
+        normalized_match: "ctrl+shift+escape",
+    },
+    ShortcutExceptionItem {
+        id: "win+space",
+        label: "切换本机输入法",
+        key_display: "Win + Space",
+        normalized_match: "meta+space",
+    },
+];
+
+/// 将前端组合键签名（如当前修饰位 + DOM 键码）标准化为与 `SHORTCUT_CATALOG` 匹配的文本。
+pub fn normalize_shortcut_signature(modifiers: u8, dom_code: &str) -> String {
+    let mut parts = Vec::new();
+    if modifiers & 1 != 0 {
+        parts.push("ctrl");
+    }
+    if modifiers & 2 != 0 {
+        parts.push("shift");
+    }
+    if modifiers & 4 != 0 {
+        parts.push("alt");
+    }
+    if modifiers & 8 != 0 {
+        parts.push("meta");
+    }
+    let key_lower = dom_code.trim().to_ascii_lowercase();
+    if !matches!(
+        key_lower.as_str(),
+        "controlleft"
+            | "controlright"
+            | "shiftleft"
+            | "shiftright"
+            | "altleft"
+            | "altright"
+            | "metaleft"
+            | "metaright"
+    ) {
+        parts.push(key_lower.as_str());
+    }
+    parts.join("+")
+}
+
+/// 外设子菜单中的常用快捷组合键定义（按目标操作系统切换提示与编码序列）。
+pub const QUICK_COMBOS: [(&str, &str, &str, &[&str]); 5] = [
+    ("win_run", "打开运行 / 搜索", "Win+R", &["MetaLeft", "KeyR"]),
+    ("alt_tab", "切换远端应用", "Alt+Tab", &["AltLeft", "Tab"]),
+    (
+        "task_mgr",
+        "远端任务管理器",
+        "Ctrl+Shift+Esc",
+        &["ControlLeft", "ShiftLeft", "Escape"],
+    ),
+    ("alt_f4", "关闭远端当前窗口", "Alt+F4", &["AltLeft", "F4"]),
+    ("win_lock", "锁定远端桌面", "Win+L", &["MetaLeft", "KeyL"]),
+];
+
+/// 按顺序生成按下并在逆序释放的一组键盘事件，用于快捷发送远端组合键。
+pub fn build_combo_key_sequence(dom_keys: &[&str]) -> Vec<rc_input::InputEvent> {
+    let mut events = Vec::new();
+    let mut pressed_stack: Vec<(u16, u8)> = Vec::new();
+    let mut modifiers: u8 = 0;
+    for &dom in dom_keys {
+        let Some(scancode) = input_bridge::scancode_for(dom) else {
+            continue;
+        };
+        let mod_bit = match dom {
+            "ControlLeft" | "ControlRight" => 1,
+            "ShiftLeft" | "ShiftRight" => 2,
+            "AltLeft" | "AltRight" => 4,
+            "MetaLeft" | "MetaRight" => 8,
+            _ => 0,
+        };
+        modifiers |= mod_bit;
+        events.push(rc_input::InputEvent::Key {
+            scancode,
+            pressed: true,
+            modifiers,
+        });
+        pressed_stack.push((scancode, mod_bit));
+    }
+    for (scancode, mod_bit) in pressed_stack.into_iter().rev() {
+        modifiers &= !mod_bit;
+        events.push(rc_input::InputEvent::Key {
+            scancode,
+            pressed: false,
+            modifiers,
+        });
+    }
+    events
 }
 
 /// 连接阶段中文文案。
@@ -1008,13 +1649,6 @@ pub fn app_version_text(app_version: &str, arch: &str) -> String {
     }
 }
 
-/// 复用检查：会话桥 spawn 必须拿到 `ConnectGrant`，此处确保字段语义
-/// 未漂移（编译期断言级别轻量检查）。
-#[allow(dead_code)]
-fn grant_is_relay_capable(grant: &ConnectGrant) -> bool {
-    !grant.relay_addr.is_empty()
-}
-
 /// 会话句柄装饰：统一断开 / 重连语义（App 直接持有 [`SessionHandle`]）。
 pub fn disconnect(handle: &SessionHandle) {
     handle.send(rc_client_core::session_bridge::SessionCommand::Disconnect);
@@ -1092,8 +1726,10 @@ mod tests {
     #[test]
     fn fps_candidates_filter_by_max() {
         assert_eq!(fps_candidates(240), vec![30, 60, 90, 120, 144, 240]);
+        assert_eq!(fps_candidates(165), vec![30, 60, 90, 120, 144, 165]);
+        assert_eq!(fps_candidates(75), vec![30, 60, 75]);
         assert_eq!(fps_candidates(60), vec![30, 60]);
-        assert_eq!(fps_candidates(0), vec![30, 60, 90, 120, 144, 240]); // 未上报 → 全量
+        assert_eq!(fps_candidates(0), vec![30, 60, 90, 120, 144]); // 未上报 → 默认五档
     }
 
     #[test]
@@ -1275,6 +1911,7 @@ mod tests {
             height: 0,
             hotspot_x: 0,
             hotspot_y: 0,
+            scale_pct: 0,
             rgba_b64: None,
         }
     }
@@ -1338,12 +1975,14 @@ mod tests {
             height: 1,
             hotspot_x: 1,
             hotspot_y: 0,
+            scale_pct: 200,
             rgba_b64: Some(rc_client_core::display_ctrl::base64_encode(&[
                 255, 0, 0, 255, 0, 255, 0, 128,
             ])),
         };
         let cursor = RemoteCursor::from_update(&update).expect("光标形状状态");
         assert_eq!(cursor.shape_id, 9);
+        assert_eq!(cursor.scale_pct, 200);
         let image = cursor.image().expect("位图");
         assert_eq!(
             (image.width, image.height, image.hotspot_x, image.hotspot_y),
@@ -1366,6 +2005,25 @@ mod tests {
             mode: "smart".into()
         })
         .is_none());
+    }
+
+    #[test]
+    fn remote_cursor_scales_bitmap_across_dpi() {
+        let update = SessionUpdate::CursorShapeState {
+            visible: true,
+            has_custom_shape: true,
+            shape_id: 11,
+            width: 4,
+            height: 4,
+            hotspot_x: 2,
+            hotspot_y: 2,
+            scale_pct: 200,
+            rgba_b64: Some(rc_client_core::display_ctrl::base64_encode(&[255; 64])),
+        };
+        let cursor = RemoteCursor::from_update(&update).expect("光标形状状态");
+        let scaled = cursor.scaled_image(100).expect("缩放位图");
+        assert_eq!((scaled.width, scaled.height), (2, 2));
+        assert_eq!((scaled.hotspot_x, scaled.hotspot_y), (1, 1));
     }
 
     #[test]
@@ -1497,6 +2155,9 @@ mod tests {
             transport: "TCP Relay".into(),
             mtls_active: true,
             watch_only: false,
+            local_ip: None,
+            remote_ip: None,
+            peer_cert_fingerprint: None,
         };
         assert_eq!(
             view_state_of(&ended, &current),
@@ -1710,5 +2371,110 @@ mod tests {
         let (x, y) = normalize_in_video(500.0, 250.0, 1000.0, 500.0, None);
         assert!((32766..=32769).contains(&x), "x={x}");
         assert!((32766..=32769).contains(&y), "y={y}");
+    }
+
+    #[test]
+    fn data_url_image_decodes_and_saves_snapshot() {
+        let b64 = rc_client_core::display_ctrl::base64_encode(b"\xff\xd8\xff\xe0test");
+        let url = format!("data:image/jpeg;base64,{b64}");
+        assert_eq!(
+            parse_data_url_image(&url).as_deref(),
+            Some(&b"\xff\xd8\xff\xe0test"[..])
+        );
+        assert!(parse_data_url_image("data:text/plain;base64,QQ==").is_none());
+        assert!(parse_data_url_image("not-a-data-url").is_none());
+
+        let temp =
+            std::env::temp_dir().join(format!("rc-win-wallpaper-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let mut prefs = app_prefs::AppPrefs::default();
+        let saved = save_device_wallpaper_snapshot(&mut prefs, "419450905", &url, &temp)
+            .expect("壁纸快照应写入成功");
+        assert!(temp.join(&saved).is_file());
+        assert_eq!(
+            prefs
+                .device_snapshots
+                .get("419450905")
+                .and_then(|s| s.wallpaper_file.as_deref()),
+            Some(saved.as_str())
+        );
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn signal_level_and_network_popover_model_match_thresholds() {
+        assert_eq!(
+            compute_signal_level(false, false, None, None),
+            NetworkSignalLevel::Offline
+        );
+        assert_eq!(
+            compute_signal_level(false, true, Some(10.0), Some(0.0)),
+            NetworkSignalLevel::Poor
+        );
+        assert_eq!(
+            compute_signal_level(true, false, Some(22.0), Some(0.2)),
+            NetworkSignalLevel::Good
+        );
+        assert_eq!(
+            compute_signal_level(true, false, Some(45.0), Some(0.0)),
+            NetworkSignalLevel::Warn
+        );
+        assert_eq!(
+            compute_signal_level(true, false, Some(120.0), Some(0.5)),
+            NetworkSignalLevel::Poor
+        );
+
+        let view = SessionView::Negotiated {
+            width: 3024,
+            height: 1964,
+            fps: 120,
+            backend: "mf+d3d11".into(),
+            transport: "UDP LAN".into(),
+            mtls_active: true,
+            watch_only: false,
+            local_ip: Some("192.168.1.10".into()),
+            remote_ip: Some("192.168.1.20".into()),
+            peer_cert_fingerprint: Some("ABCD".into()),
+        };
+        let hud = HudSnapshot {
+            elapsed: "00:05:10".into(),
+            transport: "UDP LAN",
+            fps: 120.0,
+            bitrate_kbps: 24_000.0,
+            rtt_ms: Some(4.2),
+            frame_ms: Some(8.3),
+            loss_pct: 0.0,
+            resolution: "3024x1964".into(),
+            resolution_label: "1512×982 HiDPI (3024×1964)".into(),
+            display_width: 1512,
+            display_height: 982,
+            display_hidpi: true,
+        };
+        let q = QualityState {
+            codec: Some("hevc".into()),
+            capture_backend: Some("DXGI".into()),
+            encoder_hardware: Some(true),
+            adaptive_reason: Some("encode_overload_fps".into()),
+            requested_fps: Some(120),
+            fps: 90,
+            ..Default::default()
+        };
+        let model = build_network_popover_model(&view, Some(&hud), &q);
+        assert_eq!(model.level, NetworkSignalLevel::Good);
+        assert_eq!(model.channel_text, "UDP 局域网直连");
+        assert_eq!(model.hw_codec_text, "硬编/硬解");
+        assert_eq!(model.codec_mode_text, "H265");
+        assert_eq!(model.capture_text, "DXGI");
+        let rich = format_hud_rich(&hud, Some("hevc"));
+        assert!(rich.contains("1512×982 HiDPI · 3024×1964 · H265"));
+        let notice = adaptive_advisory_notice(&q).expect("应生成算力降帧提示");
+        assert!(notice.contains("120 fps → 90 fps"));
+        assert_eq!(fps_option_label(144, 144), "144 fps · 屏幕原生");
+        let seq = build_combo_key_sequence(&["ControlLeft", "ShiftLeft", "Escape"]);
+        assert_eq!(seq.len(), 6);
+        assert_eq!(
+            normalize_shortcut_signature(1 | 2, "Escape"),
+            "ctrl+shift+escape"
+        );
     }
 }

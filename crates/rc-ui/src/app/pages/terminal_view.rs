@@ -524,6 +524,7 @@ impl App {
             mouse_mode: Some("smart".to_string()),
             displays: vec![(0, "显示器 1".to_string()), (1, "显示器 2".to_string())],
             active_display_id: 0,
+            ..Default::default()
         };
         self.quality_fps_options = vec![30, 60, 120];
         self.sync_quality_menu()?;

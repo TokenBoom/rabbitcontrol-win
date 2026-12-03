@@ -17,10 +17,11 @@ use super::chrome::Modal;
 
 /// 锁定期间禁用的控件：设置页的开关与输入、本设备卡片上和验证有关的控件。
 /// 日志的「打开目录 / 导出 / 清空」不在其中——它们不改设置。
-const LOCKED_CONTROLS: [&str; 27] = [
+const LOCKED_CONTROLS: [&str; 28] = [
     "HostSwitch",
     "AssistRotateCode",
     "AssistVerifySettings",
+    "AssistRefreshIdBtn",
     "HostVerifyMode",
     "HostVerifyPassword",
     "HostVerifySaveButton",
@@ -473,7 +474,7 @@ impl App {
 
     /// 把验证码刷到本设备卡片上（打码规则见 [`host_code_text`]）。
     pub(crate) fn refresh_host_code(&mut self) -> Result<()> {
-        let custom = self.host_verify_custom.unwrap_or(false);
+        let mode = self.host_verify_mode.unwrap_or(HostVerifyUiMode::TempCode);
         let password_set = {
             let prefs = self.prefs.lock().unwrap();
             prefs
@@ -482,17 +483,17 @@ impl App {
                 .is_some_and(|password| !password.is_empty())
         };
         let (text, hint) = host_code_text(
-            custom,
+            mode,
             password_set,
             &self.host_rt.temp_code,
             self.client_lock.host_code_revealed,
         );
         self.label("HostCode", &text)?;
         self.label("HostCodeHint", hint)?;
-        // 只有临时验证码能看明文：自定义密码保存后不在界面上回显
+        // 只有临时验证码能看明文：自定义密码或无密码审批模式不展示明文切换眼睛
         self.set_visible(
             "AssistCodeEye",
-            !custom && !self.host_rt.temp_code.is_empty(),
+            mode == HostVerifyUiMode::TempCode && !self.host_rt.temp_code.is_empty(),
         )
     }
 
@@ -523,30 +524,38 @@ impl App {
 
 /// 本设备卡片上验证码那一行显示什么、下面那句说明是什么。
 ///
-/// - 自定义密码模式：设了就打码，没设提示去设置；说明密码是固定的；
-/// - 临时验证码模式：被控没开时是占位；开了默认打码，点眼睛才明文。
+/// - 临时验证码模式：被控没开时是占位；开了默认打码，点眼睛才明文；
+/// - 自定义密码模式：设了就打码，没设提示去设置；
+/// - 无密码审批模式：不生成也不要求密码，连接需经机主弹窗审批。
 fn host_code_text(
-    custom: bool,
+    mode: HostVerifyUiMode,
     password_set: bool,
     temp_code: &str,
     revealed: bool,
 ) -> (String, &'static str) {
     const TEMP_HINT: &str = "每次远程控制结束后自动刷新";
-    if custom {
-        let text = if password_set {
-            MASKED.to_string()
-        } else {
-            "未设置".to_string()
-        };
-        return (text, "密码固定不变，验证通过后自动接受连接");
-    }
-    if temp_code.is_empty() {
-        return ("开启后显示".to_string(), TEMP_HINT);
-    }
-    if revealed {
-        (temp_code.to_string(), TEMP_HINT)
-    } else {
-        (MASKED.to_string(), TEMP_HINT)
+    match mode {
+        HostVerifyUiMode::CustomPassword => {
+            let text = if password_set {
+                MASKED.to_string()
+            } else {
+                "未设置".to_string()
+            };
+            (text, "密码固定不变，验证通过后自动接受连接")
+        }
+        HostVerifyUiMode::ApprovalOnly => (
+            "无密码（需审批）".to_string(),
+            "对方发起远程连接需经本机弹窗同意后才接入",
+        ),
+        HostVerifyUiMode::TempCode => {
+            if temp_code.is_empty() {
+                ("开启后显示".to_string(), TEMP_HINT)
+            } else if revealed {
+                (temp_code.to_string(), TEMP_HINT)
+            } else {
+                (MASKED.to_string(), TEMP_HINT)
+            }
+        }
     }
 }
 
@@ -561,7 +570,10 @@ fn unlock_failure_text(failed: u32, penalty_secs: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_code_text, unlock_failure_text, Action, ClientLock, ECHO_WINDOW_TICKS};
+    use super::{
+        host_code_text, unlock_failure_text, Action, ClientLock, HostVerifyUiMode,
+        ECHO_WINDOW_TICKS,
+    };
 
     #[test]
     fn only_lock_echoes_inside_the_window_are_silenced() {
@@ -587,29 +599,39 @@ mod tests {
     #[test]
     fn temp_code_is_masked_until_revealed() {
         assert_eq!(
-            host_code_text(false, false, "", false),
+            host_code_text(HostVerifyUiMode::TempCode, false, "", false),
             ("开启后显示".to_string(), "每次远程控制结束后自动刷新"),
             "被控没开：占位"
         );
         assert_eq!(
-            host_code_text(false, false, "ABCD1234", false).0,
+            host_code_text(HostVerifyUiMode::TempCode, false, "ABCD1234", false).0,
             "••••••••",
             "默认打码"
         );
-        assert_eq!(host_code_text(false, false, "ABCD1234", true).0, "ABCD1234");
+        assert_eq!(
+            host_code_text(HostVerifyUiMode::TempCode, false, "ABCD1234", true).0,
+            "ABCD1234"
+        );
     }
 
     #[test]
-    fn custom_password_never_shows_in_plain_text() {
+    fn custom_password_and_approval_only_modes_match_policy() {
         assert_eq!(
-            host_code_text(true, true, "ABCD1234", true),
+            host_code_text(HostVerifyUiMode::CustomPassword, true, "ABCD1234", true),
             (
                 "••••••••".to_string(),
                 "密码固定不变，验证通过后自动接受连接"
             ),
             "自定义密码模式下即使眼睛开着也不回显，也不用临时码"
         );
-        assert_eq!(host_code_text(true, false, "ABCD1234", false).0, "未设置");
+        assert_eq!(
+            host_code_text(HostVerifyUiMode::CustomPassword, false, "ABCD1234", false).0,
+            "未设置"
+        );
+        assert_eq!(
+            host_code_text(HostVerifyUiMode::ApprovalOnly, false, "ABCD1234", true).0,
+            "无密码（需审批）"
+        );
     }
 
     #[test]

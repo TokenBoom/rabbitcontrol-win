@@ -4,7 +4,7 @@
 //!
 //! - 界面线程（调用 [`run`] 的线程）：只跑消息循环，持有托盘图标与审批窗，
 //!   从不等待引擎；
-//! - 引擎线程：每 100ms 驱动一次引擎，并处理界面线程发来的命令；
+//! - 引擎线程：每 50ms 驱动一次引擎，并处理界面线程发来的命令；
 //! - 管道线程：应答主界面 / 诊断工具的请求。
 //!
 //! 任何线程都不在持有引擎锁时去碰窗口；窗口里发生的事一律变成 [`Command`]
@@ -44,8 +44,8 @@ const TIMER_APPROVAL: usize = 1;
 /// 一次性定时器：调试用，到点弹出托盘菜单。
 const TIMER_DEMO_TRAY_MENU: usize = 2;
 static DEMO_TRAY_MENU_AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-/// 引擎驱动周期。
-const TICK: Duration = Duration::from_millis(100);
+/// 引擎驱动周期（与 UI 节拍对齐 50ms）。
+const TICK: Duration = Duration::from_millis(50);
 
 /// 界面线程发给引擎线程的命令。
 #[derive(Debug)]
@@ -332,8 +332,8 @@ fn apply(engine: &mut Engine, command: Command) -> Vec<EngineEvent> {
             engine.respond_approval(generation, accept)
         }
         Command::Disconnect => {
-            engine.disconnect_client();
-            Vec::new()
+            let _ = engine.disconnect_controllers(None);
+            vec![EngineEvent::StateChanged]
         }
         Command::Quit => Vec::new(),
     }
@@ -500,6 +500,11 @@ fn on_tray_menu(state: &UiState, hwnd: HWND, at: Option<(i32, i32)>) {
             device_code: snapshot.device_id.clone(),
             temp_code: snapshot.temp_code.clone(),
             status: tray::status_text(view, snapshot.connected_peer.as_deref()),
+            active_controllers: snapshot
+                .active_controllers
+                .iter()
+                .map(tray::format_controller_menu_label)
+                .collect(),
         },
     );
     let Some(command) = command else {
@@ -534,6 +539,16 @@ fn on_tray_menu(state: &UiState, hwnd: HWND, at: Option<(i32, i32)>) {
             let _ = state.commands.send(Command::Disconnect);
         }
         TrayCommand::Quit => {
+            if let Some(gui) = crate::gui_probe::find_gui_window() {
+                unsafe {
+                    let _ = PostMessageW(
+                        gui,
+                        rc_appcore::agent_ipc::GUI_QUIT_MSG,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
             let _ = state.commands.send(Command::Quit);
         }
     }

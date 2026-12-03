@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod media_caps;
+mod net_iface_win;
 
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
@@ -205,6 +206,43 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
         rc_capture_win::lock_screen_now()
     }
 
+    fn current_system_username(&self) -> Option<String> {
+        rc_win32core::auth_win::current_system_username()
+    }
+
+    fn verify_system_password(
+        &self,
+        username: Option<&str>,
+        password: &str,
+    ) -> std::result::Result<bool, String> {
+        rc_win32core::auth_win::verify_system_password(username, password)
+    }
+
+    fn set_privacy_curtain(
+        &self,
+        mode: &str,
+        preset: &str,
+        custom_image_bytes: Option<&[u8]>,
+    ) -> std::result::Result<(), String> {
+        rc_win32core::privacy_curtain::set_privacy_curtain(mode, preset, custom_image_bytes)
+    }
+
+    fn clear_privacy_curtain(&self) {
+        rc_win32core::privacy_curtain::clear_privacy_curtain();
+    }
+
+    fn set_host_system_muted(&self, muted: bool) -> std::result::Result<bool, String> {
+        rc_audio_win::set_host_system_muted(muted)
+    }
+
+    fn restore_host_system_audio(&self) {
+        rc_audio_win::restore_host_system_audio();
+    }
+
+    fn clear_host_audio_snapshot(&self) {
+        rc_audio_win::clear_host_audio_snapshot();
+    }
+
     // 被控端「熄屏 / 锁屏就不出帧」的三个钩子（DXGI 桌面复制的出帧前提，见
     // `rc_capture_win::dxgi` 模块文档）：core 在建会话管线前唤醒显示器、
     // 会话中每 250ms 巡检锁屏并告知控制端、熄屏且未锁屏时自动唤醒。
@@ -308,6 +346,7 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
                 height: 0,
                 hotspot_x: 0,
                 hotspot_y: 0,
+                scale_pct: 0,
                 bgra: Vec::new(),
             });
         }
@@ -323,8 +362,13 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
             height: image.height,
             hotspot_x: image.hotspot_x,
             hotspot_y: image.hotspot_y,
+            scale_pct: rc_win32core::cursor::system_dpi_scale_pct(),
             bgra: image.bgra,
         })
+    }
+
+    fn display_max_refresh_hz(&self, display_id: Option<u32>) -> Option<u32> {
+        rc_capture_win::display_max_refresh_hz(display_id)
     }
 
     /// 上报的应用版本：本工作区的版本号（登录、信令注册、更新检测都用它）。
@@ -356,6 +400,7 @@ pub fn register_all() {
     let _ = rc_audio_win::register();
     let _ = rc_clipboard_win::register();
     let _ = rc_client_core::platform::register_platform_hooks(Arc::new(WinClientPlatformHooks));
+    net_iface_win::register();
     register_outbound_interface_binder();
 }
 

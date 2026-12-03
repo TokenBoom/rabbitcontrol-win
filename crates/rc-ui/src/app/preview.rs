@@ -104,6 +104,17 @@ impl App {
     }
 
     fn preview_row(&self, index: usize) -> windows::core::Result<FrameworkElement> {
+        let mut cursor = index;
+        for panel_name in ["P3DesktopList", "P3MobileList"] {
+            if let Some(host) = self.find_opt::<StackPanel>(panel_name) {
+                let children = super::panel_children(&host)?;
+                let len = children.Size()? as usize;
+                if cursor < len {
+                    return children.GetAt(cursor as u32)?.cast();
+                }
+                cursor -= len;
+            }
+        }
         let host: StackPanel = self.find("DeviceListHost")?;
         let children = super::panel_children(&host)?;
         children.GetAt(index as u32)?.cast()
@@ -134,6 +145,7 @@ impl App {
             height: SIZE,
             hotspot_x: 0,
             hotspot_y: 0,
+            scale_pct: 0,
             rgba_b64: Some(rc_client_core::display_ctrl::base64_encode(&rgba)),
         };
         // 标识按像素算，和被控端报的口径一致
@@ -157,15 +169,9 @@ impl App {
             Self::preview_state(&control, state, false);
         }
         let rows: Vec<usize> = std::mem::take(&mut self.preview_rows);
-        if let Some(host) = self.find_opt::<StackPanel>("DeviceListHost") {
-            for index in rows {
-                if let Ok(children) = super::panel_children(&host) {
-                    if let Ok(row) = children.GetAt(index as u32) {
-                        if let Ok(row) = row.cast::<FrameworkElement>() {
-                            let _ = crate::ui::widgets::set_row_hover(&row, false);
-                        }
-                    }
-                }
+        for index in rows {
+            if let Ok(row) = self.preview_row(index) {
+                let _ = crate::ui::widgets::set_row_hover(&row, false);
             }
         }
     }

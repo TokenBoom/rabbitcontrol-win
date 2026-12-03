@@ -28,12 +28,13 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GetBestInterface, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-    GAA_FLAG_SKIP_MULTICAST, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IP_ADAPTER_ADDRESSES_LH,
+    GAA_FLAG_SKIP_MULTICAST, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_SOFTWARE_LOOPBACK,
+    IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
 };
 use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_IF_CONNECTION_DEDICATED};
 use windows::Win32::Networking::WinSock::{
-    setsockopt, AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
-    IP_UNICAST_IF, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
+    setsockopt, IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6,
+    IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
@@ -186,6 +187,29 @@ pub fn primary_mac_address() -> Option<String> {
     None
 }
 
+/// `02:00:00:00:00:00` 为部分虚拟网卡/隐私打码产生的无效占位 MAC，需精确拦截，
+/// 同时放行其它合法 LAA 单播网卡地址。
+fn is_placeholder_mac_bytes(mac: &[u8]) -> bool {
+    mac == [0x02, 0x00, 0x00, 0x00, 0x00, 0x00]
+}
+
+/// 字符串形式的占位 MAC 判断（支持冒号与短横线分隔，大小写不敏感）。
+pub fn is_placeholder_mac_str(mac: &str) -> bool {
+    let trimmed = mac.trim();
+    trimmed.eq_ignore_ascii_case("02:00:00:00:00:00")
+        || trimmed.eq_ignore_ascii_case("02-00-00-00-00-00")
+}
+
+/// 清洗设备上报的 MAC 地址展示值：空值或占位 MAC 统一视为空串。
+pub fn sanitize_mac_address(mac: &str) -> &str {
+    let trimmed = mac.trim();
+    if trimmed.is_empty() || is_placeholder_mac_str(trimmed) {
+        ""
+    } else {
+        trimmed
+    }
+}
+
 /// 在 `GetAdaptersAddresses` 刚写好的链表里挑主网卡的 MAC。
 ///
 /// # Safety
@@ -207,7 +231,8 @@ unsafe fn pick_mac(head: *const IP_ADAPTER_ADDRESSES_LH) -> Option<String> {
                     && adapter.PhysicalAddressLength == 6
                     && (!require_gateway || !adapter.FirstGatewayAddress.is_null())
                     && mac.iter().any(|byte| *byte != 0)
-                    && mac[0] & 0x01 == 0;
+                    && mac[0] & 0x01 == 0
+                    && !is_placeholder_mac_bytes(mac);
                 if usable {
                     return Some(
                         mac.iter()
@@ -252,6 +277,145 @@ pub fn interface_index_for_ip(ip: IpAddr) -> Option<u32> {
         }
     }
     None
+}
+
+/// 活跃非回环网络接口的原始采集描述。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredAdapter {
+    /// 合法 UTF-8 接口名称（优先取友好名称）。
+    pub name: String,
+    /// 操作系统接口索引（非零有效）。
+    pub index: Option<u32>,
+    /// 接口上可用的有效单播 IPv4 地址（排除回环与链路本地）。
+    pub ipv4s: Vec<Ipv4Addr>,
+    /// 接口上可用的全球单播 IPv6 地址（仅保留 `2000::/3`）。
+    pub global_ipv6s: Vec<Ipv6Addr>,
+    /// 是否属于系统隧道接口。
+    pub is_tunnel: bool,
+    /// 是否属于专用有线或无线物理网卡。
+    pub is_physical_candidate: bool,
+}
+
+/// 枚举当前所有处于启用状态的非回环网卡，供上层进行四层路由分类与出向绑定。
+pub fn discover_active_adapters() -> Vec<DiscoveredAdapter> {
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let family = AF_UNSPEC.0 as u32;
+    let mut size: u32 = 0;
+    // 首次调用仅查询所需缓冲区长度
+    unsafe {
+        GetAdaptersAddresses(family, flags, None, None, &mut size);
+    }
+    for _ in 0..3 {
+        if size == 0 {
+            return Vec::new();
+        }
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let head = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // 缓冲区按系统要求大小与 8 字节对齐分配
+        let status = unsafe { GetAdaptersAddresses(family, flags, None, Some(head), &mut size) };
+        if status == ERROR_SUCCESS.0 {
+            return unsafe { collect_active_adapters(head) };
+        }
+        if status != ERROR_BUFFER_OVERFLOW.0 {
+            return Vec::new();
+        }
+    }
+    Vec::new()
+}
+
+/// 从以 NUL 结尾的 UTF-16 指针读取字符串。
+///
+/// # Safety
+///
+/// 当指针非空时，必须指向以 NUL 结尾的合法只读宽字符缓冲区。
+unsafe fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 1024 && *ptr.0.add(len) != 0 {
+        len += 1;
+    }
+    let slice = std::slice::from_raw_parts(ptr.0, len);
+    String::from_utf16_lossy(slice).trim().to_string()
+}
+
+/// 收集成功写入的网卡链表中的活跃非回环接口。
+///
+/// # Safety
+///
+/// 调用前必须确保链表头指针指向刚刚成功的系统枚举缓冲区。
+unsafe fn collect_active_adapters(head: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<DiscoveredAdapter> {
+    const IF_TYPE_PPP_VAL: u32 = 23;
+    let mut out = Vec::new();
+    let mut current = head;
+    while !current.is_null() {
+        let adapter = unsafe { &*current };
+        current = adapter.Next;
+        if adapter.OperStatus != IfOperStatusUp || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+            continue;
+        }
+        let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+        let index = (if_index != 0).then_some(if_index);
+        let mut name = unsafe { pwstr_to_string(adapter.FriendlyName) };
+        if name.is_empty() {
+            name = unsafe { pwstr_to_string(adapter.Description) };
+        }
+        if name.is_empty() {
+            name = match index {
+                Some(idx) => format!("if-{idx}"),
+                None => continue,
+            };
+        }
+
+        let mut ipv4s = Vec::new();
+        let mut global_ipv6s = Vec::new();
+        let mut unicast = adapter.FirstUnicastAddress;
+        while !unicast.is_null() {
+            let address = unsafe { &*unicast };
+            unicast = address.Next;
+            // 仅采纳处于首选状态的单播地址，过滤未就绪或冲突地址
+            if address.DadState != IpDadStatePreferred {
+                continue;
+            }
+            let sockaddr = address.Address.lpSockaddr;
+            if sockaddr.is_null() {
+                continue;
+            }
+            let Some(ip) = (unsafe { sockaddr_ip(sockaddr) }) else {
+                continue;
+            };
+            match ip {
+                IpAddr::V4(v4) => {
+                    if !v4.is_loopback() && !v4.is_link_local() && !ipv4s.contains(&v4) {
+                        ipv4s.push(v4);
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    let is_global = (v6.segments()[0] & 0xe000) == 0x2000;
+                    if is_global && !global_ipv6s.contains(&v6) {
+                        global_ipv6s.push(v6);
+                    }
+                }
+            }
+        }
+        if ipv4s.is_empty() && global_ipv6s.is_empty() {
+            continue;
+        }
+        let is_tunnel = adapter.IfType == IF_TYPE_TUNNEL || adapter.IfType == IF_TYPE_PPP_VAL;
+        let is_physical_candidate = (adapter.IfType == IF_TYPE_ETHERNET_CSMACD
+            || adapter.IfType == IF_TYPE_IEEE80211)
+            && adapter.ConnectionType == NET_IF_CONNECTION_DEDICATED;
+        out.push(DiscoveredAdapter {
+            name,
+            index,
+            ipv4s,
+            global_ipv6s,
+            is_tunnel,
+            is_physical_candidate,
+        });
+    }
+    out
 }
 
 /// 在 `GetAdaptersAddresses` 刚写好的链表里找拥有这个 IP 的网卡索引。
@@ -599,6 +763,35 @@ mod tests {
         assert_eq!(
             rc, SOCKET_ERROR,
             "IPv6 的 IPV6_UNICAST_IF 只认主机字节序（和 IPv4 相反）"
+        );
+    }
+
+    #[test]
+    fn active_adapter_discovery_excludes_loopback_and_malformed_ips() {
+        let adapters = super::discover_active_adapters();
+        for adapter in adapters {
+            assert!(!adapter.name.trim().is_empty());
+            assert!(!adapter.ipv4s.is_empty() || !adapter.global_ipv6s.is_empty());
+            for v4 in adapter.ipv4s {
+                assert!(!v4.is_loopback() && !v4.is_link_local());
+            }
+            for v6 in adapter.global_ipv6s {
+                assert_eq!(v6.segments()[0] & 0xe000, 0x2000);
+            }
+        }
+    }
+
+    #[test]
+    fn placeholder_mac_is_filtered_while_other_laa_unicast_is_kept() {
+        assert!(super::is_placeholder_mac_bytes(&[0x02, 0, 0, 0, 0, 0]));
+        assert!(!super::is_placeholder_mac_bytes(&[
+            0x02, 0x11, 0x22, 0x33, 0x44, 0x55
+        ]));
+        assert_eq!(super::sanitize_mac_address("02:00:00:00:00:00"), "");
+        assert_eq!(super::sanitize_mac_address("02-00-00-00-00-00"), "");
+        assert_eq!(
+            super::sanitize_mac_address("02:11:22:33:44:55"),
+            "02:11:22:33:44:55"
         );
     }
 }

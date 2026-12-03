@@ -886,6 +886,22 @@
     <Setter Property="FontSize" Value="16"/>
     <Setter Property="Template" Value="{StaticResource GhostToggleTemplate}"/>
   </Style>
+  <!-- 带文字的深色幽灵按钮（如顶部「控制中心」入口） -->
+  <Style x:Key="DarkTextGhostButton" TargetType="Button" BasedOn="{StaticResource GhostIconButton}">
+    <Setter Property="Width" Value="Auto"/>
+    <Setter Property="Height" Value="30"/>
+    <Setter Property="Padding" Value="10,0"/>
+    <Setter Property="FontSize" Value="12"/>
+    <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="Foreground" Value="{ThemeResource DarkTextBrush}"/>
+  </Style>
+  <!-- 分段开关（连接模式等紧凑三档选择） -->
+  <Style x:Key="DarkSegmentedButton" TargetType="ToggleButton" BasedOn="{StaticResource SegmentTab}">
+    <Setter Property="Height" Value="26"/>
+    <Setter Property="Padding" Value="10,0"/>
+    <Setter Property="Margin" Value="0"/>
+    <Setter Property="FontSize" Value="12"/>
+  </Style>
   <!-- 分段 tab（终端 / 文件 / 端口）：放在同色更深的凹槽里，选中项浮起来 -->
   <Style x:Key="SegmentTab" TargetType="ToggleButton">
     <Setter Property="Height" Value="28"/>
@@ -1092,6 +1108,54 @@
     <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
     <Setter Property="UseSystemFocusVisuals" Value="False"/>
     <Setter Property="Template" Value="{StaticResource NavTemplate}"/>
+  </Style>
+  <!-- 侧栏分组头：可点击折叠展开，悬停出浅灰底 -->
+  <Style x:Key="SidebarGroupButton" TargetType="Button">
+    <Setter Property="Height" Value="36"/>
+    <Setter Property="Margin" Value="8,2,8,2"/>
+    <Setter Property="Padding" Value="10,0"/>
+    <Setter Property="CornerRadius" Value="8"/>
+    <Setter Property="Background" Value="{ThemeResource NavHoverBrush}"/>
+    <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
+    <Setter Property="BorderThickness" Value="0"/>
+    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+    <Setter Property="FontSize" Value="13"/>
+    <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="Template">
+      <Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Grid x:Name="Root">
+            <VisualStateManager.VisualStateGroups>
+              <VisualStateGroup x:Name="CommonStates">
+                <VisualState x:Name="Normal">
+                  <Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.14"/>
+                  </Storyboard>
+                </VisualState>
+                <VisualState x:Name="PointerOver">
+                  <Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08"/>
+                  </Storyboard>
+                </VisualState>
+                <VisualState x:Name="Pressed">
+                  <Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.04"/>
+                  </Storyboard>
+                </VisualState>
+                <VisualState x:Name="Disabled">
+                  <Storyboard>
+                    <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="Opacity" To="0.4" Duration="0"/>
+                  </Storyboard>
+                </VisualState>
+              </VisualStateGroup>
+            </VisualStateManager.VisualStateGroups>
+            <Border x:Name="Hover" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}" Opacity="0"/>
+            <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+          </Grid>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
   </Style>
 
   <!-- ========== 卡片 ========== -->

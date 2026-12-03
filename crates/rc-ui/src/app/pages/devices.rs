@@ -38,9 +38,44 @@ impl App {
         }
         self.devices = devices;
         self.devices_refreshed_tick = Some(self.tick);
+        if self.pending_auto_p1_route && self.page == Page::Devices {
+            let local_id = self.auth.server_config().cached_device_id;
+            if let Some(preferred) = find_preferred_sidebar_device(
+                &self.devices,
+                local_id.as_deref(),
+                &self.online_override,
+            ) {
+                let target = preferred.device_id.clone();
+                self.pending_auto_p1_route = false;
+                self.p1_device_id = Some(target.clone());
+                self.sidebar_selected_device = Some(target);
+                return self.show_page(Page::DeviceDetail);
+            }
+            self.pending_auto_p1_route = false;
+        }
         // 不清 online_override：实时事件可能比 REST 快照更新。
+        self.render_sidebar_devices()?;
         self.render_devices()?;
-        self.render_favorites()
+        self.render_favorites()?;
+        if self.page == Page::DeviceDetail {
+            let local_id = self.auth.server_config().cached_device_id;
+            let valid = self.p1_device_id.as_deref().is_some_and(|id| {
+                let is_local = local_id.as_deref() == Some(id);
+                self.devices
+                    .iter()
+                    .find(|d| d.device_id == id)
+                    .is_some_and(|d| can_enter_device_control_page(d, is_local))
+            });
+            if !valid {
+                self.p1_device_id = None;
+                self.sidebar_selected_device = None;
+                self.page = Page::Devices;
+                let _ = self.show_page(Page::Devices);
+            } else {
+                self.render_p1()?;
+            }
+        }
+        Ok(())
     }
 
     /// 记下一台设备此刻的活跃控制端（空名单 = 没人在控制，从表里去掉）。
@@ -116,12 +151,9 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// 断开一台设备上的远程控制（设备行菜单「断开远程连接」、被控横幅的「断开所有远程」）。
-    ///
-    /// 本机由主界面托管着被控服务，直接让被控服务断开；其它同账号设备经服务端转发请求
-    /// （后台线程，结果见 `Event::DeviceDisconnectFinished`）。两处都只断开连接，不改动
-    /// 那台设备的「允许被控」开关。
+    /// 请求断开设备控制，记录递增 `disconnect_seq` 防晚到回调乱序覆盖状态。
     pub(crate) fn disconnect_device_control(&mut self, device_id: &str) -> Result<()> {
+        let seq = self.next_disconnect_seq();
         if device_id == self.local_device_id() && self.host_rt.handle.is_some() {
             self.host_rt.disconnect_controller(None);
             return Ok(());
@@ -131,19 +163,79 @@ impl App {
         let target = device_id.to_string();
         thread::spawn(move || {
             let result = runtime.force_disconnect(&target, None, None);
-            events.send(Event::DeviceDisconnectFinished(target, result));
+            events.send(Event::DeviceDisconnectFinished(target, seq, result));
         });
         Ok(())
     }
 
+    /// 针对指定设备断开单一控制端会话或全部控制端（供 P1 被控折叠面板使用）。
+    pub(crate) fn disconnect_p1_controller(
+        &mut self,
+        target_id: &str,
+        controller_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<()> {
+        self.p1_disconnect_busy = true;
+        let _ = self.next_disconnect_seq();
+        let _ = self.render_p1();
+        if target_id == self.local_device_id() && self.host_rt.handle.is_some() {
+            self.host_rt.disconnect_controller(session_id);
+            self.p1_disconnect_busy = false;
+            return self.render_p1();
+        }
+        let seq = self.host_banner_disconnect_seq;
+        let runtime = Arc::clone(&self.runtime);
+        let events = self.sender();
+        let target = target_id.to_string();
+        let ctrl = controller_id.filter(|s| !s.is_empty()).map(str::to_string);
+        let sid = session_id.filter(|s| !s.is_empty()).map(str::to_string);
+        thread::spawn(move || {
+            let result = runtime.force_disconnect(&target, ctrl.as_deref(), sid.as_deref());
+            events.send(Event::DeviceDisconnectFinished(target, seq, result));
+        });
+        Ok(())
+    }
+
+    /// 选中设备进入 P1 控制页；对本机与禁止远控设备严格禁跳，并弹窗提示详情。
+    pub(crate) fn select_p1_device(&mut self, device_id: &str) -> Result<()> {
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let local_id = self.auth.server_config().cached_device_id;
+        let is_local = local_id.as_deref() == Some(device.device_id.as_str());
+        if !can_enter_device_control_page(&device, is_local) {
+            if !is_local && !is_mobile_os(&device.os) && !device.allow_remote_control {
+                self.show_toast("该设备未开启「允许被远程控制」，无法进入控制")?;
+            }
+            return self.open_device_info(device_id);
+        }
+        self.pending_auto_p1_route = false;
+        self.p1_device_id = Some(device_id.to_string());
+        self.sidebar_selected_device = Some(device_id.to_string());
+        self.p1_banner_expanded = false;
+        self.show_page(Page::DeviceDetail)
+    }
+
+    /// 渲染 P3 全设备列表页：按「电脑 / 手机平板」分组折叠呈现。
     pub(crate) fn render_devices(&mut self) -> Result<()> {
         let local_id = self.auth.server_config().cached_device_id.clone();
-        let host: StackPanel = self.find("DeviceListHost")?;
-        let children = panel_children(&host)?;
-        children.Clear()?;
-        let empty = self.filtered_devices().is_empty();
+        let desktop_list: StackPanel = self.find("P3DesktopList")?;
+        let mobile_list: StackPanel = self.find("P3MobileList")?;
+        panel_children(&desktop_list)?.Clear()?;
+        panel_children(&mobile_list)?.Clear()?;
+
+        let mut filtered: Vec<MyDeviceInfo> =
+            self.filtered_devices().into_iter().cloned().collect();
+        filtered
+            .sort_by(|a, b| compare_my_devices(a, b, local_id.as_deref(), &self.online_override));
+
+        let empty = filtered.is_empty();
         self.set_visible("DevicesEmpty", empty)?;
-        // 没有设备 / 搜索没命中，是两种不同的空
         let (title, hint) = if self.devices.is_empty() {
             ("账号下暂无设备", "在本机或其他设备登录后，设备会出现在这里")
         } else {
@@ -151,141 +243,443 @@ impl App {
         };
         self.label("DevicesEmptyTitle", title)?;
         self.label("DevicesEmptyHint", hint)?;
-        let rows = self.build_device_rows(&local_id)?;
-        for row in rows {
-            children.Append(&as_ui_element(&row)?)?;
+
+        let (desktops, mobiles): (Vec<MyDeviceInfo>, Vec<MyDeviceInfo>) =
+            filtered.into_iter().partition(|d| !is_mobile_os(&d.os));
+
+        self.set_visible("P3DesktopGroup", !desktops.is_empty())?;
+        self.label("P3DesktopCount", &desktops.len().to_string())?;
+        self.sync_p3_group_visual(false)?;
+        let desktop_children = panel_children(&desktop_list)?;
+        for device in &desktops {
+            let row = self.build_p3_row(device, &local_id)?;
+            desktop_children.Append(&as_ui_element(&row)?)?;
+        }
+
+        self.set_visible("P3MobileGroup", !mobiles.is_empty())?;
+        self.label("P3MobileCount", &mobiles.len().to_string())?;
+        self.sync_p3_group_visual(true)?;
+        let mobile_children = panel_children(&mobile_list)?;
+        for device in &mobiles {
+            let row = self.build_p3_row(device, &local_id)?;
+            mobile_children.Append(&as_ui_element(&row)?)?;
         }
         Ok(())
     }
 
-    pub(crate) fn build_device_rows(
+    pub(crate) fn toggle_p3_group(&mut self, mobile_group: bool) -> Result<()> {
+        if mobile_group {
+            self.p3_mobile_expanded = !self.p3_mobile_expanded;
+        } else {
+            self.p3_desktop_expanded = !self.p3_desktop_expanded;
+        }
+        self.sync_p3_group_visual(mobile_group)
+    }
+
+    fn sync_p3_group_visual(&self, mobile_group: bool) -> Result<()> {
+        let (expanded, list_name, chevron_name) = if mobile_group {
+            (self.p3_mobile_expanded, "P3MobileList", "P3MobileChevron")
+        } else {
+            (
+                self.p3_desktop_expanded,
+                "P3DesktopList",
+                "P3DesktopChevron",
+            )
+        };
+        self.set_visible(list_name, expanded)?;
+        if let Some(icon) = self.find_opt::<windows::UI::Xaml::Controls::FontIcon>(chevron_name) {
+            icon.SetGlyph(HSTRING::from(if expanded {
+                "\u{E70E}"
+            } else {
+                "\u{E70D}"
+            }))?;
+        }
+        Ok(())
+    }
+
+    fn build_p3_row(
         &self,
+        device: &MyDeviceInfo,
         local_id: &Option<String>,
-    ) -> Result<Vec<FrameworkElement>> {
-        let mut rows = Vec::new();
-        for device in &self.filtered_devices() {
-            let is_local = local_id.as_deref() == Some(device.device_id.as_str());
-            let name = self.device_name_of(device);
-            let online = self
-                .online_override
-                .get(&device.device_id)
-                .copied()
-                .unwrap_or(device.online);
-            let lan = self.lan_codes.contains(&device.device_id);
-            let row = widgets::load_device_row()?;
-            let name_text: TextBlock = row.FindName("RowName")?.cast()?;
-            name_text.SetText(HSTRING::from(&name))?;
-            let code_text: TextBlock = row.FindName("RowCode")?.cast()?;
-            code_text.SetText(HSTRING::from(&server_config::format_device_id(
-                &device.device_id,
-            )))?;
-            widgets::set_device_online(&row, online, lan, is_local)?;
-            // 正在被远程控制：名称旁的「被控中」标记 + 菜单里的「断开远程连接」。
-            // 离线的设备不可能有人在控制（服务端在它掉线时清空名单），不显示免得误导
-            let controllers = self.controllers_of(device);
-            let controlled = online && !controllers.is_empty();
-            let badge: windows::UI::Xaml::Controls::Border =
-                row.FindName("RowControlled")?.cast()?;
-            let badge: windows::UI::Xaml::UIElement = badge.cast()?;
-            badge.SetVisibility(if controlled {
+    ) -> Result<FrameworkElement> {
+        let is_local = local_id.as_deref() == Some(device.device_id.as_str());
+        let name = self.device_name_of(device);
+        let online = self
+            .online_override
+            .get(&device.device_id)
+            .copied()
+            .unwrap_or(device.online);
+        let lan = self.lan_codes.contains(&device.device_id);
+        let can_enter = can_enter_device_control_page(device, is_local);
+        let disabled_desktop =
+            !is_local && !is_mobile_os(&device.os) && !device.allow_remote_control;
+
+        let row = widgets::load_device_row()?;
+        let name_text: TextBlock = row.FindName("RowName")?.cast()?;
+        name_text.SetText(HSTRING::from(&name))?;
+        let code_text: TextBlock = row.FindName("RowCode")?.cast()?;
+        code_text.SetText(HSTRING::from(&server_config::format_device_id(
+            &device.device_id,
+        )))?;
+        widgets::set_device_online(&row, online, lan, is_local)?;
+        widgets::set_device_row_p3_meta(
+            &row,
+            os_glyph_for(&device.os),
+            disabled_desktop,
+            can_enter,
+            online && can_enter,
+        )?;
+
+        let controllers = self.controllers_of(device);
+        let controlled = online && !controllers.is_empty();
+        let badge: windows::UI::Xaml::Controls::Border = row.FindName("RowControlled")?.cast()?;
+        let badge: windows::UI::Xaml::UIElement = badge.cast()?;
+        badge.SetVisibility(if controlled {
+            windows::UI::Xaml::Visibility::Visible
+        } else {
+            windows::UI::Xaml::Visibility::Collapsed
+        })?;
+        if controlled {
+            let who = crate::biz::session::controller_list_text(controllers);
+            ToolTipService::SetToolTip(
+                &badge,
+                windows::Foundation::PropertyValue::CreateString(HSTRING::from(format!(
+                    "正在被 {who} 控制"
+                )))?,
+            )?;
+        }
+
+        let bind_btn = |row: &FrameworkElement, name: &str, action: Action| -> Result<()> {
+            let sender = self.sender();
+            let btn: ButtonBase = row.FindName(name)?.cast()?;
+            btn.Click(RoutedEventHandler::new(move |_, _| {
+                sender.send(Event::Click(action.clone()));
+                Ok(())
+            }))?;
+            Ok(())
+        };
+        bind_btn(
+            &row,
+            "RowInfoBtn",
+            Action::DeviceInfo(device.device_id.clone()),
+        )?;
+        bind_btn(
+            &row,
+            "RowEnter",
+            Action::SidebarSelectDevice(device.device_id.clone()),
+        )?;
+        bind_btn(
+            &row,
+            "RowConnect",
+            Action::DeviceConnect(device.device_id.clone()),
+        )?;
+
+        for (item_name, tab) in [
+            ("RowFilesItem", 1u8),
+            ("RowTerminalItem", 0u8),
+            ("RowPortmapItem", 2u8),
+        ] {
+            if let Ok(item) = widgets::find_menu_item(&row, item_name) {
+                as_ui_element(&item)?.SetVisibility(if online && can_enter {
+                    windows::UI::Xaml::Visibility::Visible
+                } else {
+                    windows::UI::Xaml::Visibility::Collapsed
+                })?;
+                let sender = self.sender();
+                let id = device.device_id.clone();
+                item.Click(RoutedEventHandler::new(move |_, _| {
+                    sender.send(Event::Click(Action::DeviceOpenTool(id.clone(), tab)));
+                    Ok(())
+                }))?;
+            }
+        }
+        let favorite = self.history.lock().unwrap().is_favorite(&device.device_id);
+        let wol_visible = !online && device.wol_capable;
+        for (name, visible, label, action) in [
+            (
+                "RowInfoItem",
+                true,
+                None,
+                Action::DeviceInfo(device.device_id.clone()),
+            ),
+            (
+                "RowDisconnectItem",
+                controlled,
+                None,
+                Action::DeviceDisconnect(device.device_id.clone()),
+            ),
+            (
+                "RowFavItem",
+                true,
+                Some(if favorite { "取消收藏" } else { "收藏" }),
+                Action::DeviceToggleFav(device.device_id.clone()),
+            ),
+            (
+                "RowRenameItem",
+                true,
+                None,
+                Action::DeviceRename(device.device_id.clone()),
+            ),
+            (
+                "RowWolItem",
+                wol_visible,
+                Some("远程唤醒 (WOL)"),
+                Action::WolWake(device.device_id.clone()),
+            ),
+            (
+                "RowUnbindItem",
+                !is_local,
+                None,
+                Action::DeviceUnbind(device.device_id.clone()),
+            ),
+        ] {
+            let item = widgets::find_menu_item(&row, name)?;
+            as_ui_element(&item)?.SetVisibility(if visible {
                 windows::UI::Xaml::Visibility::Visible
             } else {
                 windows::UI::Xaml::Visibility::Collapsed
             })?;
-            if controlled {
-                let who = crate::biz::session::controller_list_text(controllers);
-                ToolTipService::SetToolTip(
-                    &badge,
-                    windows::Foundation::PropertyValue::CreateString(HSTRING::from(format!(
-                        "正在被 {who} 控制"
-                    )))?,
-                )?;
+            if let Some(text) = label {
+                item.SetText(HSTRING::from(text))?;
             }
-            {
-                let sender = self.sender();
-                let item = widgets::find_menu_item(&row, "RowInfoItem")?;
-                let id = device.device_id.clone();
-                item.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::DeviceInfo(id.clone())));
-                    Ok(())
-                }))?;
-            }
-            {
-                let sender = self.sender();
-                let item = widgets::find_menu_item(&row, "RowDisconnectItem")?;
-                as_ui_element(&item)?.SetVisibility(if controlled {
-                    windows::UI::Xaml::Visibility::Visible
-                } else {
-                    windows::UI::Xaml::Visibility::Collapsed
-                })?;
-                let id = device.device_id.clone();
-                item.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::DeviceDisconnect(id.clone())));
-                    Ok(())
-                }))?;
-            }
-            {
-                let sender = self.sender();
-                let button: ButtonBase = row.FindName("RowConnect")?.cast()?;
-                let id = device.device_id.clone();
-                button.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::DeviceConnect(id.clone())));
-                    Ok(())
-                }))?;
-            }
-            {
-                let sender = self.sender();
-                let item = widgets::find_menu_item(&row, "RowFavItem")?;
-                let favorite = self.history.lock().unwrap().is_favorite(&device.device_id);
-                item.SetText(HSTRING::from(if favorite {
-                    "取消收藏"
-                } else {
-                    "收藏"
-                }))?;
-                let id = device.device_id.clone();
-                item.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::DeviceToggleFav(id.clone())));
-                    Ok(())
-                }))?;
-            }
-            {
-                let sender = self.sender();
-                let item = widgets::find_menu_item(&row, "RowRenameItem")?;
-                let id = device.device_id.clone();
-                item.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::DeviceRename(id.clone())));
-                    Ok(())
-                }))?;
-            }
-            {
-                let sender = self.sender();
-                let item = widgets::find_menu_item(&row, "RowWolItem")?;
-                // #7 WOL：离线且被控端上报 wol_capable 才显示
-                let wol_visible = !online && device.wol_capable;
-                item.SetText(HSTRING::from("远程唤醒 (WOL)"))?;
-                as_ui_element(&item)?.SetVisibility(if wol_visible {
-                    windows::UI::Xaml::Visibility::Visible
-                } else {
-                    windows::UI::Xaml::Visibility::Collapsed
-                })?;
-                let id = device.device_id.clone();
-                item.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::WolWake(id.clone())));
-                    Ok(())
-                }))?;
-            }
-            {
-                let sender = self.sender();
-                let item = widgets::find_menu_item(&row, "RowUnbindItem")?;
-                let id = device.device_id.clone();
-                item.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::DeviceUnbind(id.clone())));
-                    Ok(())
-                }))?;
-            }
-            rows.push(row);
+            let sender = self.sender();
+            item.Click(RoutedEventHandler::new(move |_, _| {
+                sender.send(Event::Click(action.clone()));
+                Ok(())
+            }))?;
         }
-        Ok(rows)
+        Ok(row)
+    }
+
+    /// 渲染 P1 单设备详情与控制主面（标题栏上下文 + 被控横幅 + 壁纸预览卡 + 5 工具条）。
+    pub(crate) fn render_p1(&mut self) -> Result<()> {
+        if self.page != Page::DeviceDetail {
+            return Ok(());
+        }
+        let Some(device_id) = self.p1_device_id.clone() else {
+            return self.show_page(Page::Devices);
+        };
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|d| d.device_id == device_id)
+            .cloned()
+        else {
+            self.p1_device_id = None;
+            return self.show_page(Page::Devices);
+        };
+        let local_id = self.auth.server_config().cached_device_id;
+        let is_local = local_id.as_deref() == Some(device.device_id.as_str());
+        if !can_enter_device_control_page(&device, is_local) {
+            self.p1_device_id = None;
+            return self.show_page(Page::Devices);
+        }
+
+        let online = self
+            .online_override
+            .get(&device.device_id)
+            .copied()
+            .unwrap_or(device.online);
+        let name = self.device_name_of(&device);
+
+        // 标题栏上下文
+        self.label("P1TitleName", &name)?;
+        self.label("P1TitleStatus", if online { "在线" } else { "离线" })?;
+        if let Some(dot) = self.find_opt::<windows::UI::Xaml::Shapes::Ellipse>("P1TitleDot") {
+            let _ = dot
+                .cast::<windows::UI::Xaml::Shapes::Shape>()?
+                .SetFill(&widgets::solid_brush(if online {
+                    "#22B573"
+                } else {
+                    "#94A3B8"
+                })?);
+        }
+        if let Some(pill) = self.find_opt::<windows::UI::Xaml::Controls::Border>("P1TitlePill") {
+            let _ = pill.SetBackground(&widgets::solid_brush(if online {
+                "#E7F8F0"
+            } else {
+                "#EEF1F6"
+            })?);
+        }
+        if let Some(lbl) = self.find_opt::<TextBlock>("P1TitleStatus") {
+            let _ = lbl.SetForeground(&widgets::solid_brush(if online {
+                "#178A56"
+            } else {
+                "#64748B"
+            })?);
+        }
+        let ver = device.app_version.trim();
+        self.set_visible("P1TitleVerPill", !ver.is_empty())?;
+        if !ver.is_empty() {
+            self.label("P1TitleVer", &format!("v{ver}"))?;
+        }
+
+        // 被控端多人接入横幅与控制端详情列表
+        let controllers = if online {
+            self.controllers_of(&device).to_vec()
+        } else {
+            Vec::new()
+        };
+        let banner_visible = !controllers.is_empty();
+        self.set_visible("P1BannerWrap", banner_visible)?;
+        if !banner_visible {
+            self.p1_banner_expanded = false;
+            let _ = self.set_visible("P1ControllersPanel", false);
+        } else {
+            self.label(
+                "P1BannerText",
+                &format!("当前有 {} 台设备正在控制此设备", controllers.len()),
+            )?;
+            self.label(
+                "P1BannerToggleLabel",
+                if self.p1_banner_expanded {
+                    "收起"
+                } else {
+                    "详情"
+                },
+            )?;
+            if let Some(chevron) =
+                self.find_opt::<windows::UI::Xaml::Controls::FontIcon>("P1BannerChevron")
+            {
+                let _ = chevron.SetGlyph(HSTRING::from(if self.p1_banner_expanded {
+                    "\u{E70E}"
+                } else {
+                    "\u{E70D}"
+                }));
+            }
+            if let Some(btn) =
+                self.find_opt::<windows::UI::Xaml::Controls::Control>("P1BannerDisconnectAll")
+            {
+                let _ = btn.SetIsEnabled(!self.p1_disconnect_busy);
+            }
+            self.set_visible("P1ControllersPanel", self.p1_banner_expanded)?;
+            if self.p1_banner_expanded {
+                let panel: StackPanel = self.find("P1ControllersPanel")?;
+                let children = panel_children(&panel)?;
+                children.Clear()?;
+                for ctrl in &controllers {
+                    let ctrl_name = controller_display_name(
+                        &ctrl.controller_device_name,
+                        &ctrl.controller_device_id,
+                        "控制端设备",
+                    );
+                    let (row_el, btn) = widgets::p1_controller_row(
+                        os_glyph_for(&ctrl.controller_os),
+                        &ctrl_name,
+                        ctrl.is_owner,
+                        controller_mode_label(&ctrl.mode),
+                        self.p1_disconnect_busy,
+                    )?;
+                    let sender = self.sender();
+                    let did = device.device_id.clone();
+                    let cid = ctrl.controller_device_id.clone();
+                    let sid = ctrl.session_id.clone();
+                    btn.Click(RoutedEventHandler::new(move |_, _| {
+                        sender.send(Event::Click(Action::P1DisconnectController(
+                            did.clone(),
+                            cid.clone(),
+                            sid.clone(),
+                        )));
+                        Ok(())
+                    }))?;
+                    children.Append(&as_ui_element(&row_el)?)?;
+                }
+            }
+        }
+
+        // 中央桌面预览卡：壁纸快照 + Watermark + 状态按钮
+        let snapshot_rec = self
+            .prefs
+            .lock()
+            .unwrap()
+            .device_snapshots
+            .get(&device.device_id)
+            .cloned();
+        let wallpaper_file = snapshot_rec
+            .as_ref()
+            .and_then(|rec| rec.wallpaper_file.as_deref())
+            .filter(|f| !f.is_empty());
+        let has_snapshot = snapshot_rec.is_some();
+        let mut wallpaper_loaded = false;
+        if let Some(file) = wallpaper_file {
+            let cache_key = (device.device_id.clone(), file.to_string());
+            if self.p1_wallpaper_key.as_ref() != Some(&cache_key) {
+                let path = rc_client_core::app_prefs::default_wallpapers_dir().join(file);
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Some(bmp) = crate::ui::brand::decode_image_bitmap(&bytes) {
+                        if let Ok(src) = bmp.cast::<windows::UI::Xaml::Media::ImageSource>() {
+                            if let Some(img) = self
+                                .find_opt::<windows::UI::Xaml::Controls::Image>("P1WallpaperImage")
+                            {
+                                let _ = img.SetSource(&src);
+                            }
+                            self.p1_wallpaper_key = Some(cache_key);
+                            wallpaper_loaded = true;
+                        }
+                    }
+                }
+            } else {
+                wallpaper_loaded = true;
+            }
+        } else {
+            self.p1_wallpaper_key = None;
+        }
+        self.set_visible("P1WallpaperImage", wallpaper_loaded)?;
+
+        let has_active_session = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.target_id == device.device_id && s.handle.is_running());
+        let wol_inflight = self.wol_inflight.contains(&device.device_id);
+        let formatted_id = server_config::format_device_id(&device.device_id);
+
+        if let Some(icon) = self.find_opt::<windows::UI::Xaml::Controls::FontIcon>("P1PreviewIcon")
+        {
+            let _ = icon.SetGlyph(HSTRING::from(os_glyph_for(&device.os)));
+        }
+        self.set_visible("P1PreviewIconBadge", !wallpaper_loaded)?;
+        self.label("P1Watermark", &format!("{name} · {formatted_id}"))?;
+        let hint = if has_active_session {
+            "远程桌面连接运行中"
+        } else if !online {
+            "设备当前离线"
+        } else if has_snapshot {
+            "最近已连接"
+        } else {
+            "尚未连接过该设备"
+        };
+        self.label("P1PreviewHint", hint)?;
+        self.set_visible("P1SessionActiveBadge", has_active_session)?;
+        self.set_visible("P1EnterDesktopBtn", online && !has_active_session)?;
+        self.set_visible("P1FocusSessionBtn", has_active_session)?;
+        let show_wol = !online && !has_active_session && device.wol_capable;
+        self.set_visible("P1WolBtn", show_wol)?;
+        if show_wol {
+            if let Some(btn) = self.find_opt::<windows::UI::Xaml::Controls::Control>("P1WolBtn") {
+                let _ = btn.SetIsEnabled(!wol_inflight);
+            }
+            if let Some(btn) =
+                self.find_opt::<windows::UI::Xaml::Controls::ContentControl>("P1WolBtn")
+            {
+                let label = if wol_inflight {
+                    "唤醒中…"
+                } else {
+                    "唤醒此设备"
+                };
+                let _ = btn.SetContent(&windows::Foundation::PropertyValue::CreateString(
+                    HSTRING::from(label),
+                )?);
+            }
+        }
+
+        // 底部 5 工具按钮权限联动
+        let tools_ok = online;
+        for btn_name in ["P1ToolFiles", "P1ToolTerminal", "P1ToolPortmap"] {
+            self.set_enabled(btn_name, tools_ok)?;
+        }
+        self.set_enabled("P1ToolWatch", online && !has_active_session)?;
+        self.set_enabled("P1ToolMore", true)?;
+        Ok(())
     }
 
     /// 按搜索框过滤后的设备（见 [`device_matches`]）。
@@ -318,6 +712,310 @@ impl App {
             }
         }
     }
+
+    /// 渲染侧栏「我的设备」动态设备行（按在线优先与最后在线排序，仅保留可进 P1 控制页的远端设备）。
+    pub(crate) fn render_sidebar_devices(&self) -> Result<()> {
+        let Some(host) = self.find_opt::<StackPanel>("SidebarDeviceRows") else {
+            return Ok(());
+        };
+        let children = panel_children(&host)?;
+        children.Clear()?;
+        let local_id = self.auth.server_config().cached_device_id;
+        let mut eligible: Vec<&MyDeviceInfo> = self
+            .devices
+            .iter()
+            .filter(|d| {
+                let is_local = local_id.as_deref() == Some(d.device_id.as_str());
+                can_enter_device_control_page(d, is_local)
+            })
+            .collect();
+        eligible
+            .sort_by(|a, b| compare_my_devices(a, b, local_id.as_deref(), &self.online_override));
+        for device in eligible {
+            let online = self
+                .online_override
+                .get(&device.device_id)
+                .copied()
+                .unwrap_or(device.online);
+            let name = self.device_name_of(device);
+            let formatted = server_config::format_device_id(&device.device_id);
+            let tip = format!("{name} ({formatted})");
+            let count = if online {
+                self.controllers_of(device).len()
+            } else {
+                0
+            };
+            let selected = self.page == Page::DeviceDetail
+                && self.p1_device_id.as_deref() == Some(device.device_id.as_str());
+            let (row, toggle) = widgets::sidebar_device_row(
+                &name,
+                &tip,
+                os_glyph_for(&device.os),
+                online,
+                count,
+                selected,
+            )?;
+            let sender = self.sender();
+            let id = device.device_id.clone();
+            toggle
+                .cast::<ButtonBase>()?
+                .Click(RoutedEventHandler::new(move |_, _| {
+                    sender.send(Event::Click(Action::SidebarSelectDevice(id.clone())));
+                    Ok(())
+                }))?;
+            children.Append(&as_ui_element(&row)?)?;
+        }
+        Ok(())
+    }
+
+    /// 切换侧栏分组折叠状态，并更新右侧箭头指示。
+    pub(crate) fn toggle_sidebar_group(&mut self, assist_group: bool) -> Result<()> {
+        let expanded = if assist_group {
+            self.sidebar_assist_expanded = !self.sidebar_assist_expanded;
+            self.sidebar_assist_expanded
+        } else {
+            self.sidebar_devices_expanded = !self.sidebar_devices_expanded;
+            self.sidebar_devices_expanded
+        };
+        let (host_name, chevron_name) = if assist_group {
+            ("SidebarAssistHost", "SidebarAssistChevron")
+        } else {
+            ("SidebarDevicesHost", "SidebarDevicesChevron")
+        };
+        self.set_visible(host_name, expanded)?;
+        if let Some(icon) = self.find_opt::<windows::UI::Xaml::Controls::FontIcon>(chevron_name) {
+            icon.SetGlyph(HSTRING::from(if expanded {
+                "\u{E70E}"
+            } else {
+                "\u{E70D}"
+            }))?;
+        }
+        Ok(())
+    }
+
+    /// 重绘全局「本机被控中」横幅及可展开控制端详情抽屉。
+    pub(crate) fn render_host_banner(&mut self) -> Result<()> {
+        let controllers = self.host_rt.controllers().to_vec();
+        let active = self.logged_in && (self.host_rt.session_active || !controllers.is_empty());
+        self.set_visible("HostBanner", active)?;
+        if !active {
+            self.host_banner_expanded = false;
+            self.host_banner_disconnect_busy = false;
+            self.controller_fallback_tick = None;
+            self.host_banner_timers.clear();
+            let _ = self.set_visible("HostBannerDrawer", false);
+            return Ok(());
+        }
+
+        let count = controllers.len().max(1);
+        self.label("BannerSub", &format!("当前有 {count} 台设备正在控制此电脑"))?;
+        self.label(
+            "BannerExpandLabel",
+            if self.host_banner_expanded {
+                "收起"
+            } else {
+                "详情"
+            },
+        )?;
+        if let Some(chevron) =
+            self.find_opt::<windows::UI::Xaml::Controls::FontIcon>("BannerExpandChevron")
+        {
+            chevron.SetGlyph(HSTRING::from(if self.host_banner_expanded {
+                "\u{E70E}"
+            } else {
+                "\u{E70D}"
+            }))?;
+        }
+        if let Some(btn) = self.find_opt::<windows::UI::Xaml::Controls::Control>("BannerDisconnect")
+        {
+            btn.SetIsEnabled(!self.host_banner_disconnect_busy)?;
+        }
+        if let Some(btn) =
+            self.find_opt::<windows::UI::Xaml::Controls::ContentControl>("BannerDisconnect")
+        {
+            let label = if self.host_banner_disconnect_busy {
+                "断开中…"
+            } else {
+                "断开所有远控"
+            };
+            btn.SetContent(&windows::Foundation::PropertyValue::CreateString(
+                HSTRING::from(label),
+            )?)?;
+        }
+
+        self.set_visible("HostBannerDrawer", self.host_banner_expanded)?;
+        self.host_banner_timers.clear();
+        if self.host_banner_expanded {
+            let groups_panel: StackPanel = self.find("HostBannerGroups")?;
+            let children = panel_children(&groups_panel)?;
+            children.Clear()?;
+            let now_ms = current_unix_ms();
+            let owner_items: Vec<_> = controllers.iter().filter(|c| c.is_owner).collect();
+            let assist_items: Vec<_> = controllers.iter().filter(|c| !c.is_owner).collect();
+            for (title, list) in [("本账号设备", owner_items), ("远程协助设备", assist_items)]
+            {
+                if list.is_empty() {
+                    continue;
+                }
+                let (group_el, items_panel) = widgets::controller_group(title)?;
+                let item_children = panel_children(&items_panel)?;
+                for session in list {
+                    let display_name = controller_display_name(
+                        &session.controller_device_name,
+                        &session.controller_device_id,
+                        "远端控制设备",
+                    );
+                    let prefix = format!("{} | 连接时长 ", controller_mode_label(&session.mode));
+                    let elapsed = format_duration_ms(session.connected_at_ms, now_ms);
+                    let meta = format!("{prefix}{elapsed}");
+                    let (card_el, meta_block, btn) = widgets::controller_card(
+                        os_glyph_for(&session.controller_os),
+                        &display_name,
+                        &meta,
+                        self.host_banner_disconnect_busy,
+                    )?;
+                    self.host_banner_timers
+                        .push((session.connected_at_ms, prefix, meta_block));
+                    let sender = self.sender();
+                    let sid = session.session_id.clone();
+                    btn.Click(RoutedEventHandler::new(move |_, _| {
+                        sender.send(Event::Click(Action::BannerDisconnectSession(sid.clone())));
+                        Ok(())
+                    }))?;
+                    item_children.Append(&as_ui_element(&card_el)?)?;
+                }
+                children.Append(&as_ui_element(&group_el)?)?;
+            }
+        }
+        self.tick_host_banner_timers();
+        Ok(())
+    }
+
+    /// 每秒刷新一次主横幅计时器及抽屉内每个控制端的已连接时长。
+    pub(crate) fn tick_host_banner_timers(&self) {
+        let now_ms = current_unix_ms();
+        let controllers = self.host_rt.controllers();
+        let earliest = controllers
+            .iter()
+            .filter_map(|c| (c.connected_at_ms > 0).then_some(c.connected_at_ms))
+            .min();
+        let top_text = match earliest {
+            Some(ts) => format_duration_ms(ts, now_ms),
+            None => {
+                let secs = (self.tick.saturating_sub(self.host_session_start_tick)) * 50 / 1000;
+                format!(
+                    "{:02}:{:02}:{:02}",
+                    secs / 3600,
+                    (secs % 3600) / 60,
+                    secs % 60
+                )
+            }
+        };
+        let _ = self.label("BannerTimer", &top_text);
+        for (connected_at_ms, prefix, block) in &self.host_banner_timers {
+            let text = format!("{prefix}{}", format_duration_ms(*connected_at_ms, now_ms));
+            let _ = block.SetText(HSTRING::from(text));
+        }
+    }
+}
+
+pub(crate) fn is_mobile_os(os: &str) -> bool {
+    let lower = os.to_ascii_lowercase();
+    lower.contains("android")
+        || lower.contains("ios")
+        || lower.contains("iphone")
+        || lower.contains("ipad")
+        || lower.contains("harmony")
+}
+
+/// 严格判断一台设备是否允许进入 P1 单设备控制页（本机及未开启允许被控的设备一律禁止跳转）。
+pub(crate) fn can_enter_device_control_page(device: &MyDeviceInfo, is_local: bool) -> bool {
+    !is_local && device.allow_remote_control
+}
+
+/// 登录后/刷新列表后选择默认首屏落地设备（在线优先，其次首台可控远端设备）。
+pub(crate) fn find_preferred_sidebar_device<'a>(
+    devices: &'a [MyDeviceInfo],
+    local_id: Option<&str>,
+    online_override: &std::collections::HashMap<String, bool>,
+) -> Option<&'a MyDeviceInfo> {
+    let mut eligible: Vec<&MyDeviceInfo> = devices
+        .iter()
+        .filter(|d| can_enter_device_control_page(d, local_id == Some(d.device_id.as_str())))
+        .collect();
+    eligible.sort_by(|a, b| compare_my_devices(a, b, local_id, online_override));
+    eligible.into_iter().next()
+}
+
+/// 对齐 macOS 设备排序口径：在线优先 → 本机优先 → 最近在线时间降序 → 设备码升序。
+pub(crate) fn compare_my_devices(
+    a: &MyDeviceInfo,
+    b: &MyDeviceInfo,
+    local_id: Option<&str>,
+    online_override: &std::collections::HashMap<String, bool>,
+) -> std::cmp::Ordering {
+    let a_on = online_override
+        .get(&a.device_id)
+        .copied()
+        .unwrap_or(a.online);
+    let b_on = online_override
+        .get(&b.device_id)
+        .copied()
+        .unwrap_or(b.online);
+    let a_local = local_id == Some(a.device_id.as_str());
+    let b_local = local_id == Some(b.device_id.as_str());
+    b_on.cmp(&a_on)
+        .then_with(|| b_local.cmp(&a_local))
+        .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+        .then_with(|| a.device_id.cmp(&b.device_id))
+}
+
+pub(crate) fn os_glyph_for(os: &str) -> &'static str {
+    if is_mobile_os(os) {
+        "\u{E8EA}"
+    } else {
+        "\u{E7F4}"
+    }
+}
+
+fn controller_display_name(name: &str, device_id: &str, fallback: &str) -> String {
+    let name = name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    let id = device_id.trim();
+    if !id.is_empty() {
+        return server_config::format_device_id(id);
+    }
+    fallback.to_string()
+}
+
+fn controller_mode_label(mode: &str) -> &'static str {
+    match mode {
+        "watch_only" => "观看模式",
+        "tools" => "工具连接",
+        _ => "远程控制",
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn format_duration_ms(connected_at_ms: u64, now_ms: u64) -> String {
+    if connected_at_ms == 0 {
+        return "00:00:00".to_string();
+    }
+    let secs = now_ms.saturating_sub(connected_at_ms) / 1000;
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
 }
 
 /// 设备是否命中搜索关键词：设备名或设备码包含关键词，不分大小写；空关键词全部命中。
@@ -350,5 +1048,71 @@ mod tests {
         assert!(hits(""), "空关键词显示全部");
         assert!(hits("   "), "只有空格也算空");
         assert!(!hits("zzz"), "不沾边的关键词不命中");
+    }
+
+    fn fake_device(
+        id: &str,
+        os: &str,
+        online: bool,
+        allow_remote_control: bool,
+        last_seen_at: &str,
+    ) -> rc_client_core::auth_client::MyDeviceInfo {
+        rc_client_core::auth_client::MyDeviceInfo {
+            device_id: id.to_string(),
+            formatted_id: super::server_config::format_device_id(id),
+            hostname: format!("host-{id}"),
+            alias: String::new(),
+            os: os.to_string(),
+            os_version: String::new(),
+            arch: String::new(),
+            app_version: "0.2.42".to_string(),
+            cpu_model: String::new(),
+            gpu_model: String::new(),
+            total_memory_mb: 0,
+            mac_address: String::new(),
+            device_pubkey: String::new(),
+            allow_remote_assist: false,
+            online,
+            in_session: false,
+            disabled: false,
+            bound_at: None,
+            last_seen_at: Some(last_seen_at.to_string()),
+            wol_capable: true,
+            allow_remote_control,
+            active_controllers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn no_jump_guard_and_preferred_sidebar_device_match_macos_policy() {
+        let local = fake_device("111111111", "windows", true, true, "2026-12-03T10:00:00Z");
+        let disabled = fake_device("222222222", "macos", true, false, "2026-12-03T11:00:00Z");
+        let phone = fake_device("333333333", "ios", true, false, "2026-12-03T12:00:00Z");
+        let offline_pc = fake_device("444444444", "windows", false, true, "2026-12-03T09:00:00Z");
+        let online_pc = fake_device("555555555", "macos", true, true, "2026-12-03T08:00:00Z");
+
+        assert!(!super::can_enter_device_control_page(&local, true));
+        assert!(!super::can_enter_device_control_page(&disabled, false));
+        assert!(!super::can_enter_device_control_page(&phone, false));
+        assert!(super::can_enter_device_control_page(&offline_pc, false));
+        assert!(super::can_enter_device_control_page(&online_pc, false));
+
+        let overrides = std::collections::HashMap::new();
+        let all_devices = [
+            local.clone(),
+            disabled.clone(),
+            phone.clone(),
+            offline_pc.clone(),
+            online_pc.clone(),
+        ];
+        let picked =
+            super::find_preferred_sidebar_device(&all_devices, Some("111111111"), &overrides)
+                .expect("应选中在线远端计算机");
+        assert_eq!(picked.device_id, "555555555");
+
+        let blocked_devices = [local, disabled, phone];
+        let only_blocked =
+            super::find_preferred_sidebar_device(&blocked_devices, Some("111111111"), &overrides);
+        assert!(only_blocked.is_none());
     }
 }
