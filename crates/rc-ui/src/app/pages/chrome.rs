@@ -574,9 +574,10 @@ impl App {
 
     /// 更新弹窗里两个按钮要打开的地址：`(安装包下载, 发布页面)`；还没检查出来时都是 `None`。
     pub(crate) fn update_urls(&self) -> (Option<String>, Option<String>) {
+        let mirror = self.prefs.lock().unwrap().update_mirror_url.clone();
         match &self.chrome.update {
             Some(UpdateView::Found(check)) => (
-                Some(check.install_url().to_string()),
+                Some(check.effective_install_url(&mirror)),
                 Some(check.url.clone()),
             ),
             _ => (None, None),

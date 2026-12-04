@@ -153,19 +153,7 @@ impl App {
         &self,
         items: &windows::Foundation::Collections::IVector<MenuFlyoutItemBase>,
     ) -> Result<()> {
-        let presets =
-            if self.quality.presets.is_empty() && self.quality.width > 0 && self.quality.height > 0
-            {
-                vec![DisplayPreset {
-                    width: self.quality.width,
-                    height: self.quality.height,
-                    label: format!("{} × {}", self.quality.width, self.quality.height),
-                    is_native: true,
-                    is_hidpi: self.quality.display_hidpi,
-                }]
-            } else {
-                self.quality.presets.clone()
-            };
+        let presets = sess::menu_presets(&self.quality);
         let groups = sess::setting_groups(&self.quality, &self.quality_fps_options, "auto", false);
         let res_group = groups
             .into_iter()
@@ -688,6 +676,7 @@ impl App {
             &self.session_view,
             self.session_hud.as_ref(),
             &self.quality,
+            self.session_seen_connected,
         );
         Self::paint_signal_bars(self, model.level, "NetBar1", "NetBar2", "NetBar3");
     }
@@ -715,6 +704,7 @@ impl App {
             &self.session_view,
             self.session_hud.as_ref(),
             &self.quality,
+            self.session_seen_connected,
         );
         self.paint_signal_bars(model.level, "PopNetBar1", "PopNetBar2", "PopNetBar3");
         self.label("PopNetRtt", &model.rtt_text)?;

@@ -103,10 +103,24 @@ impl UpdateCheck {
         self.download_url.as_deref().unwrap_or(&self.url)
     }
 
+    /// 结合「更新加速镜像前缀」后的有效安装包下载地址；无安装包直链时回退发布页面。
+    pub fn effective_install_url(&self, mirror_url: &str) -> String {
+        match &self.download_url {
+            Some(url) => apply_mirror_url(mirror_url, url),
+            None => self.url.clone(),
+        }
+    }
+
     /// 弹窗里的更新说明：去掉 Markdown 符号的纯文本（见 [`plain_notes`]）。
     pub fn plain_notes(&self) -> String {
         plain_notes(&self.notes)
     }
+}
+
+/// 将用户配置的更新加速镜像前缀应用到目标下载地址；前缀为空或无效时原样回退目标地址。
+pub fn apply_mirror_url(mirror_url: &str, url: &str) -> String {
+    rc_client_core::updater::apply_mirror_prefix(mirror_url, url)
+        .unwrap_or_else(|_| url.to_string())
 }
 
 /// 检查 GitHub Releases 是否有新版本。
@@ -472,6 +486,16 @@ mod tests {
             check.install_url(),
             "https://example.com/rabbitcontrol-win-v99.0.0.zip",
             "「立即更新」直奔安装包"
+        );
+        assert_eq!(
+            check.effective_install_url(""),
+            "https://example.com/rabbitcontrol-win-v99.0.0.zip",
+            "空镜像前缀原样透传安装包地址"
+        );
+        assert_eq!(
+            check.effective_install_url("https://mirror.example.com/"),
+            "https://mirror.example.com/https://example.com/rabbitcontrol-win-v99.0.0.zip",
+            "配置镜像前缀后应拼接加速地址"
         );
         assert_eq!(
             check.plain_notes(),

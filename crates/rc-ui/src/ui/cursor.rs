@@ -47,8 +47,8 @@ thread_local! {
     static POLICY: Cell<CursorPolicy> = const { Cell::new(CursorPolicy::Default) };
     /// 指针此刻在不在舞台上（舞台的 PointerEntered / PointerExited / PointerCanceled 维护）。
     static HOVERING: Cell<bool> = const { Cell::new(false) };
-    /// 远端形状（按 `(shape_id, local_scale_pct)` 去重）→ 系统光标。
-    static SHAPES: RefCell<HashMap<(u64, u16), rc_win32core::cursor::OwnedCursor>> =
+    /// 远端形状（按 `(shape_id, remote_scale_pct, local_scale_pct)` 去重）→ 系统光标。
+    static SHAPES: RefCell<HashMap<(u64, u16, u16), rc_win32core::cursor::OwnedCursor>> =
         RefCell::new(HashMap::new());
     /// 会话窗口（XAML 输入站点在它的子窗口里）；会话窗口还没建时为 0。
     static SESSION_WINDOW: Cell<isize> = const { Cell::new(0) };
@@ -69,11 +69,14 @@ fn current_cursor() -> isize {
         // 光标在画面里：本地的藏起来
         CursorPolicy::Hidden => 0,
         // 形状还没到 / 建不出来：先给系统箭头，总得有个指针
-        CursorPolicy::RemoteShape { shape_id } => SHAPES
+        CursorPolicy::RemoteShape {
+            shape_id,
+            scale_pct: remote_scale,
+        } => SHAPES
             .with(|shapes| {
                 shapes
                     .borrow()
-                    .get(&(shape_id, scale_pct))
+                    .get(&(shape_id, remote_scale, scale_pct))
                     .map(rc_win32core::cursor::OwnedCursor::raw)
             })
             .unwrap_or_else(|| arrow().0),
@@ -210,7 +213,7 @@ fn sync(was: bool) {
 /// [`current_cursor`] 就退回系统箭头——被控端偶尔推来的「隐形」形状不会把本地的光标弄没。
 pub fn remember_shape(cursor: &RemoteCursor) {
     let local_scale = rc_win32core::cursor::system_dpi_scale_pct();
-    let key = (cursor.shape_id, local_scale);
+    let key = (cursor.shape_id, cursor.scale_pct, local_scale);
     let already_cached = SHAPES.with(|shapes| shapes.borrow().contains_key(&key));
     if already_cached {
         return;
@@ -316,10 +319,13 @@ mod tests {
             ])),
         };
         remember_shape(&cursor);
-        let key = (42, rc_win32core::cursor::system_dpi_scale_pct());
+        let key = (42, 0, rc_win32core::cursor::system_dpi_scale_pct());
         assert!(SHAPES.with(|shapes| shapes.borrow().contains_key(&key)));
         HOVERING.with(|cell| cell.set(true));
-        set_policy(CursorPolicy::RemoteShape { shape_id: 42 });
+        set_policy(CursorPolicy::RemoteShape {
+            shape_id: 42,
+            scale_pct: 0,
+        });
         assert!(takeover());
         reset();
         assert!(!takeover());
@@ -344,9 +350,14 @@ mod tests {
         };
         assert!(cursor.image().is_none(), "全透明的位图当作没有形状");
         remember_shape(&cursor);
-        let key = (7, rc_win32core::cursor::system_dpi_scale_pct());
+        let key = (7, 0, rc_win32core::cursor::system_dpi_scale_pct());
         assert!(!SHAPES.with(|shapes| shapes.borrow().contains_key(&key)));
-        POLICY.with(|cell| cell.set(CursorPolicy::RemoteShape { shape_id: 7 }));
+        POLICY.with(|cell| {
+            cell.set(CursorPolicy::RemoteShape {
+                shape_id: 7,
+                scale_pct: 0,
+            })
+        });
         HOVERING.with(|cell| cell.set(true));
         assert_eq!(current_cursor(), arrow().0, "形状表里没有：退回箭头");
         // 聚焦刷新在接管中就是再设一遍同一个光标，不会藏起来

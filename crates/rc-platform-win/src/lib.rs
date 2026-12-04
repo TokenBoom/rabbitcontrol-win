@@ -355,14 +355,15 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
         if image.width == 0 || image.height == 0 || image.width > 512 || image.height > 512 {
             return None;
         }
+        let scale_pct = rc_win32core::cursor::system_dpi_scale_pct();
         Some(HostCursorSnapshot {
             visible: true,
-            shape_id: image.shape_id(),
+            shape_id: image.shape_id_with_scale(scale_pct),
             width: image.width,
             height: image.height,
             hotspot_x: image.hotspot_x,
             hotspot_y: image.hotspot_y,
-            scale_pct: rc_win32core::cursor::system_dpi_scale_pct(),
+            scale_pct,
             bgra: image.bgra,
         })
     }

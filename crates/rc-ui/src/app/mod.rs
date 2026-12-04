@@ -152,6 +152,8 @@ pub struct App {
     session_started_tick: u64,
     /// 会话结束原因是否属于目标正在被其它设备控制（舞台按钮切换为「接管设备」）。
     session_ended_busy_controlled: bool,
+    /// 本次会话是否曾经成功协商进入过已连接状态（区分从未建连即失败与连上后断线）。
+    session_seen_connected: bool,
     /// 算力自适应降档提示去重签名。
     session_adaptive_notice_key: String,
     /// 当前会话已生效的防窥模式（`"off"` | `"privacy"` | `"black"`）。
@@ -453,6 +455,7 @@ impl App {
             session_toast_until: None,
             session_started_tick: 0,
             session_ended_busy_controlled: false,
+            session_seen_connected: false,
             session_adaptive_notice_key: String::new(),
             session_privacy_mode,
             session_privacy_preset,
@@ -1595,14 +1598,16 @@ impl App {
                     match result {
                         // 请求发出去了；那台设备的名单清空由信令推送回来，这里不抢先改
                         Ok(()) => {
-                            self.label(
-                                "DevicesStatus",
-                                &format!("已请求断开 {name} 上的远程连接"),
-                            )?;
+                            let msg = format!("已请求断开 {name} 上的远程连接");
+                            self.label("DevicesStatus", &msg)?;
                             self.set_visible("DevicesStatus", true)?;
+                            self.show_toast(&msg)?;
+                            let _ = self.refresh_devices_silently();
                         }
                         Err(err) => {
-                            let msg = format!("断开 {name} 的远程连接失败：{err}");
+                            let ui = rc_appcore::auth_text::classify_session_or_signal_error(&err);
+                            let detail = rc_appcore::auth_text::ui_error_text(&ui);
+                            let msg = format!("断开 {name} 的远程连接失败：{detail}");
                             self.label("DevicesStatus", &msg)?;
                             self.set_visible("DevicesStatus", true)?;
                             self.show_toast(&msg)?;
@@ -1790,6 +1795,8 @@ impl App {
                 .is_some_and(|due| self.tick >= due)
         {
             self.finish_disconnect_ui()?;
+            let _ = self.refresh_devices_silently();
+            let _ = self.render_host_banner();
             self.show_toast("断开远控超时，请检查被控状态或重试")?;
         }
         // 横幅与抽屉计时（每 ~1s 刷新一次）
@@ -2041,6 +2048,7 @@ impl App {
                 self.handle_session_wallpaper(data_url)?;
             }
             if let SessionUpdate::Negotiated { width, height, .. } = &update {
+                self.session_seen_connected = true;
                 if let Some(active) = self.session.as_mut() {
                     active.video = Some((*width, *height));
                 }
@@ -2494,6 +2502,9 @@ impl App {
                 self.render_host_banner()
             }
             Action::BannerDisconnectSession(sid) => {
+                if self.host_banner_disconnect_busy {
+                    return Ok(());
+                }
                 let _ = self.next_disconnect_seq();
                 self.host_banner_disconnect_busy = true;
                 self.controller_fallback_tick = Some(self.tick + 30);
@@ -2928,6 +2939,9 @@ impl App {
             Action::HostRotateCode => self.on_host_rotate_code(),
             Action::CertRenew => self.on_cert_renew(),
             Action::BannerDisconnect => {
+                if self.host_banner_disconnect_busy {
+                    return Ok(());
+                }
                 self.host_banner_disconnect_busy = true;
                 self.controller_fallback_tick = Some(self.tick + 30);
                 self.render_host_banner()?;
@@ -2939,13 +2953,22 @@ impl App {
                 self.render_p1()
             }
             Action::P1DisconnectAll => {
+                if self.p1_disconnect_busy {
+                    return Ok(());
+                }
                 if let Some(target) = self.p1_device_id.clone() {
+                    if self.session.as_ref().is_some_and(|s| s.target_id == target) {
+                        self.stage_close_action()?;
+                    }
                     self.disconnect_p1_controller(&target, None, None)
                 } else {
                     Ok(())
                 }
             }
             Action::P1DisconnectController(did, cid, sid) => {
+                if self.p1_disconnect_busy {
+                    return Ok(());
+                }
                 self.disconnect_p1_controller(&did, Some(&cid), Some(&sid))
             }
             Action::P1EnterDesktop => {

@@ -605,6 +605,10 @@ impl App {
                 ..Default::default()
             })
         })?;
+        if let Some(active) = self.session.as_ref() {
+            active.handle.set_codec_pref(pref);
+            let _ = self.sync_quality_menu();
+        }
         self.show_toast("已保存默认画质模式")
     }
 

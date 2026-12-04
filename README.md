@@ -1,6 +1,6 @@
 # RabbitControl Windows（`TokenBoom/rabbitcontrol-win`）
 
-RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbitcontrol-core`](https://github.com/TokenBoom/rabbitcontrol-core) `v0.2.42` 构建：原生低延迟硬件后端、XAML Islands 桌面应用、被控端服务与用户会话代理。
+RabbitControl Windows 客户端与硬件适配仓库，基于 [`TokenBoom/rabbitcontrol-core`](https://github.com/TokenBoom/rabbitcontrol-core) `v0.2.44` 构建：原生低延迟硬件后端、XAML Islands 桌面应用、被控端服务与用户会话代理。
 
 ## 功能概览
 

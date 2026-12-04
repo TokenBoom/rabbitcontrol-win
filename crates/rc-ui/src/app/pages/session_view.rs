@@ -794,6 +794,7 @@ impl App {
         self.last_connect_target = Some((target_id, direct_addr, watch_only));
         self.last_connect_tools_only = tools_only;
         self.session_ended_busy_controlled = false;
+        self.session_seen_connected = false;
         self.session_preempted = false;
         self.session_adaptive_notice_key.clear();
         self.session_started_tick = 0;
@@ -1014,6 +1015,7 @@ impl App {
         self.reset_tools_state();
         self.session_view = SessionView::Idle;
         self.session_hud = None;
+        self.session_seen_connected = false;
         self.session_toast_until = None;
         self.render_p2_session_bar()?;
         if self.page == super::super::Page::DeviceDetail {

@@ -183,6 +183,7 @@ impl App {
             self.p1_disconnect_busy = false;
             return self.render_p1();
         }
+        self.controller_fallback_tick = Some(self.tick + 30);
         let seq = self.host_banner_disconnect_seq;
         let runtime = Arc::clone(&self.runtime);
         let events = self.sender();

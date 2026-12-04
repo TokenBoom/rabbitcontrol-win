@@ -494,12 +494,24 @@ impl App {
         let Some(active) = self.session.as_ref() else {
             return Ok(());
         };
-        let local_dir = std::env::var("USERPROFILE")
-            .map(|home| format!("{home}\\Downloads"))
-            .unwrap_or_else(|_| ".".to_string());
+        let configured_dir = self
+            .prefs
+            .lock()
+            .unwrap()
+            .resolved_file_transfer_dir()
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        let local_dir = if configured_dir.is_empty() {
+            std::env::var("USERPROFILE")
+                .map(|home| format!("{home}\\Downloads"))
+                .unwrap_or_else(|_| ".".to_string())
+        } else {
+            configured_dir
+        };
         match active.handle.tools().file_download(&remote, &local_dir) {
             Ok(_id) => {
-                self.label("FileHint", "已开始下载，保存到本机「下载」目录。")?;
+                self.label("FileHint", &format!("已开始下载，保存到：{local_dir}"))?;
             }
             Err(err) => {
                 self.label("FileHint", &format!("下载失败：{err}"))?;

@@ -122,6 +122,16 @@ impl CursorImage {
         feed(&self.bgra);
         hash
     }
+
+    /// 包含缩放百分比的形状标识（对齐 macOS `fnv1a_cursor_shape_id`），避免相同像素但 DPI 缩放变化时被去重缓存吞掉。
+    pub fn shape_id_with_scale(&self, scale_pct: u16) -> u64 {
+        let mut hash = self.shape_id();
+        for &byte in &scale_pct.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
 }
 
 /// 此刻的系统光标。
@@ -626,5 +636,10 @@ mod tests {
         let unchanged = scale_cursor_image(src.clone(), 0, 100);
         assert_eq!(unchanged, src);
         assert!(system_dpi_scale_pct() >= 100);
+        assert_ne!(
+            src.shape_id_with_scale(100),
+            src.shape_id_with_scale(200),
+            "相同像素不同 DPI 缩放比例必须产出不同的 shape_id"
+        );
     }
 }

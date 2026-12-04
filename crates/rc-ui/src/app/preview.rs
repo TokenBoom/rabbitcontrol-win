@@ -88,6 +88,7 @@ impl App {
                     crate::ui::cursor::remember_shape(&cursor);
                     crate::ui::cursor::set_policy(crate::biz::session::CursorPolicy::RemoteShape {
                         shape_id: cursor.shape_id,
+                        scale_pct: cursor.scale_pct,
                     });
                 }
                 _ => crate::ui::cursor::set_policy(crate::biz::session::CursorPolicy::Default),

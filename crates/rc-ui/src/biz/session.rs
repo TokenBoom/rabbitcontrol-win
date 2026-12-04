@@ -518,6 +518,8 @@ pub enum CursorPolicy {
     RemoteShape {
         /// 用哪个形状。
         shape_id: u64,
+        /// 远端光标位图相对逻辑点的缩放百分比（0 表示未上报）。
+        scale_pct: u16,
     },
 }
 
@@ -539,6 +541,7 @@ pub fn cursor_policy(
             Some(cursor) if cursor.visible && cursor.has_custom_shape && cursor.shape_id != 0 => {
                 CursorPolicy::RemoteShape {
                     shape_id: cursor.shape_id,
+                    scale_pct: cursor.scale_pct,
                 }
             }
             _ => CursorPolicy::Default,
@@ -672,7 +675,7 @@ impl QualityState {
 
 /// 分辨率菜单里的预设：被控端给的，加上（当前档位不在其中时）最前面补一项当前档位——
 /// 这样当前档位永远有勾，切走了也切得回来（与 macOS 一致）。
-fn menu_presets(quality: &QualityState) -> Vec<DisplayPreset> {
+pub fn menu_presets(quality: &QualityState) -> Vec<DisplayPreset> {
     let mut list = quality.presets.clone();
     if quality.matched_preset_index().is_some() {
         return list;
@@ -1161,6 +1164,7 @@ pub fn build_network_popover_model(
     view: &SessionView,
     hud: Option<&HudSnapshot>,
     quality: &QualityState,
+    seen_connected: bool,
 ) -> NetworkPopoverModel {
     let (connected, ended, transport, mtls, backend, local_ip, remote_ip) = match view {
         SessionView::Negotiated {
@@ -1170,21 +1174,27 @@ pub fn build_network_popover_model(
             local_ip,
             remote_ip,
             ..
-        } => (
-            true,
-            false,
-            transport.as_str(),
-            *mtls_active,
-            backend.as_str(),
-            local_ip.as_deref(),
-            remote_ip.as_deref(),
-        ),
+        } => {
+            let live_transport = hud
+                .map(|h| h.transport.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(transport.as_str());
+            (
+                true,
+                false,
+                live_transport,
+                *mtls_active,
+                backend.as_str(),
+                local_ip.as_deref(),
+                remote_ip.as_deref(),
+            )
+        }
         SessionView::Ended(_) => (false, true, "", false, "", None, None),
         SessionView::Idle | SessionView::Connecting(_) => (false, false, "", false, "", None, None),
     };
     let rtt = hud.and_then(|h| h.rtt_ms);
     let loss = hud.map(|h| h.loss_pct);
-    let level = compute_signal_level(connected, ended, rtt, loss);
+    let level = compute_signal_level(connected, ended && seen_connected, rtt, loss);
     let or_dash = |s: Option<&str>| {
         s.map(str::trim)
             .filter(|v| !v.is_empty())
@@ -1927,7 +1937,10 @@ mod tests {
         // 智能跟踪：控制中、远端可见、有自定义形状 → 远端的形状
         assert_eq!(
             cursor_policy(Some("smart"), Some(&shape), true),
-            CursorPolicy::RemoteShape { shape_id: 77 }
+            CursorPolicy::RemoteShape {
+                shape_id: 77,
+                scale_pct: 0,
+            }
         );
         // 远端把光标藏了（打字时程序会这样）、或者没有自定义形状：退回系统默认——
         // 不能把本地的光标也藏没了，不然用户找不到自己的指针
@@ -2459,7 +2472,7 @@ mod tests {
             fps: 90,
             ..Default::default()
         };
-        let model = build_network_popover_model(&view, Some(&hud), &q);
+        let model = build_network_popover_model(&view, Some(&hud), &q, true);
         assert_eq!(model.level, NetworkSignalLevel::Good);
         assert_eq!(model.channel_text, "UDP 局域网直连");
         assert_eq!(model.hw_codec_text, "硬编/硬解");
@@ -2476,5 +2489,63 @@ mod tests {
             normalize_shortcut_signature(1 | 2, "Escape"),
             "ctrl+shift+escape"
         );
+    }
+
+    #[test]
+    fn menu_presets_inserts_unlisted_current_resolution_and_aligns_selection() {
+        let q = QualityState {
+            presets: vec![preset(1920, 1080, "1920 × 1080")],
+            width: 1600,
+            height: 900,
+            ..Default::default()
+        };
+        let list = menu_presets(&q);
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].width, list[0].height), (1600, 900));
+        let groups = setting_groups(&q, &[60], "auto", false);
+        let res = groups
+            .iter()
+            .find(|g| g.setting == StreamSetting::Resolution)
+            .expect("分辨率组");
+        assert_eq!(res.selected, 1);
+    }
+
+    #[test]
+    fn network_popover_tracks_live_hud_transport_and_distinguishes_never_connected() {
+        let view = SessionView::Negotiated {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            backend: "MF".into(),
+            transport: "TCP Relay".into(),
+            mtls_active: true,
+            watch_only: false,
+            local_ip: Some("192.168.1.10".into()),
+            remote_ip: Some("192.168.1.20".into()),
+            peer_cert_fingerprint: Some("ABCD".into()),
+        };
+        let hud = HudSnapshot {
+            elapsed: "00:00:10".into(),
+            transport: "TCP P2P".into(),
+            fps: 60.0,
+            bitrate_kbps: 10_000.0,
+            rtt_ms: Some(12.0),
+            frame_ms: Some(4.0),
+            loss_pct: 0.0,
+            resolution: "1920x1080".into(),
+            resolution_label: String::new(),
+            display_width: 1920,
+            display_height: 1080,
+            display_hidpi: false,
+        };
+        let q = QualityState::default();
+        let live = build_network_popover_model(&view, Some(&hud), &q, true);
+        assert_eq!(live.channel_text, "TCP P2P");
+
+        let ended = SessionView::Ended("连接超时".into());
+        let never = build_network_popover_model(&ended, None, &q, false);
+        assert_eq!(never.level, NetworkSignalLevel::Offline);
+        let dropped = build_network_popover_model(&ended, None, &q, true);
+        assert_eq!(dropped.level, NetworkSignalLevel::Poor);
     }
 }
