@@ -494,13 +494,17 @@ mod tests {
 
     #[test]
     fn same_or_older_release_is_not_newer() {
-        let same = parse_response(200, &release_json("v0.1.0", "[]")).expect("应解析成功");
+        let tag = format!("v{CURRENT_VERSION}");
+        let same = parse_response(200, &release_json(&tag, "[]")).expect("应解析成功");
         assert!(!same.is_newer);
-        assert_eq!(same.status_text(), "已是最新版本 0.1.0");
+        assert_eq!(
+            same.status_text(),
+            format!("已是最新版本 {CURRENT_VERSION}")
+        );
         assert_eq!(same.download_url, None);
         assert_eq!(
             same.effective_install_url(""),
-            format!("https://github.com/{REPO}/releases/tag/v0.1.0").as_str(),
+            format!("https://github.com/{REPO}/releases/tag/{tag}").as_str(),
             "没有安装包就打开发布页面"
         );
     }
@@ -539,7 +543,10 @@ mod tests {
         let check = parse_response(404, r#"{"message":"Not Found"}"#).expect("404 不是错误");
         assert_eq!(check.latest, None);
         assert!(!check.is_newer);
-        assert_eq!(check.status_text(), "尚无发布版本（当前 0.1.0）");
+        assert_eq!(
+            check.status_text(),
+            format!("尚无发布版本（当前 {CURRENT_VERSION}）")
+        );
         assert_eq!(check.published_date(), "");
         assert_eq!(
             check.effective_install_url(""),
