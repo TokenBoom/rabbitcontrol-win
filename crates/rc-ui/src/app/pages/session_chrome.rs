@@ -6,7 +6,7 @@
 use super::{super::actions::*, super::App};
 use rc_client_core::app_prefs::{self, ConnectionMode, PeripheralsPrefsPatch, PrivacyPrefsPatch};
 use rc_client_core::codec_selector::CodecSelectionPref;
-use rc_client_core::display_ctrl::{base64_encode, DisplayControlMsg, DisplayPreset};
+use rc_client_core::display_ctrl::{base64_encode, DisplayControlMsg};
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Xaml::Controls::Primitives::{FlyoutBase, ToggleButton};
 use windows::UI::Xaml::Controls::{

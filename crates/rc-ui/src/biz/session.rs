@@ -2526,7 +2526,7 @@ mod tests {
         };
         let hud = HudSnapshot {
             elapsed: "00:00:10".into(),
-            transport: "TCP P2P".into(),
+            transport: "TCP P2P",
             fps: 60.0,
             bitrate_kbps: 10_000.0,
             rtt_ms: Some(12.0),

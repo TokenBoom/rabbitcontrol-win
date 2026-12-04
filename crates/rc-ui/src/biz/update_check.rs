@@ -98,15 +98,11 @@ impl UpdateCheck {
             .to_string()
     }
 
-    /// 「立即更新」打开的地址：本机对应的安装包，没有就打开发布页面。
-    pub fn install_url(&self) -> &str {
-        self.download_url.as_deref().unwrap_or(&self.url)
-    }
-
     /// 结合「更新加速镜像前缀」后的有效安装包下载地址；无安装包直链时回退发布页面。
     pub fn effective_install_url(&self, mirror_url: &str) -> String {
         match &self.download_url {
-            Some(url) => apply_mirror_url(mirror_url, url),
+            Some(url) => rc_client_core::updater::apply_mirror_prefix(mirror_url, url)
+                .unwrap_or_else(|_| url.to_string()),
             None => self.url.clone(),
         }
     }
@@ -115,12 +111,6 @@ impl UpdateCheck {
     pub fn plain_notes(&self) -> String {
         plain_notes(&self.notes)
     }
-}
-
-/// 将用户配置的更新加速镜像前缀应用到目标下载地址；前缀为空或无效时原样回退目标地址。
-pub fn apply_mirror_url(mirror_url: &str, url: &str) -> String {
-    rc_client_core::updater::apply_mirror_prefix(mirror_url, url)
-        .unwrap_or_else(|_| url.to_string())
 }
 
 /// 检查 GitHub Releases 是否有新版本。
@@ -483,11 +473,6 @@ mod tests {
         assert_eq!(check.title, "真终端与界面改版");
         assert_eq!(check.published_date(), "2026-11-28");
         assert_eq!(
-            check.install_url(),
-            "https://example.com/rabbitcontrol-win-v99.0.0.zip",
-            "「立即更新」直奔安装包"
-        );
-        assert_eq!(
             check.effective_install_url(""),
             "https://example.com/rabbitcontrol-win-v99.0.0.zip",
             "空镜像前缀原样透传安装包地址"
@@ -511,7 +496,7 @@ mod tests {
         assert_eq!(same.status_text(), "已是最新版本 0.1.0");
         assert_eq!(same.download_url, None);
         assert_eq!(
-            same.install_url(),
+            same.effective_install_url(""),
             format!("https://github.com/{REPO}/releases/tag/v0.1.0").as_str(),
             "没有安装包就打开发布页面"
         );
@@ -539,7 +524,7 @@ mod tests {
         assert_eq!(check.status_text(), "尚无发布版本（当前 0.1.0）");
         assert_eq!(check.published_date(), "");
         assert_eq!(
-            check.install_url(),
+            check.effective_install_url(""),
             format!("https://github.com/{REPO}/releases").as_str()
         );
     }
