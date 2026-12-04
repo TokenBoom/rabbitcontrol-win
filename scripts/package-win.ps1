@@ -1,6 +1,6 @@
-# RabbitControl Windows 发布打包（M6 v1）：
+﻿# RabbitControl Windows 发布打包（M6 v1）：
 # cargo build --locked --release → 产物 + 文档打包 zip。
-# MSIX/签名待后续；CI 发布走 .github/workflows/release.yml。
+# MSIX/签名待后续；CI 与发布流水线见 .github/workflows/ci.yml。
 #
 # 用法：powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1 [-OutDir dist]
 
