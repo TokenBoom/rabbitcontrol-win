@@ -192,11 +192,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          git fetch --no-tags --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" || true
+          TAG_NOTES="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" || true)"
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
+          elif [ -n "${TAG_NOTES}" ]; then
+            printf '%s\n' "${TAG_NOTES}" > release-notes.md
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "RabbitControl Windows ${GITHUB_REF_NAME}" \
+              --notes-file release-notes.md
           else
             gh release create "${GITHUB_REF_NAME}" dist/* \
               --repo "${GITHUB_REPOSITORY}" \
               --title "RabbitControl Windows ${GITHUB_REF_NAME}" \
-              --notes-from-tag
+              --generate-notes
           fi
