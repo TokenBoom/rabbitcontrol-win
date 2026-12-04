@@ -113,9 +113,8 @@ pub fn open_main_gui(owner: HWND) -> Result<(), String> {
     if !exe.exists() {
         return Err(format!("主界面程序不存在：{}", exe.display()));
     }
-    // 后台进程没有控制台：让主界面独立于本进程的生存期与标准句柄。用 CREATE_NO_WINDOW 而不是
-    // DETACHED_PROCESS——主界面是控制台程序，前者让它自带一个看不见的控制台，core 每次心跳
-    // 起的 ipconfig 有控制台可继承；后者让它完全没有控制台，那些 ipconfig 会各弹一个黑框。
+    // 后台进程没有控制台：让主界面独立于本进程的生存期与标准句柄。主界面是图形程序，
+    // 两种写法都不带出控制台窗口。
     const CREATE_NO_WINDOW: u32 = 0x0000_0800;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let mut command = std::process::Command::new(&exe);

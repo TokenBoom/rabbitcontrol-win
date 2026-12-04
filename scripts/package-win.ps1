@@ -26,15 +26,16 @@ try {
     if (-not (Test-Path $daemon)) { throw "未找到产物 $daemon（开机自启服务）" }
     if (-not (Test-Path $agent)) { throw "未找到产物 $agent（后台被控进程）" }
 
-    $version = (& $exe --version 2>$null) -replace '^\S+\s+', ''
+    # 主程序是图形程序，终端里跑 --version 的输出收不进变量：版本直接从工作区清单读
+    $version = (Select-String -Path (Join-Path $repoRoot "Cargo.toml") -Pattern '^\s*version\s*=\s*"([^"]+)"' |
+        Select-Object -First 1).Matches.Groups[1].Value
     if ([string]::IsNullOrWhiteSpace($version)) { $version = "0.1.0" }
     $stage = Join-Path $repoRoot "$OutDir\rabbitcontrol-win-$version"
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
     # 四个可执行文件必须放在同一目录：启动器按自身位置找主程序，主界面按自身位置找后台进程，
-    # 守护服务同理。用户双击的是 rabbitcontrol.exe（启动器）：它用 CREATE_NO_WINDOW 拉起主程序，
-    # 主程序是控制台程序却不会带出黑色控制台窗口（原因见 rc-ui/src/bin/rabbitcontrol.rs）
+    # 守护服务同理。用户双击的是 rabbitcontrol.exe（启动器）：它拉起主程序后自己退出。
     Copy-Item $launcher $stage
     Copy-Item $exe $stage
     Copy-Item $daemon $stage

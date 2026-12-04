@@ -316,6 +316,8 @@
 
     <!-- ===== 远程画面与覆盖层（S1 观看标签 / 常驻连接与异常重连面板 / S4 HUD / Toast） ===== -->
     <Grid Grid.Column="1" x:Name="SessionStage" Background="{ThemeResource DarkStageBrush}">
+      <!-- 键盘焦点宿主：铺在画面面板下面，点不到它（指针全归面板），但按键要它拿到焦点才会冒到舞台 -->
+      <ContentControl x:Name="SessionKeyHost" IsTabStop="True" UseSystemFocusVisuals="False"/>
       <SwapChainPanel x:Name="SessionPanel"/>
 
       <!-- 观看模式左上常驻标签 -->

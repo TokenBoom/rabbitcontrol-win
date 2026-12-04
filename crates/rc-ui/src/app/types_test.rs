@@ -76,6 +76,7 @@ fn compatible_types(tag: &str) -> Option<&'static [&'static str]> {
             "FrameworkElement",
             "UIElement",
         ],
+        "ContentControl" => &["ContentControl", "Control", "FrameworkElement", "UIElement"],
         "Border" => &[
             "Border",
             "ContentControl",

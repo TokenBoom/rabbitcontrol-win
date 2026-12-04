@@ -48,7 +48,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGISwapChain1, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    IDXGISwapChain1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
 };
 
@@ -75,11 +75,12 @@ const PS_VIDEO: &str = r"
     // 码流约定：BT.709 有限范围（与 macOS 被控端的 420v、Windows 采集端的
     // VideoProcessor 输出一致）。不展开 16-235 的话画面会发灰。
     float y = (texY.Sample(samp, uv).r - 16.0 / 255.0) * (255.0 / 219.0);
+    // UV 平面内存顺序是 [U, V]：采样后 c.x 是 U（Cb）、c.y 是 V（Cr）。
     float2 c = (texUV.Sample(samp, uv).rg - 0.5) * (255.0 / 224.0);
     float3 rgb;
-    rgb.r = y + 1.5748 * c.x;
+    rgb.r = y + 1.5748 * c.y;
     rgb.g = y - 0.1873 * c.x - 0.4681 * c.y;
-    rgb.b = y + 1.8556 * c.y;
+    rgb.b = y + 1.8556 * c.x;
     rgb = saturate(rgb);
 ";
 
@@ -527,7 +528,9 @@ fn create_composition_swapchain(
         },
         BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: 2,
-        Scaling: DXGI_SCALING_NONE,
+        // `DXGI_SCALING_NONE` 在部分驱动上建不出 composition 交换链（GTX 970 / 560.94 报
+        // 0x887A0001），与 `rc-ui` 的会话表面一致用 STRETCH
+        Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
         Flags: 0,
@@ -934,7 +937,20 @@ impl Renderer for D3d11Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use windows::Win32::Graphics::Direct3D11::{D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ};
+
+    /// GPU 实机用例的互斥锁：这些用例共用 [`SharedDevice`] 的同一个 immediate context，
+    /// 而 context 上的渲染目标 / 视口 / 着色器绑定是全局状态，并发跑会互相覆盖——读到的是
+    /// 别的用例画的东西，污染严重时直接访问违例。设备带多线程保护只保证调用串行，不保证
+    /// 状态隔离，所以实机用例必须自己排队。
+    static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 取 GPU 实机用例的独占权；另一个用例正在跑时会阻塞到它结束。
+    fn lock_gpu() -> std::sync::MutexGuard<'static, ()> {
+        // 前一个用例 panic 了也不能让后面的全部连锁失败
+        GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn tile(rect: Rect, format: PixelFormat, fill: [u8; 4]) -> StillTilePatch {
         StillTilePatch {
@@ -1005,6 +1021,7 @@ mod tests {
 
     #[test]
     fn tiles_without_a_frame_or_outside_the_frame_are_rejected_without_a_swapchain_present() {
+        let _gpu = lock_gpu();
         // 无 D3D11 的环境（CI 容器）建不出渲染器：这条断言要真机跑，跳过
         let Ok(mut renderer) = RendererWin::new(None) else {
             eprintln!("跳过：这台机器建不了 D3D11 渲染器");
@@ -1025,6 +1042,7 @@ mod tests {
     #[test]
     #[ignore]
     fn still_tile_overlay_lands_on_the_last_frame() {
+        let _gpu = lock_gpu();
         let shared = SharedDevice::get().expect("D3D11");
         let mut renderer = RendererWin::new(None).expect("离屏交换链");
         // 320×180 的全黑 NV12 帧（Y = 16、UV = 128 → BT.709 有限范围的黑），交换链是 640×360，
@@ -1265,6 +1283,204 @@ mod tests {
         all_black(&[&a, &b, &c, &d], "清掉之后整幅是黑的");
     }
 
+    #[test]
+    fn bt709_chroma_channels_map_u_to_blue_and_v_to_red() {
+        // 着色器源码里的通道接线：R 只能取 V（c.y），B 只能取 U（c.x）。接反了就是 issue #19
+        // 的红蓝互换——纯色度输入下红、蓝会跟着另一个分量走。
+        assert!(
+            PS_VIDEO.contains("rgb.r = y + 1.5748 * c.y;"),
+            "红通道必须由 V（Cr）驱动：{PS_VIDEO}"
+        );
+        assert!(
+            PS_VIDEO.contains("rgb.b = y + 1.8556 * c.x;"),
+            "蓝通道必须由 U（Cb）驱动：{PS_VIDEO}"
+        );
+        assert!(
+            PS_VIDEO.contains("rgb.g = y - 0.1873 * c.x - 0.4681 * c.y;"),
+            "绿通道两个色度分量都要参与：{PS_VIDEO}"
+        );
+        // 写反的那两种写法一个都不该出现
+        assert!(!PS_VIDEO.contains("rgb.r = y + 1.5748 * c.x;"));
+        assert!(!PS_VIDEO.contains("rgb.b = y + 1.8556 * c.y;"));
+
+        // 同一份系数下，纯色度输入里红随 V 单调、蓝随 U 单调：V 高 → 偏红；U 高 → 偏蓝
+        let expand = |v: f64| (v - 0.5) * (255.0 / 224.0);
+        let luma = (0.5 - 16.0 / 255.0) * (255.0 / 219.0);
+        let red_of = |v: f64| luma + 1.5748 * expand(v);
+        let blue_of = |u: f64| luma + 1.8556 * expand(u);
+        assert!(red_of(0.9) > red_of(0.1), "V 越高越红");
+        assert!(blue_of(0.9) > blue_of(0.1), "U 越高越蓝");
+    }
+
+    /// 实机：纯红 / 纯蓝 NV12 帧经着色器后读回是红 / 蓝，而不是互换。
+    ///
+    /// 现有离屏读回用例都拿 `UV = 128` 的灰阶帧，色度通道错了也看不出来（issue #19）。
+    /// 这里按 BT.709 有限范围把纯红、纯蓝反算成 YUV 写进 NV12 纹理，走会话里同一条 `draw` 读回。
+    /// `cargo test -p rc-render-win nv12_chroma -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn nv12_chroma_is_not_swapped_red_stays_red_and_blue_stays_blue() {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING,
+        };
+
+        let _gpu = lock_gpu();
+        let shared = SharedDevice::get().expect("D3D11");
+        let mut renderer = RendererWin::new(None).expect("离屏交换链");
+        let (width, height) = (320u32, 180u32);
+        let device = shared.device();
+
+        // 离屏渲染目标 + 读回暂存（640×360，和交换链一个尺寸）
+        let describe = |usage, bind: u32, cpu: u32| D3D11_TEXTURE2D_DESC {
+            Width: 640,
+            Height: 360,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            MiscFlags: 0,
+        };
+        let mut target = None;
+        unsafe {
+            device.CreateTexture2D(
+                &describe(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0),
+                None,
+                Some(&mut target),
+            )
+        }
+        .expect("建离屏目标");
+        let target = target.expect("离屏目标");
+        let mut rtv = None;
+        unsafe { device.CreateRenderTargetView(&target, None, Some(&mut rtv)) }
+            .expect("建渲染目标视图");
+        let rtv = rtv.expect("渲染目标视图");
+        let mut staging = None;
+        unsafe {
+            device.CreateTexture2D(
+                &describe(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32),
+                None,
+                Some(&mut staging),
+            )
+        }
+        .expect("建读回纹理");
+        let staging = staging.expect("读回纹理");
+        let target_resource: ID3D11Resource = target.clone().cast().expect("转资源");
+        let staging_resource: ID3D11Resource = staging.cast().expect("转资源");
+
+        // BT.709 有限范围的 RGB → YUV：纯红 (255,0,0)、纯蓝 (0,0,255)
+        let to_yuv = |r: f64, g: f64, b: f64| -> (u8, u8, u8) {
+            // 入参是 0..=255 的 8 位色值，先归一化到 0..=1 再进 BT.709 矩阵
+            let (r, g, b) = (r / 255.0, g / 255.0, b / 255.0);
+            let kr = 0.2126;
+            let kb = 0.0722;
+            let kg = 1.0 - kr - kb;
+            let yl = kr * r + kg * g + kb * b;
+            let cb = (b - yl) / (2.0 * (1.0 - kb));
+            let cr = (r - yl) / (2.0 * (1.0 - kr));
+            let to_byte = |v: f64, lo: f64, span: f64| -> u8 {
+                (lo + v.clamp(0.0, 1.0) * span).round().clamp(0.0, 255.0) as u8
+            };
+            (
+                to_byte(yl, 16.0, 219.0),
+                to_byte(cb, 128.0, 224.0),
+                to_byte(cr, 128.0, 224.0),
+            )
+        };
+
+        // 呈现一帧（整幅同一个 YUV），画到离屏目标上读回正中一点
+        let present_and_read_center =
+            |renderer: &mut RendererWin, (y, u, v): (u8, u8, u8)| -> [u8; 3] {
+                let texture = shared
+                    .create_nv12_texture(width, height)
+                    .expect("NV12 纹理");
+                let luma_len = (width * height) as usize;
+                let mut plane = vec![y; luma_len];
+                // UV 平面：每像素一个 U、一个 V，交错排列
+                plane.resize(luma_len * 3 / 2, 0);
+                for pair in plane[luma_len..].chunks_exact_mut(2) {
+                    pair[0] = u;
+                    pair[1] = v;
+                }
+                let resource: ID3D11Resource = texture.clone().cast().expect("转资源");
+                unsafe {
+                    shared.context().UpdateSubresource(
+                        &resource,
+                        0,
+                        None,
+                        plane.as_ptr().cast(),
+                        width,
+                        0,
+                    )
+                };
+                let frame = DecodedFrame {
+                    texture: FrameTexture::D3D11(Interface::as_raw(&texture)),
+                    decode_done_ts: Timestamp(0),
+                    width,
+                    height,
+                };
+                renderer.present(frame).expect("呈现");
+                let last = renderer.last_frame.as_ref().expect("有上一帧");
+                renderer.draw(
+                    &rtv,
+                    &[
+                        last.srvs[0].clone(),
+                        last.srvs[1].clone(),
+                        renderer.blank.clone(),
+                    ],
+                    false,
+                    true,
+                );
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe {
+                    shared
+                        .context()
+                        .CopyResource(&staging_resource, &target_resource);
+                    shared
+                        .context()
+                        .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .expect("映射");
+                }
+                let pitch = mapped.RowPitch as usize;
+                let at = 180 * pitch + 320 * 4;
+                // SAFETY: 映射期间可读，坐标在 640×360 内
+                let pixel: [u8; 3] = unsafe {
+                    std::slice::from_raw_parts((mapped.pData as *const u8).add(at), 3)
+                        .try_into()
+                        .unwrap()
+                };
+                unsafe { shared.context().Unmap(&staging_resource, 0) };
+                pixel
+            };
+
+        // 读回的是 BGRA：纯红是 [0, 0, 255]，纯蓝是 [255, 0, 0]
+        let red_src = to_yuv(255.0, 0.0, 0.0);
+        let red = present_and_read_center(&mut renderer, red_src);
+        eprintln!("纯红源 YUV={red_src:?} → 读回 BGRA {red:?}（期望 [0, 0, 255]）");
+        assert!(
+            red[2] > 200 && red[0] < 60 && red[1] < 60,
+            "纯红帧读回该是红色（R 主导）：{red:?}"
+        );
+
+        let blue_src = to_yuv(0.0, 0.0, 255.0);
+        let blue = present_and_read_center(&mut renderer, blue_src);
+        eprintln!("纯蓝源 YUV={blue_src:?} → 读回 BGRA {blue:?}（期望 [255, 0, 0]）");
+        assert!(
+            blue[0] > 200 && blue[1] < 60 && blue[2] < 60,
+            "纯蓝帧读回该是蓝色（B 主导）：{blue:?}"
+        );
+
+        // 绿色不单独断言：BT.709 有限范围装不下纯绿（Cb/Cr 量化后被削到中性），用它验通道
+        // 接线只会测到灰阶。红、蓝两条已经把「R 取 V、B 取 U」钉死了。
+    }
+
     /// 实机：一帧视频铺满整个渲染目标，四个角都是这一帧的像素，方向也没翻。
     ///
     /// 守着 e167750 起「只画了左上半边」的那个坑（见 `VS_SRC`）：没画到的地方读回来是清屏的
@@ -1282,6 +1498,7 @@ mod tests {
         };
         type Point = (usize, usize);
 
+        let _gpu = lock_gpu();
         let shared = SharedDevice::get().expect("D3D11");
         let mut renderer = RendererWin::new(None).expect("离屏交换链");
         let (width, height) = (320u32, 180u32);

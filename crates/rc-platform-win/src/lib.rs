@@ -162,6 +162,13 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
         rc_capture_win::main_display_backing_resolution()
     }
 
+    /// 面板的原生像素分辨率（EDID 首选模式）：DSR / VSR 超采样时帧缓冲大于面板像素，
+    /// core 据此把自动 HiDPI 流软封顶到面板原生尺寸。虚拟屏 / 镜像屏 / 问不出首选模式时
+    /// 返回 `None`，core 回退到 [`Self::main_display_backing_resolution`]。
+    fn display_native_resolution(&self, display_id: Option<u32>) -> Option<Resolution> {
+        rc_capture_win::display_native_resolution(display_id)
+    }
+
     fn list_main_display_modes(&self) -> Vec<PlatformDisplayMode> {
         rc_capture_win::list_main_display_modes()
             .into_iter()

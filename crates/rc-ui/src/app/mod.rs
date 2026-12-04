@@ -319,7 +319,7 @@ impl<T> WithContext<T> for windows::core::Result<T> {
         self.map_err(|err| {
             let what = what();
             // 错误码为 S_OK 的「假错误」带不上自定义说明（Display 只按错误码取系统文案），
-            // 所以这里另外写一行控制台日志，保证看得出是哪一步。
+            // 所以这里另外写一行运行日志，保证看得出是哪一步。
             tracing::warn!(
                 "[ui] {what} 失败：{err}（code {:#010X}）",
                 err.code().0 as u32
@@ -1004,6 +1004,8 @@ impl App {
             let sender_press = sender.clone();
             let reference = panel_press.clone();
             let capture_target = panel_press.clone();
+            // 点画面时把键盘焦点交给焦点宿主，否则按键不会冒到舞台（鼠标不需要焦点，所以一直能用）
+            let key_host: Control = self.find("SessionKeyHost")?;
             panel_press.PointerPressed(PointerEventHandler::new(move |_, args| {
                 if let Some(args) = args {
                     let pt = args.GetCurrentPoint(&reference)?;
@@ -1019,6 +1021,7 @@ impl App {
                         _ if props.IsMiddleButtonPressed()? => 2,
                         _ => return Ok(()),
                     };
+                    let _ = key_host.Focus(windows::UI::Xaml::FocusState::Programmatic);
                     // 捕获指针：拖拽窗口/选区滑出舞台边界后再松开也能收到 PointerReleased，避免粘键
                     if let Ok(pointer) = args.Pointer() {
                         let _ = capture_target.CapturePointer(&pointer);
@@ -1119,7 +1122,7 @@ impl App {
             }))?;
         }
         {
-            // 键盘：挂在 SessionStage（面板获得焦点或点击后生效）。
+            // 键盘：挂在 SessionStage（焦点宿主 `SessionKeyHost` 拿到焦点后才生效）。
             let sender = self.sender();
             let stage: UIElement = self.find("SessionStage")?;
             let sender_down = sender.clone();
@@ -1143,6 +1146,13 @@ impl App {
                         pressed: false,
                     }));
                 }
+                Ok(())
+            }))?;
+            // 焦点宿主丢了焦点（点了工具面板或状态条）：把按住没放的键鼠全松开，免得远端粘键
+            let key_host: UIElement = self.find("SessionKeyHost")?;
+            let sender_lost = sender;
+            key_host.LostFocus(RoutedEventHandler::new(move |_, _| {
+                sender_lost.send(Event::SessionPointer(SessionPointerEvent::ReleaseAll));
                 Ok(())
             }))?;
         }
@@ -1548,6 +1558,11 @@ impl App {
                             self.sync_stage_conn_mode_buttons()?;
                             self.sync_session_timer()?;
                             self.render_p2_session_bar()?;
+                            // 会话窗口是这一次调用里才建好的：此前触发的 SizeChanged 早于
+                            // self.session 就绪被丢掉，按舞台此刻的实际尺寸补发一次
+                            if !launch.tools_only {
+                                self.sync_stage_rect();
+                            }
                             if self.page == Page::DeviceDetail {
                                 self.render_p1()?;
                             }
@@ -2088,6 +2103,14 @@ impl App {
                 }
                 self.session_started_tick = self.tick;
                 chrome_dirty = true;
+                // 视频尺寸定了、渲染器也起来了：把舞台的实际尺寸补发给渲染器
+                if !self.session.as_ref().is_some_and(|s| s.tools_only) {
+                    self.sync_stage_rect();
+                }
+                // 连上就绪：键盘焦点给舞台，不用先点一下画面才收得到按键
+                if !self.session.as_ref().is_some_and(|s| s.tools_only) {
+                    self.focus_stage_keyboard();
+                }
                 self.render_p2_session_bar()?;
                 if self.page == Page::DeviceDetail {
                     self.render_p1()?;
@@ -2154,6 +2177,13 @@ impl App {
                 };
                 self.quality_fps_options = sess::fps_candidates(*max_fps);
                 chrome_dirty = true;
+                // 实际码流尺寸跟着 DisplayConfig 走：切屏或热切分辨率后输入映射不能再用旧值
+                if *width > 0 && *height > 0 {
+                    if let Some(active) = self.session.as_mut() {
+                        active.video = Some((*width, *height));
+                    }
+                    self.sync_stage_rect();
+                }
                 if let Some(notice) = sess::adaptive_advisory_notice(&self.quality) {
                     if notice != self.session_adaptive_notice_key {
                         self.session_adaptive_notice_key = notice.clone();
@@ -2247,6 +2277,8 @@ impl App {
                     active.tools_only = false;
                     active.video = Some((*width, *height));
                 }
+                // 纯工具会话原地热升级出画面：渲染器是这一刻新建的，舞台尺寸要补发
+                self.sync_stage_rect();
                 if self.chrome.local_prefs.audio_muted {
                     let _ = self.set_audio_muted(true);
                 }
@@ -3591,5 +3623,69 @@ mod parse_smoke_tests {
                     .map_err(|e| e.to_string())
             );
         }
+    }
+
+    /// 焦点宿主这一招能不能成：铺在画面面板下面的空 `ContentControl` 靠 `IsTabStop` 接得住程序化焦点。
+    /// 接不住的话远程桌面一个按键也收不到。
+    #[test]
+    #[ignore] // 需要 XAML Islands 运行时：cargo test -p rc-ui stage_key_host -- --ignored
+    fn stage_key_host_takes_keyboard_focus() {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNORMAL};
+        use windows::UI::Xaml::Controls::Control;
+        use windows::UI::Xaml::Hosting::{DesktopWindowXamlSource, WindowsXamlManager};
+
+        let hr = unsafe {
+            windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED,
+            )
+        };
+        assert!(hr.is_ok(), "RoInitialize: {hr:?}");
+        let _manager =
+            WindowsXamlManager::InitializeForCurrentThread().expect("XAML Islands 初始化");
+        // 焦点要真实的窗口与 Island 才给得出，裸元素没有活的视觉树
+        let shell = crate::ui::Shell::new().expect("主窗口");
+        let source = DesktopWindowXamlSource::new().expect("Island");
+        let native: windows::Win32::System::WinRT::Xaml::IDesktopWindowXamlSourceNative2 =
+            source.cast().expect("native");
+        unsafe { native.AttachToWindow(shell.hwnd()).expect("挂到窗口") };
+        let root: FrameworkElement = XamlReader::Load(
+            "<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" \
+             xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\">\
+             <ContentControl x:Name=\"Host\" IsTabStop=\"True\" UseSystemFocusVisuals=\"False\"/>\
+             <Button x:Name=\"Probe\" Content=\"x\"/>\
+             </Grid>",
+        )
+        .expect("解析")
+        .cast()
+        .expect("应为 FrameworkElement");
+        source.SetContent(&root).expect("装载");
+        unsafe { ShowWindow(shell.hwnd(), SW_SHOWNORMAL) };
+        // XAML Islands 要消息泵转起来才处理焦点
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+            };
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let focus = |name: &str| {
+            let control: Control = root
+                .FindName(name)
+                .unwrap_or_else(|_| panic!("{name}"))
+                .cast()
+                .unwrap_or_else(|_| panic!("{name} 是 Control"));
+            control
+                .Focus(windows::UI::Xaml::FocusState::Programmatic)
+                .unwrap_or(false)
+        };
+        // 测试台自己先得给得出焦点，否则下面的断言说明不了问题
+        assert!(focus("Probe"), "测试台给不出焦点（Button）");
+        assert!(
+            focus("Host"),
+            "空的 ContentControl 接不住程序化焦点：远程桌面收不到按键"
+        );
     }
 }

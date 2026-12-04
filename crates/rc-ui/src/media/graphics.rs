@@ -111,21 +111,27 @@ unsafe impl Sync for SessionSurfaceGuard {}
 /// 会话渲染表面：**共享设备**上的 composition 交换链（解码输出纹理同设备可画，
 /// 零拷贝前提），绑定 `SwapChainPanel` 后以裸指针 + 保活守卫交会话线程渲染器领养。
 ///
-/// 初始 1280×720；后续尺寸由面板 `SizeChanged` → `StageRect` → `Renderer::resize` 联动。
+/// `width`/`height` 是面板此刻的物理像素尺寸（调用方拿不到时回退 1280×720）；后续尺寸由
+/// 面板 `SizeChanged` → `StageRect` → `Renderer::resize` 联动。
 /// WinRT 面板投影仅在 0.37 存在：跨 world 以裸指针借用绑定（COM ABI 同构）。
 pub fn session_render_surface(
     panel: &SwapChainPanel,
+    width: u32,
+    height: u32,
 ) -> std::result::Result<PreallocatedRenderSurface, String> {
     use std::mem::ManuallyDrop;
     use windows::Win32::Graphics::Dxgi::IDXGISwapChain as SwapChain37;
     use windows::Win32::System::WinRT::Xaml::ISwapChainPanelNative as PanelNative37;
 
+    // 交换链不接受 0 尺寸（CreateSwapChainForComposition 会直接失败）
+    let (width, height) = (width.max(1), height.max(1));
+
     let shared = rc_d3d11::SharedDevice::get()?;
     let device = shared.device();
     let native: PanelNative37 = panel.cast().map_err(|e| e.to_string())?;
     let desc = windows58::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
-        Width: 1280,
-        Height: 720,
+        Width: width,
+        Height: height,
         Format: windows58::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         SampleDesc: windows58::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
             Count: 1,

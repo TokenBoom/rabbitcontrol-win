@@ -30,9 +30,9 @@ pub mod probe;
 mod dirty;
 
 pub use displays::{
-    display_max_refresh_hz, list_main_display_modes, list_online_displays,
-    main_display_backing_resolution, main_display_logical_resolution, DisplayModePreset,
-    OnlineDisplay,
+    display_max_refresh_hz, display_native_resolution, list_main_display_modes,
+    list_online_displays, main_display_backing_resolution, main_display_logical_resolution,
+    DisplayModePreset, OnlineDisplay,
 };
 pub use dxgi::{
     conversion_gpu_ms, pointer_overlay_self_check, relay_self_check, still_snapshot_self_check,

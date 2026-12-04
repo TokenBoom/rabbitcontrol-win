@@ -10,7 +10,9 @@
 //!   尺寸）。core 把每一项直接变成控制端的一个分辨率档位——选了之后采的是缩放后的画面，
 //!   本机显示器的物理模式不变；
 //! - [`main_display_backing_resolution`] / [`main_display_logical_resolution`]：主显示器的
-//!   物理 / 逻辑分辨率。
+//!   物理 / 逻辑分辨率；
+//! - [`display_native_resolution`]：面板的原生像素分辨率（EDID 首选模式），供 core 在
+//!   DSR / VSR 超采样时把自动 HiDPI 流软封顶到面板像素。
 //!
 //! # 显示器 ID
 //!
@@ -32,7 +34,15 @@
 #![allow(unsafe_code)]
 
 use windows::core::Interface;
-use windows::Win32::Foundation::POINTL;
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_ROTATION, DISPLAYCONFIG_ROTATION_ROTATE270, DISPLAYCONFIG_ROTATION_ROTATE90,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_MODE,
+    DISPLAYCONFIG_TARGET_PREFERRED_MODE, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{ERROR_SUCCESS, POINTL};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
     DXGI_ERROR_NOT_FOUND,
@@ -278,6 +288,133 @@ pub fn display_max_refresh_hz(display_id: Option<u32>) -> Option<u32> {
         }
     }
     Some(best.unwrap_or(60))
+}
+
+/// 查询指定显示器（`None` 表示主显示器）面板的原生像素分辨率（不受当前缩放/超采样模式影响）。
+///
+/// 通过 `QueryDisplayConfig` 拿到活动路径，再对路径的 target 取
+/// `DISPLAYCONFIG_TARGET_PREFERRED_MODE`——面板 EDID 里声明的首选模式，DSR / VSR 超采样时
+/// 它小于当前帧缓冲尺寸，core 据此把自动 HiDPI 流软封顶到面板原生像素。
+///
+/// 仅作尽力而为（best-effort）：虚拟屏、镜像屏、查不到首选模式或查询失败时返回 `None`，
+/// 调用方应回退到 [`main_display_backing_resolution`]。面板处于 90°/270° 旋转时交换宽高，
+/// 与当前桌面朝向一致。
+pub fn display_native_resolution(display_id: Option<u32>) -> Option<Resolution> {
+    let device_name = match display_id {
+        None | Some(0) => primary_device_name()?,
+        Some(target_id) => {
+            let attached = enumerate_attached().ok()?;
+            let names: Vec<String> = attached.iter().map(|o| o.device_name.clone()).collect();
+            let ids = assign_ids(&names);
+            attached
+                .into_iter()
+                .zip(ids)
+                .find(|(_, id)| *id == target_id)
+                .map(|(output, _)| output.device_name)?
+        }
+    };
+    let paths = query_active_paths()?;
+    // 镜像 / 克隆组：同一个源（adapterId + id）对应多条路径。此时路径的 target 不一定带
+    // 真实面板的首选模式，报出去会让 core 按错误的尺寸封顶，直接回退帧缓冲。
+    let source_path_count = |path: &DISPLAYCONFIG_PATH_INFO| {
+        paths
+            .iter()
+            .filter(|other| {
+                other.sourceInfo.adapterId == path.sourceInfo.adapterId
+                    && other.sourceInfo.id == path.sourceInfo.id
+            })
+            .count()
+    };
+    for path in &paths {
+        if source_path_count(path) != 1 {
+            continue;
+        }
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            viewGdiDeviceName: [0; 32],
+        };
+        // SAFETY: `source` 是栈上的完整请求包，`viewGdiDeviceName` 由系统写入；调用期间地址有效。
+        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+            continue;
+        }
+        if wide_to_string(&source.viewGdiDeviceName) != device_name {
+            continue;
+        }
+        let mut preferred = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+                size: std::mem::size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            width: 0,
+            height: 0,
+            targetMode: DISPLAYCONFIG_TARGET_MODE::default(),
+        };
+        // SAFETY: 同上；成功时系统填好 `width` / `height` 与 `targetMode`。
+        if unsafe { DisplayConfigGetDeviceInfo(&mut preferred.header) } != 0 {
+            continue;
+        }
+        let resolution = align_rotation(
+            Resolution::new(preferred.width, preferred.height),
+            path.targetInfo.rotation,
+        );
+        // 虚拟屏没有 EDID，首选模式问出来是 0
+        if resolution.width < 2 || resolution.height < 2 {
+            continue;
+        }
+        return Some(resolution);
+    }
+    None
+}
+
+/// 按路径的旋转角度把面板原生分辨率对齐到当前桌面朝向（90° / 270° 时交换宽高）。
+fn align_rotation(resolution: Resolution, rotation: DISPLAYCONFIG_ROTATION) -> Resolution {
+    if rotation == DISPLAYCONFIG_ROTATION_ROTATE90 || rotation == DISPLAYCONFIG_ROTATION_ROTATE270 {
+        Resolution::new(resolution.height, resolution.width)
+    } else {
+        resolution
+    }
+}
+
+/// 枚举当前活动的显示路径（`QDC_ONLY_ACTIVE_PATHS`）；查询失败或没有活动路径时返回 `None`。
+fn query_active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    let mut path_count = 0u32;
+    let mut mode_count = 0u32;
+    // SAFETY: 两个计数都是栈变量，由系统写入所需容量。
+    let status = unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+    };
+    if status != ERROR_SUCCESS || path_count == 0 {
+        return None;
+    }
+    let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> =
+        vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+    let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> =
+        vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count.max(1) as usize];
+    let mut path_len = path_count;
+    let mut mode_len = mode_count;
+    // SAFETY: 两个数组的长度就是传入的容量，调用期间地址有效；系统只会写前 `*_len` 项。
+    let status = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_len,
+            paths.as_mut_ptr(),
+            &mut mode_len,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    paths.truncate(path_len as usize);
+    Some(paths)
 }
 
 /// 当前接入桌面的显示器，主显示器排最前。
@@ -533,5 +670,50 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].height >= pair[1].height));
         }
+    }
+
+    #[test]
+    fn panel_native_resolution_aligns_rotation_and_never_comes_back_empty() {
+        // 竖屏面板：面板原生是横躺着的，桌面上是竖着的——交换宽高对齐当前朝向
+        let landscape = Resolution::new(2560, 1440);
+        for rotation in [
+            DISPLAYCONFIG_ROTATION_ROTATE90,
+            DISPLAYCONFIG_ROTATION_ROTATE270,
+        ] {
+            assert_eq!(
+                align_rotation(landscape, rotation),
+                Resolution::new(1440, 2560)
+            );
+        }
+        // 0° / 180° 不换
+        for rotation in [DISPLAYCONFIG_ROTATION(1), DISPLAYCONFIG_ROTATION(3)] {
+            assert_eq!(align_rotation(landscape, rotation), landscape);
+        }
+
+        // 真机查询：不卡住、不 panic；问得到时两条入口（None 与 0）一致，且不小于逻辑分辨率
+        let started = std::time::Instant::now();
+        let main_native = display_native_resolution(None);
+        let zero_native = display_native_resolution(Some(0));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let backing = main_display_backing_resolution();
+        eprintln!("面板原生 {main_native:?}，帧缓冲 {backing:?}");
+        assert_eq!(main_native, zero_native, "None 与 Some(0) 都指主显示器");
+        // 主显示器不是镜像组时问得出首选模式：这条守住「实现真的接通了」，
+        // 否则退化成永远返回 None 的空实现也照样绿
+        if let Some(native) = main_native {
+            assert!(native.width >= 2 && native.height >= 2);
+            assert_eq!(native, native.to_even());
+            // 面板原生不会小于当前帧缓冲的宽高比方向（超采样时正是它更小才有封顶的意义）
+            if let Some(backing) = backing {
+                let native_landscape = native.width >= native.height;
+                let backing_landscape = backing.width >= backing.height;
+                assert_eq!(
+                    native_landscape, backing_landscape,
+                    "面板原生与帧缓冲朝向应当一致：原生 {native:?}，帧缓冲 {backing:?}"
+                );
+            }
+        }
+        // 不存在的显示器 ID：None（core 回退帧缓冲）
+        assert_eq!(display_native_resolution(Some(u32::MAX)), None);
     }
 }

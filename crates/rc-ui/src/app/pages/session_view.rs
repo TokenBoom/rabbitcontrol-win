@@ -19,11 +19,12 @@ use rc_input::InputEvent;
 use windows::core::Interface;
 use windows::core::HSTRING;
 use windows::System::VirtualKey;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::UI::Xaml::Controls::Control;
 use windows::UI::Xaml::Controls::Primitives::ToggleButton;
 use windows::UI::Xaml::Controls::{FontIcon, PasswordBox, SwapChainPanel};
 use windows::UI::Xaml::Media::Animation::Storyboard;
-use windows::UI::Xaml::{Controls::TextBlock, FrameworkElement, UIElement};
+use windows::UI::Xaml::{Controls::TextBlock, FocusState, FrameworkElement, UIElement};
 
 use rc_client_core::session_bridge::SessionCommand;
 
@@ -41,6 +42,52 @@ impl App {
                 Some((w, h))
             })
             .unwrap_or((0.0, 0.0))
+    }
+
+    /// 舞台当前的物理像素尺寸 `(宽, 高)`；面板还没布局出尺寸时为 `None`。
+    ///
+    /// 渲染器的 letterbox 按交换链物理像素算，输入映射按舞台的逻辑尺寸（DIP）算——两者
+    /// 宽高比必须一致，否则黑边比例对不上、远端指针落点偏移。
+    pub(crate) fn stage_physical_size(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.stage_size();
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        // 舞台在会话窗口里：缩放系数按会话窗口的 DPI 算（与 SizeChanged 的口径一致），
+        // 主窗口和会话窗口可能落在缩放不同的显示器上
+        let hwnd = self
+            .session_host
+            .as_ref()
+            .map(|host| host.hwnd())
+            .unwrap_or(self.hwnd);
+        let scale = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
+        let phys_w = (w * scale).round().max(1.0) as u32;
+        let phys_h = (h * scale).round().max(1.0) as u32;
+        Some((phys_w, phys_h))
+    }
+
+    /// 把舞台此刻的物理像素尺寸补发给会话（`SessionCommand::StageRect`）。
+    ///
+    /// 会话窗口刚建好时触发的 `SizeChanged` 早于 `self.session` 就绪，那一次尺寸被丢掉了；
+    /// 不补发的话交换链一直停在预分配的 1280×720（16:9），被拉伸进任意宽高比的舞台。
+    pub(crate) fn sync_stage_rect(&self) {
+        let Some(active) = self.session.as_ref() else {
+            return;
+        };
+        let Some((width, height)) = self.stage_physical_size() else {
+            return;
+        };
+        active
+            .handle
+            .send(SessionCommand::StageRect { width, height });
+    }
+
+    /// 把键盘焦点交给舞台的焦点宿主：XAML 的 KeyDown 只从有键盘焦点的元素往上冒，
+    /// 画面面板和舞台自己都拿不到焦点，不给一次就一个按键也收不到。
+    pub(crate) fn focus_stage_keyboard(&self) {
+        if let Some(host) = self.find_opt::<Control>("SessionKeyHost") {
+            let _ = host.Focus(FocusState::Programmatic);
+        }
     }
 
     pub(crate) fn on_session_pointer(&mut self, event: SessionPointerEvent) -> Result<()> {
@@ -313,9 +360,13 @@ impl App {
     }
 
     /// 会话窗口画面面板的交换链（预分配渲染表面）。
+    ///
+    /// 交换链按面板此刻的物理像素尺寸建（拿不到尺寸时回退 1280×720），免得预分配的
+    /// 16:9 尺寸被拉伸进任意宽高比的舞台——渲染层和输入映射的黑边比例就此对不上。
     fn session_surface(&self) -> Result<PreallocatedRenderSurface> {
         let panel: SwapChainPanel = self.find("SessionPanel")?;
-        crate::media::graphics::session_render_surface(&panel).map_err(|err| {
+        let (width, height) = self.stage_physical_size().unwrap_or((1280, 720));
+        crate::media::graphics::session_render_surface(&panel, width, height).map_err(|err| {
             windows::core::Error::new(
                 windows::core::HRESULT(0x8000_4005u32 as i32), // E_FAIL
                 format!("会话画面表面：{err}").into(),

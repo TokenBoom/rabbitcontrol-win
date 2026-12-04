@@ -1,4 +1,4 @@
-// #![windows_subsystem = "windows"] // 调试：启用控制台
+#![windows_subsystem = "windows"]
 
 mod app;
 mod biz;
@@ -130,7 +130,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     // 消息循环以错误结束（比如某一轮事件处理失败）时必须留下一行日志：以前直接丢掉，
-    // 表现是界面一闪就退、控制台里什么都没有
+    // 表现是界面一闪就退、日志里什么都没有
     if let Err(err) = shell.show_and_run(|| app.dispatch()) {
         tracing::error!("[ui] 消息循环异常退出：{err}");
     }
@@ -156,7 +156,7 @@ fn main() {
         rc_appcore::trace_log::init_to_stderr("RC_TRACE");
         std::process::exit(connect_probe::run(&args));
     }
-    // M6：--version 供打包脚本读取版本（XAML 初始化前退出）
+    // 版本号打印到标准输出（XAML 初始化前退出）
     if std::env::args()
         .skip(1)
         .any(|arg| arg == "--version" || arg == "-V")
