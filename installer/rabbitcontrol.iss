@@ -1,14 +1,14 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.1"
 #endif
 #ifndef MyStageDir
-  #define MyStageDir "..\dist\rabbitcontrol-win-v0.1.0"
+  #define MyStageDir "..\dist\rabbitcontrol-win-v0.1.1"
 #endif
 #ifndef MyOutputDir
   #define MyOutputDir "..\dist"
 #endif
 #ifndef MyOutputBaseFilename
-  #define MyOutputBaseFilename "rabbitcontrol-win-v0.1.0-setup"
+  #define MyOutputBaseFilename "rabbitcontrol-win-v0.1.1-setup"
 #endif
 
 [Setup]

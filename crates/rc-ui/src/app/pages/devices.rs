@@ -483,31 +483,23 @@ impl App {
             .unwrap_or(device.online);
         let name = self.device_name_of(&device);
 
-        // 标题栏上下文
+        // 标题栏上下文（深炭黑胶囊 + 在线绿点/离线灰点 + 设备名 + 版本胶囊，对齐 macOS）
         self.label("P1TitleName", &name)?;
         self.label("P1TitleStatus", if online { "在线" } else { "离线" })?;
         if let Some(dot) = self.find_opt::<windows::UI::Xaml::Shapes::Ellipse>("P1TitleDot") {
             let _ = dot
                 .cast::<windows::UI::Xaml::Shapes::Shape>()?
                 .SetFill(&widgets::solid_brush(if online {
-                    "#22B573"
+                    "#23C343"
                 } else {
-                    "#94A3B8"
+                    "#B4B9C4"
                 })?);
         }
         if let Some(pill) = self.find_opt::<windows::UI::Xaml::Controls::Border>("P1TitlePill") {
-            let _ = pill.SetBackground(&widgets::solid_brush(if online {
-                "#E7F8F0"
-            } else {
-                "#EEF1F6"
-            })?);
+            let _ = pill.SetBackground(&widgets::solid_brush("#1D2129")?);
         }
         if let Some(lbl) = self.find_opt::<TextBlock>("P1TitleStatus") {
-            let _ = lbl.SetForeground(&widgets::solid_brush(if online {
-                "#178A56"
-            } else {
-                "#64748B"
-            })?);
+            let _ = lbl.SetForeground(&widgets::solid_brush("#FFFFFF")?);
         }
         let ver = device.app_version.trim();
         self.set_visible("P1TitleVerPill", !ver.is_empty())?;
@@ -632,28 +624,28 @@ impl App {
             .as_ref()
             .is_some_and(|s| s.target_id == device.device_id && s.handle.is_running());
         let wol_inflight = self.wol_inflight.contains(&device.device_id);
-        let formatted_id = server_config::format_device_id(&device.device_id);
 
         if let Some(icon) = self.find_opt::<windows::UI::Xaml::Controls::FontIcon>("P1PreviewIcon")
         {
             let _ = icon.SetGlyph(HSTRING::from(os_glyph_for(&device.os)));
         }
         self.set_visible("P1PreviewIconBadge", !wallpaper_loaded)?;
-        self.label("P1Watermark", &format!("{name} · {formatted_id}"))?;
+        self.label("P1Watermark", &name)?;
         let hint = if has_active_session {
             "远程桌面连接运行中"
+        } else if !has_snapshot {
+            "尚未连接过该设备"
         } else if !online {
             "设备当前离线"
-        } else if has_snapshot {
-            "最近已连接"
         } else {
-            "尚未连接过该设备"
+            "最近已连接"
         };
         self.label("P1PreviewHint", hint)?;
         self.set_visible("P1SessionActiveBadge", has_active_session)?;
-        self.set_visible("P1EnterDesktopBtn", online && !has_active_session)?;
-        self.set_visible("P1FocusSessionBtn", has_active_session)?;
         let show_wol = !online && !has_active_session && device.wol_capable;
+        self.set_visible("P1EnterDesktopBtn", !has_active_session && !show_wol)?;
+        self.set_enabled("P1EnterDesktopBtn", online)?;
+        self.set_visible("P1FocusSessionBtn", has_active_session)?;
         self.set_visible("P1WolBtn", show_wol)?;
         if show_wol {
             if let Some(btn) = self.find_opt::<windows::UI::Xaml::Controls::Control>("P1WolBtn") {

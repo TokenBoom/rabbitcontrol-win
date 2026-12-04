@@ -8,7 +8,10 @@ use std::thread;
 use super::super::{actions::*, App};
 use windows::core::{Interface, Result};
 
-use windows::UI::Xaml::Controls::{IconElement, Image, MenuFlyoutItem, PasswordBox};
+use windows::UI::Text::FontWeights;
+use windows::UI::Xaml::Controls::{
+    Border, IconElement, Image, MenuFlyoutItem, PasswordBox, TextBlock,
+};
 use windows::UI::Xaml::Media::Animation::Storyboard;
 use windows::UI::Xaml::RoutedEventHandler;
 
@@ -25,9 +28,15 @@ use crate::ui::widgets;
 /// 顶部轻提示显示这么多个 tick（50ms 一个）后消失。
 const TOAST_TICKS: u64 = 60;
 
-/// 导航项图标：选中品牌蓝，其余深灰。
-const NAV_ICON_ACTIVE: &str = "#346CFF";
-const NAV_ICON_IDLE: &str = "#4E5969";
+/// 导航项视觉联动色值（对齐 macOS 图标方块与文字高亮）。
+const NAV_ICON_ACTIVE: &str = "#FFFFFF";
+const NAV_ICON_IDLE: &str = "#6E7685";
+const NAV_BOX_ACTIVE: &str = "#3370FF";
+const NAV_BOX_IDLE: &str = "#FFFFFF";
+const NAV_BOX_BORDER_ACTIVE: &str = "#00000000";
+const NAV_BOX_BORDER_IDLE: &str = "#E5E7EB";
+const NAV_TEXT_ACTIVE: &str = "#3370FF";
+const NAV_TEXT_IDLE: &str = "#1D2129";
 
 /// 当前打开的模态框。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,6 +410,7 @@ impl App {
     /// 登录前 / 登出后把标题栏收起来（沉浸式登录页），登录后放回来。
     pub(crate) fn set_title_bar_visible(&self, visible: bool) -> Result<()> {
         for name in [
+            "TitleBrandRow",
             "AppTitle",
             "TitleLogo",
             "TitleCopyWindow",
@@ -413,6 +423,9 @@ impl App {
         ] {
             let _ = self.set_visible(name, visible);
         }
+        if !visible {
+            let _ = self.set_visible("TitleP1Context", false);
+        }
         // 新版本提醒只在登录后、且确实有新版本时出现
         let _ = self.set_visible("TitleUpdate", visible && self.has_update());
         Ok(())
@@ -424,21 +437,59 @@ impl App {
 
     // ===== 导航 =====
 
-    /// 导航项图标：选中品牌蓝，其余深灰（底色与竖条由模板的选中态负责）。
+    /// 导航项方块图标与文字：选中 = 蓝底白标 + 蓝字加粗，平时 = 白底灰标 + 深灰字。
     pub(crate) fn paint_nav_icons(&self, page: Page) -> Result<()> {
         let all_selected = page == Page::Devices && self.sidebar_selected_device.is_none();
-        for (name, active) in [
-            ("NavDevicesIcon", all_selected),
-            ("NavAssistIcon", page == Page::Assist),
-            ("NavFavoritesIcon", page == Page::Favorites),
+        for (box_name, icon_name, label_name, active) in [
+            (
+                "NavDevicesIconBox",
+                "NavDevicesIcon",
+                "NavDevicesLabel",
+                all_selected,
+            ),
+            (
+                "NavAssistIconBox",
+                "NavAssistIcon",
+                "NavAssistLabel",
+                page == Page::Assist,
+            ),
+            (
+                "NavFavoritesIconBox",
+                "NavFavoritesIcon",
+                "NavFavoritesLabel",
+                page == Page::Favorites,
+            ),
         ] {
-            if let Some(icon) = self.find_opt::<IconElement>(name) {
+            if let Some(icon_box) = self.find_opt::<Border>(box_name) {
+                let bg = widgets::solid_brush(if active { NAV_BOX_ACTIVE } else { NAV_BOX_IDLE })?;
+                let border = widgets::solid_brush(if active {
+                    NAV_BOX_BORDER_ACTIVE
+                } else {
+                    NAV_BOX_BORDER_IDLE
+                })?;
+                icon_box.SetBackground(&bg)?;
+                icon_box.SetBorderBrush(&border)?;
+            }
+            if let Some(icon) = self.find_opt::<IconElement>(icon_name) {
                 let brush = widgets::solid_brush(if active {
                     NAV_ICON_ACTIVE
                 } else {
                     NAV_ICON_IDLE
                 })?;
                 icon.SetForeground(&brush)?;
+            }
+            if let Some(label) = self.find_opt::<TextBlock>(label_name) {
+                let brush = widgets::solid_brush(if active {
+                    NAV_TEXT_ACTIVE
+                } else {
+                    NAV_TEXT_IDLE
+                })?;
+                label.SetForeground(&brush)?;
+                label.SetFontWeight(if active {
+                    FontWeights::SemiBold()?
+                } else {
+                    FontWeights::Normal()?
+                })?;
             }
         }
         Ok(())

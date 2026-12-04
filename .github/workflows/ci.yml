@@ -176,6 +176,8 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           pattern: dist-*
@@ -198,5 +200,5 @@ jobs:
             gh release create "${GITHUB_REF_NAME}" dist/* \
               --repo "${GITHUB_REPOSITORY}" \
               --title "RabbitControl Windows ${GITHUB_REF_NAME}" \
-              --generate-notes
+              --notes-from-tag
           fi

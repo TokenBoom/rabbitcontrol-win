@@ -5,6 +5,7 @@
 //! `createElement` 链，也避免整页 XAML 的重复。
 
 use windows::core::{Interface, Result, HSTRING};
+use windows::UI::Text::FontWeights;
 use windows::UI::Xaml::{
     Controls::Primitives::{ButtonBase, RangeBase},
     Controls::{FontIcon, IconElement, MenuFlyoutItem, ProgressBar, TextBlock, ToolTipService},
@@ -463,25 +464,27 @@ pub fn empty_hint(title: &str, caption: &str) -> Result<FrameworkElement> {
     Ok(root)
 }
 
-/// 侧栏我的设备行模板：状态圆点 + 设备图标 + 名称 + 被控数徽标。
+/// 侧栏我的设备行模板：状态圆点 + 24×24 图标方块 + 自适应设备名 + 被控数徽标（对齐 macOS）。
 pub const SIDEBAR_DEVICE_ROW_XAML: &str = r##"<ToggleButton
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    x:Name="RowToggle" Style="{StaticResource NavItem}" Height="36" FontSize="13">
+    x:Name="RowToggle" Style="{StaticResource NavItem}">
   <Grid ColumnSpacing="8">
     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="6"/>
       <ColumnDefinition Width="Auto"/>
       <ColumnDefinition Width="*"/>
       <ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
-    <Ellipse x:Name="RowDot" Width="7" Height="7" Fill="#C2CBD9" VerticalAlignment="Center"/>
-    <FontIcon x:Name="RowOsIcon" Grid.Column="1" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="14" Foreground="#4E5969" VerticalAlignment="Center"/>
-    <TextBlock x:Name="RowName" Grid.Column="2" Text="" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="112"/>
-    <Border x:Name="RowCtrlBadge" Grid.Column="3" Background="#EDF2FF" CornerRadius="9" Padding="6,1" Visibility="Collapsed" VerticalAlignment="Center">
+    <Ellipse x:Name="RowDot" Grid.Column="0" Width="6" Height="6" Fill="#C2CBD9" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+    <Border x:Name="RowIconBox" Grid.Column="1" Width="24" Height="24" CornerRadius="6" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
+      <FontIcon x:Name="RowOsIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="12" Foreground="#6E7685" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+    </Border>
+    <TextBlock x:Name="RowName" Grid.Column="2" Text="" FontSize="13.5" Foreground="#1D2129" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+    <Border x:Name="RowCtrlBadge" Grid.Column="3" Background="#E6EFFE" BorderBrush="#BFD4FF" BorderThickness="1" CornerRadius="9" Padding="6,1" Visibility="Collapsed" VerticalAlignment="Center">
       <StackPanel Orientation="Horizontal" Spacing="3">
-        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="10" Foreground="#2A5BE6" VerticalAlignment="Center"/>
-        <TextBlock x:Name="RowCtrlCount" Text="1" FontSize="11" FontWeight="SemiBold" Foreground="#2A5BE6" VerticalAlignment="Center"/>
+        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="10" Foreground="#3370FF" VerticalAlignment="Center"/>
+        <TextBlock x:Name="RowCtrlCount" Text="1" FontSize="10.5" FontWeight="SemiBold" Foreground="#3370FF" VerticalAlignment="Center"/>
       </StackPanel>
     </Border>
   </Grid>
@@ -504,16 +507,31 @@ pub fn sidebar_device_row(
     let checked_ref: windows::Foundation::IReference<bool> =
         windows::Foundation::PropertyValue::CreateBoolean(selected)?.cast()?;
     toggle.SetIsChecked(&checked_ref)?;
-    named::<TextBlock>(&root, "RowName")?.SetText(HSTRING::from(name))?;
+    let name_block: TextBlock = named(&root, "RowName")?;
+    name_block.SetText(HSTRING::from(name))?;
+    name_block.SetForeground(&solid_brush(if selected { "#3370FF" } else { "#1D2129" })?)?;
+    name_block.SetFontWeight(if selected {
+        FontWeights::SemiBold()?
+    } else {
+        FontWeights::Normal()?
+    })?;
     set_glyph(&root, "RowOsIcon", os_glyph)?;
-    let dot_hex = if online { "#22B573" } else { "#C2CBD9" };
+    let dot_hex = if online { "#23C343" } else { "#C2CBD9" };
     named::<Ellipse>(&root, "RowDot")?
         .cast::<windows::UI::Xaml::Shapes::Shape>()?
         .SetFill(&solid_brush(dot_hex)?)?;
+    paint_background(
+        &root,
+        "RowIconBox",
+        if selected { "#3370FF" } else { "#FFFFFF" },
+    )?;
+    named::<windows::UI::Xaml::Controls::Border>(&root, "RowIconBox")?.SetBorderBrush(
+        &solid_brush(if selected { "#00000000" } else { "#E5E7EB" })?,
+    )?;
     paint_foreground(
         &root,
         "RowOsIcon",
-        if selected { "#346CFF" } else { "#4E5969" },
+        if selected { "#FFFFFF" } else { "#6E7685" },
     )?;
     if controller_count > 0 {
         show(&root, "RowCtrlBadge", true)?;
