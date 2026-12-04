@@ -335,23 +335,26 @@ fn parse_response(status: u16, body: &str) -> Result<UpdateCheck, String> {
     }
 }
 
-/// 挑出本机对应的安装包：发布流程打的是 `rabbitcontrol-win-<tag>.zip`。
-///
-/// 优先名字对得上的 zip；只有别的 zip 也认；一个 zip 都没有就交给发布页面。
+/// 挑出本机对应的安装包：优先匹配直接安装程序（`rabbitcontrol-win-*.exe` / `.exe`），
+/// 没有时回退便携包（`rabbitcontrol-win-*.zip` / `.zip`），都没有就交给发布页面。
 fn pick_installer(assets: &[rc_client_core::updater::ReleaseAsset]) -> Option<String> {
-    let is_zip = |asset: &&rc_client_core::updater::ReleaseAsset| {
-        asset.name.to_ascii_lowercase().ends_with(".zip")
+    let pick_by_ext = |ext: &str| {
+        let matches_ext = |asset: &&rc_client_core::updater::ReleaseAsset| {
+            asset.name.to_ascii_lowercase().ends_with(ext)
+        };
+        assets
+            .iter()
+            .filter(matches_ext)
+            .find(|asset| {
+                asset
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with("rabbitcontrol-win")
+            })
+            .or_else(|| assets.iter().find(matches_ext))
     };
-    assets
-        .iter()
-        .filter(is_zip)
-        .find(|asset| {
-            asset
-                .name
-                .to_ascii_lowercase()
-                .starts_with("rabbitcontrol-win")
-        })
-        .or_else(|| assets.iter().find(is_zip))
+    pick_by_ext(".exe")
+        .or_else(|| pick_by_ext(".zip"))
         .map(|asset| asset.download_url.clone())
 }
 
@@ -513,6 +516,21 @@ mod tests {
         assert_eq!(
             check.download_url.as_deref(),
             Some("https://example.com/other.zip")
+        );
+    }
+
+    #[test]
+    fn setup_exe_is_preferred_over_zip_when_both_exist() {
+        let json = release_json(
+            "v99.0.0",
+            r#"[{"name":"rabbitcontrol-win-v99.0.0.zip","browser_download_url":"https://example.com/app.zip","size":10},
+                {"name":"rabbitcontrol-win-v99.0.0-setup.exe","browser_download_url":"https://example.com/setup.exe","size":20}]"#,
+        );
+        let check = parse_response(200, &json).expect("应解析成功");
+        assert_eq!(
+            check.download_url.as_deref(),
+            Some("https://example.com/setup.exe"),
+            "同时存在安装程序与便携包时应优先选中 .exe"
         );
     }
 
