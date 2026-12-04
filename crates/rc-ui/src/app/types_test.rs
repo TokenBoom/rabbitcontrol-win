@@ -109,6 +109,7 @@ fn compatible_types(tag: &str) -> Option<&'static [&'static str]> {
             "UIElement",
         ],
         "FontIcon" => &["FontIcon", "IconElement", "FrameworkElement", "UIElement"],
+        "PathIcon" => &["PathIcon", "IconElement", "FrameworkElement", "UIElement"],
         "MenuFlyout" => &["MenuFlyout", "FlyoutBase", "DependencyObject"],
         "MenuFlyoutItem" => &[
             "MenuFlyoutItem",

@@ -165,6 +165,8 @@ powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1
 
 ## 图标
 
+### 应用图标（exe / 任务栏 / 安装包）
+
 `crates/rc-ui/app-icon-source.png` 是设计方交付的 256×256 图标母版；`crates/rc-ui/app.ico` 由 `scripts/make-icon.py` 从母版生成——256 帧原样保留，其余 9 个尺寸（16–128）为母版降采样，全部是带 AND 掩码的 32bpp BMP 帧。换图标时只替换母版并重新运行脚本，不要手工重绘：
 
 ```powershell
@@ -172,6 +174,18 @@ python scripts/make-icon.py   # 需要 Pillow
 ```
 
 应用内（标题栏 / 登录页）由 `rc-ui` 的 `ui/brand.rs` 按显示尺寸从 ICO 里挑最合适的帧，单元测试会校验 256 帧与母版逐像素一致。
+
+### 界面图标（菜单 / 侧栏 / 设备行 / 会话窗口）
+
+界面图标与 macOS 端同源：macOS 端的 Lucide 图标由 `scripts/make-icons.py` 转成一份 24 画布路径（`Geo.*`）。普通图标用 `Viewbox` 缩放这一份路径，不按像素档位复制几何。菜单项只能放 `PathIcon`（不缩放），所以只有 `IcMenu.*` 这一档把描边展开成 16px 填充轮廓。
+
+换图标时改 macOS 端的图标源（或 `scripts/icons-extra.json`）后重跑脚本，不要手改产物：
+
+```powershell
+python scripts/make-icons.py   # 需要 svgelements、shapely
+```
+
+单元测试会核对界面与代码引用的每个图标都在 `icons.xaml` 里、每条几何都能解析。
 
 ## 本地联合调试
 

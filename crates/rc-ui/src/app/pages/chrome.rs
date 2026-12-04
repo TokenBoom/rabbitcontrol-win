@@ -9,9 +9,7 @@ use super::super::{actions::*, App};
 use windows::core::{Interface, Result};
 
 use windows::UI::Text::FontWeights;
-use windows::UI::Xaml::Controls::{
-    Border, IconElement, Image, MenuFlyoutItem, PasswordBox, TextBlock,
-};
+use windows::UI::Xaml::Controls::{Border, Image, MenuFlyoutItem, PasswordBox, TextBlock};
 use windows::UI::Xaml::Media::Animation::Storyboard;
 use windows::UI::Xaml::RoutedEventHandler;
 
@@ -470,13 +468,15 @@ impl App {
                 icon_box.SetBackground(&bg)?;
                 icon_box.SetBorderBrush(&border)?;
             }
-            if let Some(icon) = self.find_opt::<IconElement>(icon_name) {
-                let brush = widgets::solid_brush(if active {
-                    NAV_ICON_ACTIVE
-                } else {
-                    NAV_ICON_IDLE
-                })?;
-                icon.SetForeground(&brush)?;
+            if let Some(root) = self.find_opt::<windows::UI::Xaml::FrameworkElement>(icon_name) {
+                let _ = crate::ui::icon::set_foreground_on(
+                    &root,
+                    if active {
+                        NAV_ICON_ACTIVE
+                    } else {
+                        NAV_ICON_IDLE
+                    },
+                );
             }
             if let Some(label) = self.find_opt::<TextBlock>(label_name) {
                 let brush = widgets::solid_brush(if active {

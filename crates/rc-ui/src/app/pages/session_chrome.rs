@@ -10,8 +10,8 @@ use rc_client_core::display_ctrl::{base64_encode, DisplayControlMsg};
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Xaml::Controls::Primitives::{FlyoutBase, ToggleButton};
 use windows::UI::Xaml::Controls::{
-    Control, FontIcon, IconElement, Image, MenuFlyout, MenuFlyoutItem, MenuFlyoutItemBase,
-    MenuFlyoutSeparator, MenuFlyoutSubItem, StackPanel,
+    Control, IconElement, Image, MenuFlyout, MenuFlyoutItem, MenuFlyoutItemBase,
+    MenuFlyoutSeparator, MenuFlyoutSubItem, PathIcon, StackPanel,
 };
 use windows::UI::Xaml::RoutedEventHandler;
 
@@ -141,7 +141,7 @@ impl App {
         self.append_menu_item(
             &items,
             "一键消除黑边",
-            Some("\u{E740}"),
+            Some("maximize"),
             false,
             true,
             Action::SessionFitWindow,
@@ -236,7 +236,7 @@ impl App {
             .find(|d| d.id == self.quality.active_display_id)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "当前屏幕".to_string());
-        self.append_submenu(&items, &active_disp_name, Some("\u{E7F4}"), true, |sub| {
+        self.append_submenu(&items, &active_disp_name, Some("monitor"), true, |sub| {
             self.append_resolution_items(sub)
         })?;
 
@@ -266,7 +266,7 @@ impl App {
             self.append_menu_item(
                 &items,
                 "切换下一个屏幕",
-                Some("\u{E8AB}"),
+                Some("arrow-right-left"),
                 false,
                 true,
                 Action::SessionSwitchDisplay(next_id),
@@ -275,7 +275,7 @@ impl App {
         Self::append_menu_sep(&items)?;
 
         // 画质子菜单（码率 / 帧率 / 画质模式 / 编码器 / 静止锐化 / 连接模式）
-        self.append_submenu(&items, "画质", Some("\u{E714}"), true, |q_items| {
+        self.append_submenu(&items, "画质", Some("image"), true, |q_items| {
             self.append_submenu(q_items, "码率上限", None, true, |sub| {
                 if let Some(bg) = groups.iter().find(|g| g.setting == StreamSetting::Bitrate) {
                     for (idx, opt) in bg.options.iter().enumerate() {
@@ -375,11 +375,11 @@ impl App {
         })?;
 
         // 窗口子菜单
-        self.append_submenu(&items, "窗口", Some("\u{E737}"), true, |sub| {
+        self.append_submenu(&items, "窗口", Some("app-window"), true, |sub| {
             self.append_menu_item(
                 sub,
                 "一键消除黑边",
-                Some("\u{E740}"),
+                Some("maximize"),
                 false,
                 true,
                 Action::SessionFitWindow,
@@ -399,7 +399,7 @@ impl App {
         })?;
 
         // 声音子菜单
-        self.append_submenu(&items, "声音", Some("\u{E767}"), true, |sub| {
+        self.append_submenu(&items, "声音", Some("volume-2"), true, |sub| {
             self.append_menu_item(
                 sub,
                 "播放远端声音",
@@ -411,7 +411,7 @@ impl App {
         })?;
 
         // 安全子菜单
-        self.append_submenu(&items, "安全", Some("\u{E83D}"), true, |sec_items| {
+        self.append_submenu(&items, "安全", Some("shield"), true, |sec_items| {
             self.append_menu_item(
                 sec_items,
                 "观看模式（禁止操作）",
@@ -423,7 +423,7 @@ impl App {
             self.append_menu_item(
                 sec_items,
                 "立即锁定被控端屏幕",
-                Some("\u{E72E}"),
+                Some("lock"),
                 false,
                 !watch_only,
                 Action::SessionLockRemoteNow,
@@ -477,7 +477,7 @@ impl App {
                     self.append_menu_item(
                         priv_items,
                         "设置隐私屏保…",
-                        Some("\u{E722}"),
+                        Some("image"),
                         false,
                         !watch_only,
                         Action::SessionPrivacyOpenModal,
@@ -487,7 +487,7 @@ impl App {
         })?;
 
         // 外设子菜单
-        self.append_submenu(&items, "外设", Some("\u{E962}"), true, |peri_items| {
+        self.append_submenu(&items, "外设", Some("joystick"), true, |peri_items| {
             self.append_menu_item(
                 peri_items,
                 "发送系统快捷键到被控端",
@@ -535,11 +535,11 @@ impl App {
         })?;
 
         // 工具子菜单
-        self.append_submenu(&items, "工具", Some("\u{E90F}"), true, |sub| {
+        self.append_submenu(&items, "工具", Some("box"), true, |sub| {
             self.append_menu_item(
                 sub,
                 "文件传输",
-                Some("\u{E8AB}"),
+                Some("arrow-right-left"),
                 false,
                 self.tool_perms.allow_file_transfer && !watch_only,
                 Action::SessionOpenToolPanelTab(1),
@@ -547,7 +547,7 @@ impl App {
             self.append_menu_item(
                 sub,
                 "远程终端",
-                Some("\u{E756}"),
+                Some("terminal"),
                 false,
                 self.tool_perms.allow_terminal && !watch_only,
                 Action::SessionOpenToolPanelTab(0),
@@ -555,7 +555,7 @@ impl App {
             self.append_menu_item(
                 sub,
                 "端口映射",
-                Some("\u{E8AC}"),
+                Some("network"),
                 false,
                 self.tool_perms.allow_port_map && !watch_only,
                 Action::SessionOpenToolPanelTab(2),
@@ -566,12 +566,12 @@ impl App {
         self.append_menu_item(
             &items,
             "剪贴板同步",
-            Some("\u{E77F}"),
+            Some("clipboard"),
             self.session_clipboard_enabled,
             !watch_only,
             Action::SessionToggleClipboard,
         )?;
-        self.append_submenu(&items, "更多", Some("\u{E712}"), true, |sub| {
+        self.append_submenu(&items, "更多", Some("layout-grid"), true, |sub| {
             self.append_menu_item(
                 sub,
                 "显示网络状态",
@@ -597,7 +597,7 @@ impl App {
             } else {
                 "进入全屏幕"
             },
-            Some("\u{E740}"),
+            Some("maximize"),
             false,
             true,
             Action::SessionFullscreen,
@@ -606,7 +606,7 @@ impl App {
         self.append_menu_item(
             &items,
             "退出远控",
-            Some("\u{E7E8}"),
+            Some("log-out"),
             false,
             true,
             Action::SessionDisconnect,
@@ -618,7 +618,7 @@ impl App {
         &self,
         parent: &windows::Foundation::Collections::IVector<MenuFlyoutItemBase>,
         text: &str,
-        glyph: Option<&str>,
+        icon: Option<&str>,
         enabled: bool,
         build: F,
     ) -> Result<()>
@@ -627,8 +627,8 @@ impl App {
     {
         let sub = MenuFlyoutSubItem::new()?;
         sub.SetText(HSTRING::from(text))?;
-        if let Some(g) = glyph {
-            sub.SetIcon(&menu_glyph(g, 14.0)?)?;
+        if let Some(name) = icon {
+            sub.SetIcon(&menu_icon(name, 16.0)?)?;
         }
         if !enabled {
             sub.clone().cast::<Control>()?.SetIsEnabled(false)?;
@@ -647,7 +647,7 @@ impl App {
         &self,
         items: &windows::Foundation::Collections::IVector<MenuFlyoutItemBase>,
         text: &str,
-        glyph: Option<&str>,
+        icon: Option<&str>,
         checked: bool,
         enabled: bool,
         action: Action,
@@ -655,11 +655,12 @@ impl App {
         let item = MenuFlyoutItem::new()?;
         item.SetText(HSTRING::from(text))?;
         if checked {
-            item.SetIcon(&menu_glyph("\u{E73E}", 12.0)?)?;
-        } else if let Some(g) = glyph {
-            item.SetIcon(&menu_glyph(g, 13.0)?)?;
+            item.SetIcon(&menu_icon("check", 14.0)?)?;
+        } else if let Some(name) = icon {
+            item.SetIcon(&menu_icon(name, 16.0)?)?;
         } else {
-            item.SetIcon(&menu_glyph(" ", 12.0)?)?;
+            // 无图标项：留一个同样大小的空位，文字才和其它项对齐
+            item.SetIcon(&menu_spacer()?)?;
         }
         item.clone().cast::<Control>()?.SetIsEnabled(enabled)?;
         let sender = self.sender();
@@ -1126,14 +1127,22 @@ impl App {
     }
 }
 
-fn menu_glyph(glyph: &str, size: f64) -> Result<IconElement> {
-    let icon = FontIcon::new()?;
-    icon.SetFontFamily(
-        windows::UI::Xaml::Media::FontFamily::CreateInstanceWithName(HSTRING::from(
-            "Segoe MDL2 Assets",
-        ))?,
-    )?;
-    icon.SetGlyph(HSTRING::from(glyph))?;
-    icon.SetFontSize(size)?;
+/// 菜单图标：只有这一档是展开后的填充轮廓。
+fn menu_icon(name: &str, _size: f64) -> Result<IconElement> {
+    let key = format!("IcMenu.{name}");
+    let icon = PathIcon::new()?;
+    let style = crate::ui::icon::lookup_style(&key)?;
+    icon.clone()
+        .cast::<windows::UI::Xaml::FrameworkElement>()?
+        .SetStyle(&style)?;
     icon.cast()
+}
+
+/// 无图标菜单项的占位：与图标同样大小，文字才和其它项对齐。
+fn menu_spacer() -> Result<IconElement> {
+    let icon = menu_icon("x", 16.0)?;
+    icon.clone()
+        .cast::<windows::UI::Xaml::UIElement>()?
+        .SetOpacity(0.0)?;
+    Ok(icon)
 }

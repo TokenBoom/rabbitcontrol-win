@@ -428,3 +428,65 @@ fn quoted_after(source: &str, mut at: usize) -> Option<(String, usize)> {
     let end = start + source[start..].find('"')?;
     Some((source[start..end].to_string(), end))
 }
+
+/// 界面与代码引用的每个图标都得在图标表里（漏生成、名字写错都会让图标变成空白）。
+#[test]
+fn every_referenced_icon_exists() {
+    const ICONS_XAML: &str = include_str!("../ui/assets/icons.xaml");
+    let keys: std::collections::HashSet<&str> = ICONS_XAML
+        .split("x:Key=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(
+        keys.len() > 100,
+        "图标字典解析异常：只找到 {} 个键",
+        keys.len()
+    );
+
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources = vec![
+        MAIN_XAML.to_string(),
+        SESSION_XAML.to_string(),
+        include_str!("../ui/assets/styles.xaml").to_string(),
+        include_str!("../ui/widgets.rs").to_string(),
+    ];
+    let mut files = Vec::new();
+    collect_rust_files(&crate_dir.join("src").join("app"), &mut files);
+    for file in &files {
+        sources.push(std::fs::read_to_string(file).expect("读取源码"));
+    }
+
+    let mut missing = Vec::new();
+    let mut seen = 0;
+    for source in &sources {
+        for prefix in ["Geo.", "IcMenu."] {
+            let mut from = 0;
+            while let Some(pos) = source[from..].find(prefix) {
+                let start = from + pos + prefix.len();
+                // 图标名只含小写字母、数字与短横线；注释里的 `IcCaption.*` 这类通配写法不算
+                let end = source[start..]
+                    .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+                    .map_or(source.len(), |i| start + i);
+                let name = &source[start..end];
+                from = end;
+                if name.is_empty() {
+                    continue;
+                }
+                seen += 1;
+                let key = format!("{prefix}{name}");
+                if !keys.contains(key.as_str()) {
+                    missing.push(key);
+                }
+            }
+        }
+    }
+    assert!(seen > 100, "扫描异常：只核对了 {seen} 处图标引用");
+    missing.sort();
+    missing.dedup();
+    assert!(
+        missing.is_empty(),
+        "这些图标在 icons.xaml 里没有（重跑 scripts/make-icons.py）：\n{}",
+        missing.join("\n")
+    );
+}

@@ -8,7 +8,7 @@ use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Text::FontWeights;
 use windows::UI::Xaml::{
     Controls::Primitives::{ButtonBase, RangeBase},
-    Controls::{FontIcon, IconElement, MenuFlyoutItem, ProgressBar, TextBlock, ToolTipService},
+    Controls::{MenuFlyoutItem, ProgressBar, TextBlock, ToolTipService},
     FrameworkElement,
     Input::PointerEventHandler,
     Markup::XamlReader,
@@ -114,8 +114,7 @@ pub const DEVICE_ROW_XAML_STR: &str = concat!(
       <ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
     <Border Width="44" Height="44" CornerRadius="12" Background="{ThemeResource AccentSoftBrush}">
-      <FontIcon x:Name="RowOsIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="18" Foreground="{ThemeResource AccentStrongBrush}"
-                HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      <Viewbox x:Name="RowOsIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="18" Height="18"><PathIcon Data="{StaticResource Geo.laptop}" Foreground="{ThemeResource AccentStrongBrush}"/></Viewbox>
     </Border>
     <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
       <StackPanel Orientation="Horizontal" Spacing="8">
@@ -141,43 +140,43 @@ pub const DEVICE_ROW_XAML_STR: &str = concat!(
     </StackPanel>
     <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
       <Button x:Name="RowInfoBtn" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="查看设备信息" ToolTipService.ToolTip="设备信息" Visibility="Collapsed">
-        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE946;" FontSize="14"/>
+        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.info}"/></Viewbox>
       </Button>
       <Button x:Name="RowConnect" Content="连接" Style="{StaticResource AccentSoftButton}"/>
       <Button x:Name="RowEnter" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="进入设备控制页" ToolTipService.ToolTip="进入控制页" Visibility="Collapsed">
-        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE76C;" FontSize="13"/>
+        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.chevron-right}"/></Viewbox>
       </Button>
       <Button x:Name="RowMore" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="更多操作" ToolTipService.ToolTip="更多">
-        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE712;" FontSize="14"/>
+        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.ellipsis}"/></Viewbox>
         <Button.Flyout>
           <MenuFlyout Placement="BottomEdgeAlignedRight" MenuFlyoutPresenterStyle="{StaticResource AppMenuPresenter}">
             <MenuFlyoutItem x:Name="RowFilesItem" Text="文件传输" Visibility="Collapsed">
-              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8B7;"/></MenuFlyoutItem.Icon>
+              <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.folder-symlink}"/></MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
             <MenuFlyoutItem x:Name="RowTerminalItem" Text="远程终端" Visibility="Collapsed">
-              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE756;"/></MenuFlyoutItem.Icon>
+              <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.square-terminal}"/></MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
             <MenuFlyoutItem x:Name="RowPortmapItem" Text="端口映射" Visibility="Collapsed">
-              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE968;"/></MenuFlyoutItem.Icon>
+              <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.unplug}"/></MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
             <MenuFlyoutItem x:Name="RowInfoItem" Text="设备信息">
-              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE946;"/></MenuFlyoutItem.Icon>
+              <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.info}"/></MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
             <MenuFlyoutItem x:Name="RowFavItem" Text="收藏">
-              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE735;"/></MenuFlyoutItem.Icon>
+              <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.bookmark}"/></MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
             <MenuFlyoutItem x:Name="RowRenameItem" Text="重命名">
-              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE70F;"/></MenuFlyoutItem.Icon>
+              <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.pencil}"/></MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
             <MenuFlyoutItem x:Name="RowWolItem" Text="远程唤醒 (WOL)" Visibility="Collapsed">
-              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE706;"/></MenuFlyoutItem.Icon>
+              <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.power}"/></MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
             <MenuFlyoutItem x:Name="RowDisconnectItem" Text="断开远程连接" Visibility="Collapsed">
-              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7E8;"/></MenuFlyoutItem.Icon>
+              <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.unlink}"/></MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
             <MenuFlyoutSeparator/>
             <MenuFlyoutItem x:Name="RowUnbindItem" Text="解除绑定">
-              <MenuFlyoutItem.Icon><FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE77A;"/></MenuFlyoutItem.Icon>
+              <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.unlink}"/></MenuFlyoutItem.Icon>
             </MenuFlyoutItem>
           </MenuFlyout>
         </Button.Flyout>
@@ -205,8 +204,7 @@ pub const RECENT_ROW_XAML_STR: &str = concat!(
       <ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
     <Border Width="32" Height="32" CornerRadius="9" Background="{ThemeResource AccentSoftBrush}">
-      <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="14" Foreground="{ThemeResource AccentStrongBrush}"
-                HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.monitor}" Foreground="{ThemeResource AccentStrongBrush}"/></Viewbox>
     </Border>
     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
       <TextBlock x:Name="RowName" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="360" TextTrimming="CharacterEllipsis"/>
@@ -218,7 +216,7 @@ pub const RECENT_ROW_XAML_STR: &str = concat!(
     <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
       <Button x:Name="RowConnect" Content="连接" Style="{StaticResource AccentSoftButton}"/>
       <Button x:Name="RowDelete" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="删除记录" ToolTipService.ToolTip="删除记录">
-        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74D;" FontSize="14"/>
+        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.trash-2}"/></Viewbox>
       </Button>
     </StackPanel>
     </Grid>
@@ -293,8 +291,7 @@ const TRANSFER_ROW_XAML: &str = r##"<Border
       <ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
     <Border x:Name="RowBadge" Width="30" Height="30" CornerRadius="8" Background="{ThemeResource DarkAccentTintBrush}" VerticalAlignment="Center">
-      <FontIcon x:Name="RowIcon" FontFamily="Segoe MDL2 Assets" FontSize="14" Foreground="{ThemeResource DarkAccentBrush}"
-                HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      <Viewbox x:Name="RowIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.file}" Foreground="{ThemeResource DarkAccentBrush}"/></Viewbox>
     </Border>
     <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
       <TextBlock x:Name="RowName" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" TextTrimming="CharacterEllipsis"/>
@@ -303,7 +300,7 @@ const TRANSFER_ROW_XAML: &str = r##"<Border
     </StackPanel>
     <Button x:Name="RowCancel" Grid.Column="2" Style="{StaticResource GhostSmallButton}" Visibility="Collapsed" VerticalAlignment="Center"
             AutomationProperties.Name="取消传输" ToolTipService.ToolTip="取消传输">
-      <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE711;" FontSize="14"/>
+      <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
     </Button>
   </Grid>
 </Border>"##;
@@ -323,8 +320,7 @@ const PORTMAP_ROW_XAML: &str = r##"<Border
       <ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
     <Border Width="30" Height="30" CornerRadius="8" Background="{ThemeResource DarkRaisedBrush}" VerticalAlignment="Center">
-      <FontIcon x:Name="RowIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE8AC;" FontSize="14" Foreground="{ThemeResource DarkText2Brush}"
-                HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      <Viewbox x:Name="RowIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.file}" Foreground="{ThemeResource DarkText2Brush}"/></Viewbox>
     </Border>
     <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
       <TextBlock x:Name="RowName" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" TextTrimming="CharacterEllipsis"/>
@@ -337,10 +333,10 @@ const PORTMAP_ROW_XAML: &str = r##"<Border
     </StackPanel>
     <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
       <Button x:Name="RowToggle" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="暂停或启用">
-        <FontIcon x:Name="RowToggleIcon" FontFamily="Segoe MDL2 Assets" FontSize="14"/>
+        <Viewbox x:Name="RowToggleIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.pause}"/></Viewbox>
       </Button>
       <Button x:Name="RowDelete" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="删除映射" ToolTipService.ToolTip="删除">
-        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74D;" FontSize="14"/>
+        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.trash-2}"/></Viewbox>
       </Button>
     </StackPanel>
   </Grid>
@@ -380,10 +376,10 @@ pub fn transfer_row(
     named::<TextBlock>(&root, "RowName")?.SetText(HSTRING::from(name))?;
     let status_text: TextBlock = named(&root, "RowStatus")?;
     status_text.SetText(HSTRING::from(status))?;
-    set_glyph(
+    crate::ui::icon::set_icon(
         &root,
         "RowIcon",
-        if upload { "\u{E898}" } else { "\u{E896}" },
+        if upload { "arrow-up" } else { "arrow-down" },
     )?;
     let bar: ProgressBar = named(&root, "RowBar")?;
     bar.cast::<RangeBase>()?.SetValue(percent)?;
@@ -438,10 +434,10 @@ pub fn portmap_row(
     paint_background(&root, "RowStateBadge", background)?;
     // 暂停 / 启用是同一个按钮：图标和提示随状态换
     let paused = state == PortRowState::Paused;
-    set_glyph(
+    crate::ui::icon::set_icon(
         &root,
         "RowToggleIcon",
-        if paused { "\u{E768}" } else { "\u{E769}" },
+        if paused { "play" } else { "pause" },
     )?;
     let toggle: ButtonBase = named(&root, "RowToggle")?;
     ToolTipService::SetToolTip(
@@ -478,12 +474,12 @@ pub const SIDEBAR_DEVICE_ROW_XAML: &str = r##"<ToggleButton
     </Grid.ColumnDefinitions>
     <Ellipse x:Name="RowDot" Grid.Column="0" Width="6" Height="6" Fill="#C2CBD9" VerticalAlignment="Center" HorizontalAlignment="Center"/>
     <Border x:Name="RowIconBox" Grid.Column="1" Width="24" Height="24" CornerRadius="6" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
-      <FontIcon x:Name="RowOsIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="12" Foreground="#6E7685" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      <Viewbox x:Name="RowOsIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.laptop}" Foreground="#6E7685"/></Viewbox>
     </Border>
     <TextBlock x:Name="RowName" Grid.Column="2" Text="" FontSize="13.5" Foreground="#1D2129" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
     <Border x:Name="RowCtrlBadge" Grid.Column="3" Background="#E6EFFE" BorderBrush="#BFD4FF" BorderThickness="1" CornerRadius="9" Padding="6,1" Visibility="Collapsed" VerticalAlignment="Center">
       <StackPanel Orientation="Horizontal" Spacing="3">
-        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="10" Foreground="#3370FF" VerticalAlignment="Center"/>
+        <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.monitor}" Foreground="#3370FF"/></Viewbox>
         <TextBlock x:Name="RowCtrlCount" Text="1" FontSize="10.5" FontWeight="SemiBold" Foreground="#3370FF" VerticalAlignment="Center"/>
       </StackPanel>
     </Border>
@@ -494,7 +490,7 @@ pub const SIDEBAR_DEVICE_ROW_XAML: &str = r##"<ToggleButton
 pub fn sidebar_device_row(
     name: &str,
     tooltip_text: &str,
-    os_glyph: &str,
+    os_icon: &str,
     online: bool,
     controller_count: usize,
     selected: bool,
@@ -515,7 +511,7 @@ pub fn sidebar_device_row(
     } else {
         FontWeights::Normal()?
     })?;
-    set_glyph(&root, "RowOsIcon", os_glyph)?;
+    crate::ui::icon::set_icon(&root, "RowOsIcon", os_icon)?;
     let dot_hex = if online { "#23C343" } else { "#C2CBD9" };
     named::<Ellipse>(&root, "RowDot")?
         .cast::<windows::UI::Xaml::Shapes::Shape>()?
@@ -558,7 +554,7 @@ pub const CONTROLLER_CARD_XAML: &str = r##"<Border
       <ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
     <Border Width="28" Height="28" CornerRadius="7" Background="#28FFFFFF" VerticalAlignment="Center">
-      <FontIcon x:Name="CardOsIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="14" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      <Viewbox x:Name="CardOsIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.laptop}" Foreground="White"/></Viewbox>
     </Border>
     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
       <TextBlock x:Name="CardName" Text="" FontSize="13" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis"/>
@@ -585,13 +581,13 @@ pub fn controller_group(
 
 /// 创建被控详情抽屉中的单条控制端卡片，返回卡片根元素、时长文本控件与断开按钮。
 pub fn controller_card(
-    os_glyph: &str,
+    os_icon: &str,
     name: &str,
     meta: &str,
     busy: bool,
 ) -> Result<(FrameworkElement, TextBlock, ButtonBase)> {
     let root: FrameworkElement = XamlReader::Load(CONTROLLER_CARD_XAML)?.cast()?;
-    set_glyph(&root, "CardOsIcon", os_glyph)?;
+    crate::ui::icon::set_icon(&root, "CardOsIcon", os_icon)?;
     named::<TextBlock>(&root, "CardName")?.SetText(HSTRING::from(name))?;
     let meta_block: TextBlock = named(&root, "CardMeta")?;
     meta_block.SetText(HSTRING::from(meta))?;
@@ -621,7 +617,7 @@ pub const P1_CONTROLLER_ROW_XAML: &str = r##"<Border
       <ColumnDefinition Width="*"/>
       <ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
-    <FontIcon x:Name="RowOsIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="14" Foreground="#475569" VerticalAlignment="Center"/>
+    <Viewbox x:Name="RowOsIcon" VerticalAlignment="Center" HorizontalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.laptop}" Foreground="#475569"/></Viewbox>
     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
       <TextBlock x:Name="RowName" Text="" FontSize="13" FontWeight="SemiBold" Foreground="#0F172A" TextTrimming="CharacterEllipsis" MaxWidth="200"/>
       <Border x:Name="RowRolePill" Background="#EDF2FF" CornerRadius="5" Padding="6,1" VerticalAlignment="Center">
@@ -635,14 +631,14 @@ pub const P1_CONTROLLER_ROW_XAML: &str = r##"<Border
 
 /// 构建 P1 被控详情折叠面板内的控制端条目。
 pub fn p1_controller_row(
-    os_glyph: &str,
+    os_icon: &str,
     name: &str,
     is_owner: bool,
     mode_label: &str,
     busy: bool,
 ) -> Result<(FrameworkElement, ButtonBase)> {
     let root: FrameworkElement = XamlReader::Load(P1_CONTROLLER_ROW_XAML)?.cast()?;
-    set_glyph(&root, "RowOsIcon", os_glyph)?;
+    crate::ui::icon::set_icon(&root, "RowOsIcon", os_icon)?;
     named::<TextBlock>(&root, "RowName")?.SetText(HSTRING::from(name))?;
     let role_text: TextBlock = named(&root, "RowRoleText")?;
     if is_owner {
@@ -665,12 +661,12 @@ pub fn p1_controller_row(
 /// 更新设备行图标、禁控标记与进入按钮可见性（不破坏仅有在线态调用的页面）。
 pub fn set_device_row_p3_meta(
     root: &FrameworkElement,
-    os_glyph: &str,
+    os_icon: &str,
     show_disabled_badge: bool,
     can_enter_control: bool,
     show_connect_btn: bool,
 ) -> Result<()> {
-    set_glyph(root, "RowOsIcon", os_glyph)?;
+    crate::ui::icon::set_icon(root, "RowOsIcon", os_icon)?;
     show(root, "RowDisabled", show_disabled_badge)?;
     show(root, "RowInfoBtn", true)?;
     show(root, "RowEnter", can_enter_control)?;
@@ -681,12 +677,6 @@ pub fn set_device_row_p3_meta(
 /// 按名字取行内的控件。
 fn named<T: Interface>(root: &FrameworkElement, name: &str) -> Result<T> {
     root.FindName(name)?.cast()
-}
-
-/// 改行内 FontIcon 的码点。
-fn set_glyph(root: &FrameworkElement, name: &str, glyph: &str) -> Result<()> {
-    let icon: FontIcon = named(root, name)?;
-    icon.SetGlyph(HSTRING::from(glyph))
 }
 
 /// 显 / 隐行内控件。
@@ -726,10 +716,7 @@ fn paint_background(root: &FrameworkElement, name: &str, hex: &str) -> Result<()
 }
 
 fn paint_foreground(root: &FrameworkElement, name: &str, hex: &str) -> Result<()> {
-    // Foreground 在 IconElement 上（0.37 投影不把基类方法挂到 FontIcon 上）
-    named::<FontIcon>(root, name)?
-        .cast::<IconElement>()?
-        .SetForeground(&solid_brush(hex)?)
+    crate::ui::icon::set_foreground(root, name, hex)
 }
 
 /// S1 顶部显示器选项卡模板（支持物理多屏切换与虚拟屏关闭按钮）。
@@ -741,12 +728,12 @@ pub const SESSION_DISPLAY_TAB_XAML: &str = r##"<Border
   <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
     <Button x:Name="TabSelectBtn" Style="{StaticResource DarkTextGhostButton}" Height="24" Padding="8,0" CornerRadius="6" Background="Transparent">
       <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-        <FontIcon x:Name="TabIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="12" Foreground="#D4DCE8" VerticalAlignment="Center"/>
+        <Viewbox x:Name="TabIcon" VerticalAlignment="Center" HorizontalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.monitor}" Foreground="#D4DCE8"/></Viewbox>
         <TextBlock x:Name="TabName" Text="" FontSize="11.5" FontWeight="SemiBold" Foreground="#E7ECF4" MaxWidth="148" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
       </StackPanel>
     </Button>
     <Button x:Name="TabCloseBtn" Style="{StaticResource GhostSmallButton}" Width="20" Height="24" Padding="0" Margin="0,0,2,0" Visibility="Collapsed" ToolTipService.ToolTip="移除此虚拟屏">
-      <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE711;" FontSize="9" Foreground="#94A3B8"/>
+      <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="9" Height="9"><PathIcon Data="{StaticResource Geo.x}" Foreground="#94A3B8"/></Viewbox>
     </Button>
   </StackPanel>
 </Border>"##;
@@ -828,7 +815,7 @@ pub const SESSION_PRIVACY_PRESET_XAML: &str = r##"<Button
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
     <Border x:Name="PresetArt" CornerRadius="5" Background="#1D3557">
-      <FontIcon x:Name="PresetCheck" FontFamily="Segoe MDL2 Assets" Glyph="&#xE73E;" FontSize="14" Foreground="White" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="5" Visibility="Collapsed"/>
+      <Viewbox x:Name="PresetCheck" Margin="5" Visibility="Collapsed" HorizontalAlignment="Right" VerticalAlignment="Top" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.check}" Foreground="White"/></Viewbox>
     </Border>
     <TextBlock x:Name="PresetTitle" Grid.Row="1" Text="" FontSize="11.5" Foreground="#D4DCE8" HorizontalAlignment="Center"/>
   </Grid>

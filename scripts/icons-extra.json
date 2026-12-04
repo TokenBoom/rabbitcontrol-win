@@ -1,0 +1,12 @@
+{
+  "_comment": "macOS 端图标源里没有、Windows 端语义上需要的 Lucide 图标。file 指向 scripts/lucide/ 下的官方 lucide-static v1.77.0 SVG（ISC）。",
+  "search": { "file": "lucide/search.svg" },
+  "message-square": { "file": "lucide/message-square.svg" },
+  "server": { "file": "lucide/server.svg" },
+  "arrow-up": { "file": "lucide/arrow-up.svg" },
+  "arrow-down": { "file": "lucide/arrow-down.svg" },
+  "play": { "file": "lucide/play.svg" },
+  "unlink": { "file": "lucide/unlink.svg" },
+  "folder-plus": { "file": "lucide/folder-plus.svg" },
+  "minimize": { "file": "lucide/minimize.svg" }
+}

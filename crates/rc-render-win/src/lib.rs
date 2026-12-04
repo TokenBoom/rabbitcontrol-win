@@ -70,18 +70,52 @@ VSOut main(uint vid : SV_VertexID) {
 }
 ";
 
-/// 视频 → RGB 的那一段（BT.709 有限范围），两个像素着色器共用。
+/// 视频 → RGB（BT.709 有限范围）与亮度细节增强的公共函数，两个像素着色器共用。
 const PS_VIDEO: &str = r"
-    // 码流约定：BT.709 有限范围（与 macOS 被控端的 420v、Windows 采集端的
-    // VideoProcessor 输出一致）。不展开 16-235 的话画面会发灰。
-    float y = (texY.Sample(samp, uv).r - 16.0 / 255.0) * (255.0 / 219.0);
+// 码流约定：BT.709 有限范围（与 macOS 被控端的 420v、Windows 采集端的
+// VideoProcessor 输出一致）。不展开 16-235 的话画面会发灰。
+float video_luma(Texture2D y_tex, SamplerState s, float2 uv) {
+    // 只有一级，不让采样器按导数去选不存在的 mip
+    return (y_tex.SampleLevel(s, uv, 0).r - 16.0 / 255.0) * (255.0 / 219.0);
+}
+
+float3 video_rgb(Texture2D y_tex, Texture2D uv_tex, SamplerState s, float2 uv) {
+    float y = video_luma(y_tex, s, uv);
     // UV 平面内存顺序是 [U, V]：采样后 c.x 是 U（Cb）、c.y 是 V（Cr）。
-    float2 c = (texUV.Sample(samp, uv).rg - 0.5) * (255.0 / 224.0);
+    float2 c = (uv_tex.SampleLevel(s, uv, 0).rg - 0.5) * (255.0 / 224.0);
     float3 rgb;
     rgb.r = y + 1.5748 * c.y;
     rgb.g = y - 0.1873 * c.x - 0.4681 * c.y;
     rgb.b = y + 1.8556 * c.x;
-    rgb = saturate(rgb);
+    return saturate(rgb);
+}
+
+float luma709(float3 rgb) {
+    return dot(rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+// 亮度细节增强：只补亮度、不动色度（色度本来只有一半分辨率，放大只会出色边）。
+// lc 是中心亮度、lb 是上下左右四个邻居的平均亮度、amount 是幅度。
+float3 sharpen_rgb(float3 rgb, float lc, float lb, float amount) {
+    float detail = lc - lb;
+    // 不到两个量化级的细节是编码噪声，不放大
+    detail = abs(detail) > 2.0 / 255.0 ? detail : 0.0;
+    return saturate(rgb + amount * detail);
+}
+";
+
+/// 按缩放比算锐化幅度和采样半径。
+const PS_SETUP: &str = r"
+    uint tex_w, tex_h;
+    texY.GetDimensions(tex_w, tex_h);
+    float2 tex_size = float2(tex_w, tex_h);
+    // 每个屏幕像素跨多少个视频纹素：>1 是缩小（双线性把文字抹糊），<1 是放大（锐化只出光晕）
+    float2 per_px = tex_size * fwidth(uv);
+    // 只有缩小时才锐化，1:1 与放大都原样输出（1:1 没有重采样损失，锐化只会放大编码噪声）
+    float sharpen = 0.35 * saturate((per_px.x - 1.0) / 0.05);
+    float2 radius = clamp(per_px, 1.0, 2.0) / tex_size;
+    float2 dx = float2(radius.x, 0.0);
+    float2 dy = float2(0.0, radius.y);
 ";
 
 /// 像素着色器的输入签名必须和顶点着色器的输出**一模一样**（`SV_POSITION` 在前、`TEXCOORD0`
@@ -97,31 +131,55 @@ Texture2D texY  : register(t0);
 Texture2D texUV : register(t1);
 SamplerState samp : register(s0);
 struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VIDEO
 float4 main(PSIn i) : SV_Target {
     float2 uv = i.uv;
-    VIDEO
-    return float4(rgb, 1.0);
+    SETUP
+    float3 rgb = video_rgb(texY, texUV, samp, uv);
+    float lc = video_luma(texY, samp, uv);
+    float lb = 0.25 * (
+        video_luma(texY, samp, uv + dx) + video_luma(texY, samp, uv - dx) +
+        video_luma(texY, samp, uv + dy) + video_luma(texY, samp, uv - dy));
+    return float4(sharpen_rgb(rgb, lc, lb, sharpen), 1.0);
 }
 ";
 
-/// 带叠加层的版本：第三个槽是静止补丁的叠加层（预乘 alpha），alpha = 0 的地方取视频。
-/// 输入签名的规矩同上。
+/// 带叠加层的版本：第三个槽是静止补丁（预乘 alpha），alpha = 0 的地方取视频。
+/// 锐化算在叠完补丁之后。
 const PS_NV12_STILL_SRC: &str = r"
 Texture2D texY  : register(t0);
 Texture2D texUV : register(t1);
 Texture2D texStill : register(t2);
 SamplerState samp : register(s0);
 struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
-float4 main(PSIn i) : SV_Target {
-    float2 uv = i.uv;
-    VIDEO
-    float4 still = texStill.Sample(samp, uv);
+VIDEO
+// 叠完补丁那一处的亮度：补丁是全范围 RGB，按同一套权重折成亮度
+float composite_luma(Texture2D y_tex, Texture2D still_tex, SamplerState s, float2 uv) {
+    float lv = video_luma(y_tex, s, uv);
+    float4 st = still_tex.SampleLevel(s, uv, 0);
     // 预乘 alpha：先把颜色还原，再按覆盖率混上去——缩放时块的四边和视频自然衔接，
     // 不会发黑
+    if (st.a > 0.0) {
+        lv = lerp(lv, luma709(saturate(st.rgb / st.a)), st.a);
+    }
+    return lv;
+}
+
+float4 main(PSIn i) : SV_Target {
+    float2 uv = i.uv;
+    SETUP
+    float3 rgb = video_rgb(texY, texUV, samp, uv);
+    float4 still = texStill.SampleLevel(samp, uv, 0);
     if (still.a > 0.0) {
         rgb = lerp(rgb, saturate(still.rgb / still.a), still.a);
     }
-    return float4(rgb, 1.0);
+    float lc = luma709(rgb);
+    float lb = 0.25 * (
+        composite_luma(texY, texStill, samp, uv + dx) +
+        composite_luma(texY, texStill, samp, uv - dx) +
+        composite_luma(texY, texStill, samp, uv + dy) +
+        composite_luma(texY, texStill, samp, uv - dy));
+    return float4(sharpen_rgb(rgb, lc, lb, sharpen), 1.0);
 }
 ";
 
@@ -631,8 +689,8 @@ fn create_blank_srv(device: &ID3D11Device) -> Result<ID3D11ShaderResourceView> {
 }
 
 fn compile_blob(src: &str, entry: &str, target: &str) -> windows::core::Result<ID3DBlob> {
-    // 两个像素着色器共用「视频 → RGB」那一段：编译前拼进去
-    let src = src.replace("VIDEO", PS_VIDEO);
+    // 两个像素着色器共用「视频 → RGB」那一段和锐化参数那一段：编译前拼进去
+    let src = src.replace("VIDEO", PS_VIDEO).replace("SETUP", PS_SETUP);
     let entry_z = format!("{entry}\0");
     let target_z = format!("{target}\0");
     let mut blob = None;
@@ -1654,5 +1712,177 @@ mod tests {
         {
             assert!(pixel.iter().all(|v| *v <= 5), "{what}该是黑的：{pixel:?}");
         }
+    }
+
+    /// 实机：缩小时白条两端比双线性更陡；1:1 与放大时像素不动。
+    /// 只量读回亮度。
+    #[test]
+    #[ignore]
+    fn downscale_sharpens_luma_edges_and_native_or_upscale_leaves_pixels_alone() {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING,
+        };
+
+        let _gpu = lock_gpu();
+        let shared = SharedDevice::get().expect("D3D11");
+        let mut renderer = RendererWin::new(None).expect("离屏交换链");
+        let (width, height) = (320u32, 180u32);
+        let device = shared.device();
+
+        // 读回用：离屏目标 + 暂存，尺寸随每一次的输出尺寸变
+        let describe = |usage, bind: u32, cpu: u32, (w, h): (u32, u32)| D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            MiscFlags: 0,
+        };
+        let rebuild =
+            |size: (u32, u32)| -> (ID3D11Texture2D, ID3D11Texture2D, ID3D11RenderTargetView) {
+                let mut target = None;
+                let mut staging = None;
+                unsafe {
+                    device
+                        .CreateTexture2D(
+                            &describe(
+                                D3D11_USAGE_DEFAULT,
+                                D3D11_BIND_RENDER_TARGET.0 as u32,
+                                0,
+                                size,
+                            ),
+                            None,
+                            Some(&mut target),
+                        )
+                        .expect("建离屏目标");
+                    device
+                        .CreateTexture2D(
+                            &describe(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, size),
+                            None,
+                            Some(&mut staging),
+                        )
+                        .expect("建暂存");
+                }
+                let target = target.expect("离屏目标");
+                let staging = staging.expect("暂存");
+                let mut rtv = None;
+                unsafe { device.CreateRenderTargetView(&target, None, Some(&mut rtv)) }
+                    .expect("建渲染目标视图");
+                (target, staging, rtv.expect("渲染目标视图"))
+            };
+
+        // 上传一帧、按给定输出尺寸画一笔，读回一条水平线上的亮度
+        let mut scanline = |y_of: &dyn Fn(u32) -> u8, size: (u32, u32), row: usize| -> Vec<u8> {
+            let texture = shared
+                .create_nv12_texture(width, height)
+                .expect("NV12 纹理");
+            let mut plane = Vec::with_capacity((width * height * 3 / 2) as usize);
+            for _ in 0..height {
+                for col in 0..width {
+                    plane.push(y_of(col));
+                }
+            }
+            plane.resize((width * height * 3 / 2) as usize, 128);
+            let resource: ID3D11Resource = texture.clone().cast().expect("转资源");
+            unsafe {
+                shared.context().UpdateSubresource(
+                    &resource,
+                    0,
+                    None,
+                    plane.as_ptr().cast(),
+                    width,
+                    0,
+                )
+            };
+            let frame = DecodedFrame {
+                texture: FrameTexture::D3D11(Interface::as_raw(&texture)),
+                decode_done_ts: Timestamp(0),
+                width,
+                height,
+            };
+            renderer.present(frame).expect("呈现");
+            let (target, staging, rtv) = rebuild(size);
+            // letterbox 视口按交换链尺寸算：离屏交换链是 640×360，这里要的是目标尺寸本身
+            renderer.swap_size = size;
+            let last = renderer.last_frame.as_ref().expect("有上一帧");
+            renderer.draw(
+                &rtv,
+                &[
+                    last.srvs[0].clone(),
+                    last.srvs[1].clone(),
+                    renderer.blank.clone(),
+                ],
+                false,
+                true,
+            );
+            let target_resource: ID3D11Resource = target.cast().expect("转资源");
+            let staging_resource: ID3D11Resource = staging.cast().expect("转资源");
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                shared
+                    .context()
+                    .CopyResource(&staging_resource, &target_resource);
+                shared
+                    .context()
+                    .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .expect("映射");
+            }
+            let pitch = mapped.RowPitch as usize;
+            let mut line = Vec::with_capacity(size.0 as usize);
+            for x in 0..size.0 as usize {
+                let at = row * pitch + x * 4;
+                // SAFETY: 映射期间可读，坐标在输出尺寸内
+                let px: [u8; 3] = unsafe {
+                    std::slice::from_raw_parts((mapped.pData as *const u8).add(at), 3)
+                        .try_into()
+                        .unwrap()
+                };
+                line.push(px[1]);
+            }
+            unsafe { shared.context().Unmap(&staging_resource, 0) };
+            line
+        };
+
+        let bars = |col: u32| if (col % 8) < 2 { 235 } else { 16 };
+
+        // 1:1：白条 2 像素、黑条 6 像素，锐化开了会把边缘抬出纯色范围之外或吃掉纯色
+        let native = scanline(&bars, (320, 180), 90);
+        assert_eq!(
+            native.iter().filter(|v| **v >= 250).count(),
+            80,
+            "1:1 白条不该被锐化"
+        );
+        assert_eq!(
+            native.iter().filter(|v| **v <= 5).count(),
+            240,
+            "1:1 黑条不该被锐化"
+        );
+
+        // 放大一倍的过渡像素大约 191；锐化开了会把它抬过 210
+        let up = scanline(&bars, (640, 360), 180);
+        assert!(
+            (170..=210).contains(&up[3]),
+            "放大时不该锐化，过渡像素 {} 不在 170..=210",
+            up[3]
+        );
+        assert!(up[6] <= 5, "放大时黑条中心该是纯黑：{}", up[6]);
+
+        // 缩小到 0.67×：只做双线性时这一格大约 195 / 63，锐化后要更陡
+        let down = scanline(&bars, (213, 120), 60);
+        assert!(
+            down[5] >= 205 && down[1] <= 58,
+            "缩小后边缘该更陡：{} / {}（双线性大约 195 / 63）",
+            down[5],
+            down[1]
+        );
     }
 }

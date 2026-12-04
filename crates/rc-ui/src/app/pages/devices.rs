@@ -288,13 +288,14 @@ impl App {
             )
         };
         self.set_visible(list_name, expanded)?;
-        if let Some(icon) = self.find_opt::<windows::UI::Xaml::Controls::FontIcon>(chevron_name) {
-            icon.SetGlyph(HSTRING::from(if expanded {
-                "\u{E70E}"
+        self.set_icon(
+            chevron_name,
+            if expanded {
+                "chevron-down"
             } else {
-                "\u{E70D}"
-            }))?;
-        }
+                "chevron-right"
+            },
+        )?;
         Ok(())
     }
 
@@ -325,7 +326,7 @@ impl App {
         widgets::set_device_online(&row, online, lan, is_local)?;
         widgets::set_device_row_p3_meta(
             &row,
-            os_glyph_for(&device.os),
+            os_icon_for(&device.os),
             disabled_desktop,
             can_enter,
             online && can_enter,
@@ -531,15 +532,14 @@ impl App {
                     "详情"
                 },
             )?;
-            if let Some(chevron) =
-                self.find_opt::<windows::UI::Xaml::Controls::FontIcon>("P1BannerChevron")
-            {
-                let _ = chevron.SetGlyph(HSTRING::from(if self.p1_banner_expanded {
-                    "\u{E70E}"
+            self.set_icon(
+                "P1BannerChevron",
+                if self.p1_banner_expanded {
+                    "chevron-down"
                 } else {
-                    "\u{E70D}"
-                }));
-            }
+                    "chevron-right"
+                },
+            )?;
             if let Some(btn) =
                 self.find_opt::<windows::UI::Xaml::Controls::Control>("P1BannerDisconnectAll")
             {
@@ -557,7 +557,7 @@ impl App {
                         "控制端设备",
                     );
                     let (row_el, btn) = widgets::p1_controller_row(
-                        os_glyph_for(&ctrl.controller_os),
+                        os_icon_for(&ctrl.controller_os),
                         &ctrl_name,
                         ctrl.is_owner,
                         controller_mode_label(&ctrl.mode),
@@ -625,10 +625,7 @@ impl App {
             .is_some_and(|s| s.target_id == device.device_id && s.handle.is_running());
         let wol_inflight = self.wol_inflight.contains(&device.device_id);
 
-        if let Some(icon) = self.find_opt::<windows::UI::Xaml::Controls::FontIcon>("P1PreviewIcon")
-        {
-            let _ = icon.SetGlyph(HSTRING::from(os_glyph_for(&device.os)));
-        }
+        self.set_icon_styled("P1PreviewIcon", os_icon_for(&device.os))?;
         self.set_visible("P1PreviewIconBadge", !wallpaper_loaded)?;
         self.label("P1Watermark", &name)?;
         let hint = if has_active_session {
@@ -743,7 +740,7 @@ impl App {
             let (row, toggle) = widgets::sidebar_device_row(
                 &name,
                 &tip,
-                os_glyph_for(&device.os),
+                os_icon_for(&device.os),
                 online,
                 count,
                 selected,
@@ -776,13 +773,14 @@ impl App {
             ("SidebarDevicesHost", "SidebarDevicesChevron")
         };
         self.set_visible(host_name, expanded)?;
-        if let Some(icon) = self.find_opt::<windows::UI::Xaml::Controls::FontIcon>(chevron_name) {
-            icon.SetGlyph(HSTRING::from(if expanded {
-                "\u{E70E}"
+        self.set_icon(
+            chevron_name,
+            if expanded {
+                "chevron-down"
             } else {
-                "\u{E70D}"
-            }))?;
-        }
+                "chevron-right"
+            },
+        )?;
         Ok(())
     }
 
@@ -810,15 +808,14 @@ impl App {
                 "详情"
             },
         )?;
-        if let Some(chevron) =
-            self.find_opt::<windows::UI::Xaml::Controls::FontIcon>("BannerExpandChevron")
-        {
-            chevron.SetGlyph(HSTRING::from(if self.host_banner_expanded {
-                "\u{E70E}"
+        self.set_icon(
+            "BannerExpandChevron",
+            if self.host_banner_expanded {
+                "chevron-down"
             } else {
-                "\u{E70D}"
-            }))?;
-        }
+                "chevron-right"
+            },
+        )?;
         if let Some(btn) = self.find_opt::<windows::UI::Xaml::Controls::Control>("BannerDisconnect")
         {
             btn.SetIsEnabled(!self.host_banner_disconnect_busy)?;
@@ -862,7 +859,7 @@ impl App {
                     let elapsed = format_duration_ms(session.connected_at_ms, now_ms);
                     let meta = format!("{prefix}{elapsed}");
                     let (card_el, meta_block, btn) = widgets::controller_card(
-                        os_glyph_for(&session.controller_os),
+                        os_icon_for(&session.controller_os),
                         &display_name,
                         &meta,
                         self.host_banner_disconnect_busy,
@@ -963,11 +960,55 @@ pub(crate) fn compare_my_devices(
         .then_with(|| a.device_id.cmp(&b.device_id))
 }
 
-pub(crate) fn os_glyph_for(os: &str) -> &'static str {
-    if is_mobile_os(os) {
-        "\u{E8EA}"
+/// 按设备系统选图标（对齐 macOS 的 6 档口径）：Windows / macOS / Android 用实心品牌标，
+/// 平板、手机、其它用线性设备形态图标。
+///
+/// Darwin 含 "win"，所以先判 macOS 再判 Windows。
+pub(crate) fn os_icon_for(os: &str) -> &'static str {
+    let lower = os.to_ascii_lowercase();
+    if lower.contains("mac") || lower.contains("darwin") || lower.contains("apple") {
+        "os-macos"
+    } else if lower.contains("win") {
+        "os-windows"
+    } else if lower.contains("android") || lower.contains("harmony") {
+        "os-android"
+    } else if lower.contains("ipad") || lower.contains("tablet") {
+        "tablet"
+    } else if lower.contains("ios") || lower.contains("iphone") {
+        "smartphone"
     } else {
-        "\u{E7F4}"
+        "laptop"
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn os_icons_match_the_macos_rules() {
+        assert_eq!(os_icon_for("Windows 11"), "os-windows");
+        assert_eq!(os_icon_for("windows"), "os-windows");
+        assert_eq!(os_icon_for("macOS 15"), "os-macos");
+        assert_eq!(os_icon_for("Darwin 24"), "os-macos");
+        assert_eq!(os_icon_for("Android 15"), "os-android");
+        assert_eq!(os_icon_for("HarmonyOS"), "os-android");
+        assert_eq!(os_icon_for("iPadOS"), "tablet");
+        assert_eq!(os_icon_for("iOS 18"), "smartphone");
+        assert_eq!(os_icon_for("iPhone"), "smartphone");
+        assert_eq!(os_icon_for("Linux"), "laptop");
+        assert_eq!(os_icon_for(""), "laptop");
+    }
+
+    #[test]
+    fn every_os_icon_exists_in_the_table() {
+        for os in ["Windows", "macOS", "Android", "iPadOS", "iOS", "Linux", ""] {
+            let icon = os_icon_for(os);
+            assert!(
+                crate::ui::icons::geometry(icon).is_some(),
+                "{os} → {icon} 不在图标表里"
+            );
+        }
     }
 }
 

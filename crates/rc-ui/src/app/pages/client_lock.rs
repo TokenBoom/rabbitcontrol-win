@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::super::{actions::*, App, WithContext, BUSY_CONTROLS};
 use rc_appcore::client_lock::{AccountLock, LockStore, UnlockAttempts, MAX_FAILURES};
-use windows::core::{Interface, Result, HSTRING};
+use windows::core::{Result, HSTRING};
 use windows::UI::Xaml::Controls::{Control, MenuFlyoutItem, PasswordBox};
 
 use super::chrome::Modal;
@@ -502,16 +502,10 @@ impl App {
         self.client_lock.host_code_revealed = !self.client_lock.host_code_revealed;
         let revealed = self.client_lock.host_code_revealed;
         self.refresh_host_code()?;
-        if let Some(icon) =
-            self.find_opt::<windows::UI::Xaml::Controls::IconElement>("AssistCodeEyeIcon")
-        {
-            let icon: windows::UI::Xaml::Controls::FontIcon = icon.cast()?;
-            icon.SetGlyph(HSTRING::from(if revealed {
-                "\u{ED1A}"
-            } else {
-                "\u{E890}"
-            }))?;
-        }
+        self.set_icon(
+            "AssistCodeEyeIcon",
+            if revealed { "eye-off" } else { "eye" },
+        )?;
         Ok(())
     }
 

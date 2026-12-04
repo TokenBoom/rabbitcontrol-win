@@ -27,6 +27,6 @@ $w = $r.R-$r.L; $ht = $r.B-$r.T
 $b = New-Object System.Drawing.Bitmap($w, $ht)
 $g = [System.Drawing.Graphics]::FromImage($b)
 $g.CopyFromScreen($r.L, $r.T, 0, 0, $b.Size)
-$b.Save('C:\Users\luoxiao\AppData\Local\Temp\rc-e2e-win.png')
+$b.Save((Join-Path $env:TEMP 'rc-e2e-win.png'))
 $g.Dispose(); $b.Dispose()
 Write-Host "saved"

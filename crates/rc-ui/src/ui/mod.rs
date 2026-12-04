@@ -4,6 +4,8 @@ pub mod brand;
 pub mod cursor;
 pub mod debug_hooks;
 pub mod dialogs;
+pub mod icon;
+pub mod icons;
 pub mod session_window;
 pub mod shell;
 pub mod widgets;

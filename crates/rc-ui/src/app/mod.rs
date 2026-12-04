@@ -1315,6 +1315,21 @@ impl App {
         root.FindName(name).ok().and_then(|e| e.cast().ok())
     }
 
+    /// 主窗口与会话窗口两棵树里按名字换图标（`ui::icon` 负责几何与样式）。
+    pub(crate) fn set_icon(&self, element: &str, name: &str) -> Result<()> {
+        let session = self.session_host.as_ref().map(|host| &host.root);
+        let mut roots = vec![&self.root];
+        if let Some(root) = session {
+            roots.push(root);
+        }
+        crate::ui::icon::set_icon_in(&roots, element, name)
+    }
+
+    /// 换图标。实心品牌标和线性图标都在同一套按尺寸预缩放的样式里。
+    pub(crate) fn set_icon_styled(&self, element: &str, name: &str) -> Result<()> {
+        self.set_icon(element, name)
+    }
+
     fn label(&self, name: &str, value: &str) -> Result<()> {
         let text: TextBlock = self.find(name)?;
         text.SetText(HSTRING::from(value))
@@ -3457,14 +3472,6 @@ fn as_ui_element<T: Interface>(element: &T) -> Result<UIElement> {
 }
 
 fn install_styles() -> Result<()> {
-    let dict = XamlReader::Load(include_str!("../ui/assets/styles.xaml"))
-        .map_err(|e| {
-            windows::core::Error::new(e.code(), HSTRING::from(format!("styles parse: {e}")))
-        })?
-        .cast::<windows::UI::Xaml::ResourceDictionary>()
-        .map_err(|e| {
-            windows::core::Error::new(e.code(), HSTRING::from(format!("styles cast: {e}")))
-        })?;
     let app = Application::Current().map_err(|e| {
         windows::core::Error::new(e.code(), HSTRING::from(format!("App::Current: {e}")))
     })?;
@@ -3474,9 +3481,24 @@ fn install_styles() -> Result<()> {
     let merged = res.MergedDictionaries().map_err(|e| {
         windows::core::Error::new(e.code(), HSTRING::from(format!("MergedDicts: {e}")))
     })?;
-    merged
-        .Append(&dict)
-        .map_err(|e| windows::core::Error::new(e.code(), HSTRING::from(format!("Append: {e}"))))?;
+    // 菜单图标字典排在样式之后：MenuFlyoutItem.Icon 只吃 IconElement（PathIcon），几何与
+    // 预缩放由 scripts/make-icons.py 生成，样式字典里没有同名键覆盖它。
+    for (label, source) in [
+        ("styles", include_str!("../ui/assets/styles.xaml")),
+        ("icons", include_str!("../ui/assets/icons.xaml")),
+    ] {
+        let dict = XamlReader::Load(source)
+            .map_err(|e| {
+                windows::core::Error::new(e.code(), HSTRING::from(format!("{label} parse: {e}")))
+            })?
+            .cast::<windows::UI::Xaml::ResourceDictionary>()
+            .map_err(|e| {
+                windows::core::Error::new(e.code(), HSTRING::from(format!("{label} cast: {e}")))
+            })?;
+        merged.Append(&dict).map_err(|e| {
+            windows::core::Error::new(e.code(), HSTRING::from(format!("{label} Append: {e}")))
+        })?;
+    }
     Ok(())
 }
 

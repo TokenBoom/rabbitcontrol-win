@@ -22,7 +22,7 @@ use windows::System::VirtualKey;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::UI::Xaml::Controls::Control;
 use windows::UI::Xaml::Controls::Primitives::ToggleButton;
-use windows::UI::Xaml::Controls::{FontIcon, PasswordBox, SwapChainPanel};
+use windows::UI::Xaml::Controls::{PasswordBox, SwapChainPanel};
 use windows::UI::Xaml::Media::Animation::Storyboard;
 use windows::UI::Xaml::{Controls::TextBlock, FocusState, FrameworkElement, UIElement};
 
@@ -411,13 +411,11 @@ impl App {
         let (maximized, fullscreen) = state;
         let button: Control = self.find("SessionMaximize")?;
         button.SetIsEnabled(!fullscreen)?;
-        // 放大 ↔ 还原两个字形（Segoe MDL2），名字也跟着换，读屏软件才说得对
-        let glyph: windows::UI::Xaml::Controls::FontIcon = self.find("SessionMaximizeGlyph")?;
-        glyph.SetGlyph(HSTRING::from(if maximized {
-            "\u{E923}"
-        } else {
-            "\u{E922}"
-        }))?;
+        // 放大 ↔ 还原两个图标，名字也跟着换，读屏软件才说得对
+        self.set_icon(
+            "SessionMaximizeGlyph",
+            if maximized { "minimize" } else { "maximize" },
+        )?;
         let name = HSTRING::from(if maximized { "还原" } else { "最大化" });
         windows::UI::Xaml::Automation::AutomationProperties::SetName(&button, name)?;
         Ok(())
@@ -523,9 +521,10 @@ impl App {
     pub(crate) fn sync_mute_button(&self) -> Result<()> {
         let muted = self.chrome.local_prefs.audio_muted;
         self.set_checked_named("SessionMute", muted)?;
-        if let Some(glyph) = self.find_opt::<FontIcon>("SessionMuteGlyph") {
-            glyph.SetGlyph(HSTRING::from(if muted { "\u{E74F}" } else { "\u{E767}" }))?;
-        }
+        self.set_icon(
+            "SessionMuteGlyph",
+            if muted { "volume-x" } else { "volume-2" },
+        )?;
         let text = if muted {
             "已静音（点击恢复远端声音）"
         } else {

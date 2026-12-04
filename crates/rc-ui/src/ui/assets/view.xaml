@@ -201,7 +201,7 @@
           <TextBlock x:Name="P1TitleVer" Text="" FontSize="11.5" FontFamily="Consolas" Foreground="{ThemeResource TextSecondaryBrush}"/>
         </Border>
         <Button x:Name="P1TitleMore" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" CornerRadius="7" AutomationProperties.Name="设备更多操作" ToolTipService.ToolTip="更多工具">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE712;" FontSize="13"/>
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.ellipsis}"/></Viewbox>
         </Button>
       </StackPanel>
       <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,6,0" Spacing="4">
@@ -209,60 +209,48 @@
         <Button x:Name="TitleUpdate" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="有新版本可用" ToolTipService.ToolTip="发现新版本，点击查看" Visibility="Collapsed">
           <Grid Width="20" Height="20">
             <Ellipse Fill="#22C55E"/>
-            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74A;" FontSize="11" Foreground="White"/>
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="11" Height="11"><PathIcon Data="{StaticResource Geo.arrow-up-circle}" Foreground="White"/></Viewbox>
           </Grid>
         </Button>
         <Button x:Name="TitleCopyWindow" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="复制窗口" ToolTipService.ToolTip="多窗口">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8C8;" FontSize="14"/>
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.copy}"/></Viewbox>
         </Button>
         <Button x:Name="TitleBell" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="通知" ToolTipService.ToolTip="通知">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xEA8F;" FontSize="14"/>
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.bell}"/></Viewbox>
         </Button>
         <Button x:Name="TitleAccount" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="账号" ToolTipService.ToolTip="账号">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE77B;" FontSize="14.5"/>
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.circle-user}"/></Viewbox>
         </Button>
         <Button x:Name="TitleMore" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="菜单" ToolTipService.ToolTip="菜单">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE700;" FontSize="14.5"/>
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.menu}"/></Viewbox>
           <Button.Flyout>
             <MenuFlyout Placement="BottomEdgeAlignedRight" MenuFlyoutPresenterStyle="{StaticResource AppMenuPresenter}">
               <MenuFlyoutItem x:Name="MenuSecurityLock" Text="安全锁定">
-                <MenuFlyoutItem.Icon>
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72E;"/>
-                </MenuFlyoutItem.Icon>
+                <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.lock}"/></MenuFlyoutItem.Icon>
               </MenuFlyoutItem>
               <MenuFlyoutItem x:Name="MenuSettings" Text="设置">
-                <MenuFlyoutItem.Icon>
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE713;"/>
-                </MenuFlyoutItem.Icon>
+                <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.settings}"/></MenuFlyoutItem.Icon>
               </MenuFlyoutItem>
               <MenuFlyoutItem x:Name="MenuCheckUpdate" Text="检查更新">
-                <MenuFlyoutItem.Icon>
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE895;"/>
-                </MenuFlyoutItem.Icon>
+                <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.rotate-cw}"/></MenuFlyoutItem.Icon>
               </MenuFlyoutItem>
               <MenuFlyoutItem x:Name="MenuFeedback" Text="提交反馈">
-                <MenuFlyoutItem.Icon>
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8BD;"/>
-                </MenuFlyoutItem.Icon>
+                <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.message-square}"/></MenuFlyoutItem.Icon>
               </MenuFlyoutItem>
               <MenuFlyoutSeparator/>
               <MenuFlyoutItem x:Name="MenuAbout" Text="关于">
-                <MenuFlyoutItem.Icon>
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE946;"/>
-                </MenuFlyoutItem.Icon>
+                <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.info}"/></MenuFlyoutItem.Icon>
               </MenuFlyoutItem>
               <MenuFlyoutSeparator/>
               <MenuFlyoutItem x:Name="MenuQuitApp" Text="完全退出应用">
-                <MenuFlyoutItem.Icon>
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7E8;"/>
-                </MenuFlyoutItem.Icon>
+                <MenuFlyoutItem.Icon><PathIcon Style="{StaticResource IcMenu.power}"/></MenuFlyoutItem.Icon>
               </MenuFlyoutItem>
             </MenuFlyout>
           </Button.Flyout>
         </Button>
         <Rectangle x:Name="TitleDivider" Width="1" Height="16" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center" Margin="6,0,4,0"/>
-        <Button x:Name="Minimize" AutomationProperties.Name="最小化" Content="&#xE921;" Style="{StaticResource CaptionButton}"/>
-        <Button x:Name="CloseWindow" AutomationProperties.Name="关闭" Content="&#xE8BB;" Style="{StaticResource CaptionCloseButton}"/>
+        <Button x:Name="Minimize" AutomationProperties.Name="最小化" Style="{StaticResource CaptionButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.minimize}"/></Viewbox></Button>
+        <Button x:Name="CloseWindow" AutomationProperties.Name="关闭" Style="{StaticResource CaptionCloseButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox></Button>
       </StackPanel>
     </Grid>
   </Grid>
@@ -293,9 +281,9 @@
                   <ColumnDefinition Width="*"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="14" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <Viewbox Margin="0,0,8,0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.monitor-smartphone}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                 <TextBlock Grid.Column="1" Text="我的设备" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
-                <FontIcon x:Name="SidebarDevicesChevron" Grid.Column="2" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70E;" FontSize="10" Foreground="{ThemeResource TextTertiaryBrush}" VerticalAlignment="Center"/>
+                <Viewbox x:Name="SidebarDevicesChevron" Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.chevron-down}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
               </Grid>
             </Button>
             <StackPanel x:Name="SidebarDevicesHost" Spacing="2">
@@ -308,7 +296,7 @@
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
                   <Border x:Name="NavDevicesIconBox" Grid.Column="1" Width="24" Height="24" CornerRadius="6" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
-                    <FontIcon x:Name="NavDevicesIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE80A;" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="NavDevicesIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.layout-grid}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                   </Border>
                   <TextBlock x:Name="NavDevicesLabel" Grid.Column="2" Text="全部设备" VerticalAlignment="Center" Foreground="{ThemeResource TextPrimaryBrush}"/>
                 </Grid>
@@ -323,9 +311,9 @@
                   <ColumnDefinition Width="*"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE716;" FontSize="14" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                <Viewbox Margin="0,0,8,0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.users}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                 <TextBlock Grid.Column="1" Text="远程协助" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
-                <FontIcon x:Name="SidebarAssistChevron" Grid.Column="2" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70E;" FontSize="10" Foreground="{ThemeResource TextTertiaryBrush}" VerticalAlignment="Center"/>
+                <Viewbox x:Name="SidebarAssistChevron" Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.chevron-down}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
               </Grid>
             </Button>
             <StackPanel x:Name="SidebarAssistHost" Spacing="2">
@@ -337,7 +325,7 @@
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
                   <Border x:Name="NavAssistIconBox" Grid.Column="1" Width="24" Height="24" CornerRadius="6" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
-                    <FontIcon x:Name="NavAssistIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE720;" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="NavAssistIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.handshake}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                   </Border>
                   <TextBlock x:Name="NavAssistLabel" Grid.Column="2" Text="开始协助" VerticalAlignment="Center" Foreground="{ThemeResource TextPrimaryBrush}"/>
                 </Grid>
@@ -350,7 +338,7 @@
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
                   <Border x:Name="NavFavoritesIconBox" Grid.Column="1" Width="24" Height="24" CornerRadius="6" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
-                    <FontIcon x:Name="NavFavoritesIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE735;" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="NavFavoritesIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.bookmark}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                   </Border>
                   <TextBlock x:Name="NavFavoritesLabel" Grid.Column="2" Text="收藏设备" VerticalAlignment="Center" Foreground="{ThemeResource TextPrimaryBrush}"/>
                 </Grid>
@@ -388,7 +376,7 @@
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72E;" FontSize="15" Foreground="{ThemeResource AccentStrongBrush}" VerticalAlignment="Center"/>
+              <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.lock}" Foreground="{ThemeResource AccentStrongBrush}"/></Viewbox>
               <TextBlock Text="客户端已安全锁定" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
               <TextBlock Text="锁定期间不能修改设置、也不能退出客户端；发起远程控制不受影响" Style="{StaticResource CaptionText}" VerticalAlignment="Center"/>
             </StackPanel>
@@ -404,13 +392,13 @@
               <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
             <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72C;" FontSize="14" Foreground="{ThemeResource AccentStrongBrush}" VerticalAlignment="Center"/>
+              <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.refresh-cw}" Foreground="{ThemeResource AccentStrongBrush}"/></Viewbox>
               <TextBlock x:Name="UpdateRestartBannerText" Text="应用已在后台更新至新版，当前远控结束后重启即可生效" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
             </StackPanel>
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
               <Button x:Name="UpdateRestartNowBtn" Content="立即重启" Style="{StaticResource PrimaryButton}" Height="28" Padding="12,0" FontSize="12"/>
               <Button x:Name="UpdateRestartDismissBtn" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" AutomationProperties.Name="暂不提醒">
-                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE711;" FontSize="12"/>
+                <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
               </Button>
             </StackPanel>
           </Grid>
@@ -439,7 +427,7 @@
                 <Button x:Name="BannerExpand" Style="{StaticResource SecondaryButton}" Height="30" Padding="12,0" FontSize="12" Background="#28FFFFFF" BorderBrush="#44FFFFFF" Foreground="{ThemeResource TextOnPrimaryBrush}">
                   <StackPanel Orientation="Horizontal" Spacing="6">
                     <TextBlock x:Name="BannerExpandLabel" Text="详情" Foreground="White" VerticalAlignment="Center"/>
-                    <FontIcon x:Name="BannerExpandChevron" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70D;" FontSize="10" Foreground="White" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="BannerExpandChevron" VerticalAlignment="Center" HorizontalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.chevron-down}" Foreground="White"/></Viewbox>
                   </StackPanel>
                 </Button>
                 <Button x:Name="BannerDisconnect" Content="断开所有远控" Style="{StaticResource SecondaryButton}" Height="30" Padding="12,0" FontSize="12" Background="#33FFFFFF" BorderBrush="#55FFFFFF" Foreground="{ThemeResource TextOnPrimaryBrush}"/>
@@ -478,7 +466,7 @@
                 <Button x:Name="P1BannerToggle" Style="{StaticResource SecondaryButton}" Height="28" Padding="10,0" FontSize="12">
                   <StackPanel Orientation="Horizontal" Spacing="4">
                     <TextBlock x:Name="P1BannerToggleLabel" Text="详情" VerticalAlignment="Center"/>
-                    <FontIcon x:Name="P1BannerChevron" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="P1BannerChevron" VerticalAlignment="Center" HorizontalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.chevron-down}"/></Viewbox>
                   </StackPanel>
                 </Button>
                 <Button x:Name="P1BannerDisconnectAll" Content="断开全部远控" Style="{StaticResource OutlineButton}" Height="28" Padding="10,0" FontSize="12"/>
@@ -519,7 +507,7 @@
                     <TextBlock Text="已建立远程连接" FontSize="12" FontWeight="SemiBold" Foreground="#86EFAC"/>
                   </Border>
                   <Border x:Name="P1PreviewIconBadge" Width="60" Height="60" CornerRadius="16" Background="#12FFFFFF" BorderBrush="#1AFFFFFF" BorderThickness="1" HorizontalAlignment="Center">
-                    <FontIcon x:Name="P1PreviewIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="24" Foreground="#B8FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="P1PreviewIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="24" Height="24"><PathIcon Data="{StaticResource Geo.laptop}" Foreground="#B8FFFFFF"/></Viewbox>
                   </Border>
                   <TextBlock x:Name="P1Watermark" Text="" FontSize="15" FontWeight="SemiBold" Foreground="#EBFFFFFF" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="480" Margin="0,14,0,0"/>
                   <TextBlock x:Name="P1PreviewHint" Text="尚未连接过该设备" FontSize="12.5" Foreground="#7AFFFFFF" HorizontalAlignment="Center" Margin="0,4,0,0"/>
@@ -527,7 +515,7 @@
                     <Button x:Name="P1EnterDesktopBtn" Style="{StaticResource StageGlassPillButton}" MinWidth="136">
                       <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                         <TextBlock Text="进入桌面" VerticalAlignment="Center"/>
-                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72A;" FontSize="12" VerticalAlignment="Center"/>
+                        <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.arrow-right}"/></Viewbox>
                       </StackPanel>
                     </Button>
                     <Button x:Name="P1FocusSessionBtn" Content="显示远控窗口" Style="{StaticResource PrimaryButton}" Height="38" MinWidth="144" CornerRadius="19" Padding="22,0" Visibility="Collapsed"/>
@@ -553,34 +541,34 @@
                 </Grid.ColumnDefinitions>
                 <Button x:Name="P1ToolFiles" Grid.Column="0" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8B7;" FontSize="15" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                    <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.folder-symlink}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                     <TextBlock Text="文件传输" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
                 <Rectangle Grid.Column="1" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
                 <Button x:Name="P1ToolWatch" Grid.Column="2" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE890;" FontSize="15" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                    <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.eye}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                     <TextBlock Text="观看模式" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
                 <Rectangle Grid.Column="3" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
                 <Button x:Name="P1ToolTerminal" Grid.Column="4" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE756;" FontSize="15" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                    <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.square-terminal}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                     <TextBlock Text="终端" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
                 <Rectangle Grid.Column="5" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
                 <Button x:Name="P1ToolPortmap" Grid.Column="6" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE968;" FontSize="15" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                    <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.unplug}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                     <TextBlock Text="端口映射" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
                 <Rectangle Grid.Column="7" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
                 <Button x:Name="P1ToolMore" Grid.Column="8" Style="{StaticResource P1ToolbarButton}" AutomationProperties.Name="更多工具" ToolTipService.ToolTip="更多工具">
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE712;" FontSize="15" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                  <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.ellipsis}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                 </Button>
               </Grid>
             </Border>
@@ -608,11 +596,10 @@
             <Grid Width="220">
               <TextBox x:Name="DeviceSearch" Style="{StaticResource SoftTextBox}" PlaceholderText="搜索设备名或 ID" FontSize="13"
                        Padding="33,0,7,0" AutomationProperties.Name="搜索设备"/>
-              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE721;" FontSize="13" Foreground="{ThemeResource TextTertiaryBrush}"
-                        VerticalAlignment="Center" HorizontalAlignment="Left" Margin="12,0,0,0" IsHitTestVisible="False"/>
+              <Viewbox Margin="12,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.search}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
             </Grid>
             <Button x:Name="RefreshDevices" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="刷新设备列表" ToolTipService.ToolTip="刷新">
-              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72C;" FontSize="15"/>
+              <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.refresh-cw}"/></Viewbox>
             </Button>
           </StackPanel>
         </Grid>
@@ -623,7 +610,7 @@
               <StackPanel x:Name="P3DesktopGroup" Spacing="8" Visibility="Collapsed">
                 <Button x:Name="P3DesktopToggle" Style="{StaticResource SidebarGroupButton}" Margin="0" Padding="4,4" AutomationProperties.Name="折叠或展开电脑设备分组">
                   <StackPanel Orientation="Horizontal" Spacing="8">
-                    <FontIcon x:Name="P3DesktopChevron" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70E;" FontSize="11" Foreground="{ThemeResource TextTertiaryBrush}" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="P3DesktopChevron" VerticalAlignment="Center" HorizontalAlignment="Center" Width="11" Height="11"><PathIcon Data="{StaticResource Geo.chevron-down}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
                     <TextBlock Text="电脑" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                     <Border Background="{ThemeResource FieldFillBrush}" CornerRadius="9" Padding="7,1" VerticalAlignment="Center">
                       <TextBlock x:Name="P3DesktopCount" Text="0" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}"/>
@@ -635,7 +622,7 @@
               <StackPanel x:Name="P3MobileGroup" Spacing="8" Visibility="Collapsed">
                 <Button x:Name="P3MobileToggle" Style="{StaticResource SidebarGroupButton}" Margin="0" Padding="4,4" AutomationProperties.Name="折叠或展开手机与平板设备分组">
                   <StackPanel Orientation="Horizontal" Spacing="8">
-                    <FontIcon x:Name="P3MobileChevron" FontFamily="Segoe MDL2 Assets" Glyph="&#xE70E;" FontSize="11" Foreground="{ThemeResource TextTertiaryBrush}" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="P3MobileChevron" VerticalAlignment="Center" HorizontalAlignment="Center" Width="11" Height="11"><PathIcon Data="{StaticResource Geo.chevron-down}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
                     <TextBlock Text="手机 / 平板" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                     <Border Background="{ThemeResource FieldFillBrush}" CornerRadius="9" Padding="7,1" VerticalAlignment="Center">
                       <TextBlock x:Name="P3MobileCount" Text="0" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}"/>
@@ -648,7 +635,7 @@
           </ScrollViewer>
           <StackPanel x:Name="DevicesEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" IsHitTestVisible="False">
             <Border Style="{StaticResource EmptyStateIcon}" HorizontalAlignment="Center">
-              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="24" Foreground="{ThemeResource AccentStrongBrush}"/>
+              <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="24" Height="24"><PathIcon Data="{StaticResource Geo.monitor-smartphone}" Foreground="{ThemeResource AccentStrongBrush}"/></Viewbox>
             </Border>
             <TextBlock x:Name="DevicesEmptyTitle" Text="账号下暂无设备" Style="{StaticResource SubtitleText}" HorizontalAlignment="Center" Margin="0,4,0,0"/>
             <TextBlock x:Name="DevicesEmptyHint" Text="在本机或其他设备登录后，设备会出现在这里" Style="{StaticResource CaptionText}" HorizontalAlignment="Center" TextAlignment="Center" MaxWidth="360"/>
@@ -713,7 +700,7 @@
                     <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
                       <TextBlock x:Name="LocalIdText" Text="··· ··· ···" FontSize="30" FontWeight="Bold" Foreground="{ThemeResource TextPrimaryBrush}"/>
                       <Button x:Name="AssistRefreshIdBtn" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="刷新设备 ID" ToolTipService.ToolTip="更换新的设备 ID">
-                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72C;" FontSize="14"/>
+                        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.refresh-cw}"/></Viewbox>
                       </Button>
                     </StackPanel>
                     <TextBlock x:Name="P2LanSub" Text="" FontFamily="Consolas" Style="{StaticResource CaptionText}" Visibility="Collapsed"/>
@@ -731,13 +718,13 @@
                       <!-- 验证码默认打码（眼睛图标切换显示）；自定义密码只显示打码，要去设置里改 -->
                       <TextBlock x:Name="HostCode" Text="开启后显示" FontSize="18" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" MinWidth="120"/>
                       <Button x:Name="AssistCodeEye" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="显示或隐藏验证码" ToolTipService.ToolTip="显示 / 隐藏">
-                        <FontIcon x:Name="AssistCodeEyeIcon" FontFamily="Segoe MDL2 Assets" Glyph="&#xE890;" FontSize="14"/>
+                        <Viewbox x:Name="AssistCodeEyeIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.eye}"/></Viewbox>
                       </Button>
                       <Button x:Name="AssistRotateCode" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="刷新临时验证码" ToolTipService.ToolTip="换一个临时验证码">
-                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72C;" FontSize="14"/>
+                        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.refresh-cw}"/></Viewbox>
                       </Button>
                       <Button x:Name="AssistVerifySettings" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="验证设置" ToolTipService.ToolTip="修改自定义密码" Visibility="Collapsed">
-                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE713;" FontSize="14"/>
+                        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.settings}"/></Viewbox>
                       </Button>
                     </StackPanel>
                     <TextBlock x:Name="HostCodeHint" Text="每次远程控制结束后自动刷新" Style="{StaticResource CaptionText}"/>
@@ -811,7 +798,7 @@
           </ScrollViewer>
           <StackPanel x:Name="FavoritesEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8" IsHitTestVisible="False">
             <Border Style="{StaticResource EmptyStateIcon}" HorizontalAlignment="Center">
-              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE735;" FontSize="24" Foreground="{ThemeResource AccentStrongBrush}"/>
+              <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="24" Height="24"><PathIcon Data="{StaticResource Geo.bookmark}" Foreground="{ThemeResource AccentStrongBrush}"/></Viewbox>
             </Border>
             <TextBlock Text="还没有收藏设备" Style="{StaticResource SubtitleText}" HorizontalAlignment="Center" Margin="0,4,0,0"/>
             <TextBlock Text="在设备列表的「⋯」菜单里收藏设备，它会出现在这里" Style="{StaticResource CaptionText}" HorizontalAlignment="Center" TextAlignment="Center" MaxWidth="360"/>
@@ -1386,7 +1373,7 @@
         <Grid>
           <TextBlock x:Name="ModalTitle" Text="" FontSize="18" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" MaxWidth="370" TextTrimming="CharacterEllipsis"/>
           <Button x:Name="ModalClose" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="关闭" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-6,-6,0">
-            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE711;" FontSize="14"/>
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
           </Button>
         </Grid>
         <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="480">
@@ -1431,7 +1418,7 @@
               <StackPanel x:Name="UpdateFound" Spacing="12">
                 <StackPanel Orientation="Horizontal" Spacing="12">
                   <Border Width="40" Height="40" CornerRadius="20" Background="#E6F7EC">
-                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE74A;" FontSize="16" Foreground="{ThemeResource SuccessBrush}"/>
+                    <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="16" Height="16"><PathIcon Data="{StaticResource Geo.arrow-up-circle}" Foreground="{ThemeResource SuccessBrush}"/></Viewbox>
                   </Border>
                   <StackPanel VerticalAlignment="Center" Spacing="2">
                     <TextBlock x:Name="UpdateVersion" Text="发现新版本" FontSize="16" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}"/>
@@ -1489,7 +1476,7 @@
             <StackPanel x:Name="ModalLockUnlock" Visibility="Collapsed">
               <StackPanel Orientation="Horizontal" Spacing="12">
                 <Border Width="40" Height="40" CornerRadius="20" Background="{ThemeResource AccentSoftBrush}">
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72E;" FontSize="16" Foreground="{ThemeResource AccentStrongBrush}"/>
+                  <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="16" Height="16"><PathIcon Data="{StaticResource Geo.lock}" Foreground="{ThemeResource AccentStrongBrush}"/></Viewbox>
                 </Border>
                 <TextBlock Text="验证码、验证方式、被控开关等设置在锁定期间不能修改，也不能退出客户端；发起远程控制不受影响。输入安全密钥解锁。" Style="{StaticResource CaptionText}" TextWrapping="Wrap" VerticalAlignment="Center"/>
               </StackPanel>
@@ -1523,7 +1510,7 @@
             <StackPanel x:Name="ModalDeviceInfo" Spacing="12" Visibility="Collapsed">
               <StackPanel Orientation="Horizontal" Spacing="14">
                 <Border Width="48" Height="48" CornerRadius="12" Background="{ThemeResource AccentSoftBrush}">
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7F4;" FontSize="18" Foreground="{ThemeResource AccentStrongBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="18" Height="18"><PathIcon Data="{StaticResource Geo.monitor}" Foreground="{ThemeResource AccentStrongBrush}"/></Viewbox>
                 </Border>
                 <StackPanel VerticalAlignment="Center" Spacing="2">
                   <TextBlock x:Name="DeviceInfoName" Text="" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="310" TextTrimming="CharacterEllipsis"/>
@@ -1626,8 +1613,8 @@
     <!-- 沉浸式：右上角最小化/关闭 + 顶部可拖动区（无标题栏文字与图标） -->
     <Border x:Name="LoginDragRegion" Height="40" VerticalAlignment="Top" Background="Transparent"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
-      <Button x:Name="LoginMinimize" AutomationProperties.Name="最小化" Content="&#xE921;" Style="{StaticResource CaptionButton}"/>
-      <Button x:Name="LoginClose" AutomationProperties.Name="关闭" Content="&#xE8BB;" Style="{StaticResource CaptionCloseButton}"/>
+      <Button x:Name="LoginMinimize" AutomationProperties.Name="最小化" Style="{StaticResource CaptionButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.minimize}"/></Viewbox></Button>
+      <Button x:Name="LoginClose" AutomationProperties.Name="关闭" Style="{StaticResource CaptionCloseButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox></Button>
     </StackPanel>
     <!-- 启动视图：有保存的登录态时，窗口一出来先显示它（品牌 + 正在启动），恢复登录期间不露登录表单；
          恢复失败或没有登录态才切到下面的表单（代码：App::new / show_login_form） -->
@@ -1657,7 +1644,7 @@
           <!-- 当前服务器栏 -->
           <Grid Background="#F4F6FA" CornerRadius="8" Padding="10,6" Margin="0,0,0,12">
             <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE774;" FontSize="12" Foreground="{ThemeResource TextTertiaryBrush}"/>
+              <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.server}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
               <TextBlock x:Name="ServerCaption" MaxWidth="220" TextTrimming="CharacterEllipsis" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}"/>
             </StackPanel>
             <Button x:Name="ServerLink" HorizontalAlignment="Right" Content="修改服务器" Style="{StaticResource LinkButton}" FontSize="12" Padding="8,2"/>

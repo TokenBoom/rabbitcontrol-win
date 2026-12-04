@@ -820,8 +820,10 @@
       <Button x:Name="DeleteButton" Grid.Column="1" Visibility="Collapsed"
               VerticalAlignment="Center" IsTabStop="False" Width="28" Height="28"
               Margin="0,0,4,0" Background="Transparent" BorderThickness="0" Padding="0"
-              CornerRadius="6" FontFamily="Segoe MDL2 Assets" FontSize="10"
-              Foreground="{ThemeResource TextControlPlaceholderForeground}" Content="&#xE711;"/>
+              CornerRadius="6"
+              Foreground="{ThemeResource TextControlPlaceholderForeground}">
+        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
+      </Button>
     </Grid>
   </ControlTemplate>
 
@@ -898,8 +900,10 @@
       <Button x:Name="RevealButton" Grid.Column="1" Visibility="Collapsed"
               VerticalAlignment="Center" IsTabStop="False" Width="28" Height="28"
               Margin="0,0,4,0" Background="Transparent" BorderThickness="0" Padding="0"
-              CornerRadius="6" FontFamily="Segoe MDL2 Assets" FontSize="13"
-              Foreground="{ThemeResource TextControlPlaceholderForeground}" Content="&#xE7B3;"/>
+              CornerRadius="6"
+              Foreground="{ThemeResource TextControlPlaceholderForeground}">
+        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.eye}"/></Viewbox>
+      </Button>
     </Grid>
   </ControlTemplate>
 
@@ -1082,8 +1086,6 @@
     <Setter Property="Width" Value="46"/>
     <Setter Property="Height" Value="36"/>
     <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
-    <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
-    <Setter Property="FontSize" Value="10"/>
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="Padding" Value="0"/>
     <Setter Property="Background" Value="#14000000"/>

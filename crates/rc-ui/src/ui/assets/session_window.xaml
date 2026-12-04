@@ -98,7 +98,7 @@
         <!-- S2 安全盾：点击打开安全状态浮层（防窥模式、被控静音、自动锁屏、mTLS 链路指纹） -->
         <Button x:Name="SessionShieldBtn" Style="{StaticResource GhostIconButton}" AutomationProperties.Name="安全状态" ToolTipService.ToolTip="安全状态">
           <Grid>
-            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE83D;" FontSize="15"/>
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.shield}"/></Viewbox>
             <Ellipse x:Name="SessionShieldWarnDot" Width="6" Height="6" Fill="#F0B429" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,2,2,0" Visibility="Collapsed"/>
           </Grid>
         </Button>
@@ -106,7 +106,7 @@
         <!-- S1 动态多屏选项卡与 + 创建虚拟屏 -->
         <StackPanel x:Name="SessionDisplayTabs" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center"/>
         <Button x:Name="SessionAddScreenBtn" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="创建虚拟屏" ToolTipService.ToolTip="创建虚拟屏">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE710;" FontSize="12"/>
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.plus}"/></Viewbox>
         </Button>
       </StackPanel>
 
@@ -127,15 +127,15 @@
         </Border>
         <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="2,0,4,0"/>
         <ToggleButton x:Name="ToolToggle" Style="{StaticResource GhostToggleButton}" AutomationProperties.Name="工具面板" ToolTipService.ToolTip="工具（终端 / 文件 / 端口映射）">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE90F;" FontSize="15"/>
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.box}"/></Viewbox>
         </ToggleButton>
         <ToggleButton x:Name="SessionMute" Style="{StaticResource GhostToggleButton}" AutomationProperties.Name="静音" ToolTipService.ToolTip="静音远端声音">
-          <FontIcon x:Name="SessionMuteGlyph" FontFamily="Segoe MDL2 Assets" Glyph="&#xE767;" FontSize="15"/>
+          <Viewbox x:Name="SessionMuteGlyph" HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.volume-2}"/></Viewbox>
         </ToggleButton>
         <!-- S3 控制中心：汇集显示/画质/编码模式/窗口/声音/安全/外设/工具/更多/退出 -->
         <Button x:Name="SessionControlCenterBtn" Style="{StaticResource DarkTextGhostButton}" AutomationProperties.Name="控制中心" ToolTipService.ToolTip="控制中心">
           <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xF0E2;" FontSize="13"/>
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.layout-dashboard}"/></Viewbox>
             <TextBlock Text="控制中心" FontSize="12" VerticalAlignment="Center"/>
           </StackPanel>
           <Button.Flyout>
@@ -143,20 +143,20 @@
           </Button.Flyout>
         </Button>
         <Button x:Name="SessionFullscreen" Style="{StaticResource GhostIconButton}" AutomationProperties.Name="全屏" ToolTipService.ToolTip="全屏（Esc 退出）">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE740;" FontSize="15"/>
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.maximize}"/></Viewbox>
         </Button>
         <Button x:Name="SessionReconnect" Style="{StaticResource GhostIconButton}" AutomationProperties.Name="重新连接" ToolTipService.ToolTip="重新连接" Visibility="Collapsed">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72C;" FontSize="15"/>
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.refresh-cw}"/></Viewbox>
         </Button>
         <Button x:Name="SessionDisconnect" Style="{StaticResource GhostDangerButton}" AutomationProperties.Name="断开连接" ToolTipService.ToolTip="断开连接">
-          <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7E8;" FontSize="15"/>
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.log-out}"/></Viewbox>
         </Button>
         <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="6,0,4,0"/>
-        <Button x:Name="SessionMinimize" AutomationProperties.Name="最小化" Content="&#xE921;" Style="{StaticResource DarkCaptionButton}"/>
+        <Button x:Name="SessionMinimize" AutomationProperties.Name="最小化" Style="{StaticResource DarkCaptionButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.minimize}"/></Viewbox></Button>
         <Button x:Name="SessionMaximize" AutomationProperties.Name="最大化" Style="{StaticResource DarkCaptionButton}">
-          <FontIcon x:Name="SessionMaximizeGlyph" FontFamily="Segoe MDL2 Assets" FontSize="10" Glyph="&#xE922;"/>
+          <Viewbox x:Name="SessionMaximizeGlyph" HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.maximize}"/></Viewbox>
         </Button>
-        <Button x:Name="SessionClose" AutomationProperties.Name="关闭" Content="&#xE8BB;" Style="{StaticResource DarkCaptionCloseButton}"/>
+        <Button x:Name="SessionClose" AutomationProperties.Name="关闭" Style="{StaticResource DarkCaptionCloseButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox></Button>
       </StackPanel>
     </Grid>
   </Border>
@@ -183,19 +183,19 @@
             <StackPanel Orientation="Horizontal">
               <ToggleButton x:Name="ToolTabTerminal" Style="{StaticResource SegmentTab}" IsChecked="True">
                 <StackPanel Orientation="Horizontal" Spacing="6">
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE756;" FontSize="13"/>
+                  <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.terminal}"/></Viewbox>
                   <TextBlock Text="终端" FontSize="12" VerticalAlignment="Center"/>
                 </StackPanel>
               </ToggleButton>
               <ToggleButton x:Name="ToolTabFiles" Style="{StaticResource SegmentTab}">
                 <StackPanel Orientation="Horizontal" Spacing="6">
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8AB;" FontSize="13"/>
+                  <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.folder}"/></Viewbox>
                   <TextBlock Text="文件" FontSize="12" VerticalAlignment="Center"/>
                 </StackPanel>
               </ToggleButton>
               <ToggleButton x:Name="ToolTabPortmap" Style="{StaticResource SegmentTab}" Margin="0">
                 <StackPanel Orientation="Horizontal" Spacing="6">
-                  <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8AC;" FontSize="13"/>
+                  <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.network}"/></Viewbox>
                   <TextBlock Text="端口" FontSize="12" VerticalAlignment="Center"/>
                 </StackPanel>
               </ToggleButton>
@@ -204,18 +204,18 @@
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="2">
             <StackPanel x:Name="TerminalActions" Orientation="Horizontal" Spacing="2">
               <Button x:Name="TerminalClose" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="结束终端" ToolTipService.ToolTip="结束当前终端" Visibility="Collapsed">
-                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE711;" FontSize="14"/>
+                <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
               </Button>
               <Button x:Name="TerminalNew" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="新终端" ToolTipService.ToolTip="新终端">
-                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE710;" FontSize="14"/>
+                <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.plus}"/></Viewbox>
               </Button>
             </StackPanel>
             <StackPanel x:Name="FileActions" Orientation="Horizontal" Spacing="2" Visibility="Collapsed">
               <Button x:Name="FileUploadPick" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="上传到远端" ToolTipService.ToolTip="上传文件到远端">
-                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE898;" FontSize="14"/>
+                <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.arrow-up}"/></Viewbox>
               </Button>
               <Button x:Name="FileDownloadPick" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="下载远端文件" ToolTipService.ToolTip="下载远端文件">
-                <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE896;" FontSize="14"/>
+                <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.arrow-down}"/></Viewbox>
               </Button>
             </StackPanel>
           </StackPanel>
@@ -236,7 +236,7 @@
                 </Canvas>
                 <StackPanel x:Name="TerminalEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="2">
                   <Border Width="52" Height="52" CornerRadius="14" Background="{ThemeResource DarkAccentTintBrush}" HorizontalAlignment="Center">
-                    <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE756;" FontSize="22" Foreground="{ThemeResource DarkAccentBrush}"/>
+                    <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="22" Height="22"><PathIcon Data="{StaticResource Geo.terminal}" Foreground="{ThemeResource DarkAccentBrush}"/></Viewbox>
                   </Border>
                   <TextBlock Text="远程终端" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}" HorizontalAlignment="Center" Margin="0,12,0,0"/>
                   <TextBlock Text="在远端设备上打开命令行，直接在这里敲命令" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" HorizontalAlignment="Center"/>
@@ -256,7 +256,7 @@
                   <StackPanel Spacing="8" VerticalAlignment="Center">
                     <StackPanel Orientation="Horizontal" Spacing="10">
                       <Border Width="36" Height="36" CornerRadius="10" Background="#33F0B429">
-                        <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE72E;" FontSize="16" Foreground="#F5C242"/>
+                        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="16" Height="16"><PathIcon Data="{StaticResource Geo.lock}" Foreground="#F5C242"/></Viewbox>
                       </Border>
                       <StackPanel Spacing="2" VerticalAlignment="Center">
                         <TextBlock Text="被控端已锁屏" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"/>
@@ -379,7 +379,7 @@
               MaxWidth="420" Visibility="Collapsed">
         <StackPanel Spacing="14" HorizontalAlignment="Center">
           <Border Width="48" Height="48" CornerRadius="12" Background="{ThemeResource DarkAccentTintBrush}" HorizontalAlignment="Center">
-            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE90F;" FontSize="20" Foreground="{ThemeResource DarkAccentBrush}"/>
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="20" Height="20"><PathIcon Data="{StaticResource Geo.box}" Foreground="{ThemeResource DarkAccentBrush}"/></Viewbox>
           </Border>
           <TextBlock Text="纯工具会话已就绪" Foreground="{ThemeResource DarkTextBrush}" FontSize="15.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
           <TextBlock Text="当前仅启用终端、文件传输与端口映射通道，不传输视频与音频。可随时一键升级到完整远程桌面。"
@@ -416,7 +416,7 @@
           <TextBlock Text="安全状态" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
           <Border x:Name="SecurityWarningPill" Background="#33F0B429" CornerRadius="6" Padding="8,2" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed">
             <StackPanel Orientation="Horizontal" Spacing="4">
-              <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7BA;" FontSize="11" Foreground="#F5C242" VerticalAlignment="Center"/>
+              <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="11" Height="11"><PathIcon Data="{StaticResource Geo.triangle-alert}" Foreground="#F5C242"/></Viewbox>
               <TextBlock Text="需关注" FontSize="11" FontWeight="SemiBold" Foreground="#F5C242" VerticalAlignment="Center"/>
             </StackPanel>
           </Border>
@@ -557,7 +557,7 @@
         <Grid>
           <TextBlock Text="设置隐私屏保" Style="{StaticResource DarkSubtitleText}" VerticalAlignment="Center"/>
           <Button x:Name="PrivacyModalClose" Style="{StaticResource GhostSmallButton}" HorizontalAlignment="Right" VerticalAlignment="Center" AutomationProperties.Name="关闭">
-            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8BB;" FontSize="11"/>
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="11" Height="11"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
           </Button>
         </Grid>
         <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}"/>
@@ -594,7 +594,7 @@
         <Grid>
           <TextBlock Text="配置系统快捷键" Style="{StaticResource DarkSubtitleText}" VerticalAlignment="Center"/>
           <Button x:Name="ShortcutsModalClose" Style="{StaticResource GhostSmallButton}" HorizontalAlignment="Right" VerticalAlignment="Center" AutomationProperties.Name="关闭">
-            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE8BB;" FontSize="11"/>
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="11" Height="11"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
           </Button>
         </Grid>
         <TextBlock Text="开启「发送系统快捷键到被控端」后，以下勾选的快捷键仍保留在本机响应，其余组合键直接发送到被控端。"
@@ -635,7 +635,7 @@
       <StackPanel>
         <StackPanel Orientation="Horizontal" Spacing="14">
           <Border Width="44" Height="44" CornerRadius="12" Background="#26FF6B6B" VerticalAlignment="Top">
-            <FontIcon FontFamily="Segoe MDL2 Assets" Glyph="&#xE7E8;" FontSize="18" Foreground="{ThemeResource DarkDangerBrush}"/>
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="18" Height="18"><PathIcon Data="{StaticResource Geo.log-out}" Foreground="{ThemeResource DarkDangerBrush}"/></Viewbox>
           </Border>
           <StackPanel Spacing="6" VerticalAlignment="Center" MaxWidth="294">
             <TextBlock Text="断开这次远程连接？" FontSize="17" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"/>
