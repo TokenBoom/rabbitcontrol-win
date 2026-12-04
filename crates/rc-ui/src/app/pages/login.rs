@@ -266,9 +266,10 @@ impl App {
             let prefs = self.prefs.lock().unwrap();
             (prefs.allow_remote_assist, prefs.upnp_enabled)
         };
-        if let Err(err) = self
-            .runtime
-            .sync_with_options(allow_remote_assist, true, upnp_enabled)
+        let host_enabled = rc_appcore::agent_state::AgentState::load().host_enabled;
+        if let Err(err) =
+            self.runtime
+                .sync_with_options(allow_remote_assist, host_enabled, upnp_enabled)
         {
             ctx(
                 "信令启动失败提示",
@@ -306,10 +307,10 @@ impl App {
             tracing::warn!("[auth] 需要重新登录：{reason}");
             events.send(Event::LogoutFinished(Err(format!("登录已失效：{reason}"))));
         });
-        // 「允许被控」此前开着：后台进程已让位，由主界面把被控服务续上
-        if rc_appcore::agent_state::AgentState::load().host_enabled {
-            let _ = self.set_switch_on("HostSwitch", true);
-            ctx("续上被控服务", self.on_host_toggle(true))?;
+        // P2「允许他人远程协助」开关反映 prefs.allow_remote_assist；被控服务只要允许被控即常驻启动
+        let _ = self.set_switch_on("HostSwitch", allow_remote_assist);
+        if host_enabled {
+            ctx("启动被控服务", self.start_host_service())?;
         }
         Ok(())
     }

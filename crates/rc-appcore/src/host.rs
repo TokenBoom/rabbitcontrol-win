@@ -10,14 +10,17 @@ use std::sync::Arc;
 use rc_client_core::auth_client::AuthSessionManager;
 use rc_client_core::host_bridge::{
     generate_temp_code, ActiveControllerSession, HostHandle, HostUpdate, UiHostConfig,
+    DEFAULT_HOST_PORT,
 };
 use rc_client_core::relay_transport::SessionMtlsBundle;
 use rc_client_core::signal_client::SignalClientHandle;
 use rc_session::auth::DEFAULT_AUTH_TIMEOUT_US;
 
 /// 被控默认监听地址（端口被占自动回退临时端口）。
-pub const DEFAULT_HOST_LISTEN: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 44350);
+pub const DEFAULT_HOST_LISTEN: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+    DEFAULT_HOST_PORT,
+);
 
 /// 启动成功的被控服务：句柄 + 当前访问密码（自定义密码，或刚生成的临时码）。
 pub struct StartedHost {

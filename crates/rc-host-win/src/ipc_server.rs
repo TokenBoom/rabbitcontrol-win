@@ -265,13 +265,17 @@ mod tests {
         let snapshot = call(&server.pipe, &Request::Snapshot);
         assert!(snapshot.ok);
         assert_eq!(snapshot.get::<bool>("logged_in"), Some(false));
-        assert_eq!(snapshot.get::<bool>("host_enabled"), Some(false));
+        assert_eq!(snapshot.get::<bool>("host_enabled"), Some(true));
 
-        let toggled = call(&server.pipe, &Request::SetHostEnabled { enabled: true });
+        let toggled = call(&server.pipe, &Request::SetHostEnabled { enabled: false });
         assert!(toggled.ok);
-        assert_eq!(toggled.get::<bool>("host_enabled"), Some(true));
+        assert_eq!(toggled.get::<bool>("host_enabled"), Some(false));
         let again = call(&server.pipe, &Request::Snapshot);
-        assert_eq!(again.get::<bool>("host_enabled"), Some(true));
+        assert_eq!(again.get::<bool>("host_enabled"), Some(false));
+
+        let restored = call(&server.pipe, &Request::SetHostEnabled { enabled: true });
+        assert!(restored.ok);
+        assert_eq!(restored.get::<bool>("host_enabled"), Some(true));
         assert_eq!(
             again.get::<serde_json::Value>("pending_approval"),
             Some(serde_json::Value::Null)

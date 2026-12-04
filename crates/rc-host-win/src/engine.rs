@@ -345,7 +345,7 @@ impl Engine {
         }
         if let Err(err) = self.runtime.sync_with_options(
             self.prefs.allow_remote_assist,
-            true,
+            self.host_enabled,
             self.prefs.upnp_enabled,
         ) {
             return self.go_idle(Some(format!("信令启动失败：{err}")));
@@ -615,6 +615,7 @@ impl Engine {
         self.host_enabled = on;
         let mut events = vec![EngineEvent::StateChanged];
         if self.is_active() {
+            let _ = self.runtime.set_allow_remote_control(on);
             if on {
                 self.start_host();
             } else {
@@ -931,13 +932,13 @@ mod tests {
     #[test]
     fn host_toggle_persists_and_survives_restart() {
         let (mut engine, dir) = temp_engine("toggle");
-        assert!(!engine.host_enabled(), "默认关闭：被控需显式开启");
-        engine.set_host_enabled(true).expect("保存开关");
-        assert!(engine.host_enabled());
-        // 新进程读到同样的开关
-        assert!(engine_at(&dir, Box::new(|| false)).unwrap().host_enabled());
+        assert!(engine.host_enabled(), "默认开启：登录后即承接被控服务");
         engine.set_host_enabled(false).expect("保存开关");
+        assert!(!engine.host_enabled());
+        // 新进程读到同样的开关
         assert!(!engine_at(&dir, Box::new(|| false)).unwrap().host_enabled());
+        engine.set_host_enabled(true).expect("保存开关");
+        assert!(engine_at(&dir, Box::new(|| false)).unwrap().host_enabled());
         cleanup(&dir);
     }
 

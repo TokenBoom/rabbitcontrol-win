@@ -1634,7 +1634,7 @@ impl App {
                             );
                             self.install_devices(devices)?;
                             if restore_host {
-                                let _ = self.on_host_toggle(true);
+                                let _ = self.start_host_service();
                             }
                             self.refresh_host_code()?;
                             self.render_p2_lan_sub()?;
@@ -1702,9 +1702,9 @@ impl App {
                             self.render_p2_lan_sub()?;
                         }
                         Err(err) => {
-                            // 没起来就不能让开关显示为「开」：状态与落盘保持一致
+                            // 启动失败时回滚运行态与信令上报，不误改「允许他人远程协助」偏好开关
                             persist_host_enabled(false);
-                            let _ = self.set_switch_on("HostSwitch", false);
+                            let _ = self.runtime.set_allow_remote_control(false);
                             self.set_host_error(&format!("启动失败：{err}"))?;
                         }
                     }
@@ -1854,17 +1854,13 @@ impl App {
         let _ = self.set_visible("HostApprovalOverlay", false);
     }
 
-    /// M5：被控开关（后台线程启动，避免阻塞 UI）。
+    /// 启动被控服务（后台线程启动，避免阻塞 UI；常驻承接同账号免密自控）。
     ///
     /// 开关状态落盘：主界面关掉后，后台被控进程按同一状态接管；重启后也保持。
-    fn on_host_toggle(&mut self, on: bool) -> Result<()> {
-        persist_host_enabled(on);
-        if !on {
-            self.host_rt.stop();
-            self.refresh_host_code()?;
-            self.render_p2_lan_sub()?;
-            self.set_visible("HostBanner", false)?;
-            self.set_host_error("")?;
+    pub(crate) fn start_host_service(&mut self) -> Result<()> {
+        persist_host_enabled(true);
+        let _ = self.runtime.set_allow_remote_control(true);
+        if self.host_rt.handle.is_some() {
             return Ok(());
         }
         // 按设置页三档验证方式决定启动被控服务时传递的访问凭据：
@@ -1910,6 +1906,44 @@ impl App {
             events.send(Event::HostStarted(result));
         });
         Ok(())
+    }
+
+    /// 统一切换「允许他人远程协助」（P2 卡片 `HostSwitch` 与设置页 `AssistToggle` 共用）。
+    ///
+    /// 关闭时仅拒绝外来远程协助并通知信令，不停止 `HostRuntime`，保留同账号免密自控通道。
+    fn set_allow_remote_assist_enabled(&mut self, on: bool) -> Result<()> {
+        if on == self.prefs.lock().unwrap().allow_remote_assist {
+            // 仍保证 P2 与设置页两个开关状态同步；相等时不会引发递归 Toggled
+            let _ = self.set_switch_on("HostSwitch", on);
+            let _ = self.set_switch_on("AssistToggle", on);
+            return Ok(());
+        }
+        let _ = self.set_switch_on("HostSwitch", on);
+        let _ = self.set_switch_on("AssistToggle", on);
+        let sent = self.runtime.set_allow_remote_assist(on);
+        // 信令没在线时发送会失败，但门控已经记进客户端、重连后的注册帧会带上，
+        // 不值得打扰用户
+        if self.signal_online {
+            if let Err(err) = sent {
+                self.label("AssistError", &err)?;
+            }
+        }
+        // 被控服务在跑：门控同步热切换（只对之后的新连接生效）；未跑且开启时兜底拉起
+        self.host_rt.set_allow_remote_assist(on);
+        if on && self.host_rt.handle.is_none() {
+            self.start_host_service()?;
+        }
+        self.save_prefs_patch(|prefs| {
+            prefs.apply_security_patch(rc_client_core::app_prefs::SecurityPrefsPatch {
+                allow_remote_assist: Some(on),
+                ..Default::default()
+            })
+        })
+    }
+
+    /// M5：P2「允许他人远程协助」开关，统一转发至 `allow_remote_assist` 门控。
+    fn on_host_toggle(&mut self, on: bool) -> Result<()> {
+        self.set_allow_remote_assist_enabled(on)
     }
 
     /// M5：审批应答（过期代次静默丢弃）。
@@ -2443,9 +2477,10 @@ impl App {
                 prefs.allow_wol,
             )
         };
-        if let Err(err) = self
-            .runtime
-            .sync_with_options(allow_remote_assist, true, upnp_enabled)
+        let host_enabled = rc_appcore::agent_state::AgentState::load().host_enabled;
+        if let Err(err) =
+            self.runtime
+                .sync_with_options(allow_remote_assist, host_enabled, upnp_enabled)
         {
             let _ = self.label("AssistError", &format!("信令重启失败：{err}"));
         }
@@ -2604,29 +2639,7 @@ impl App {
                 self.device_filter = text;
                 self.render_devices()
             }
-            Action::AssistToggled(on) => {
-                // 回填保存的偏好时开关同样会发 Toggled：与已存值一致就不是用户在操作。
-                // 那一刻信令多半还没连上，抢着发门控只会得到一句「信令服务器尚未连接完成」。
-                if on == self.prefs.lock().unwrap().allow_remote_assist {
-                    return Ok(());
-                }
-                let sent = self.runtime.set_allow_remote_assist(on);
-                // 信令没在线时发送会失败，但门控已经记进客户端、重连后的注册帧会带上，
-                // 不值得打扰用户
-                if self.signal_online {
-                    if let Err(err) = sent {
-                        self.label("AssistError", &err)?;
-                    }
-                }
-                // 被控服务在跑：门控同步热切换（只对之后的新连接生效）
-                self.host_rt.set_allow_remote_assist(on);
-                self.save_prefs_patch(|prefs| {
-                    prefs.apply_security_patch(rc_client_core::app_prefs::SecurityPrefsPatch {
-                        allow_remote_assist: Some(on),
-                        ..Default::default()
-                    })
-                })
-            }
+            Action::AssistToggled(on) => self.set_allow_remote_assist_enabled(on),
             Action::AdvancedToggle => {
                 let visible = self.peer_advanced_visible();
                 self.set_visible("PeerAdvancedRow", !visible)
