@@ -1,14 +1,12 @@
 # Windows CI 与发布流水线：
-# - 分支 push / PR：仅执行 check（fmt + clippy + test），文档改动自动跳过；
+# - PR：执行 check（fmt + clippy + test），文档改动自动跳过；
 # - push v* tag：必须先通过 check，再执行 build（setup.exe + zip + sha256）与 release（幂等发布 GitHub Release）；
 # - workflow_dispatch：先通过 check，默认同步打包上传 dist-x86_64 Artifact（保留 3 天）供真机测试。
 name: Windows CI & Release
 
 on:
   push:
-    branches: ["**"]
     tags: ["v*"]
-    paths-ignore: ["**/*.md", "docs/**"]
   pull_request:
     paths-ignore: ["**/*.md", "docs/**"]
   workflow_dispatch:
