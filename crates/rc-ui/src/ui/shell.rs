@@ -782,7 +782,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 // 客户端安全锁定中：不隐藏/退出，唤醒 App 去弹解锁框
                 CLOSE_BLOCKED.store(true, Ordering::SeqCst);
                 PostMessageW(hwnd, UI_EVENT, None, None);
-            } else if CLOSE_TO_TRAY.load(Ordering::SeqCst) {
+            } else if CLOSE_TO_TRAY.load(Ordering::SeqCst) && crate::ensure_tray_agent_running() {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             } else {
                 FORCE_EXIT.store(true, Ordering::SeqCst);

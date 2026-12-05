@@ -34,7 +34,7 @@ use crate::tray::{self, MenuState, TrayCommand, TrayEvent, TrayIcon};
 use crate::win;
 
 /// 后台进程主窗口类名（单实例判定也用它）。
-pub const AGENT_WINDOW_CLASS: &str = "RabbitControlAgentWindow";
+pub use rc_appcore::agent_ipc::AGENT_WINDOW_CLASS;
 /// 引擎有新事件：界面线程排空队列。
 const WM_ENGINE_EVENTS: u32 = WM_APP + 0x10;
 /// 引擎线程已停妥：界面线程收尾退出。

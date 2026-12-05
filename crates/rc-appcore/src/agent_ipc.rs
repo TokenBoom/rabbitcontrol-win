@@ -16,6 +16,8 @@ pub const PIPE_PREFIX: &str = r"\\.\pipe\rabbitcontrol-agent-s";
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 /// 主界面顶层窗口的类名：后台进程据此判断主界面是否在运行（与 `rc-ui` 共用）。
 pub const GUI_WINDOW_CLASS: &str = "RabbitControlWindow";
+/// 后台被控进程隐藏主窗口类名：单实例判定与主界面探测托盘存活共用。
+pub const AGENT_WINDOW_CLASS: &str = "RabbitControlAgentWindow";
 /// 后台进程向主界面窗口投递的「整应用退出」自定义消息（等于 `WM_APP + 0x77`）。
 pub const GUI_QUIT_MSG: u32 = 0x8000 + 0x77;
 /// 后台被控进程的可执行文件名（与主界面、守护服务同目录）。

@@ -9,6 +9,7 @@ mod ui;
 
 use std::error::Error;
 use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, SW_RESTORE,
@@ -17,10 +18,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use windows::core::{HSTRING, PCWSTR};
 
-use rc_appcore::agent_ipc::{self, GUI_WINDOW_CLASS as WINDOW_CLASS};
+use rc_appcore::agent_ipc::{self, AGENT_WINDOW_CLASS, GUI_WINDOW_CLASS as WINDOW_CLASS};
 
 /// 与后台被控进程握手的超时（它可能正在收尾一个远端会话）。
 const AGENT_HANDSHAKE_MS: u32 = 5_000;
+/// 当前运行是否允许与后台托盘进程联动（诊断模式会禁用）。
+static AGENT_HANDSHAKE_ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// 进程级单实例守卫：已存在实例时唤起其窗口（含隐藏到托盘的状态）并返回 false。
 fn acquire_single_instance() -> bool {
@@ -56,17 +59,17 @@ fn handshake_with_agent() {
 }
 
 /// 拉起后台被控进程（独立于本进程的生存期）。
-fn spawn_agent(gui_pid: u32) {
+fn spawn_agent(gui_pid: u32) -> bool {
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return false;
     };
     let Some(dir) = exe.parent() else {
-        return;
+        return false;
     };
     let agent = dir.join(agent_ipc::AGENT_EXE);
     // 旧版打包里没有后台进程：主界面照常独立运行
     if !agent.exists() {
-        return;
+        return false;
     }
     // 后台进程是控制台程序，要用 CREATE_NO_WINDOW 起成「看不见的控制台」（守护服务也是这么
     // 起它的）。不能换成 DETACHED_PROCESS：那样它没有控制台，core 每次心跳起的 ipconfig 会
@@ -80,7 +83,26 @@ fn spawn_agent(gui_pid: u32) {
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     if let Err(err) = command.spawn() {
         tracing::warn!("[agent] 拉起后台被控进程失败：{err}");
+        return false;
     }
+    true
+}
+
+/// 关闭主窗口准备隐藏到托盘前，确保当前会话存在可用的后台托盘进程。
+pub(crate) fn ensure_tray_agent_running() -> bool {
+    if !AGENT_HANDSHAKE_ENABLED.load(Ordering::SeqCst) {
+        return false;
+    }
+    let class = HSTRING::from(AGENT_WINDOW_CLASS);
+    let existing = unsafe { FindWindowW(PCWSTR(class.as_wide().as_ptr()), None) };
+    if existing.0 != 0 {
+        return true;
+    }
+    if spawn_agent(std::process::id()) {
+        return true;
+    }
+    tracing::warn!("[agent] 托盘进程未运行且拉起失败，关闭主窗口将直接退出");
+    false
 }
 
 /// 运行日志（设置页「日志」）：设置来自主界面自己的偏好文件。初始化失败只影响日志本身
@@ -112,6 +134,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let no_handshake = std::env::args()
         .skip(1)
         .any(|arg| arg == "--no-agent-handshake");
+    AGENT_HANDSHAKE_ENABLED.store(!no_handshake, Ordering::SeqCst);
     if !no_handshake {
         handshake_with_agent();
     }
