@@ -71,7 +71,7 @@ fn spawn_agent(gui_pid: u32) {
     // 后台进程是控制台程序，要用 CREATE_NO_WINDOW 起成「看不见的控制台」（守护服务也是这么
     // 起它的）。不能换成 DETACHED_PROCESS：那样它没有控制台，core 每次心跳起的 ipconfig 会
     // 各弹一个黑色命令行窗口。原因写在 rc-host-win 的 main.rs 里。
-    const CREATE_NO_WINDOW: u32 = 0x0000_0800;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let mut command = std::process::Command::new(&agent);
     command

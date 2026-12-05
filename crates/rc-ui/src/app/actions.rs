@@ -143,6 +143,7 @@ pub(crate) enum Action {
     /// 更新弹窗里的「自动检查更新」开关。
     UpdateAutoCheckToggled(bool),
     UpdateDownload,
+    UpdateCancel,
     UpdateOpenPage,
     UpdateRetry,
     OpenChangePassword,
@@ -344,8 +345,12 @@ pub(crate) enum Event {
     HostStarted(std::result::Result<rc_appcore::host::StartedHost, String>),
     AutoStartFinished(std::result::Result<bool, String>),
     UpdateCheckFinished(std::result::Result<crate::biz::update_check::UpdateCheck, String>),
-    /// 启动时的后台检查：只在有新版本时发出，不改 busy 状态。
-    UpdateAvailable(crate::biz::update_check::UpdateCheck),
+    /// 后台静默定期检查更新的结果（不改 busy 状态，失败静默退避重试）。
+    SilentUpdateFinished(std::result::Result<crate::biz::update_check::UpdateCheck, String>),
+    /// 本机自更新的下载与安装实时进度快照。
+    UpdateProgress(rc_client_core::updater::UpdateProgress),
+    /// 本机自更新执行完毕结果（拉起安装程序或打开便携包目录）。
+    UpdateInstallFinished(std::result::Result<crate::biz::update_check::InstallOutcome, String>),
     /// 修改密码的结果（后台线程）。
     PasswordChanged(std::result::Result<(), String>),
     /// 安全密钥的校验值算好了（后台线程：PBKDF2 要算一会儿）。
@@ -535,6 +540,8 @@ impl Action {
                 | Action::DefaultConnModeChanged
                 | Action::UpnpToggled(_)
                 | Action::UpdateMirrorSave
+                | Action::UpdateDownload
+                | Action::UpdateCancel
                 | Action::QuitApp
                 | Action::ProxyApply
                 | Action::ProbeServer

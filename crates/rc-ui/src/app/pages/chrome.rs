@@ -3,19 +3,28 @@
 //! 这些不属于任何一个页面（账号、更新、关于横跨所有页面），单独成一块。
 //! 安全锁定的流程在 [`super::client_lock`]，只借用这里的模态框和轻提示。
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use super::super::{actions::*, App};
-use windows::core::{Interface, Result};
+use windows::core::{Interface, Result, HSTRING};
 
 use windows::UI::Text::FontWeights;
-use windows::UI::Xaml::Controls::{Border, Image, MenuFlyoutItem, PasswordBox, TextBlock};
+use windows::UI::Xaml::Controls::Primitives::RangeBase;
+use windows::UI::Xaml::Controls::{
+    Border, ContentControl, Control, Image, MenuFlyoutItem, PasswordBox, ProgressBar, TextBlock,
+};
 use windows::UI::Xaml::Media::Animation::Storyboard;
 use windows::UI::Xaml::RoutedEventHandler;
 
 use rc_client_core::ui_error::{ErrorPresentation, UiError};
+use rc_client_core::updater::{UpdateProgress, UpdateStage};
 
-use crate::biz::update_check::{self, UpdateCheck};
+use crate::biz::update_check::{self, InstallOutcome, UpdateCheck};
 
 /// 结构化错误的一句话文案（标题 + 恢复建议），与认证错误同一口径。
 fn ui_error_text(ui: &UiError) -> String {
@@ -25,6 +34,10 @@ use crate::ui::widgets;
 
 /// 顶部轻提示显示这么多个 tick（50ms 一个）后消失。
 const TOAST_TICKS: u64 = 60;
+/// 后台静默检查更新的成功结果缓存有效期（与 macOS 一致：10 分钟）。
+const SILENT_UPDATE_TTL: Duration = Duration::from_secs(10 * 60);
+/// 后台静默检查更新失败后的退避间隔（与 macOS 一致：60 秒）。
+const SILENT_UPDATE_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
 /// 导航项视觉联动色值（对齐 macOS 图标方块与文字高亮）。
 const NAV_ICON_ACTIVE: &str = "#FFFFFF";
@@ -110,6 +123,36 @@ pub(crate) struct Chrome {
     pub local_prefs: crate::biz::local_prefs::LocalPrefs,
     /// 最近一次更新检查的结果：有新版本时提醒按钮常驻，弹窗二次打开直接用它。
     pub update: Option<UpdateView>,
+    /// 本机下载与安装线程运行标记（防止并发触发更新）。
+    pub update_running: Arc<AtomicBool>,
+    /// 用户取消下载标记。
+    pub update_cancel: Arc<AtomicBool>,
+    /// 本机自更新最新进度快照。
+    pub update_progress: Option<UpdateProgress>,
+    /// 后台静默检查更新是否正在进行中。
+    pub silent_update_inflight: bool,
+    /// 最近一次静默或手动检查成功的时间点。
+    pub last_silent_update_ok: Option<Instant>,
+    /// 最近一次发起静默检查的时间点。
+    pub last_silent_update_attempt: Option<Instant>,
+}
+
+impl Chrome {
+    /// 当前是否正处于下载、校验、安装或重启阶段（禁止关闭更新弹窗或覆盖状态）。
+    pub(crate) fn is_update_busy(&self) -> bool {
+        if self.update_running.load(Ordering::Acquire) {
+            return true;
+        }
+        matches!(
+            self.update_progress.as_ref().map(|p| p.stage),
+            Some(
+                UpdateStage::Downloading
+                    | UpdateStage::Verifying
+                    | UpdateStage::Installing
+                    | UpdateStage::Restarting
+            )
+        )
+    }
 }
 
 impl App {
@@ -135,6 +178,7 @@ impl App {
         // 更新弹窗
         self.switch_toggled("UpdateAutoCheck", Action::UpdateAutoCheckToggled(true))?;
         self.click("UpdateDownload", Action::UpdateDownload)?;
+        self.click("UpdateCancel", Action::UpdateCancel)?;
         self.click("UpdateOpenPage", Action::UpdateOpenPage)?;
         self.click("UpdateRetry", Action::UpdateRetry)?;
         // 关于弹窗
@@ -575,13 +619,22 @@ impl App {
 
     // ===== 更新 =====
 
-    /// 手动检查更新（「更多」菜单 / 设置页）：打开弹窗，转着圈等结果。
+    /// 手动检查更新（「更多」菜单 / 设置页）：若正在下载则仅打开弹窗，否则后台拉取最新版。
     pub(crate) fn on_check_update(&mut self) -> Result<()> {
         self.open_modal(Modal::Update, "更新")?;
+        if self.chrome.is_update_busy() {
+            return self.render_update_modal();
+        }
+        self.chrome.update_progress = None;
         self.chrome.update = Some(UpdateView::Checking);
         self.render_update_modal()?;
+        let mirror = self.prefs.lock().unwrap().update_mirror_url.clone();
         let events = self.sender();
-        thread::spawn(move || events.send(Event::UpdateCheckFinished(update_check::check())));
+        thread::spawn(move || {
+            events.send(Event::UpdateCheckFinished(update_check::check_with_mirror(
+                &mirror,
+            )));
+        });
         Ok(())
     }
 
@@ -598,16 +651,72 @@ impl App {
         &mut self,
         result: std::result::Result<UpdateCheck, String>,
     ) -> Result<()> {
+        if result.is_ok() {
+            self.chrome.last_silent_update_ok = Some(Instant::now());
+        }
+        if self.chrome.is_update_busy() {
+            return Ok(());
+        }
         self.chrome.update = Some(match result {
             Ok(check) if check.is_newer => UpdateView::Found(check),
             Ok(check) => UpdateView::Message(check.status_text()),
             Err(err) => UpdateView::Failed(err),
         });
-        self.render_update_modal()
+        if matches!(self.chrome.update, Some(UpdateView::Found(_))) {
+            let _ = self.set_visible("TitleUpdate", self.logged_in);
+        }
+        if self.chrome.modal == Some(Modal::Update) {
+            return self.render_update_modal();
+        }
+        Ok(())
     }
 
-    /// 启动时的后台检查：有新版本就让右上角的提醒按钮出现。
+    /// 按冷却与退避策略在后台静默检查更新，已发现新版时只更新标题栏提醒，不弹窗打扰。
+    pub(crate) fn maybe_silent_update_check(&mut self) {
+        if !self.chrome.local_prefs.auto_check_update || self.chrome.is_update_busy() {
+            return;
+        }
+        let now = Instant::now();
+        if !should_run_silent_update_check(
+            now,
+            self.chrome.silent_update_inflight,
+            self.chrome.last_silent_update_ok,
+            self.chrome.last_silent_update_attempt,
+        ) {
+            return;
+        }
+        self.chrome.silent_update_inflight = true;
+        self.chrome.last_silent_update_attempt = Some(now);
+        let mirror = self.prefs.lock().unwrap().update_mirror_url.clone();
+        let events = self.sender();
+        thread::spawn(move || {
+            events.send(Event::SilentUpdateFinished(
+                update_check::check_with_mirror(&mirror),
+            ));
+        });
+    }
+
+    /// 接收后台静默检查结果；仅在发现更高版本时点亮右上角提醒按钮。
+    pub(crate) fn on_silent_update_finished(
+        &mut self,
+        result: std::result::Result<UpdateCheck, String>,
+    ) -> Result<()> {
+        self.chrome.silent_update_inflight = false;
+        let Ok(check) = result else {
+            return Ok(());
+        };
+        self.chrome.last_silent_update_ok = Some(Instant::now());
+        if !check.is_newer {
+            return Ok(());
+        }
+        self.on_update_available(check)
+    }
+
+    /// 后台静默检查发现新版本后更新缓存并点亮右上角提醒按钮。
     pub(crate) fn on_update_available(&mut self, check: UpdateCheck) -> Result<()> {
+        if self.chrome.is_update_busy() {
+            return Ok(());
+        }
         self.chrome.update = Some(UpdateView::Found(check));
         let _ = self.set_visible("TitleUpdate", self.logged_in);
         if self.chrome.modal == Some(Modal::Update) {
@@ -616,7 +725,294 @@ impl App {
         Ok(())
     }
 
-    /// 更新弹窗里的「立即更新」（直奔安装包）与「查看发布页面」。
+    /// 触发本机应用内下载、SHA-256 校验与安装升级。
+    pub(crate) fn on_start_self_update(&mut self) -> Result<()> {
+        let Some(UpdateView::Found(check)) = self.chrome.update.clone() else {
+            return self.on_check_update();
+        };
+        let target_ver = check.latest.clone().unwrap_or_default();
+        let Some(download_url) = check.download_url.clone() else {
+            self.chrome.update_progress = Some(UpdateProgress {
+                stage: UpdateStage::Failed,
+                progress_pct: 0,
+                downloaded_bytes: 0,
+                total_bytes: check.asset_size,
+                target_version: target_ver,
+                message: "当前版本未附带安装包直链，请前往发布页面下载".to_string(),
+                need_controller_relay: false,
+                error: Some("当前版本未附带安装包直链，请前往发布页面下载".to_string()),
+            });
+            return self.render_update_modal();
+        };
+        let Some(expected_sha) = check
+            .sha256
+            .clone()
+            .filter(|s| rc_client_core::updater::is_valid_sha256_hex(s))
+        else {
+            let msg =
+                "当前 Release 缺少有效的 SHA-256 校验摘要，请前往发布页面手动下载".to_string();
+            self.chrome.update_progress = Some(UpdateProgress {
+                stage: UpdateStage::Failed,
+                progress_pct: 0,
+                downloaded_bytes: 0,
+                total_bytes: check.asset_size,
+                target_version: target_ver,
+                message: msg.clone(),
+                need_controller_relay: false,
+                error: Some(msg),
+            });
+            return self.render_update_modal();
+        };
+
+        if self
+            .chrome
+            .update_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return self.show_toast("正在执行更新，请稍候");
+        }
+
+        self.chrome.update_cancel.store(false, Ordering::Release);
+        self.chrome.update_progress = Some(UpdateProgress {
+            stage: UpdateStage::Downloading,
+            progress_pct: 0,
+            downloaded_bytes: 0,
+            total_bytes: check.asset_size,
+            target_version: target_ver.clone(),
+            message: format!("正在准备下载 v{target_ver}…"),
+            need_controller_relay: false,
+            error: None,
+        });
+        self.render_update_modal()?;
+
+        let mirror = self.prefs.lock().unwrap().update_mirror_url.clone();
+        let asset_name = check
+            .asset_name
+            .clone()
+            .unwrap_or_else(|| format!("rabbitcontrol-win-v{target_ver}-setup.exe"));
+        let is_setup_exe = check.is_setup_exe();
+        let asset_size = check.asset_size;
+        let running_flag = Arc::clone(&self.chrome.update_running);
+        let cancel_flag = Arc::clone(&self.chrome.update_cancel);
+        let events = self.sender();
+        let target_ver_bg = target_ver.clone();
+
+        if let Err(err) = thread::Builder::new()
+            .name("rc-win-self-update".to_string())
+            .spawn(move || {
+                struct RunningGuard(Arc<AtomicBool>);
+                impl Drop for RunningGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = RunningGuard(running_flag);
+
+                let dest_path = match update_check::prepare_download_path(&asset_name) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        events.send(Event::UpdateInstallFinished(Err(err)));
+                        return;
+                    }
+                };
+
+                let mut last_pct: Option<u8> = None;
+                let mut last_emit = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now);
+                let mut progress_cb = |done: u64, total: u64| {
+                    let effective_total = if total > 0 { total } else { asset_size };
+                    let pct = if effective_total > 0 {
+                        done.saturating_mul(100)
+                            .checked_div(effective_total)
+                            .unwrap_or(0)
+                            .min(100) as u8
+                    } else {
+                        0
+                    };
+                    let should_emit = last_pct != Some(pct)
+                        || last_emit.elapsed() >= std::time::Duration::from_millis(250);
+                    if !should_emit {
+                        return;
+                    }
+                    last_pct = Some(pct);
+                    last_emit = std::time::Instant::now();
+                    let msg = if cancel_flag.load(Ordering::Acquire) {
+                        "正在取消下载…".to_string()
+                    } else if effective_total > 0 && done >= effective_total {
+                        "正在校验安装包 SHA-256 摘要…".to_string()
+                    } else {
+                        format!("正在下载 v{target_ver_bg}…")
+                    };
+                    let stage = if effective_total > 0 && done >= effective_total {
+                        UpdateStage::Verifying
+                    } else {
+                        UpdateStage::Downloading
+                    };
+                    events.send(Event::UpdateProgress(UpdateProgress {
+                        stage,
+                        progress_pct: pct,
+                        downloaded_bytes: done,
+                        total_bytes: effective_total,
+                        target_version: target_ver_bg.clone(),
+                        message: msg,
+                        need_controller_relay: false,
+                        error: None,
+                    }));
+                };
+
+                let final_size = match update_check::download_update_package(
+                    &download_url,
+                    &mirror,
+                    &expected_sha,
+                    &dest_path,
+                    &cancel_flag,
+                    &mut progress_cb,
+                ) {
+                    Ok(sz) => sz,
+                    Err(err) => {
+                        let _ = std::fs::remove_file(&dest_path);
+                        events.send(Event::UpdateInstallFinished(Err(err)));
+                        return;
+                    }
+                };
+
+                if cancel_flag.load(Ordering::Acquire) {
+                    let _ = std::fs::remove_file(&dest_path);
+                    events.send(Event::UpdateInstallFinished(Err(
+                        "已取消更新下载".to_string()
+                    )));
+                    return;
+                }
+
+                events.send(Event::UpdateProgress(UpdateProgress {
+                    stage: UpdateStage::Installing,
+                    progress_pct: 100,
+                    downloaded_bytes: final_size,
+                    total_bytes: final_size,
+                    target_version: target_ver_bg,
+                    message: if is_setup_exe {
+                        "校验通过，正在启动安装程序…".to_string()
+                    } else {
+                        "校验通过，正在打开安装包所在目录…".to_string()
+                    },
+                    need_controller_relay: false,
+                    error: None,
+                }));
+
+                let res = update_check::install_verified_package(&dest_path, is_setup_exe);
+                if res.is_err() && is_setup_exe {
+                    let _ = std::fs::remove_file(&dest_path);
+                }
+                events.send(Event::UpdateInstallFinished(res));
+            })
+        {
+            self.chrome.update_running.store(false, Ordering::Release);
+            let msg = format!("启动更新线程失败：{err}");
+            self.chrome.update_progress = Some(UpdateProgress {
+                stage: UpdateStage::Failed,
+                progress_pct: 0,
+                downloaded_bytes: 0,
+                total_bytes: asset_size,
+                target_version: target_ver,
+                message: msg.clone(),
+                need_controller_relay: false,
+                error: Some(msg),
+            });
+            return self.render_update_modal();
+        }
+        Ok(())
+    }
+
+    /// 取消正在进行的更新包下载。
+    pub(crate) fn on_cancel_self_update(&mut self) -> Result<()> {
+        if !self.chrome.update_running.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.chrome.update_cancel.store(true, Ordering::Release);
+        if let Some(p) = self.chrome.update_progress.as_mut() {
+            p.message = "正在取消下载…".to_string();
+        }
+        if self.chrome.modal == Some(Modal::Update) {
+            return self.render_update_modal();
+        }
+        Ok(())
+    }
+
+    /// 接收后台下载/校验/安装阶段推回的实时进度并刷新弹窗。
+    pub(crate) fn on_update_progress(&mut self, progress: UpdateProgress) -> Result<()> {
+        self.chrome.update_progress = Some(progress);
+        if self.chrome.modal == Some(Modal::Update) {
+            return self.render_update_modal();
+        }
+        Ok(())
+    }
+
+    /// 处理自更新安装阶段返回结果。
+    pub(crate) fn on_update_install_finished(
+        &mut self,
+        result: std::result::Result<InstallOutcome, String>,
+    ) -> Result<()> {
+        self.chrome.update_running.store(false, Ordering::Release);
+        let (target_ver, asset_size) = match &self.chrome.update {
+            Some(UpdateView::Found(c)) => (c.latest.clone().unwrap_or_default(), c.asset_size),
+            _ => (String::new(), 0),
+        };
+        match result {
+            Ok(InstallOutcome::InstallerLaunched) => {
+                self.chrome.update_progress = Some(UpdateProgress {
+                    stage: UpdateStage::Restarting,
+                    progress_pct: 100,
+                    downloaded_bytes: asset_size,
+                    total_bytes: asset_size,
+                    target_version: target_ver,
+                    message: "正在启动安装程序并退出旧版本…".to_string(),
+                    need_controller_relay: false,
+                    error: None,
+                });
+                if self.chrome.modal == Some(Modal::Update) {
+                    let _ = self.render_update_modal();
+                }
+                crate::ui::shell::request_force_exit(self.hwnd);
+                Ok(())
+            }
+            Ok(InstallOutcome::PortableReady(_path)) => {
+                self.chrome.update_progress = Some(UpdateProgress {
+                    stage: UpdateStage::Succeeded,
+                    progress_pct: 100,
+                    downloaded_bytes: asset_size,
+                    total_bytes: asset_size,
+                    target_version: target_ver,
+                    message: "校验通过，已在资源管理器打开便携包所在目录，请解压覆盖".to_string(),
+                    need_controller_relay: false,
+                    error: None,
+                });
+                if self.chrome.modal == Some(Modal::Update) {
+                    return self.render_update_modal();
+                }
+                self.show_toast("更新包校验通过，请在资源管理器中解压覆盖")
+            }
+            Err(err) => {
+                self.chrome.update_progress = Some(UpdateProgress {
+                    stage: UpdateStage::Failed,
+                    progress_pct: 0,
+                    downloaded_bytes: 0,
+                    total_bytes: asset_size,
+                    target_version: target_ver,
+                    message: err.clone(),
+                    need_controller_relay: false,
+                    error: Some(err),
+                });
+                if self.chrome.modal == Some(Modal::Update) {
+                    return self.render_update_modal();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 更新弹窗里的「查看发布页面」按钮。
     pub(crate) fn open_update_link(&mut self, installer: bool) -> Result<()> {
         let (package, page) = self.update_urls();
         let url = if installer { package.or(page) } else { page };
@@ -638,15 +1034,22 @@ impl App {
     /// 把当前状态摆进更新弹窗（弹窗开着的时候调用）。
     pub(crate) fn render_update_modal(&mut self) -> Result<()> {
         let view = self.chrome.update.clone();
-        let (found, line, failed, checking) = match &view {
-            Some(UpdateView::Found(check)) => (Some(check.clone()), None, false, false),
-            Some(UpdateView::Message(text)) => (None, Some(text.clone()), false, false),
-            Some(UpdateView::Failed(text)) => (None, Some(text.clone()), true, false),
-            Some(UpdateView::Checking) | None => (None, None, false, true),
+        let progress = self.chrome.update_progress.clone();
+        let (found, line, is_message, failed, checking) = match &view {
+            Some(UpdateView::Found(check)) => (Some(check.clone()), None, false, false, false),
+            Some(UpdateView::Message(text)) => (None, Some(text.clone()), true, false, false),
+            Some(UpdateView::Failed(text)) => (None, Some(text.clone()), false, true, false),
+            Some(UpdateView::Checking) | None => (None, None, false, false, true),
         };
         self.set_visible("UpdateFound", found.is_some())?;
         self.set_visible("UpdateMessage", checking || line.is_some())?;
-        self.set_visible("UpdateRetry", failed)?;
+        self.set_visible("UpdateRetry", failed || is_message)?;
+        if let Some(btn) = self.find_opt::<ContentControl>("UpdateRetry") {
+            let label = if is_message { "重新检查" } else { "重试" };
+            let _ = btn.SetContent(&windows::Foundation::PropertyValue::CreateString(
+                HSTRING::from(label),
+            )?);
+        }
         // 检查中：三点脉冲一直转；检查完就停
         self.set_visible("UpdateSpinner", checking)?;
         if checking {
@@ -664,9 +1067,20 @@ impl App {
         );
         if let Some(check) = found {
             let version = check.latest.as_deref().unwrap_or_default();
-            self.label("UpdateVersion", &format!("发现新版本 {version}"))?;
+            self.label(
+                "UpdateVersion",
+                &format!("发现新版本 v{} → v{version}", update_check::CURRENT_VERSION),
+            )?;
             let date = check.published_date();
-            self.label("UpdateDate", &format!("发布于 {date}"))?;
+            let size_hint = if check.asset_size > 0 {
+                format!(
+                    " · 安装包约 {}",
+                    update_check::format_bytes(check.asset_size)
+                )
+            } else {
+                String::new()
+            };
+            self.label("UpdateDate", &format!("发布于 {date}{size_hint}"))?;
             let notes = check.plain_notes();
             self.label(
                 "UpdateNotes",
@@ -676,6 +1090,102 @@ impl App {
                     &notes
                 },
             )?;
+
+            let has_verified_asset = check.download_url.is_some()
+                && check
+                    .sha256
+                    .as_deref()
+                    .is_some_and(rc_client_core::updater::is_valid_sha256_hex);
+
+            let stage = progress.as_ref().map(|p| p.stage);
+            let show_progress = matches!(
+                stage,
+                Some(
+                    UpdateStage::Downloading
+                        | UpdateStage::Verifying
+                        | UpdateStage::Installing
+                        | UpdateStage::Restarting
+                        | UpdateStage::Succeeded
+                )
+            );
+            self.set_visible("UpdateProgressBox", show_progress)?;
+            if show_progress {
+                if let Some(p) = &progress {
+                    let pct = p.progress_pct.min(100) as f64;
+                    if let Some(bar) = self.find_opt::<ProgressBar>("UpdateProgressBar") {
+                        let _ = bar.cast::<RangeBase>().and_then(|rb| rb.SetValue(pct));
+                    }
+                    let _ = self.label("UpdateProgressStage", &p.message);
+                    let bytes_text = if p.total_bytes > 0 {
+                        format!(
+                            "{} / {} ({}%)",
+                            update_check::format_bytes(p.downloaded_bytes),
+                            update_check::format_bytes(p.total_bytes),
+                            p.progress_pct.min(100)
+                        )
+                    } else if p.progress_pct > 0 {
+                        format!("{}%", p.progress_pct.min(100))
+                    } else {
+                        String::new()
+                    };
+                    let _ = self.label("UpdateProgressBytes", &bytes_text);
+                }
+            }
+
+            let err_msg = match progress.as_ref() {
+                Some(p) if p.stage == UpdateStage::Failed => {
+                    p.error.clone().or_else(|| Some(p.message.clone()))
+                }
+                _ if !has_verified_asset => {
+                    Some("该版本暂未找到已校验的安装包，请前往发布页面手动下载".to_string())
+                }
+                _ => None,
+            };
+            self.set_visible("UpdateErrorText", err_msg.is_some())?;
+            if let Some(msg) = err_msg {
+                let _ = self.label("UpdateErrorText", &msg);
+            }
+
+            let is_downloading = matches!(
+                stage,
+                Some(UpdateStage::Downloading | UpdateStage::Verifying)
+            );
+            let is_installing = matches!(
+                stage,
+                Some(UpdateStage::Installing | UpdateStage::Restarting)
+            );
+            let cancel_requested = self.chrome.update_cancel.load(Ordering::Acquire);
+
+            self.set_visible("UpdateCancel", is_downloading)?;
+            if let Some(cancel_btn) = self.find_opt::<Control>("UpdateCancel") {
+                let _ = cancel_btn.SetIsEnabled(is_downloading && !cancel_requested);
+            }
+            if let Some(open_btn) = self.find_opt::<Control>("UpdateOpenPage") {
+                let _ = open_btn.SetIsEnabled(!is_downloading && !is_installing);
+            }
+
+            self.set_visible("UpdateDownload", has_verified_asset)?;
+            if let Some(dl_btn) = self.find_opt::<ContentControl>("UpdateDownload") {
+                let btn_label = match stage {
+                    Some(UpdateStage::Downloading) => "更新中…",
+                    Some(UpdateStage::Verifying) => "校验中…",
+                    Some(UpdateStage::Installing) => "正在安装…",
+                    Some(UpdateStage::Restarting) => "正在重启…",
+                    Some(UpdateStage::Succeeded) => "重新下载",
+                    _ => "立即下载并更新",
+                };
+                let _ = dl_btn.SetContent(&windows::Foundation::PropertyValue::CreateString(
+                    HSTRING::from(btn_label),
+                )?);
+            }
+            if let Some(dl_ctrl) = self.find_opt::<Control>("UpdateDownload") {
+                let _ =
+                    dl_ctrl.SetIsEnabled(has_verified_asset && !is_downloading && !is_installing);
+            }
+        } else {
+            self.set_visible("UpdateProgressBox", false)?;
+            self.set_visible("UpdateErrorText", false)?;
+            self.set_visible("UpdateCancel", false)?;
         }
         self.set_switch_on("UpdateAutoCheck", self.chrome.local_prefs.auto_check_update)
     }
@@ -766,9 +1276,68 @@ fn validate_new_password(
     Ok(())
 }
 
+/// 判断当前时刻是否满足后台静默检查更新的冷却与退避条件。
+pub(crate) fn should_run_silent_update_check(
+    now: Instant,
+    inflight: bool,
+    last_ok: Option<Instant>,
+    last_attempt: Option<Instant>,
+) -> bool {
+    if inflight {
+        return false;
+    }
+    if last_ok.is_some_and(|t| now.saturating_duration_since(t) < SILENT_UPDATE_TTL) {
+        return false;
+    }
+    if last_attempt.is_some_and(|t| now.saturating_duration_since(t) < SILENT_UPDATE_RETRY_BACKOFF)
+    {
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{account_meta, validate_new_password};
+    use super::{
+        account_meta, should_run_silent_update_check, validate_new_password,
+        SILENT_UPDATE_RETRY_BACKOFF, SILENT_UPDATE_TTL,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn silent_update_check_respects_inflight_ttl_and_backoff() {
+        let base = Instant::now();
+        assert!(should_run_silent_update_check(base, false, None, None));
+        assert!(!should_run_silent_update_check(base, true, None, None));
+
+        // 10 分钟 TTL 内不重复检查
+        assert!(!should_run_silent_update_check(
+            base + Duration::from_secs(120),
+            false,
+            Some(base),
+            Some(base),
+        ));
+        assert!(should_run_silent_update_check(
+            base + SILENT_UPDATE_TTL,
+            false,
+            Some(base),
+            Some(base),
+        ));
+
+        // 失败（无 last_ok）时 60 秒内退避，到期后允许重试
+        assert!(!should_run_silent_update_check(
+            base + Duration::from_secs(30),
+            false,
+            None,
+            Some(base),
+        ));
+        assert!(should_run_silent_update_check(
+            base + SILENT_UPDATE_RETRY_BACKOFF,
+            false,
+            None,
+            Some(base),
+        ));
+    }
 
     #[test]
     fn account_meta_shows_nickname_only_when_it_differs_from_the_email() {

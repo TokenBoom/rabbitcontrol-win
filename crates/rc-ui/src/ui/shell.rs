@@ -102,6 +102,48 @@ pub fn open_url(url: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// 通过系统外壳启动安装包（支持弹出 UAC 提权提示）。
+pub fn launch_installer(path: &std::path::Path, args: &str) -> std::result::Result<(), String> {
+    use windows58::core::PCWSTR;
+    use windows58::Win32::UI::Shell::ShellExecuteW;
+    use windows58::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let operation: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+    let params_ptr = if args.is_empty() {
+        PCWSTR::null()
+    } else {
+        PCWSTR(params.as_ptr())
+    };
+    // SAFETY: 三个字符串在调用期间均以 0 结尾且保持有效，不保留裸指针。
+    let handle = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            params_ptr,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = handle.0 as isize;
+    if code <= 32 {
+        if code == 5 || code == 1223 {
+            Err("已取消管理员授权，未安装更新".to_string())
+        } else {
+            Err(format!("启动安装程序失败（系统返回代码 {code}）"))
+        }
+    } else {
+        Ok(())
+    }
+}
+
 /// 「另存为」对话框（导出日志用）。返回 `None` 表示用户取消了。
 ///
 /// `filter_name` 是下拉里显示的类型名（如「RabbitControl 日志」），`filter_spec` 是通配符

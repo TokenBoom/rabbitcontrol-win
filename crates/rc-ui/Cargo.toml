@@ -31,6 +31,7 @@ rc-input.workspace = true
 rc-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 unicode-width.workspace = true
 # 0.37 is the last windows-rs release with the inbox Windows.UI.Xaml projections.
 # 会话渲染表面（SharedDevice DXGI / ISwapChainPanelNative）走 0.58 世界，与 0.37 并存

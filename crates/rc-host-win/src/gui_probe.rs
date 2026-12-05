@@ -115,7 +115,7 @@ pub fn open_main_gui(owner: HWND) -> Result<(), String> {
     }
     // 后台进程没有控制台：让主界面独立于本进程的生存期与标准句柄。主界面是图形程序，
     // 两种写法都不带出控制台窗口。
-    const CREATE_NO_WINDOW: u32 = 0x0000_0800;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let mut command = std::process::Command::new(&exe);
     command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);

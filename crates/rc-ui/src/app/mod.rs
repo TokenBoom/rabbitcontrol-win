@@ -567,19 +567,8 @@ impl App {
                 events.send(Event::AutoStartFinished(Ok(running)));
             });
         }
-        // 启动时后台自动检查更新（可在更新弹窗里关掉）：只在有新版本时提示，其余情况静默。
-        // 走独立事件，不经过 UpdateCheckFinished——那个会 set_busy(false)，
-        // 可能提前解禁正在进行的登录 / 恢复会话。
-        if app.chrome.local_prefs.auto_check_update {
-            let events = app.sender();
-            thread::spawn(move || {
-                if let Ok(check) = crate::biz::update_check::check() {
-                    if check.is_newer {
-                        events.send(Event::UpdateAvailable(check));
-                    }
-                }
-            });
-        }
+        // 启动时触发一次后台静默更新检查（后续由回前台与定时 tick 按 10 分钟 TTL 复查）。
+        app.maybe_silent_update_check();
         app.update_caption()?;
         app.apply_scale()?;
         if !app.auth.server_config().is_configured() {
@@ -1389,9 +1378,10 @@ impl App {
             self.last_dpi = dpi;
             self.apply_scale()?;
         }
-        // 主窗口回到前台：设备列表超过冷却时间没刷过就静默刷一遍（与 macOS 端一致）
+        // 主窗口回到前台：设备列表超过冷却时间没刷过就静默刷一遍，并按 TTL 复查软件更新
         if crate::ui::shell::take_foreground_gained() && self.logged_in {
             self.refresh_devices_if_stale()?;
+            self.maybe_silent_update_check();
         }
         // 客户端安全锁定中有人点了关窗：不退出，改成弹解锁框
         if crate::ui::shell::take_close_blocked() && self.client_lock.locked {
@@ -1681,8 +1671,10 @@ impl App {
                         self.render_p1()?;
                     }
                 }
-                Event::UpdateAvailable(check) => self.on_update_available(check)?,
+                Event::SilentUpdateFinished(result) => self.on_silent_update_finished(result)?,
                 Event::UpdateCheckFinished(result) => self.on_update_check_finished(result)?,
+                Event::UpdateProgress(progress) => self.on_update_progress(progress)?,
+                Event::UpdateInstallFinished(result) => self.on_update_install_finished(result)?,
                 Event::PasswordChanged(result) => self.on_password_changed(result)?,
                 Event::LockKeyReady(result) => self.on_lock_key_ready(result)?,
                 Event::LockVerified(ok) => self.on_lock_verified(ok)?,
@@ -2014,6 +2006,7 @@ impl App {
             if self.session_host.is_some() {
                 let _ = self.sync_session_timer();
             }
+            self.maybe_silent_update_check();
         }
         // 工具面板开着时每半秒按窗口的可用范围重夹一次面板宽度（窗口拉大 / 缩小后跟上）
         if self.tool_panel_visible && self.tick % 10 == 0 {
@@ -2912,12 +2905,14 @@ impl App {
             }
             Action::OpenUpdate => self.on_open_update(),
             Action::UpdateRetry => self.on_check_update(),
-            Action::UpdateDownload => self.open_update_link(true),
+            Action::UpdateDownload => self.on_start_self_update(),
+            Action::UpdateCancel => self.on_cancel_self_update(),
             Action::UpdateOpenPage => self.open_update_link(false),
             Action::UpdateAutoCheckToggled(on) => self.on_update_auto_check_toggled(on),
-            // 关弹窗：只有解锁框关掉之后还需要提醒「仍然锁着」，其余的直接关
+            // 关弹窗：安全解锁框需提示锁定；更新下载或安装中不允许关闭弹窗
             Action::ModalClose => match self.chrome.modal {
                 Some(pages::chrome::Modal::LockUnlock) => self.on_lock_dialog_dismissed(),
+                Some(pages::chrome::Modal::Update) if self.chrome.is_update_busy() => Ok(()),
                 _ => self.close_modal(),
             },
             // ===== 客户端安全锁定（流程在 pages/client_lock.rs） =====

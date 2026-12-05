@@ -1,21 +1,21 @@
-//! 自动更新检测（M6.3a）：查询 GitHub Releases 最新版。
+//! 自动更新检查、SHA-256 校验与静默安装升级。
 //!
-//! 用系统自带的 `curl.exe`（`%SystemRoot%\System32`，Windows 10 1803 起都有）请求 GitHub API，
-//! 不给 rc-ui 增加 HTTP 客户端依赖；再用 core 的版本解析与比较。出站代理与信令 / REST /
-//! 中继共用同一份配置（`AppPrefs.proxy`，经 `updater::resolve_updater_proxy` 解析，含 Bypass
-//! 与 `NO_PROXY`）：HTTP 与 SOCKS5 都支持，凭据经 stdin 的 `--config -` 传给 curl，不出现在
-//! 进程命令行上——做法与 macOS 的更新器一致。没有 curl.exe 的系统退回 PowerShell
-//! `Invoke-WebRequest`（只有系统代理生效）。
-//!
-//! 当前只做「检测 + 提示」：下载与自替换未实现，「立即更新」打开安装包的下载地址。
-//!
-//! 仓库没有任何 Release 时 GitHub 对 `releases/latest` 返回 404——这是正常
-//! 状态而不是故障，文案上要和网络错误区分开。
+//! 优先通过系统自带的 `curl.exe`（`%SystemRoot%\System32`）发起 HTTPS 请求并复用全局代理配置
+//! （HTTP / SOCKS5，凭据经 stdin `--config -` 传递，不暴露在进程命令行上）；
+//! 检查更新阶段在缺少 `curl.exe` 时退回 PowerShell。
+//! 仓库尚无 Release 时 GitHub 对 `releases/latest` 返回 404，视为正常的空状态而非故障。
 
 #![deny(missing_docs)]
 
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
 
 /// 仓库标识（GitHub `owner/repo`）。
 const REPO: &str = "TokenBoom/rabbitcontrol-win";
@@ -27,23 +27,28 @@ const API_URL: &str = concat!(
 );
 /// 起子进程时不开控制台窗口（`CREATE_NO_WINDOW`）。
 ///
-/// 主界面自己没有控制台时（被托盘拉起、发布版），不加这个标志 Windows 会给 PowerShell 新开一个
-/// 黑色命令行窗口，请求跑完才消失——每次检查更新都闪一下。
-const CREATE_NO_WINDOW: u32 = 0x0800;
+/// 主界面没有独立控制台时，若不加该标志会短暂闪烁黑色命令行窗口。
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 当前版本（Cargo 包版本）。
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 问题反馈页面（「提交反馈」打开的地址）。
 pub const ISSUES_URL: &str = "https://github.com/TokenBoom/rabbitcontrol-win/issues";
 /// 开源仓库首页（「关于」里打开的地址）。
 pub const REPO_URL: &str = "https://github.com/TokenBoom/rabbitcontrol-win";
-/// 单次请求超时（秒）。
+/// 元数据请求超时（秒）。
 const REQUEST_TIMEOUT_SECS: u32 = 20;
-/// 建立连接的超时（秒）：连不上（含连不上代理）别等满整个超时。
+/// 安装包下载总超时（秒）。
+const DOWNLOAD_TIMEOUT_SECS: u32 = 600;
+/// 建立连接的超时（秒）。
 const CONNECT_TIMEOUT_SECS: u32 = 15;
-/// 响应正文上限（字节）：一条 Release 的 JSON 不到 100 KiB，超了就当响应异常掐掉。
+/// Release JSON 响应正文上限（1 MiB）。
 const MAX_RESPONSE_BYTES: u32 = 1024 * 1024;
+/// 校验摘要文本响应正文上限（256 KiB）。
+const MAX_SHA256_TEXT_BYTES: u32 = 256 * 1024;
 /// 更新说明在弹窗里最多显示这么多字符。
 const NOTES_LIMIT: usize = 1200;
+/// 更新安装包临时子目录名。
+const UPDATE_TEMP_DIR_NAME: &str = "RabbitControl-Update";
 
 /// PowerShell 5.1 兼容的请求脚本：首行输出 `STATUS:<HTTP 状态码>`（连不上为 0），
 /// 其后是响应正文。
@@ -78,6 +83,21 @@ pub struct UpdateCheck {
     pub published_at: String,
     /// 本机对应的安装包下载地址；Release 里没有就为 `None`，改开发布页面。
     pub download_url: Option<String>,
+    /// 选中安装包的文件名（用于扩展名判定与临时文件命名）。
+    pub asset_name: Option<String>,
+    /// 选中安装包的文件字节数。
+    pub asset_size: u64,
+    /// 选中安装包对应的 64 位小写 SHA-256 校验摘要（来自 `SHA256SUMS.txt` 或 `.sha256`）。
+    pub sha256: Option<String>,
+}
+
+/// 校验并执行安装动作后的结果分类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// 已拉起安装程序，主进程应立即优雅退出以释放可执行文件占用。
+    InstallerLaunched,
+    /// 已打开便携包所在目录，由用户手动解压覆盖。
+    PortableReady(PathBuf),
 }
 
 impl UpdateCheck {
@@ -107,20 +127,113 @@ impl UpdateCheck {
         }
     }
 
-    /// 弹窗里的更新说明：去掉 Markdown 符号的纯文本（见 [`plain_notes`]）。
+    /// 选中的安装包是否为可直接静默拉起的 `.exe` 安装程序。
+    pub fn is_setup_exe(&self) -> bool {
+        self.asset_name
+            .as_deref()
+            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".exe"))
+    }
+
+    /// 弹窗里的更新说明：去掉 Markdown 符号的纯文本。
     pub fn plain_notes(&self) -> String {
         plain_notes(&self.notes)
     }
 }
 
-/// 检查 GitHub Releases 是否有新版本。
+/// 检查 GitHub Releases 是否有新版本（支持直连失败后按镜像前缀回退重试，并拉取 SHA-256 摘要）。
 ///
-/// 会发起一次网络请求（≤ 20 秒），调用方须在工作线程执行。
-/// 网络错误或被 API 拒绝时返回 `Err(可直接展示的原因)`。
-pub fn check() -> Result<UpdateCheck, String> {
+/// 会发起阻塞网络请求，调用方须在工作线程执行。
+pub fn check_with_mirror(mirror_url: &str) -> Result<UpdateCheck, String> {
+    let clean_mirror = rc_client_core::updater::sanitize_update_mirror_url(mirror_url)?;
+    let fetched = match fetch_release_outcome(API_URL) {
+        Ok(res) => res,
+        Err(direct_err) => {
+            if clean_mirror.is_empty() {
+                return Err(direct_err);
+            }
+            let mirrored = rc_client_core::updater::apply_mirror_prefix(&clean_mirror, API_URL)?;
+            fetch_release_outcome(&mirrored).map_err(|mirror_err| {
+                format!(
+                    "直连与镜像均无法获取最新版本信息（直连: {direct_err}；镜像: {mirror_err}）"
+                )
+            })?
+        }
+    };
+
+    let Some(mut info) = fetched else {
+        return Ok(empty_release_check());
+    };
+
+    // 优先拉取 SHA256SUMS.txt 批量关联各资产摘要，缺失时再回退拉取单文件 .sha256
+    if let Some(sums_asset) = rc_client_core::updater::find_sha256sums_asset(&info).cloned() {
+        if let Ok(sums_text) =
+            fetch_text_with_optional_mirror(&clean_mirror, &sums_asset.download_url)
+        {
+            rc_client_core::updater::attach_sha256sums(&mut info, &sums_text);
+        }
+    }
+    if let Some(selected_name) = pick_installer(&info.assets)
+        .filter(|asset| asset.sha256.is_none())
+        .map(|asset| asset.name.clone())
+    {
+        if let Some(sidecar) =
+            rc_client_core::updater::find_sidecar_sha256_asset(&info, &selected_name).cloned()
+        {
+            if let Ok(text) = fetch_text_with_optional_mirror(&clean_mirror, &sidecar.download_url)
+            {
+                if let Some(hash) = parse_single_sha256_sidecar(&text) {
+                    if let Some(target) = info.assets.iter_mut().find(|a| a.name == selected_name) {
+                        target.sha256 = Some(hash);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(build_update_check(info))
+}
+
+fn fetch_release_outcome(
+    url: &str,
+) -> Result<Option<rc_client_core::updater::ReleaseInfo>, String> {
+    let (status, body) = fetch_http_status_and_body(
+        url,
+        Some("Accept: application/vnd.github+json"),
+        MAX_RESPONSE_BYTES,
+    )?;
+    parse_release_status(status, &body)
+}
+
+fn fetch_text_with_optional_mirror(clean_mirror: &str, raw_url: &str) -> Result<String, String> {
+    if !clean_mirror.is_empty() {
+        if let Ok(mirrored) = rc_client_core::updater::apply_mirror_prefix(clean_mirror, raw_url) {
+            if let Ok((200, body)) =
+                fetch_http_status_and_body(&mirrored, None, MAX_SHA256_TEXT_BYTES)
+            {
+                return Ok(body);
+            }
+        }
+    }
+    let (status, body) = fetch_http_status_and_body(raw_url, None, MAX_SHA256_TEXT_BYTES)?;
+    if status == 200 {
+        Ok(body)
+    } else {
+        Err(format!("获取校验文件失败（HTTP {status}）"))
+    }
+}
+
+fn fetch_http_status_and_body(
+    url: &str,
+    accept: Option<&str>,
+    max_bytes: u32,
+) -> Result<(u16, String), String> {
+    rc_client_core::updater::validate_update_https_url(url)?;
     match system_curl() {
-        Some(curl) => fetch_with_curl(&curl, API_URL, &curl_proxy_config(API_URL)?),
-        None => fetch_with_powershell(API_URL),
+        Some(curl) => {
+            let proxy_cfg = curl_proxy_config(url)?;
+            fetch_status_with_curl(&curl, url, accept, max_bytes, &proxy_cfg)
+        }
+        None => fetch_status_with_powershell(url, accept),
     }
 }
 
@@ -193,12 +306,14 @@ fn escape_curl_config_value(raw: &str) -> String {
     out
 }
 
-/// 用 curl 取一次 Release 信息。
-fn fetch_with_curl(
-    curl: &std::path::Path,
+/// 用系统 curl 发起一次受限大小的小文本请求，返回 HTTP 状态码与响应体。
+fn fetch_status_with_curl(
+    curl: &Path,
     url: &str,
+    accept: Option<&str>,
+    max_bytes: u32,
     proxy_config: &str,
-) -> Result<UpdateCheck, String> {
+) -> Result<(u16, String), String> {
     let mut command = Command::new(curl);
     // `-q` 必须是第一个参数：不读用户的 .curlrc
     command.args([
@@ -221,11 +336,14 @@ fn fetch_with_curl(
         "--max-time",
         &REQUEST_TIMEOUT_SECS.to_string(),
         "--max-filesize",
-        &MAX_RESPONSE_BYTES.to_string(),
+        &max_bytes.to_string(),
         "--user-agent",
         &format!("rabbitcontrol-win/{CURRENT_VERSION}"),
-        "--header",
-        "Accept: application/vnd.github+json",
+    ]);
+    if let Some(header) = accept {
+        command.args(["--header", header]);
+    }
+    command.args([
         // 正文之后另起一行给出 HTTP 状态码（连不上时没有这一行）
         "--write-out",
         "\\nSTATUS:%{http_code}",
@@ -239,9 +357,8 @@ fn fetch_with_curl(
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|err| format!("无法启动更新检查：{err}"))?;
-    // 配置只有几十字节，先写 stdin 再等输出不会互相等（管道装得下）
+    // 配置只有几十字节，先写 stdin 再等输出不会死锁
     if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
         stdin
             .write_all(proxy_config.as_bytes())
             .map_err(|err| format!("更新检查未能运行：{err}"))?;
@@ -251,7 +368,7 @@ fn fetch_with_curl(
         .map_err(|err| format!("更新检查未能运行：{err}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let (body, status) = split_curl_output(&stdout);
-    parse_response(status, body)
+    Ok((status, body.to_string()))
 }
 
 /// 拆开 curl 的输出：正文，与末尾 `STATUS:<码>` 一行给出的状态码（没有按 0 算：没连上）。
@@ -268,13 +385,15 @@ fn split_curl_output(stdout: &str) -> (&str, u16) {
     }
 }
 
-/// 没有 curl.exe 时的退路：PowerShell `Invoke-WebRequest`，只有系统代理生效
-/// （手动代理、含 SOCKS5 的都不生效）。
-fn fetch_with_powershell(url: &str) -> Result<UpdateCheck, String> {
-    let script = PS_SCRIPT
+/// 没有 curl.exe 时的退路：PowerShell `Invoke-WebRequest`（仅系统代理生效）。
+fn fetch_status_with_powershell(url: &str, accept: Option<&str>) -> Result<(u16, String), String> {
+    let mut script = PS_SCRIPT
         .replace("__URL__", url)
         .replace("__VERSION__", CURRENT_VERSION)
         .replace("__TIMEOUT__", &REQUEST_TIMEOUT_SECS.to_string());
+    if accept.is_none() {
+        script = script.replace("Accept = 'application/vnd.github+json'; ", "");
+    }
     let output = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdin(Stdio::null())
@@ -284,7 +403,6 @@ fn fetch_with_powershell(url: &str) -> Result<UpdateCheck, String> {
     if !output.status.success() {
         return Err("更新检查未能运行".into());
     }
-    // 脚本的输出：首行 `STATUS:<码>` + 正文
     let raw = String::from_utf8_lossy(&output.stdout);
     let raw = raw.trim();
     let (status_line, body) = raw.split_once('\n').unwrap_or((raw, ""));
@@ -293,47 +411,75 @@ fn fetch_with_powershell(url: &str) -> Result<UpdateCheck, String> {
         .strip_prefix("STATUS:")
         .and_then(|code| code.trim().parse().ok())
         .ok_or("更新检查返回了无法识别的内容")?;
-    parse_response(status, body.trim())
+    Ok((status, body.trim().to_string()))
 }
 
-/// 按 HTTP 状态码与正文得出检查结果。
-fn parse_response(status: u16, body: &str) -> Result<UpdateCheck, String> {
+fn parse_release_status(
+    status: u16,
+    body: &str,
+) -> Result<Option<rc_client_core::updater::ReleaseInfo>, String> {
     match status {
         200 => {
             let info = rc_client_core::updater::parse_github_release_json(body.trim())
                 .map_err(|err| format!("解析 Release 信息失败：{err}"))?;
-            Ok(UpdateCheck {
-                is_newer: rc_client_core::updater::is_newer_version(&info.version, CURRENT_VERSION),
-                url: info.html_url.clone(),
-                latest: Some(info.version.clone()),
-                title: if info.title.trim().is_empty() {
-                    info.tag.clone()
-                } else {
-                    info.title.clone()
-                },
-                notes: info.notes.clone(),
-                published_at: info.published_at.clone(),
-                download_url: pick_installer(&info.assets),
-            })
+            Ok(Some(info))
         }
-        404 => Ok(UpdateCheck {
-            latest: None,
-            url: format!("https://github.com/{REPO}/releases"),
-            is_newer: false,
-            title: String::new(),
-            notes: String::new(),
-            published_at: String::new(),
-            download_url: None,
-        }),
+        404 => Ok(None),
         403 | 429 => Err("GitHub API 请求过于频繁，请稍后再试".into()),
         0 => Err("无法连接 GitHub，请检查网络或代理设置".into()),
         other => Err(format!("GitHub API 返回 HTTP {other}")),
     }
 }
 
+fn empty_release_check() -> UpdateCheck {
+    UpdateCheck {
+        latest: None,
+        url: format!("https://github.com/{REPO}/releases"),
+        is_newer: false,
+        title: String::new(),
+        notes: String::new(),
+        published_at: String::new(),
+        download_url: None,
+        asset_name: None,
+        asset_size: 0,
+        sha256: None,
+    }
+}
+
+fn build_update_check(info: rc_client_core::updater::ReleaseInfo) -> UpdateCheck {
+    let selected = pick_installer(&info.assets).cloned();
+    UpdateCheck {
+        is_newer: rc_client_core::updater::is_newer_version(&info.version, CURRENT_VERSION),
+        url: info.html_url.clone(),
+        latest: Some(info.version.clone()),
+        title: if info.title.trim().is_empty() {
+            info.tag.clone()
+        } else {
+            info.title.clone()
+        },
+        notes: info.notes.clone(),
+        published_at: info.published_at.clone(),
+        download_url: selected.as_ref().map(|a| a.download_url.clone()),
+        asset_name: selected.as_ref().map(|a| a.name.clone()),
+        asset_size: selected.as_ref().map_or(0, |a| a.size),
+        sha256: selected.and_then(|a| a.sha256),
+    }
+}
+
+/// 按 HTTP 状态码与正文构造检查结果（供单测直接覆盖解析与分支逻辑）。
+#[cfg(test)]
+fn parse_response(status: u16, body: &str) -> Result<UpdateCheck, String> {
+    match parse_release_status(status, body)? {
+        Some(info) => Ok(build_update_check(info)),
+        None => Ok(empty_release_check()),
+    }
+}
+
 /// 挑出本机对应的安装包：优先匹配直接安装程序（`rabbitcontrol-win-*.exe` / `.exe`），
 /// 没有时回退便携包（`rabbitcontrol-win-*.zip` / `.zip`），都没有就交给发布页面。
-fn pick_installer(assets: &[rc_client_core::updater::ReleaseAsset]) -> Option<String> {
+fn pick_installer(
+    assets: &[rc_client_core::updater::ReleaseAsset],
+) -> Option<&rc_client_core::updater::ReleaseAsset> {
     let pick_by_ext = |ext: &str| {
         let matches_ext = |asset: &&rc_client_core::updater::ReleaseAsset| {
             asset.name.to_ascii_lowercase().ends_with(ext)
@@ -349,9 +495,374 @@ fn pick_installer(assets: &[rc_client_core::updater::ReleaseAsset]) -> Option<St
             })
             .or_else(|| assets.iter().find(matches_ext))
     };
-    pick_by_ext(".exe")
-        .or_else(|| pick_by_ext(".zip"))
-        .map(|asset| asset.download_url.clone())
+    pick_by_ext(".exe").or_else(|| pick_by_ext(".zip"))
+}
+
+/// 解析 `.sha256` sidecar 单行校验文件中的 64 位 SHA-256 十六进制串。
+pub fn parse_single_sha256_sidecar(text: &str) -> Option<String> {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let first = line.split_whitespace().next()?;
+        let lower = first.to_ascii_lowercase();
+        if rc_client_core::updater::is_valid_sha256_hex(&lower) {
+            return Some(lower);
+        }
+    }
+    None
+}
+
+/// 从 `curl -D` 响应头文件中解析最后一次（重定向后的）`Content-Length`。
+///
+/// 每次遇到新的 `HTTP/` 状态行时归零，避免后续响应采用 chunked 传输时误继承前序长度。
+pub fn parse_last_content_length(headers_text: &str) -> u64 {
+    let mut last = 0u64;
+    for line in headers_text.lines() {
+        let trimmed = line.trim();
+        if trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"HTTP/"))
+        {
+            last = 0;
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(val) = v.trim().parse::<u64>() {
+                    if val > 0 {
+                        last = val;
+                    }
+                }
+            }
+        }
+    }
+    last
+}
+
+/// 格式化字节数为人类可读字符串（`B` / `KB` / `MB`）。
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    if bytes < 1024 * 1024 {
+        return format!("{:.1} KB", bytes as f64 / 1024.0);
+    }
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// 在临时目录下准备更新包保存路径，并清理上次遗留的旧安装包。
+pub fn prepare_download_path(asset_name: &str) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(UPDATE_TEMP_DIR_NAME);
+    fs::create_dir_all(&dir).map_err(|e| format!("创建更新临时目录失败 {}: {e}", dir.display()))?;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let safe_name = Path::new(asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| rc_client_core::updater::is_safe_asset_name(n))
+        .unwrap_or("rabbitcontrol-win-update.exe");
+    Ok(dir.join(format!("{}-{stamp}-{safe_name}", std::process::id())))
+}
+
+/// 流式校验指定常规文件的 SHA-256 摘要及字节体积范围，返回实际字节大小。
+pub fn verify_file_sha256(
+    path: &Path,
+    expected_sha256: &str,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    if !rc_client_core::updater::is_valid_sha256_hex(expected_sha256) {
+        return Err("期望 SHA-256 摘要格式无效".to_string());
+    }
+    let file = File::open(path).map_err(|e| format!("打开安装包失败 {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("读取安装包文件属性失败 {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err("安装包路径必须为普通文件".to_string());
+    }
+    let size = meta.len();
+    if size == 0 || size > max_bytes {
+        return Err(format!(
+            "安装包体积异常（{size} 字节，允许范围 1..={max_bytes}）"
+        ));
+    }
+
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取安装包计算 SHA-256 失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(n as u64);
+        if read_total > max_bytes {
+            return Err("安装包体积超出安全上限".to_string());
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    let digest = hasher.finalize();
+    let mut actual = String::with_capacity(64);
+    for b in digest {
+        actual.push_str(&format!("{b:02x}"));
+    }
+    if !rc_client_core::updater::constant_time_eq_hex(&actual, expected_sha256) {
+        return Err("安装包 SHA-256 校验失败（文件摘要与官方发布清单不一致）".to_string());
+    }
+    Ok(read_total)
+}
+
+fn redact_proxy_secret(text: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(s) if !s.is_empty() => text.replace(s, "<redacted>"),
+        _ => text.to_string(),
+    }
+}
+
+fn download_once_with_curl(
+    curl: &Path,
+    url: &str,
+    expected_sha256: &str,
+    dest_path: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64, String> {
+    rc_client_core::updater::validate_update_https_url(url)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消更新下载".to_string());
+    }
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建下载目录失败 {}: {e}", parent.display()))?;
+    }
+    let _ = fs::remove_file(dest_path);
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let header_path =
+        std::env::temp_dir().join(format!("rc-update-hdr-{}-{stamp}.txt", std::process::id()));
+    struct CleanupFile(PathBuf);
+    impl Drop for CleanupFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _hdr_guard = CleanupFile(header_path.clone());
+
+    let resolved_proxy = rc_client_core::updater::resolve_updater_proxy(url)
+        .map_err(|e| format!("更新下载代理配置无效：{e}"))?;
+    let curl_proxy_cfg = build_curl_proxy_config(resolved_proxy.as_ref())?;
+
+    let mut child = Command::new(curl)
+        .args([
+            "-q",
+            "--config",
+            "-",
+            "--globoff",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--fail",
+            "--location",
+            "--max-redirs",
+            "5",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            &CONNECT_TIMEOUT_SECS.to_string(),
+            "--max-time",
+            &DOWNLOAD_TIMEOUT_SECS.to_string(),
+            "--max-filesize",
+            &rc_client_core::updater::MAX_UPDATE_PACKAGE_BYTES.to_string(),
+            "--user-agent",
+            &format!("rabbitcontrol-win/{CURRENT_VERSION}"),
+            "-D",
+        ])
+        .arg(&header_path)
+        .arg("-o")
+        .arg(dest_path)
+        .arg("--")
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("启动 curl 下载更新包失败：{e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(curl_proxy_cfg.as_bytes()) {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(dest_path);
+            return Err(format!("向 curl 写入下载代理配置失败：{e}"));
+        }
+    }
+
+    let mut total_bytes = 0u64;
+    let mut last_reported = 0u64;
+    let mut last_tick = Instant::now();
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(dest_path);
+            return Err("已取消更新下载".to_string());
+        }
+
+        if let Ok(hdr) = fs::read_to_string(&header_path) {
+            total_bytes = parse_last_content_length(&hdr);
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(dest_path) {
+            let cur = meta.len();
+            if cur > rc_client_core::updater::MAX_UPDATE_PACKAGE_BYTES {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(dest_path);
+                return Err("下载文件体积超出 200 MiB 安全上限".to_string());
+            }
+            if cur != last_reported || last_tick.elapsed() >= Duration::from_millis(500) {
+                last_reported = cur;
+                last_tick = Instant::now();
+                on_progress(cur, total_bytes);
+            }
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let mut err_buf = String::new();
+                    if let Some(stderr) = child.stderr.take() {
+                        let _ = stderr.take(16 * 1024).read_to_string(&mut err_buf);
+                    }
+                    let _ = fs::remove_file(dest_path);
+                    let detail = redact_proxy_secret(
+                        err_buf.trim(),
+                        resolved_proxy.as_ref().and_then(|p| p.password.as_deref()),
+                    );
+                    return Err(if detail.is_empty() {
+                        format!("下载更新包失败（退出码 {:?}）", status.code())
+                    } else {
+                        format!("下载更新包失败：{detail}")
+                    });
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(120)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(dest_path);
+                return Err(format!("等待下载进程失败：{e}"));
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        let _ = fs::remove_file(dest_path);
+        return Err("已取消更新下载".to_string());
+    }
+
+    let final_size = match verify_file_sha256(
+        dest_path,
+        expected_sha256,
+        rc_client_core::updater::MAX_UPDATE_PACKAGE_BYTES,
+    ) {
+        Ok(sz) => sz,
+        Err(e) => {
+            let _ = fs::remove_file(dest_path);
+            return Err(e);
+        }
+    };
+    on_progress(final_size, final_size);
+    Ok(final_size)
+}
+
+/// 下载更新安装包至 `dest_path` 并校验 SHA-256（镜像优先，失败且未取消时回退直连重试一次）。
+pub fn download_update_package(
+    raw_url: &str,
+    mirror_url: &str,
+    expected_sha256: &str,
+    dest_path: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64, String> {
+    rc_client_core::updater::validate_update_https_url(raw_url)?;
+    if !rc_client_core::updater::is_valid_sha256_hex(expected_sha256) {
+        return Err("期望 SHA-256 摘要格式无效".to_string());
+    }
+    let Some(curl) = system_curl() else {
+        return Err("当前系统缺少 curl.exe，请点击查看发布页面手动下载".to_string());
+    };
+
+    let clean_mirror = rc_client_core::updater::sanitize_update_mirror_url(mirror_url)?;
+    let effective_url = if clean_mirror.is_empty() {
+        raw_url.to_string()
+    } else {
+        rc_client_core::updater::apply_mirror_prefix(&clean_mirror, raw_url)
+            .unwrap_or_else(|_| raw_url.to_string())
+    };
+
+    match download_once_with_curl(
+        &curl,
+        &effective_url,
+        expected_sha256,
+        dest_path,
+        cancel,
+        on_progress,
+    ) {
+        Ok(size) => Ok(size),
+        Err(first_err) if effective_url != raw_url && !cancel.load(Ordering::Acquire) => {
+            // 镜像下载失败时自动回退 GitHub 直连重试一次
+            download_once_with_curl(
+                &curl,
+                raw_url,
+                expected_sha256,
+                dest_path,
+                cancel,
+                on_progress,
+            )
+            .map_err(|direct_err| {
+                format!("镜像与直连下载均失败（镜像: {first_err}；直连: {direct_err}）")
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// 启动已完成 SHA-256 校验的安装包（`.exe` 走静默升级并重启，`.zip` 打开资源管理器定位）。
+pub fn install_verified_package(path: &Path, is_setup_exe: bool) -> Result<InstallOutcome, String> {
+    if is_setup_exe {
+        crate::ui::shell::launch_installer(path, "/SP- /SILENT /NORESTART /RC_AUTOUPDATE")?;
+        Ok(InstallOutcome::InstallerLaunched)
+    } else {
+        crate::ui::shell::reveal_in_explorer(path)?;
+        Ok(InstallOutcome::PortableReady(path.to_path_buf()))
+    }
 }
 
 /// 把 Release 的 Markdown 更新说明整理成适合纯文本显示的样子：
@@ -532,6 +1043,70 @@ mod tests {
             Some("https://example.com/setup.exe"),
             "同时存在安装程序与便携包时应优先选中 .exe"
         );
+        assert_eq!(
+            check.asset_name.as_deref(),
+            Some("rabbitcontrol-win-v99.0.0-setup.exe")
+        );
+        assert_eq!(check.asset_size, 20);
+        assert!(check.is_setup_exe());
+    }
+
+    #[test]
+    fn zip_asset_is_marked_as_non_setup_exe() {
+        let check = parse_response(200, &release_json("v99.0.0", ASSETS)).expect("应解析成功");
+        assert_eq!(
+            check.asset_name.as_deref(),
+            Some("rabbitcontrol-win-v99.0.0.zip")
+        );
+        assert_eq!(check.asset_size, 20);
+        assert!(!check.is_setup_exe());
+    }
+
+    #[test]
+    fn content_length_resets_across_redirects_and_chunked_responses() {
+        let headers = "HTTP/1.1 302 Found\r\nContent-Length: 148\r\n\r\nHTTP/2 200\r\ncontent-length: 41943040\r\n\r\n";
+        assert_eq!(parse_last_content_length(headers), 41943040);
+
+        let chunked = "HTTP/1.1 302 Found\r\nContent-Length: 148\r\n\r\nHTTP/2 200\r\nTransfer-Encoding: chunked\r\n\r\n";
+        assert_eq!(parse_last_content_length(chunked), 0);
+    }
+
+    #[test]
+    fn sidecar_sha256_parses_hash_and_skips_comments() {
+        let hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let text = format!("# comment\n\n{hash}  rabbitcontrol-win-v0.2.2-setup.exe\n");
+        assert_eq!(parse_single_sha256_sidecar(&text).as_deref(), Some(hash));
+        assert_eq!(parse_single_sha256_sidecar("not-a-hash file.exe"), None);
+    }
+
+    #[test]
+    fn verify_file_sha256_validates_match_mismatch_empty_and_limit() {
+        let dir = std::env::temp_dir().join(format!("rc-sha-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("payload.bin");
+        fs::write(&file, b"hello").unwrap();
+
+        let expected = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert_eq!(verify_file_sha256(&file, expected, 1024).unwrap(), 5);
+        assert!(verify_file_sha256(
+            &file,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            1024
+        )
+        .is_err());
+        assert!(verify_file_sha256(&file, expected, 4).is_err());
+
+        fs::write(&file, b"").unwrap();
+        assert!(verify_file_sha256(&file, expected, 1024).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_bytes_formats_units_consistently() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
     }
 
     #[test]
@@ -680,6 +1255,11 @@ mod tests {
         assert!(cut.ends_with('…'));
     }
 
+    #[test]
+    fn create_no_window_flag_matches_win32_constant() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+    }
+
     /// 真实网络请求：手动验证用。
     ///
     /// 设了 `RC_TEST_PROXY`（如 `socks5h://10.0.0.1:7890` 或 `http://user:pass@host:port`）时
@@ -719,7 +1299,7 @@ mod tests {
             "LIVE proxy config: {}",
             curl_proxy_config(API_URL).unwrap_or_else(|e| format!("({e})"))
         );
-        let result = check();
+        let result = check_with_mirror("");
         println!("LIVE update check: {result:?}");
         let check = result.expect("真实请求应成功返回（包括 404 表示尚无 Release）");
         println!("LIVE status text: {}", check.status_text());

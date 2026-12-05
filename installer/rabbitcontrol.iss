@@ -53,12 +53,29 @@ Name: "{autodesktop}\RabbitControl"; Filename: "{app}\rabbitcontrol.exe"; Tasks:
 
 [Run]
 Filename: "{app}\rabbitcontrol.exe"; Description: "{cm:LaunchProgram,RabbitControl}"; Flags: nowait postinstall skipifsilent
+; 仅在自动更新静默安装传入特定参数时自动拉起新版应用
+Filename: "{app}\rabbitcontrol.exe"; Flags: nowait postinstall; Check: IsAutoUpdate
 
 [UninstallRun]
 Filename: "{app}\rc-daemon.exe"; Parameters: "teardown"; Flags: runhidden waituntilterminated; RunOnceId: "TeardownDaemon"
 Filename: "taskkill.exe"; Parameters: "/F /IM rc-host-agent.exe /IM rabbitcontrol-win.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillRunningProcesses"
 
 [Code]
+function IsAutoUpdate(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/RC_AUTOUPDATE') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
