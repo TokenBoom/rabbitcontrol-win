@@ -497,6 +497,18 @@
           <TextBlock Text="控制端 IP：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
           <TextBlock x:Name="PopNetLocalIp" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
         </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <TextBlock Text="本端 NAT：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetSelfNat" Grid.Column="1" Text="--" FontSize="12" Foreground="{ThemeResource DarkTextBrush}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <TextBlock Text="对端 NAT：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetPeerNat" Grid.Column="1" Text="--" FontSize="12" Foreground="{ThemeResource DarkTextBrush}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"/>
+        </Grid>
+        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <TextBlock Text="直连诊断：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
+          <TextBlock x:Name="PopNetDirectDiag" Grid.Column="1" Text="--" FontSize="12" Foreground="{ThemeResource DarkTextBrush}" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"/>
+        </Grid>
         <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <TextBlock Text="客户端版本：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
           <TextBlock x:Name="PopNetClientVer" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>

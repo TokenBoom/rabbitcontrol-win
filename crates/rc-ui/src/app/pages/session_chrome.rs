@@ -677,6 +677,7 @@ impl App {
             &self.session_view,
             self.session_hud.as_ref(),
             &self.quality,
+            self.session_net_diag.as_ref(),
             self.session_seen_connected,
         );
         Self::paint_signal_bars(self, model.level, "NetBar1", "NetBar2", "NetBar3");
@@ -705,6 +706,7 @@ impl App {
             &self.session_view,
             self.session_hud.as_ref(),
             &self.quality,
+            self.session_net_diag.as_ref(),
             self.session_seen_connected,
         );
         self.paint_signal_bars(model.level, "PopNetBar1", "PopNetBar2", "PopNetBar3");
@@ -716,6 +718,10 @@ impl App {
         self.label("PopNetChannel", &model.channel_text)?;
         self.label("PopNetRemoteIp", &model.remote_ip_text)?;
         self.label("PopNetLocalIp", &model.local_ip_text)?;
+        self.label("PopNetSelfNat", &model.self_nat_text)?;
+        self.label("PopNetPeerNat", &model.peer_nat_text)?;
+        self.label("PopNetDirectDiag", &model.direct_diag_text)?;
+        self.tooltip("PopNetDirectDiag", &model.direct_diag_tooltip)?;
         self.label("PopNetClientVer", &model.client_ver_text)?;
         self.label("PopNetClientOs", &model.client_os_text)?;
         self.label("PopNetHwCodec", &model.hw_codec_text)?;

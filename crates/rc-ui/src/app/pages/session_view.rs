@@ -855,6 +855,7 @@ impl App {
         self.session_ended_busy_controlled = false;
         self.remote_cursor = None;
         self.session_hud = None;
+        self.session_net_diag = None;
         crate::ui::cursor::reset();
         self.session_view = SessionView::Connecting(connecting_label.to_string());
         self.ensure_session_window(title)?;
@@ -1043,6 +1044,7 @@ impl App {
         self.reset_tools_state();
         self.session_view = SessionView::Idle;
         self.session_hud = None;
+        self.session_net_diag = None;
         self.session_seen_connected = false;
         self.session_toast_until = None;
         self.render_p2_session_bar()?;

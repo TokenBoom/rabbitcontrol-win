@@ -22,7 +22,9 @@ use rc_client_core::display_ctrl::{base64_decode, DisplayDescriptor, DisplayPres
 use rc_client_core::hud::HudSnapshot;
 use rc_client_core::input_bridge::{self, UiInputEvent};
 use rc_client_core::relay_transport::SessionMtlsBundle;
-use rc_client_core::session_bridge::{SessionHandle, SessionUpdate, UiSessionConfig};
+use rc_client_core::session_bridge::{
+    NetworkDiagnostics, SessionHandle, SessionUpdate, UiSessionConfig,
+};
 use rc_client_core::signal_client::{ActiveControllerSummary, ConnectGrant, SignalClientHandle};
 use rc_session::auth::OwnerTicketSigner;
 
@@ -435,6 +437,10 @@ pub fn view_state_of(update: &SessionUpdate, current: &SessionView) -> SessionVi
             current.clone()
         }
         SessionUpdate::ToolPermissionsUpdated { .. } => current.clone(),
+        SessionUpdate::NetworkDiagnostics(_) => {
+            // 低频网络诊断快照独立缓存与渲染，绝不覆盖主连接生命周期视图状态
+            current.clone()
+        }
         other => {
             let _ = other;
             current.clone()
@@ -1161,6 +1167,172 @@ pub fn format_hw_codec_label(encoder_hardware: Option<bool>, backend: &str) -> S
     }
 }
 
+/// 将 NAT 类型、对称端口步长与入站过滤行为格式化为中文简短摘要（对齐 macOS 口径）。
+pub fn format_nat_summary(
+    nat_type: &str,
+    port_delta: Option<i16>,
+    filtering: Option<&str>,
+) -> String {
+    let type_key = nat_type.trim().to_ascii_lowercase();
+    let filter_key = filtering
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let filter_label = match filter_key.as_str() {
+        "endpoint_independent" => Some("过滤: 端点独立"),
+        "port_independent" => Some("过滤: 非端口受限"),
+        "address_port_dependent" => Some("过滤: 端口受限"),
+        _ => None,
+    };
+
+    if type_key.is_empty() {
+        return match filter_label {
+            Some(f) => format!("未知 · {f}"),
+            None => "--".to_string(),
+        };
+    }
+
+    let mut base = match type_key.as_str() {
+        "public" => "公网直连",
+        "cone_verified" => "已验证锥形",
+        "cone_unverified" | "cone" => "未验证锥形",
+        "adm_seq" => "地址相关顺序对称",
+        "adm_random" => "地址相关随机对称",
+        "apdm_seq" | "symmetric_seq" => "顺序对称",
+        "apdm_random" | "symmetric_random" => "随机对称",
+        "udp_blocked" => "UDP 受阻",
+        _ => "未知",
+    }
+    .to_string();
+
+    if matches!(type_key.as_str(), "adm_seq" | "apdm_seq" | "symmetric_seq") {
+        if let Some(delta) = port_delta {
+            if delta >= 0 {
+                base.push_str(&format!(" Δ+{delta}"));
+            } else {
+                base.push_str(&format!(" Δ{delta}"));
+            }
+        }
+    }
+
+    match filter_label {
+        Some(f) => format!("{base} · {f}"),
+        None => base,
+    }
+}
+
+/// 按 Unicode 字符数安全截断诊断文本，超出部分以省略号收尾。
+fn truncate_diag_text(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1).max(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// 格式化单个建连/复探阶段条目（阶段名称与耗时）。
+fn format_diag_stage_entry(stage: &str, elapsed_ms: u64) -> Option<String> {
+    let raw = stage.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let label = match raw.to_ascii_lowercase().as_str() {
+        "lan" => "LAN",
+        "udp_p2p" => "UDP P2P",
+        "tcp_p2p" => "TCP P2P",
+        "relay" => "中继",
+        "reprobe" => "复探",
+        "signal" => "信令",
+        _ => raw,
+    };
+    Some(format!("{label} {elapsed_ms}ms"))
+}
+
+/// 生成直连诊断行展示文案与完整悬停提示 `(text, tooltip)`。
+pub fn format_direct_diag_summary(diag: &NetworkDiagnostics) -> (String, String) {
+    let reasons: Vec<&str> = diag
+        .direct_fail_reasons
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let format_reasons = || -> (String, String) {
+        let full_title = reasons.join("；");
+        let concise = if reasons.len() == 1 {
+            truncate_diag_text(reasons[0], 32)
+        } else {
+            format!(
+                "{} 等{}项",
+                truncate_diag_text(reasons[0], 22),
+                reasons.len()
+            )
+        };
+        (concise, full_title)
+    };
+
+    let transport_lower = diag
+        .active_transport
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_direct_transport = transport_lower.contains("lan") || transport_lower.contains("p2p");
+
+    let last_failed = diag
+        .stages
+        .iter()
+        .rev()
+        .find(|st| !st.outcome.trim().eq_ignore_ascii_case("in_progress"))
+        .is_some_and(|st| st.outcome.trim().eq_ignore_ascii_case("failed"));
+
+    if !reasons.is_empty() && (!is_direct_transport || last_failed) {
+        return format_reasons();
+    }
+
+    let chosen_ok = diag
+        .stages
+        .iter()
+        .rev()
+        .find(|st| {
+            st.outcome.trim().eq_ignore_ascii_case("ok")
+                && !st.stage.trim().is_empty()
+                && !st.stage.trim().eq_ignore_ascii_case("signal")
+        })
+        .or_else(|| {
+            diag.stages
+                .iter()
+                .rev()
+                .find(|st| st.outcome.trim().eq_ignore_ascii_case("ok"))
+        });
+
+    if let Some(ok_stage) = chosen_ok {
+        let stage_text = format_diag_stage_entry(&ok_stage.stage, ok_stage.elapsed_ms)
+            .unwrap_or_else(|| "--".into());
+        let mut chain_parts = Vec::with_capacity(diag.stages.len());
+        for st in &diag.stages {
+            let Some(mut entry) = format_diag_stage_entry(&st.stage, st.elapsed_ms) else {
+                continue;
+            };
+            let out_lower = st.outcome.trim().to_ascii_lowercase();
+            if out_lower == "failed" {
+                entry.push_str("(失败)");
+            } else if out_lower == "skipped" {
+                entry.push_str("(跳过)");
+            }
+            chain_parts.push(entry);
+        }
+        return (stage_text, chain_parts.join(" → "));
+    }
+
+    if !reasons.is_empty() {
+        return format_reasons();
+    }
+
+    ("--".to_string(), String::new())
+}
+
 /// 四段式网络与媒体详情浮层渲染模型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkPopoverModel {
@@ -1173,6 +1345,10 @@ pub struct NetworkPopoverModel {
     pub channel_text: String,
     pub remote_ip_text: String,
     pub local_ip_text: String,
+    pub self_nat_text: String,
+    pub peer_nat_text: String,
+    pub direct_diag_text: String,
+    pub direct_diag_tooltip: String,
     pub client_ver_text: String,
     pub client_os_text: String,
     pub hw_codec_text: String,
@@ -1180,11 +1356,12 @@ pub struct NetworkPopoverModel {
     pub capture_text: String,
 }
 
-/// 根据当前会话视图、HUD 快照与画质状态组装 4 段式网络/媒体详情面板。
+/// 根据当前会话视图、HUD 快照、画质状态与网络诊断信息组装 4 段式网络/媒体详情面板。
 pub fn build_network_popover_model(
     view: &SessionView,
     hud: Option<&HudSnapshot>,
     quality: &QualityState,
+    net_diag: Option<&NetworkDiagnostics>,
     seen_connected: bool,
 ) -> NetworkPopoverModel {
     let (connected, ended, transport, mtls, backend, local_ip, remote_ip) = match view {
@@ -1222,6 +1399,31 @@ pub fn build_network_popover_model(
             .unwrap_or("--")
             .to_string()
     };
+    let (self_nat_text, peer_nat_text, direct_diag_text, direct_diag_tooltip) = match net_diag {
+        Some(diag) => {
+            let (diag_text, diag_tip) = format_direct_diag_summary(diag);
+            (
+                format_nat_summary(
+                    &diag.self_nat_type,
+                    diag.self_nat_port_delta,
+                    diag.self_nat_filtering.as_deref(),
+                ),
+                format_nat_summary(
+                    &diag.peer_nat_type,
+                    diag.peer_nat_port_delta,
+                    diag.peer_nat_filtering.as_deref(),
+                ),
+                diag_text,
+                diag_tip,
+            )
+        }
+        None => (
+            "--".to_string(),
+            "--".to_string(),
+            "--".to_string(),
+            String::new(),
+        ),
+    };
     let tag = codec_hud_tag(quality.codec.as_deref());
     NetworkPopoverModel {
         level,
@@ -1244,6 +1446,10 @@ pub fn build_network_popover_model(
         channel_text: format_encrypted_channel(transport, mtls),
         remote_ip_text: or_dash(remote_ip),
         local_ip_text: or_dash(local_ip),
+        self_nat_text,
+        peer_nat_text,
+        direct_diag_text,
+        direct_diag_tooltip,
         client_ver_text: format!("{} v{}", std::env::consts::OS, env!("CARGO_PKG_VERSION")),
         client_os_text: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
         hw_codec_text: format_hw_codec_label(quality.encoder_hardware, backend),
@@ -2493,7 +2699,7 @@ mod tests {
             fps: 90,
             ..Default::default()
         };
-        let model = build_network_popover_model(&view, Some(&hud), &q, true);
+        let model = build_network_popover_model(&view, Some(&hud), &q, None, true);
         assert_eq!(model.level, NetworkSignalLevel::Good);
         assert_eq!(model.channel_text, "UDP 局域网直连");
         assert_eq!(model.hw_codec_text, "硬编/硬解");
@@ -2560,14 +2766,127 @@ mod tests {
             display_hidpi: false,
         };
         let q = QualityState::default();
-        let live = build_network_popover_model(&view, Some(&hud), &q, true);
+        let live = build_network_popover_model(&view, Some(&hud), &q, None, true);
         assert_eq!(live.channel_text, "TCP P2P");
+        assert_eq!(live.self_nat_text, "--");
 
         let ended = SessionView::Ended("连接超时".into());
-        let never = build_network_popover_model(&ended, None, &q, false);
+        let never = build_network_popover_model(&ended, None, &q, None, false);
         assert_eq!(never.level, NetworkSignalLevel::Offline);
-        let dropped = build_network_popover_model(&ended, None, &q, true);
+        let dropped = build_network_popover_model(&ended, None, &q, None, true);
         assert_eq!(dropped.level, NetworkSignalLevel::Poor);
+    }
+
+    #[test]
+    fn network_diagnostics_does_not_override_view_and_formats_summaries() {
+        use rc_client_core::session_bridge::{NetworkDiagnostics, NetworkStageTiming};
+
+        let active_view = SessionView::Negotiated {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            backend: "MF".into(),
+            transport: "UDP P2P".into(),
+            mtls_active: true,
+            watch_only: false,
+            local_ip: Some("10.0.0.2".into()),
+            remote_ip: Some("10.0.0.3".into()),
+            peer_cert_fingerprint: None,
+        };
+        let diag = NetworkDiagnostics {
+            self_nat_type: "apdm_seq".into(),
+            self_nat_port_delta: Some(4),
+            self_nat_filtering: Some("address_port_dependent".into()),
+            peer_nat_type: "cone_verified".into(),
+            peer_nat_port_delta: Some(0),
+            peer_nat_filtering: Some("endpoint_independent".into()),
+            active_transport: Some("TCP Relay".into()),
+            stages: vec![
+                NetworkStageTiming {
+                    stage: "lan".into(),
+                    outcome: "failed".into(),
+                    elapsed_ms: 120,
+                    detail: None,
+                },
+                NetworkStageTiming {
+                    stage: "relay".into(),
+                    outcome: "ok".into(),
+                    elapsed_ms: 85,
+                    detail: None,
+                },
+            ],
+            direct_fail_reasons: vec![
+                "对端开启端口受限过滤且双端打洞窗口超时未收包导致无法直连".into(),
+                "UPnP 未映射".into(),
+            ],
+        };
+        assert_eq!(
+            view_state_of(
+                &SessionUpdate::NetworkDiagnostics(diag.clone()),
+                &active_view
+            ),
+            active_view
+        );
+        assert_eq!(
+            format_nat_summary("apdm_seq", Some(4), Some("address_port_dependent")),
+            "顺序对称 Δ+4 · 过滤: 端口受限"
+        );
+        assert_eq!(
+            format_nat_summary("cone_verified", Some(0), Some("endpoint_independent")),
+            "已验证锥形 · 过滤: 端点独立"
+        );
+        assert_eq!(format_nat_summary("", None, Some("unknown")), "--");
+        assert_eq!(
+            format_nat_summary("", None, Some("port_independent")),
+            "未知 · 过滤: 非端口受限"
+        );
+
+        let model = build_network_popover_model(
+            &active_view,
+            None,
+            &QualityState::default(),
+            Some(&diag),
+            true,
+        );
+        assert_eq!(model.self_nat_text, "顺序对称 Δ+4 · 过滤: 端口受限");
+        assert_eq!(model.peer_nat_text, "已验证锥形 · 过滤: 端点独立");
+        assert_eq!(
+            model.direct_diag_text,
+            "对端开启端口受限过滤且双端打洞窗口超时未收… 等2项"
+        );
+        assert_eq!(
+            model.direct_diag_tooltip,
+            "对端开启端口受限过滤且双端打洞窗口超时未收包导致无法直连；UPnP 未映射"
+        );
+
+        let p2p_ok = NetworkDiagnostics {
+            active_transport: Some("UDP P2P".into()),
+            stages: vec![
+                NetworkStageTiming {
+                    stage: "signal".into(),
+                    outcome: "ok".into(),
+                    elapsed_ms: 40,
+                    detail: None,
+                },
+                NetworkStageTiming {
+                    stage: "lan".into(),
+                    outcome: "skipped".into(),
+                    elapsed_ms: 0,
+                    detail: None,
+                },
+                NetworkStageTiming {
+                    stage: "udp_p2p".into(),
+                    outcome: "ok".into(),
+                    elapsed_ms: 155,
+                    detail: None,
+                },
+            ],
+            direct_fail_reasons: vec!["某条历史干扰原因".into()],
+            ..Default::default()
+        };
+        let (ok_text, ok_tip) = format_direct_diag_summary(&p2p_ok);
+        assert_eq!(ok_text, "UDP P2P 155ms");
+        assert_eq!(ok_tip, "信令 40ms → LAN 0ms(跳过) → UDP P2P 155ms");
     }
 
     #[test]

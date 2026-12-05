@@ -129,6 +129,8 @@ pub struct App {
     session: Option<ActiveSession>,
     session_view: SessionView,
     session_hud: Option<rc_client_core::hud::HudSnapshot>,
+    /// 低频网络与 NAT 诊断快照（独立缓存，不写入 `session_view`，重连或结束会话时清空）。
+    session_net_diag: Option<rc_client_core::session_bridge::NetworkDiagnostics>,
     /// 被控端锁屏 / 熄屏导致画面挂起时的提示；画面正常为 `None`。
     host_screen_hint: Option<&'static str>,
     /// 设置页「被控验证方式」当前记着的模式；用来区分用户操作与载入设置时的拨动。
@@ -440,6 +442,7 @@ impl App {
             session: None,
             session_view: SessionView::Idle,
             session_hud: None,
+            session_net_diag: None,
             host_screen_hint: None,
             host_verify_mode: None,
             quality: sess::QualityState::default(),
@@ -1341,14 +1344,18 @@ impl App {
         Ok(())
     }
 
-    /// 给元素挂悬停提示：给会省略的文字（长邮箱、长错误信息）留一个看全的地方。
+    /// 给元素挂悬停提示：给会省略的文字（长邮箱、长错误信息）留一个看全的地方；空文本时清除提示。
     pub(crate) fn tooltip(&self, name: &str, text: &str) -> Result<()> {
         let element: UIElement = self.find(name)?;
-        ToolTipService::SetToolTip(
-            &element,
-            windows::Foundation::PropertyValue::CreateString(HSTRING::from(text))?,
-        )
-        .ctx(|| format!("设置 {name} 提示"))
+        if text.is_empty() {
+            ToolTipService::SetToolTip(&element, None).ctx(|| format!("清除 {name} 提示"))
+        } else {
+            ToolTipService::SetToolTip(
+                &element,
+                windows::Foundation::PropertyValue::CreateString(HSTRING::from(text))?,
+            )
+            .ctx(|| format!("设置 {name} 提示"))
+        }
     }
 
     fn set_busy(&mut self, busy: bool) -> Result<()> {
@@ -1540,6 +1547,7 @@ impl App {
                                 "正在建立媒体通道…".to_string()
                             });
                             self.session_hud = None;
+                            self.session_net_diag = None;
                             self.session_started_tick = self.tick;
                             self.session_ended_busy_controlled = false;
                             self.session_preempted = false;
@@ -2086,6 +2094,26 @@ impl App {
                 hud_dirty = true;
                 self.sync_net_signal_icon();
                 let _ = self.sync_session_timer();
+                if self
+                    .find_opt::<windows::UI::Xaml::UIElement>("NetDetailPopoverOverlay")
+                    .and_then(|e| e.Visibility().ok())
+                    == Some(windows::UI::Xaml::Visibility::Visible)
+                {
+                    let _ = self.render_net_detail_popover();
+                }
+            }
+            if let SessionUpdate::NetworkDiagnostics(diag) = &update {
+                self.session_net_diag = Some(diag.clone());
+                if self
+                    .find_opt::<windows::UI::Xaml::UIElement>("NetDetailPopoverOverlay")
+                    .and_then(|e| e.Visibility().ok())
+                    == Some(windows::UI::Xaml::Visibility::Visible)
+                {
+                    let _ = self.render_net_detail_popover();
+                }
+            }
+            if matches!(update, SessionUpdate::Reconnecting { .. }) {
+                self.session_net_diag = None;
                 if self
                     .find_opt::<windows::UI::Xaml::UIElement>("NetDetailPopoverOverlay")
                     .and_then(|e| e.Visibility().ok())
