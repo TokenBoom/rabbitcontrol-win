@@ -158,13 +158,6 @@ impl App {
     }
 
     pub(crate) fn on_session_key(&mut self, event: SessionKeyEvent) -> Result<()> {
-        // 关闭确认卡片开着：按键不发远端，Esc = 继续连接
-        if self.session_close_prompt {
-            if event.pressed && event.key == VirtualKey::Escape {
-                self.hide_session_close_prompt()?;
-            }
-            return Ok(());
-        }
         // S2/S4 模态弹窗或气泡开启时，Esc 本地消费关闭
         if event.pressed && event.key == VirtualKey::Escape {
             let mut consumed = false;
@@ -295,14 +288,21 @@ impl App {
     /// 等待中的自动重连提前到下一拍。断网不触发；恢复联网立即触发；抖动按 3 秒
     /// 冷却窗合并（`rc_appcore::net_debounce`）。走到下面的一定是「现在有路由」。
     pub(crate) fn on_network_changed(&mut self) -> Result<()> {
-        let online = rc_win32core::net::default_route_interface().is_some();
-        if !self
+        let fingerprint = rc_appcore::net_debounce::capture_network_fingerprint();
+        let has_connectivity = fingerprint.has_connectivity();
+        let triggered = self
             .net_debounce
-            .should_trigger(online, std::time::Instant::now())
-        {
+            .should_trigger_fingerprint(fingerprint, std::time::Instant::now());
+        if !has_connectivity {
+            // 断网时立即清空局域网缓存，避免下次恢复前误连旧网段地址
+            self.runtime.clear_and_refresh_lan();
             return Ok(());
         }
-        tracing::info!("[net] 系统网络变化：信令快重连与活跃会话复探");
+        if !triggered {
+            return Ok(());
+        }
+        tracing::info!("[net] 系统网络变化：信令快重连、LAN 刷新与活跃会话复探");
+        self.runtime.clear_and_refresh_lan();
         if let Some(client) = self.runtime.signal_client() {
             client.trigger_reconnect("network_route_changed");
         }
@@ -350,7 +350,6 @@ impl App {
         let _ = self.dismiss_session_popovers();
         let _ = self.sync_session_timer();
         let _ = self.render_display_tabs();
-        let _ = self.sync_stage_conn_mode_buttons();
         let _ = self.sync_security_popover_ui();
         if let Some(host) = self.session_host.as_ref() {
             host.set_title(&format!("{title} - RabbitControl 远程"));
@@ -411,44 +410,18 @@ impl App {
         let (maximized, fullscreen) = state;
         let button: Control = self.find("SessionMaximize")?;
         button.SetIsEnabled(!fullscreen)?;
-        // 放大 ↔ 还原两个图标，名字也跟着换，读屏软件才说得对
-        self.set_icon(
-            "SessionMaximizeGlyph",
-            if maximized { "minimize" } else { "maximize" },
-        )?;
-        let name = HSTRING::from(if maximized { "还原" } else { "最大化" });
+        // 放大 ↔ 还原两个图标，读屏名字与悬停提示一并同步
+        let icon = if maximized {
+            "window-restore"
+        } else {
+            "window-maximize"
+        };
+        let label = if maximized { "还原" } else { "最大化" };
+        self.set_icon("SessionMaximizeGlyph", icon)?;
+        let name = HSTRING::from(label);
         windows::UI::Xaml::Automation::AutomationProperties::SetName(&button, name)?;
+        self.tooltip("SessionMaximize", label)?;
         Ok(())
-    }
-
-    /// 用户点了会话窗口的关闭（窗口按钮 / Alt+F4 / 任务栏）：弹应用内的确认卡片。
-    /// 卡片已经开着（比如连按两次 Alt+F4）就不再重放入场动效。
-    pub(crate) fn show_session_close_prompt(&mut self) -> Result<()> {
-        if self.session_host.is_none() || self.session_close_prompt {
-            return Ok(());
-        }
-        self.session_close_prompt = true;
-        // 「断开后锁定远程屏幕」开着的话提前说一声，免得用户以为是自己把远端锁了。
-        // 仅观看的会话没有控制权，不会去锁（和 macOS 一致），也就不用说
-        let lock_on_exit = self.prefs.lock().unwrap().lock_on_exit
-            && self
-                .session
-                .as_ref()
-                .map_or(true, |active| !active.watch_only);
-        self.set_visible("SessionCloseLockNote", lock_on_exit)?;
-        self.set_visible("SessionCloseOverlay", true)?;
-        self.play_named("SessionCloseCardIn");
-        Ok(())
-    }
-
-    /// 收起关闭确认卡片（「继续连接」或 Esc）。
-    pub(crate) fn hide_session_close_prompt(&mut self) -> Result<()> {
-        if !self.session_close_prompt {
-            return Ok(());
-        }
-        self.session_close_prompt = false;
-        crate::ui::session_window::cancel_close_prompt();
-        self.set_visible("SessionCloseOverlay", false)
     }
 
     /// 设置页「静止画面无损文字锐化」开关（core v0.2.17）：记进偏好，下次连接沿用；会话进行
@@ -553,7 +526,6 @@ impl App {
         }
         // 先撤掉系统网络变化监听：它的回调还挂着往事件通道发消息，得赶在界面框架收尾之前
         self.net_monitor.take();
-        self.session_close_prompt = false;
         Ok(())
     }
 
@@ -799,18 +771,22 @@ impl App {
                 prefs.connection_mode,
             )
         };
+        let lan_direct_addrs =
+            if connection_mode == rc_client_core::app_prefs::ConnectionMode::TcpRelay {
+                Vec::new()
+            } else {
+                lan_code
+                    .map(|code| self.runtime.lookup_lan_addrs(code))
+                    .unwrap_or_default()
+            };
+        let lan_direct = lan_direct_addrs.first().map(ToString::to_string);
         sess::ConnectParams {
             password,
             watch_only,
             bitrate_bps: sess::bitrate_preset_to_bps(&bitrate_preset),
             fps: 60,
-            lan_direct: lan_code.and_then(|code| {
-                self.runtime
-                    .lan_peers()
-                    .iter()
-                    .find(|p| p.device_id.as_deref() == Some(code))
-                    .map(|p| p.addr.clone())
-            }),
+            lan_direct,
+            lan_direct_addrs,
             signal_client: self.runtime.signal_client(),
             encrypt_connection,
             // core v0.2.8：告诉被控端是谁在控制（设备码 + 计算机名）
@@ -975,7 +951,6 @@ impl App {
         self.session_ended_busy_controlled = false;
         self.session_view = SessionView::Ended("已取消连接".to_string());
         self.apply_session_view();
-        self.sync_stage_conn_mode_buttons()?;
         self.render_p2_session_bar()?;
         if self.page == super::super::Page::DeviceDetail {
             self.render_p1()?;
@@ -997,7 +972,6 @@ impl App {
                 ..Default::default()
             })
         })?;
-        self.sync_stage_conn_mode_buttons()?;
         let _ = self.set_combo_index(
             "DefaultConnModeBox",
             match mode {
@@ -1045,9 +1019,8 @@ impl App {
         Ok(())
     }
 
-    /// 舞台常驻「关闭窗口」或系统关闭：释放输入、停止会话并销毁独立窗口。
-    pub(crate) fn stage_close_action(&mut self) -> Result<()> {
-        self.session_close_prompt = false;
+    /// 断开并关闭会话窗口：释放输入、按设置决定是否锁屏并销毁独立窗口。
+    pub(crate) fn stage_close_action(&mut self, apply_lock_on_exit: bool) -> Result<()> {
         self.pending_tool_tab = None;
         self.release_pressed_input();
         self.manual_disconnect = true;
@@ -1056,7 +1029,12 @@ impl App {
             cancel.store(true, Ordering::Relaxed);
         }
         self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
+        let lock_on_exit = apply_lock_on_exit && self.prefs.lock().unwrap().lock_on_exit;
         if let Some(active) = self.session.take() {
+            // 仅观看的会话没有控制权，不锁定远端屏幕（与 macOS 一致）
+            if lock_on_exit && !active.watch_only {
+                active.handle.request_lock_on_disconnect();
+            }
             sess::disconnect(&active.handle);
         }
         if let Some(host) = self.session_host.take() {
@@ -1197,7 +1175,6 @@ impl App {
                 let _ = self.set_visible("SessionReconnect", false);
                 let _ = self.set_visible("SessionConnectingActions", false);
                 let _ = self.set_visible("SessionReconnectingActions", false);
-                let _ = self.set_visible("SessionEndedPanel", false);
                 let _ = self.set_visible("SessionToolsOnlyCard", false);
                 let _ = self.set_visible("SessionOverlayDesc", false);
                 let _ = self.set_visible("SessionHudPanel", false);
@@ -1218,7 +1195,6 @@ impl App {
                 let _ = self.set_visible("SessionReconnect", false);
                 let _ = self.set_visible("SessionConnectingActions", true);
                 let _ = self.set_visible("SessionReconnectingActions", false);
-                let _ = self.set_visible("SessionEndedPanel", false);
                 let _ = self.set_visible("SessionToolsOnlyCard", false);
                 let _ = self.set_visible("SessionOverlayDesc", false);
                 let _ = self.set_visible("SessionHudPanel", false);
@@ -1247,7 +1223,6 @@ impl App {
                 let _ = self.set_visible("SessionReconnect", false);
                 let _ = self.set_visible("SessionConnectingActions", false);
                 let _ = self.set_visible("SessionReconnectingActions", false);
-                let _ = self.set_visible("SessionEndedPanel", false);
                 let _ = self.set_visible("SessionOverlayDesc", false);
                 let _ = self.session_dot(ONLINE_DOT);
                 if is_tools_only {
@@ -1263,7 +1238,7 @@ impl App {
                     self.apply_hud();
                 }
             }
-            SessionView::Ended(reason) => {
+            SessionView::Ended(_) => {
                 let status_label = if target.is_empty() {
                     "已断开".to_string()
                 } else {
@@ -1278,7 +1253,6 @@ impl App {
                 if self.pending_reconnect_tick.is_some() {
                     let _ = self.set_visible("SessionConnectingActions", false);
                     let _ = self.set_visible("SessionReconnectingActions", true);
-                    let _ = self.set_visible("SessionEndedPanel", false);
                     let _ = self.set_visible("SessionReconnect", false);
                     let _ = self.set_visible("SessionOverlayDesc", false);
                     let current = self.session_overlay_text();
@@ -1289,44 +1263,12 @@ impl App {
                     };
                     self.set_session_overlay(label, true);
                 } else {
-                    let title = if self.session_ended_busy_controlled {
-                        "目标设备正在被控制"
-                    } else if self.session_preempted {
-                        "当前会话已被其他设备接管"
-                    } else {
-                        "远程连接已断开"
-                    };
-                    self.set_session_overlay(title, false);
-                    let trimmed = reason.trim();
-                    let _ = self.label("SessionOverlayDesc", trimmed);
-                    let _ = self.set_visible("SessionOverlayDesc", !trimmed.is_empty());
+                    // 断线且不再自动重连：会话由调用方直接断开并关窗，这里只把面板收干净
                     let _ = self.set_visible("SessionConnectingActions", false);
                     let _ = self.set_visible("SessionReconnectingActions", false);
-                    let _ = self.set_visible("SessionEndedPanel", true);
-                    let show_conn_mode = self
-                        .last_connect_target
-                        .as_ref()
-                        .map_or(true, |t| t.1.is_none());
-                    let _ = self.set_visible("StageConnModeWrap", show_conn_mode);
-                    let _ = self.sync_stage_conn_mode_buttons();
-                    let action_text = if self.session_ended_busy_controlled {
-                        "接管设备"
-                    } else if self.session_preempted {
-                        "重新接管"
-                    } else {
-                        "重新连接"
-                    };
-                    if let Some(btn) = self.find_opt::<windows::UI::Xaml::Controls::ContentControl>(
-                        "StageReconnectBtn",
-                    ) {
-                        if let Ok(prop) = windows::Foundation::PropertyValue::CreateString(
-                            HSTRING::from(action_text),
-                        ) {
-                            let _ = btn.SetContent(&prop);
-                        }
-                    }
-                    let _ = self.set_visible("SessionReconnect", true);
-                    let _ = self.tooltip("SessionReconnect", action_text);
+                    let _ = self.set_visible("SessionReconnect", false);
+                    let _ = self.set_visible("SessionOverlayDesc", false);
+                    self.set_session_overlay("", false);
                 }
             }
         }

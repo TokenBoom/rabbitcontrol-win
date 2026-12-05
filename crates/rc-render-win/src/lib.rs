@@ -3,6 +3,14 @@
 //! 解码输出 NV12 纹理 → 双 SRV → BT.709 shader → letterbox 上屏。
 //! 共享设备：全部资源创建在 [`rc_d3d11::SharedDevice`] 上。
 //!
+//! # 缩小必须预滤波
+//!
+//! 解码纹理只有一级 mip（`MipLevels: 1`），采样器是双线性：每个输出像素只取 2×2 纹素。
+//! 1:1 与放大时每个纹素都会被采到，只是插值；**缩小时超过 2× 就会漏采**——一个输出像素
+//! 本该覆盖的纹素有六成以上完全不参与，1～2 纹素宽的笔画随相位忽隐忽现，文字整体发糊。
+//! 着色器按「输出像素跨多少纹素」铺一层抽头网格，把足迹里的纹素全部取到；1:1 与放大是
+//! 单抽头，与逐纹素双线性等价。
+//!
 //! # 静止无损补丁（core v0.2.17）
 //!
 //! 被控端在画面静止约半秒后把文字、界面细节一小块一小块无损地补发过来（QOI），渲染器把
@@ -70,7 +78,7 @@ VSOut main(uint vid : SV_VertexID) {
 }
 ";
 
-/// 视频 → RGB（BT.709 有限范围）与亮度细节增强的公共函数，两个像素着色器共用。
+/// 视频 → RGB（BT.709 有限范围）、缩小预滤波与亮度细节增强的公共函数，两个像素着色器共用。
 const PS_VIDEO: &str = r"
 // 码流约定：BT.709 有限范围（与 macOS 被控端的 420v、Windows 采集端的
 // VideoProcessor 输出一致）。不展开 16-235 的话画面会发灰。
@@ -79,15 +87,73 @@ float video_luma(Texture2D y_tex, SamplerState s, float2 uv) {
     return (y_tex.SampleLevel(s, uv, 0).r - 16.0 / 255.0) * (255.0 / 219.0);
 }
 
-float3 video_rgb(Texture2D y_tex, Texture2D uv_tex, SamplerState s, float2 uv) {
-    float y = video_luma(y_tex, s, uv);
-    // UV 平面内存顺序是 [U, V]：采样后 c.x 是 U（Cb）、c.y 是 V（Cr）。
-    float2 c = (uv_tex.SampleLevel(s, uv, 0).rg - 0.5) * (255.0 / 224.0);
+// 抽头数上限（每个轴）：足迹再大也只铺 8×8，超过 8× 缩小时抽头间距才会大于 1 个纹素
+#define MAX_TAPS 8
+
+// 判定「不缩小」的容差：1:1 时每输出像素跨的纹素数是 1.0 上下的浮点噪声，照向上取整会铺出
+// 2×2 抽头，把本来逐纹素对得上的画面再抹一遍。取 0.05 与锐化幅度的起效点一致。
+#define FOOTPRINT_EPSILON 0.05
+
+// 足迹内按抽头网格取样：1:1 与放大（任一轴跨的纹素数 <= 1）走单抽头，与逐纹素双线性等价；
+// 缩小后每轴铺「跨的纹素数向上取整」个抽头，间距 <= 1 个纹素，足迹里的纹素全部参与。
+// 抽头偏移以「输出像素足迹」为单位：足迹中心在 uv，两端各占半个足迹。
+float2 footprint_tap(int ix, int iy, float2 taps, float2 per_px, float2 tex_size, float2 uv) {
+    float2 o = (float2(float(ix), float(iy)) + 0.5) / taps - 0.5;
+    return uv + o * per_px / tex_size;
+}
+
+bool footprint_is_single(float2 per_px) {
+    return per_px.x <= 1.0 + FOOTPRINT_EPSILON && per_px.y <= 1.0 + FOOTPRINT_EPSILON;
+}
+
+float luma_footprint(Texture2D y_tex, SamplerState s, float2 uv, float2 per_px, float2 tex_size) {
+    if (footprint_is_single(per_px)) {
+        return video_luma(y_tex, s, uv);
+    }
+    float2 taps = clamp(ceil(per_px), 1.0, float(MAX_TAPS));
+    float sum = 0.0;
+    for (int iy = 0; iy < int(taps.y); ++iy) {
+        for (int ix = 0; ix < int(taps.x); ++ix) {
+            sum += video_luma(y_tex, s, footprint_tap(ix, iy, taps, per_px, tex_size, uv));
+        }
+    }
+    return sum / (taps.x * taps.y);
+}
+
+float3 yuv_to_rgb(float y, float2 c) {
     float3 rgb;
     rgb.r = y + 1.5748 * c.y;
     rgb.g = y - 0.1873 * c.x - 0.4681 * c.y;
     rgb.b = y + 1.8556 * c.x;
     return saturate(rgb);
+}
+
+float3 video_rgb(Texture2D y_tex, Texture2D uv_tex, SamplerState s, float2 uv) {
+    float y = video_luma(y_tex, s, uv);
+    // UV 平面内存顺序是 [U, V]：采样后 c.x 是 U（Cb）、c.y 是 V（Cr）。
+    float2 c = (uv_tex.SampleLevel(s, uv, 0).rg - 0.5) * (255.0 / 224.0);
+    return yuv_to_rgb(y, c);
+}
+
+// 亮度与色度各自在足迹内平均后再转 RGB：色度本来就只有一半分辨率，一起平均不额外变糊。
+float3 rgb_footprint(
+    Texture2D y_tex, Texture2D uv_tex, SamplerState s,
+    float2 uv, float2 per_px, float2 tex_size
+) {
+    if (footprint_is_single(per_px)) {
+        return video_rgb(y_tex, uv_tex, s, uv);
+    }
+    float2 taps = clamp(ceil(per_px), 1.0, float(MAX_TAPS));
+    float y = 0.0;
+    float2 c = 0.0;
+    for (int iy = 0; iy < int(taps.y); ++iy) {
+        for (int ix = 0; ix < int(taps.x); ++ix) {
+            float2 t = footprint_tap(ix, iy, taps, per_px, tex_size, uv);
+            y += video_luma(y_tex, s, t);
+            c += (uv_tex.SampleLevel(s, t, 0).rg - 0.5) * (255.0 / 224.0);
+        }
+    }
+    return yuv_to_rgb(y / (taps.x * taps.y), c / (taps.x * taps.y));
 }
 
 float luma709(float3 rgb) {
@@ -135,6 +201,29 @@ VIDEO
 float4 main(PSIn i) : SV_Target {
     float2 uv = i.uv;
     SETUP
+    float3 rgb = rgb_footprint(texY, texUV, samp, uv, per_px, tex_size);
+    float lc = luma_footprint(texY, samp, uv, per_px, tex_size);
+    float lb = 0.25 * (
+        luma_footprint(texY, samp, uv + dx, per_px, tex_size) +
+        luma_footprint(texY, samp, uv - dx, per_px, tex_size) +
+        luma_footprint(texY, samp, uv + dy, per_px, tex_size) +
+        luma_footprint(texY, samp, uv - dy, per_px, tex_size));
+    return float4(sharpen_rgb(rgb, lc, lb, sharpen), 1.0);
+}
+";
+
+/// 不带足迹滤波的版本：缩小时每输出像素只取 2×2 纹素。只给实测用例做对照用，
+/// 着色器文本与 [`PS_NV12_SRC`] 的差别仅在采样函数。
+#[cfg(test)]
+const PS_NV12_SINGLE_TAP_SRC: &str = r"
+Texture2D texY  : register(t0);
+Texture2D texUV : register(t1);
+SamplerState samp : register(s0);
+struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+VIDEO
+float4 main(PSIn i) : SV_Target {
+    float2 uv = i.uv;
+    SETUP
     float3 rgb = video_rgb(texY, texUV, samp, uv);
     float lc = video_luma(texY, samp, uv);
     float lb = 0.25 * (
@@ -168,7 +257,7 @@ float composite_luma(Texture2D y_tex, Texture2D still_tex, SamplerState s, float
 float4 main(PSIn i) : SV_Target {
     float2 uv = i.uv;
     SETUP
-    float3 rgb = video_rgb(texY, texUV, samp, uv);
+    float3 rgb = rgb_footprint(texY, texUV, samp, uv, per_px, tex_size);
     float4 still = texStill.SampleLevel(samp, uv, 0);
     if (still.a > 0.0) {
         rgb = lerp(rgb, saturate(still.rgb / still.a), still.a);
@@ -224,6 +313,12 @@ pub struct RendererWin {
     blank: ID3D11ShaderResourceView,
     /// 渲染层无锁诊断计数器（core v0.2.26：1 秒帧级对账调试日志）。
     diag: Arc<RenderDiagCounters>,
+    /// 单抽头的像素着色器（不带足迹滤波），供实测用例与它对照。
+    #[cfg(test)]
+    ps_single_tap: ID3D11PixelShader,
+    /// 绘制时强制走单抽头着色器；只有实测用例打开。
+    #[cfg(test)]
+    force_single_tap: bool,
 }
 
 unsafe impl Send for RendererWin {}
@@ -253,6 +348,8 @@ impl RendererWin {
         let vs = compile_vs(&device)?;
         let ps = compile_ps(&device, PS_NV12_SRC)?;
         let ps_still = compile_ps(&device, PS_NV12_STILL_SRC)?;
+        #[cfg(test)]
+        let ps_single_tap = compile_ps(&device, PS_NV12_SINGLE_TAP_SRC)?;
         let sampler = create_sampler(&device)?;
         let blank = create_blank_srv(&device)?;
 
@@ -273,9 +370,19 @@ impl RendererWin {
             still: None,
             blank,
             diag: Arc::new(RenderDiagCounters::default()),
+            #[cfg(test)]
+            ps_single_tap,
+            #[cfg(test)]
+            force_single_tap: false,
         };
         r.setup_states();
         Ok(r)
+    }
+
+    /// 让绘制走单抽头着色器（改动之前的纯双线性路径），供实测用例对照。
+    #[cfg(test)]
+    fn force_single_tap_for_test(&mut self) {
+        self.force_single_tap = true;
     }
 
     fn setup_states(&self) {
@@ -402,8 +509,17 @@ impl RendererWin {
             self.context
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.context.VSSetShader(&self.vs, None);
-            self.context
-                .PSSetShader(if with_still { &self.ps_still } else { &self.ps }, None);
+            #[cfg(test)]
+            let ps = if self.force_single_tap {
+                &self.ps_single_tap
+            } else if with_still {
+                &self.ps_still
+            } else {
+                &self.ps
+            };
+            #[cfg(not(test))]
+            let ps = if with_still { &self.ps_still } else { &self.ps };
+            self.context.PSSetShader(ps, None);
             self.context
                 .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             self.context.PSSetShaderResources(
@@ -1876,13 +1992,191 @@ mod tests {
         );
         assert!(up[6] <= 5, "放大时黑条中心该是纯黑：{}", up[6]);
 
-        // 缩小到 0.67×：只做双线性时这一格大约 195 / 63，锐化后要更陡
+        // 缩小到 0.67×（每个输出像素跨 1.5 个纹素）：双线性已经取得到全部条纹，足迹滤波只是
+        // 把边缘抹平一点——这一档不该有净收益，量出来只是如实记录
         let down = scanline(&bars, (213, 120), 60);
+        eprintln!("缩小 0.67× 边缘两格：{} / {}", down[5], down[1]);
         assert!(
-            down[5] >= 205 && down[1] <= 58,
-            "缩小后边缘该更陡：{} / {}（双线性大约 195 / 63）",
+            down[5] >= 180 && down[1] <= 80,
+            "缩小 0.67× 的边缘应落在双线性与足迹滤波之间：{} / {}",
             down[5],
             down[1]
+        );
+    }
+
+    /// 实机：缩小超过 2× 时，1 纹素宽的竖线在双线性下会漏采（某些相位整条消失），
+    /// 足迹滤波必须把它采到。
+    ///
+    /// 画面是「每隔 16 列一条 1 纹素宽的白线」，缩到 1/2.5×（128×72）：每个输出像素本该覆盖
+    /// 2.5×2.5 个纹素，双线性只取 2×2 —— 白线落在两个取样点之间时整条不出现。
+    /// `cargo test -p rc-render-win footprint_catches_thin -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn footprint_catches_thin_lines_that_bilinear_drops() {
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
+            D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING,
+        };
+
+        let _gpu = lock_gpu();
+        let shared = SharedDevice::get().expect("D3D11");
+        let mut renderer = RendererWin::new(None).expect("离屏交换链");
+        let (width, height) = (320u32, 180u32);
+        let device = shared.device();
+
+        let describe = |usage, bind: u32, cpu: u32, (w, h): (u32, u32)| D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            MiscFlags: 0,
+        };
+        let (out_w, out_h) = (128u32, 72u32);
+        let mut target = None;
+        let mut staging = None;
+        unsafe {
+            device
+                .CreateTexture2D(
+                    &describe(
+                        D3D11_USAGE_DEFAULT,
+                        D3D11_BIND_RENDER_TARGET.0 as u32,
+                        0,
+                        (out_w, out_h),
+                    ),
+                    None,
+                    Some(&mut target),
+                )
+                .expect("建离屏目标");
+            device
+                .CreateTexture2D(
+                    &describe(
+                        D3D11_USAGE_STAGING,
+                        0,
+                        D3D11_CPU_ACCESS_READ.0 as u32,
+                        (out_w, out_h),
+                    ),
+                    None,
+                    Some(&mut staging),
+                )
+                .expect("建暂存");
+        }
+        let target = target.expect("离屏目标");
+        let staging = staging.expect("暂存");
+        let mut rtv = None;
+        unsafe { device.CreateRenderTargetView(&target, None, Some(&mut rtv)) }
+            .expect("建渲染目标视图");
+        let rtv = rtv.expect("渲染目标视图");
+
+        // 每隔 16 列一条 1 纹素宽的白线（Y = 235），其余 Y = 16
+        let texture = shared
+            .create_nv12_texture(width, height)
+            .expect("NV12 纹理");
+        let mut plane = Vec::with_capacity((width * height * 3 / 2) as usize);
+        for _ in 0..height {
+            for col in 0..width {
+                plane.push(if col % 16 == 7 { 235u8 } else { 16u8 });
+            }
+        }
+        plane.resize((width * height * 3 / 2) as usize, 128);
+        let resource: ID3D11Resource = texture.clone().cast().expect("转资源");
+        unsafe {
+            shared
+                .context()
+                .UpdateSubresource(&resource, 0, None, plane.as_ptr().cast(), width, 0)
+        };
+        let frame = DecodedFrame {
+            texture: FrameTexture::D3D11(Interface::as_raw(&texture)),
+            decode_done_ts: Timestamp(0),
+            width,
+            height,
+        };
+        renderer.present(frame).expect("呈现");
+
+        // 同一帧画两遍：一遍走足迹滤波，一遍把它压回单抽头（即改动之前的双线性）
+        let scanline = |renderer: &mut RendererWin| -> Vec<u8> {
+            renderer.swap_size = (out_w, out_h);
+            let last = renderer.last_frame.as_ref().expect("有上一帧");
+            renderer.draw(
+                &rtv,
+                &[
+                    last.srvs[0].clone(),
+                    last.srvs[1].clone(),
+                    renderer.blank.clone(),
+                ],
+                false,
+                true,
+            );
+            let target_resource: ID3D11Resource = target.clone().cast().expect("转资源");
+            let staging_resource: ID3D11Resource = staging.clone().cast().expect("转资源");
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                shared
+                    .context()
+                    .CopyResource(&staging_resource, &target_resource);
+                shared
+                    .context()
+                    .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .expect("映射");
+            }
+            let pitch = mapped.RowPitch as usize;
+            let mut line = Vec::with_capacity(out_w as usize);
+            for x in 0..out_w as usize {
+                let at = 36 * pitch + x * 4;
+                // SAFETY: 映射期间可读，坐标在 128×72 内
+                let px: [u8; 3] = unsafe {
+                    std::slice::from_raw_parts((mapped.pData as *const u8).add(at), 3)
+                        .try_into()
+                        .unwrap()
+                };
+                line.push(px[1]);
+            }
+            unsafe { shared.context().Unmap(&staging_resource, 0) };
+            line
+        };
+
+        let footprint = scanline(&mut renderer);
+        eprintln!("足迹滤波：{footprint:?}");
+        eprintln!(
+            "足迹滤波亮峰（>= 30）个数 {}，峰值 {}",
+            footprint.iter().filter(|v| **v >= 30).count(),
+            footprint.iter().copied().max().unwrap_or(0)
+        );
+        assert!(
+            footprint.iter().filter(|v| **v >= 30).count() >= 20,
+            "足迹滤波漏采：20 条 1 纹素白线只剩 {} 条可见",
+            footprint.iter().filter(|v| **v >= 30).count()
+        );
+
+        // 压回单抽头：走的就是改动之前那条双线性路径
+        let mut single = RendererWin::new(None).expect("离屏交换链");
+        single
+            .present(DecodedFrame {
+                texture: FrameTexture::D3D11(Interface::as_raw(&texture)),
+                decode_done_ts: Timestamp(0),
+                width,
+                height,
+            })
+            .expect("呈现");
+        single.force_single_tap_for_test();
+        let bilinear = scanline(&mut single);
+        eprintln!("纯双线性：{bilinear:?}");
+        eprintln!(
+            "纯双线性亮峰（>= 30）个数 {}，峰值 {}",
+            bilinear.iter().filter(|v| **v >= 30).count(),
+            bilinear.iter().copied().max().unwrap_or(0)
+        );
+        assert!(
+            bilinear.iter().filter(|v| **v >= 30).count() < 20,
+            "单抽头也采全了 20 条：漏采假设不成立，这条测试没有意义"
         );
     }
 }

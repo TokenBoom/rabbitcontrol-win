@@ -434,6 +434,7 @@ impl App {
                 self.show_host_verify_mode(HostVerifyUiMode::ApprovalOnly)?;
                 if self.host_rt.handle.is_some() {
                     self.host_rt.set_password_mode(Some(String::new()));
+                    self.sync_lan_advertising();
                     self.refresh_host_code()?;
                 }
                 self.show_toast("已关闭访问密码，连接需经本机审批")
@@ -453,6 +454,7 @@ impl App {
                 self.show_host_verify_mode(HostVerifyUiMode::TempCode)?;
                 if self.host_rt.handle.is_some() {
                     self.host_rt.set_password_mode(None);
+                    self.sync_lan_advertising();
                     self.refresh_host_code()?;
                 }
                 self.show_toast("已切换为临时验证码")
@@ -487,6 +489,7 @@ impl App {
         self.sync_host_password_box(Some(&password))?;
         if self.host_rt.handle.is_some() {
             self.host_rt.set_password_mode(Some(password.clone()));
+            self.sync_lan_advertising();
             self.refresh_host_code()?;
         }
         Ok(())
@@ -501,6 +504,7 @@ impl App {
             return self.show_toast("当前不是临时验证码模式");
         }
         self.host_rt.set_password_mode(None);
+        self.sync_lan_advertising();
         self.refresh_host_code()?;
         self.show_toast("临时验证码已刷新，旧码立即作废")
     }
@@ -758,7 +762,6 @@ impl App {
                 ..Default::default()
             })
         })?;
-        let _ = self.sync_stage_conn_mode_buttons();
         self.show_toast("已保存默认连接模式")
     }
 

@@ -68,13 +68,12 @@ fn system_info() -> String {
         ProxyMode::None => "不使用".to_string(),
         ProxyMode::System => "跟随系统".to_string(),
         ProxyMode::Manual => format!(
-            "手动（{}://{}:{}）",
+            "手动（{}://{}）",
             proxy
                 .protocol
                 .map(|protocol| protocol.as_scheme())
                 .unwrap_or("http"),
-            proxy.host,
-            proxy.port
+            rc_client_core::server_config::format_host_port(&proxy.host, proxy.port)
         ),
     };
     format!(

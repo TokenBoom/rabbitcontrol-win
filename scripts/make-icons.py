@@ -8,7 +8,7 @@
 
 输入（按优先级合并，后者补充前者缺的）：
 - ../rabbitcontrol-macos/crates/rc-ui/ui/index.html、session.html 的 <symbol>
-- ../rabbitcontrol-macos/crates/rc-ui/ui/assets/js/*.js 里内联的 ICONS / ICON
+- ../rabbitcontrol-macos/crates/rc-ui/ui/assets/js/*.js 里内联的 ICON_SPECS
 - icons-extra.json：macOS 端没有、Windows 端语义上需要补充的 Lucide 图标
 
 产物：
@@ -70,7 +70,7 @@ MENU_PX = 16
 
 
 def attr_map(text: str) -> dict[str, str]:
-    return dict(re.findall(r'([a-zA-Z:-]+)="([^"]*)"', text))
+    return dict(re.findall(r'([a-zA-Z0-9:-]+)="([^"]*)"', text))
 
 
 def parse_symbols(html: str) -> dict[str, list[tuple[str, dict[str, str]]]]:
@@ -85,27 +85,25 @@ def parse_symbols(html: str) -> dict[str, list[tuple[str, dict[str, str]]]]:
     return out
 
 
-def parse_js_icons(js: str, var: str) -> dict[str, list[tuple[str, dict[str, str]]]]:
-    m = re.search(var + r"\s*=\s*\{(.*?)\n\s*\};", js, re.S)
+def parse_js_icons(js: str, var: str = "var ICON_SPECS") -> dict[str, list[tuple[str, dict[str, str]]]]:
+    m = re.search(re.escape(var) + r"\s*=\s*(\{.*?\n\s*\});", js, re.S)
     if not m:
         return {}
+    # 把 JS 对象字面量转成 JSON，跳过双引号串、单引号改双引号、键名补引号
+    pat = re.compile(r'"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\'|([a-zA-Z_][a-zA-Z0-9_-]*)\s*:')
+
+    def to_json(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return match.group(0)
+        if match.group(2) is not None:
+            return json.dumps(match.group(2).replace("\\'", "'"))
+        return f'"{match.group(3)}":'
+
+    data = json.loads(pat.sub(to_json, m.group(1)))
     out: dict[str, list[tuple[str, dict[str, str]]]] = {}
-    body = m.group(1)
-    # 键必须带引号或整体是一段标识符；值必须含 SVG 图元，否则是解析噪声
-    for km in re.finditer(
-        r'(?:"([a-zA-Z0-9_-]+)"|\'([a-zA-Z0-9_-]+)\'|([a-zA-Z][a-zA-Z0-9_-]*))\s*:\s*'
-        r'(?:\'((?:[^\'\\]|\\.)*)\'|"((?:[^"\\]|\\.)*)")',
-        body,
-        re.S,
-    ):
-        name = km.group(1) or km.group(2) or km.group(3)
-        raw = km.group(4) if km.group(4) is not None else km.group(5)
-        raw = raw.replace("\\'", "'").replace('\\"', '"')
-        if "<svg" not in raw and "<path" not in raw:
-            continue
-        items = []
-        for tm in re.finditer(r"<(path|rect|circle|line|polyline|polygon)\b([^>]*?)/?>", raw):
-            items.append((tm.group(1), attr_map(tm.group(2))))
+    for name, spec in data.items():
+        shapes = spec.get("shapes", []) if isinstance(spec, dict) else spec
+        items = [(tag, {str(k): str(v) for k, v in attrs.items()}) for tag, attrs in shapes]
         if items:
             out[camel_to_kebab(name)] = items
     return out
@@ -234,59 +232,52 @@ def items_to_paths(items: list[tuple[str, dict[str, str]]]) -> list[str]:
     return [d for d in out if d]
 
 
-def normalize(d: str) -> str:
-    """路径数据规范化：绝对坐标、紧凑分隔，供 XAML 直接消费。"""
-    p = SvgPath(d)
-    p.reify()
+def _emit_path(p: SvgPath, scale: float = 1.0, dx: float = 0.0, dy: float = 0.0) -> str:
+    """按平移后缩放的参数输出路径数据，避免缩放误伤弧线标志位。"""
+    tx = lambda x: fmt((x + dx) * scale)
+    ty = lambda y: fmt((y + dy) * scale)
     parts = []
     for seg in p:
         if isinstance(seg, Move):
-            parts.append(f"M{fmt(seg.end.x)} {fmt(seg.end.y)}")
+            parts.append(f"M{tx(seg.end.x)} {ty(seg.end.y)}")
         elif isinstance(seg, Line):
-            parts.append(f"L{fmt(seg.end.x)} {fmt(seg.end.y)}")
+            parts.append(f"L{tx(seg.end.x)} {ty(seg.end.y)}")
         elif isinstance(seg, Close):
             parts.append("Z")
         elif isinstance(seg, CubicBezier):
             parts.append(
-                "C"
-                + " ".join(
-                    fmt(v)
-                    for v in (
-                        seg.control1.x,
-                        seg.control1.y,
-                        seg.control2.x,
-                        seg.control2.y,
-                        seg.end.x,
-                        seg.end.y,
-                    )
-                )
+                f"C{tx(seg.control1.x)} {ty(seg.control1.y)} "
+                f"{tx(seg.control2.x)} {ty(seg.control2.y)} "
+                f"{tx(seg.end.x)} {ty(seg.end.y)}"
             )
         elif isinstance(seg, QuadraticBezier):
             parts.append(
-                "Q"
-                + " ".join(
-                    fmt(v)
-                    for v in (seg.control.x, seg.control.y, seg.end.x, seg.end.y)
-                )
+                f"Q{tx(seg.control.x)} {ty(seg.control.y)} {tx(seg.end.x)} {ty(seg.end.y)}"
             )
         elif isinstance(seg, Arc):
-            # XAML 路径迷你语言支持 A；弧的扫掠方向由 sweep 的正负决定
+            # XAML 路径 A 指令格式：A rx ry rotation large-arc-flag sweep-flag x y
             parts.append(
                 "A"
                 + " ".join(
-                    fmt(v)
-                    for v in (
-                        seg.rx,
-                        seg.ry,
-                        seg.get_rotation(),
-                        1 if seg.sweep > 0 else 0,
-                        1 if abs(seg.sweep) > math.pi else 0,
-                        seg.end.x,
-                        seg.end.y,
+                    (
+                        fmt(seg.rx * scale),
+                        fmt(seg.ry * scale),
+                        fmt(seg.get_rotation()),
+                        "1" if abs(seg.sweep) > math.pi else "0",
+                        "1" if seg.sweep > 0 else "0",
+                        tx(seg.end.x),
+                        ty(seg.end.y),
                     )
                 )
             )
     return "".join(parts)
+
+
+def normalize(d: str) -> str:
+    """路径数据规范化：绝对坐标、紧凑分隔，供 XAML 直接消费。"""
+    p = SvgPath(d)
+    p.reify()
+    return _emit_path(p)
 
 
 def bbox_of(d: str) -> tuple[float, float, float, float]:
@@ -428,12 +419,23 @@ def simplify(coords: list[tuple[float, float]], tol: float) -> list[tuple[float,
     return [p for p, k in zip(pts, keep) if k]
 
 
-def scale_d(d: str, k: float) -> str:
-    """缩放路径数据。填充轮廓全是 M/L/Z 折线，直接按坐标数值缩放。"""
-    def repl(m: re.Match[str]) -> str:
-        return fmt(float(m.group(0)) * k)
+def center_in_canvas(d: str, size: float = 24.0) -> str:
+    """将路径外接矩形平移到指定画布中心（用于本身不居中的实心品牌标）。"""
+    p = SvgPath(d)
+    p.reify()
+    xmin, ymin, xmax, ymax = p.bbox()
+    dx = size / 2.0 - (xmin + xmax) / 2.0
+    dy = size / 2.0 - (ymin + ymax) / 2.0
+    if abs(dx) < 1e-3 and abs(dy) < 1e-3:
+        return d
+    return _emit_path(p, dx=dx, dy=dy)
 
-    return re.sub(r"-?\d+(?:\.\d+)?", repl, d)
+
+def scale_d(d: str, k: float) -> str:
+    """按比例缩放路径坐标（实心图标含弧线指令，避免直接正则改写标志位）。"""
+    p = SvgPath(d)
+    p.reify()
+    return _emit_path(p, scale=k)
 
 
 def fmt(v: float) -> str:
@@ -453,14 +455,10 @@ def collect_sources() -> tuple[dict[str, list[tuple[str, dict[str, str]]]], set[
                 key = sid[2:] if sid.startswith("i-") else sid
                 src.setdefault(key, items)
     js_dir = MAC_UI / "assets" / "js"
-    for fn, var in (
-        ("overlay.js", "var ICONS"),
-        ("transfer-render.js", "var ICON"),
-        ("portmap.js", "var ICON"),
-    ):
+    for fn in ("overlay.js", "transfer-render.js", "portmap.js"):
         p = js_dir / fn
         if p.exists():
-            for key, items in parse_js_icons(p.read_text(encoding="utf-8"), var).items():
+            for key, items in parse_js_icons(p.read_text(encoding="utf-8")).items():
                 if len(key) > 1:
                     src.setdefault(key, items)
     if EXTRA.exists():
@@ -501,6 +499,8 @@ def main() -> int:
         if not ds:
             continue
         outline = " ".join(ds) if key in filled else stroke_to_fill(ds, STROKE / 2)
+        if key == "os-macos" and outline:
+            outline = center_in_canvas(outline)
         if not outline:
             print(f"  跳过 {key}：描边展开为空", file=sys.stderr)
             continue

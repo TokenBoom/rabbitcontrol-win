@@ -146,10 +146,9 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
     rc_client_core::proxy::set_global_proxy_config(prefs.proxy.clone());
     match rc_client_core::proxy::resolve_effective_proxy(&prefs.proxy) {
         Ok(Some(resolved)) => eprintln!(
-            "[probe] 出站代理：{}://{}:{}",
+            "[probe] 出站代理：{}://{}",
             resolved.protocol.as_scheme(),
-            resolved.host,
-            resolved.port
+            rc_client_core::server_config::format_host_port(&resolved.host, resolved.port)
         ),
         Ok(None) => eprintln!("[probe] 出站代理：不使用（直连）"),
         Err(err) => return Err(format!("代理配置无效：{err}")),
@@ -174,6 +173,7 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
         bitrate_bps: sess::bitrate_preset_to_bps("14m"),
         fps: start_fps,
         lan_direct: None,
+        lan_direct_addrs: Vec::new(),
         signal_client: runtime.signal_client(),
         // 探针自己登录签了设备证书：按默认设置走端到端加密
         encrypt_connection: true,

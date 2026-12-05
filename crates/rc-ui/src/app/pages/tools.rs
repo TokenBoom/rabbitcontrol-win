@@ -707,10 +707,13 @@ impl App {
             } else {
                 rule.name.clone()
             };
-            let detail = format!(
-                "{}:{} · 收 {} · 发 {}",
-                rule.target_addr,
+            let endpoint = rc_client_core::server_config::format_host_port(
+                &rule.target_addr,
                 rule.target_port,
+            );
+            let detail = format!(
+                "{} · 收 {} · 发 {}",
+                endpoint,
                 fmt_bytes(rule.bytes_rx),
                 fmt_bytes(rule.bytes_tx)
             );

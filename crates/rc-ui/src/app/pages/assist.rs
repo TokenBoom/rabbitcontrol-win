@@ -51,23 +51,12 @@ impl App {
 
     /// 计算本机可用于局域网直连的地址展示串；被控未开启或无活跃私网 IPv4 时返回 `None`。
     pub(crate) fn local_lan_listen_addr(&self) -> Option<String> {
-        self.host_rt.handle.as_ref()?;
-        let adapters = rc_win32core::net::discover_active_adapters();
-        let ip = adapters
-            .iter()
-            .filter(|a| !a.is_tunnel && a.is_physical_candidate)
-            .flat_map(|a| a.ipv4s.iter())
-            .chain(
-                adapters
-                    .iter()
-                    .filter(|a| !a.is_tunnel)
-                    .flat_map(|a| a.ipv4s.iter()),
-            )
-            .next()?;
-        Some(format!(
-            "{ip}:{}",
-            rc_appcore::host::DEFAULT_HOST_LISTEN.port()
-        ))
+        let handle = self.host_rt.handle.as_ref()?;
+        self.host_rt.display_addr.clone().or_else(|| {
+            Some(rc_client_core::host_bridge::format_display_addr(
+                handle.listen_addr(),
+            ))
+        })
     }
 
     /// 刷新 P2 本设备卡片的局域网直连地址提示行。

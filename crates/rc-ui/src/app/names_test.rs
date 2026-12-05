@@ -490,3 +490,36 @@ fn every_referenced_icon_exists() {
         missing.join("\n")
     );
 }
+
+/// 窗口标题栏的最小化 / 最大化按钮必须使用窗口控制图标，不能误用全屏缩放图标（Geo.minimize）。
+#[test]
+fn caption_buttons_use_window_control_icons() {
+    for line in MAIN_XAML
+        .lines()
+        .filter(|l| l.contains("x:Name=\"Minimize\"") || l.contains("x:Name=\"LoginMinimize\""))
+    {
+        assert!(
+            line.contains("Geo.window-minimize"),
+            "主窗口最小化按钮未使用横线图标：{line}"
+        );
+    }
+    for line in SESSION_XAML
+        .lines()
+        .filter(|l| l.contains("x:Name=\"SessionMinimize\""))
+    {
+        assert!(
+            line.contains("Geo.window-minimize"),
+            "会话窗口最小化按钮未使用横线图标：{line}"
+        );
+    }
+    assert!(
+        SESSION_XAML.contains("Geo.window-maximize"),
+        "会话窗口最大化按钮未使用窗口方框图标 Geo.window-maximize"
+    );
+    for name in ["window-minimize", "window-maximize", "window-restore"] {
+        assert!(
+            crate::ui::icons::geometry(name).is_some(),
+            "图标几何表缺少 {name}"
+        );
+    }
+}

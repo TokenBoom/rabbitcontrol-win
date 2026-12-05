@@ -24,10 +24,10 @@
 //!
 //! # 输出
 //!
-//! H.264 / HEVC 是 Annex-B（自带 `00 00 00 01` 起始码），AV1 是 OBU。是否关键帧先按码流
-//! 判定（解码端看的就是它），码流判不了看样本上的 `MFSampleExtension_VideoEncodePictureType`
-//! （见 [`detect_keyframe`]），都不行才回退到「本帧请求过 IDR」。首个输出之后编码器
-//! 可能要求更换输出类型（`MF_E_TRANSFORM_STREAM_CHANGE`），按它给的第一种设上再取。
+//! H.264 / HEVC 是 Annex-B（自带 `00 00 00 01` 起始码），AV1 是 OBU。H.264 / HEVC 一律以
+//! 码流中的图像切片判关键帧：若驱动把参数集等非图像数据和切片拆成多包输出，会自动合并到
+//! 图像切片再判定，绝不把纯参数集样本伪标为 IDR；AV1 判不出时回退样本图片类型。
+//! 首个输出之后编码器可能要求更换输出类型（`MF_E_TRANSFORM_STREAM_CHANGE`），按它给的第一种设上再取。
 //!
 //! # 闭合 GOP 与吞吐上限都按实测（core v0.2.15）
 //!
@@ -269,6 +269,8 @@ pub struct MfEncoder {
     queued_events: VecDeque<MF_EVENT_TYPE>,
     /// 上一次等输出超时：那份迟到的输出还没取走，下一帧编码前先丢弃。
     late_output_pending: bool,
+    /// 驱动单独先吐出的非图像前导数据（如参数集），等待拼接到下一个图像切片前。
+    pending_non_vcl_prefix: Vec<u8>,
     /// 输出样本由谁提供（见 [`OutputSample`]）。
     output_sample_mode: OutputSample,
     /// 调用方提供的输出样本与它的缓冲容量（按需创建、逐帧复用）。
@@ -1122,6 +1124,7 @@ impl MfEncoder {
                 codec,
                 queued_events: VecDeque::new(),
                 late_output_pending: false,
+                pending_non_vcl_prefix: Vec::new(),
                 output_sample_mode: OutputSample::MftAllocates,
                 output_sample: None,
                 mft,
@@ -1390,7 +1393,161 @@ struct TakenOutput {
     picture_type: Option<u32>,
 }
 
+/// 异步等待后续样本的结果：可取下一包输出，或驱动已请求下一帧输入。
+enum NextOutputWait {
+    HaveOutput,
+    NeedMoreInput,
+}
+
+/// 连续合并非图像样本的上限，防止异常驱动只吐参数集造成死循环。
+const MAX_CONSECUTIVE_NON_VCL: usize = 8;
+
+/// 非图像前缀的缓存上限（字节），超出时清空以免内存持续增长。
+const MAX_NON_VCL_PREFIX_BYTES: usize = 256 * 1024;
+
+/// 若先前的输出仅包含非图像前导数据，则将其拼接到新样本之前。
+fn merge_non_vcl_prefix(prefix: &mut Vec<u8>, data: Vec<u8>) -> Vec<u8> {
+    if prefix.is_empty() {
+        return data;
+    }
+    let mut merged = std::mem::take(prefix);
+    merged.extend_from_slice(&data);
+    merged
+}
+
 impl MfEncoder {
+    /// 取出纯非图像样本后，检测同一帧内是否紧跟下一包输出或需等待下一帧输入。
+    fn wait_next_output_or_need_input(&mut self, deadline: Instant) -> Result<NextOutputWait> {
+        let Some(events) = self.event_gen.clone() else {
+            return Ok(NextOutputWait::HaveOutput);
+        };
+        loop {
+            if let Some(position) = self
+                .queued_events
+                .iter()
+                .position(|kind| *kind == METransformHaveOutput)
+            {
+                self.queued_events.remove(position);
+                return Ok(NextOutputWait::HaveOutput);
+            }
+            loop {
+                match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(event) => {
+                        let kind = unsafe { event.GetType() }.map_err(mf_err("取事件类型失败"))?;
+                        let kind = MF_EVENT_TYPE(kind as i32);
+                        if kind == METransformHaveOutput {
+                            return Ok(NextOutputWait::HaveOutput);
+                        }
+                        self.queued_events.push_back(kind);
+                    }
+                    Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(err) => return Err(mf_err("事件等待失败")(err)),
+                }
+            }
+            // 保留已缓存的 NeedInput，留给下一帧入口配对输入阶段
+            if self.queued_events.contains(&METransformNeedInput) {
+                return Ok(NextOutputWait::NeedMoreInput);
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Timeout(EVENT_POLL));
+            }
+            std::thread::sleep(EVENT_POLL);
+        }
+    }
+
+    /// 获取包含实际编码数据的输出样本；若驱动拆分输出非图像前缀则自动合并到后续切片。
+    fn take_output_with_prefix(
+        &mut self,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<TakenOutput> {
+        if self.wait_event(METransformHaveOutput, deadline).is_err() {
+            self.pending_non_vcl_prefix.clear();
+            self.late_output_pending = true;
+            self.idr_pending = true;
+            return Err(Error::Timeout(started.elapsed()));
+        }
+        let Some(first) = self.take_output()? else {
+            self.pending_non_vcl_prefix.clear();
+            self.late_output_pending = true;
+            self.idr_pending = true;
+            return Err(Error::Timeout(started.elapsed()));
+        };
+
+        if !is_annex_b_codec(self.cfg.codec) {
+            return Ok(first);
+        }
+
+        let is_hevc = self.cfg.codec == Codec::Hevc;
+        let mut current = first;
+        for _ in 0..MAX_CONSECUTIVE_NON_VCL {
+            let merged = merge_non_vcl_prefix(&mut self.pending_non_vcl_prefix, current.data);
+            if detect_annex_b_idr(&merged, is_hevc).is_some() {
+                current.data = merged;
+                return Ok(current);
+            }
+            // 累计数据仍无任何图像切片：不能丢——里面是参数集，丢了发出去的就是解码端解不开的
+            // 码流。超限按「这一帧没取全」处理，下一帧重新要关键帧。
+            if merged.len() > MAX_NON_VCL_PREFIX_BYTES {
+                self.pending_non_vcl_prefix.clear();
+                self.late_output_pending = true;
+                self.idr_pending = true;
+                return Err(encoder_overload_drop(
+                    "编码器累计的非图像前缀超过上限，丢弃这一帧并请求关键帧",
+                ));
+            }
+            self.pending_non_vcl_prefix = merged;
+
+            match self.wait_next_output_or_need_input(deadline) {
+                Ok(NextOutputWait::HaveOutput) => match self.take_output() {
+                    Ok(Some(next)) => current = next,
+                    // 输出没取全：输入已进编码器、参考链已断，下一帧重新要关键帧
+                    Ok(None) => {
+                        self.late_output_pending = true;
+                        self.idr_pending = true;
+                        return Err(encoder_overload_drop(
+                            "编码器仅输出非图像参数集，等待下一帧图像切片",
+                        ));
+                    }
+                    Err(err) => {
+                        self.pending_non_vcl_prefix.clear();
+                        self.late_output_pending = true;
+                        self.idr_pending = true;
+                        return Err(err);
+                    }
+                },
+                Ok(NextOutputWait::NeedMoreInput) => {
+                    // 驱动要下一帧输入：这一帧的切片还在路上，按「输出迟到」处理
+                    self.late_output_pending = true;
+                    self.idr_pending = true;
+                    return Err(encoder_overload_drop(
+                        "编码器仅输出非图像参数集，等待下一帧图像切片",
+                    ));
+                }
+                Err(Error::Timeout(_)) => {
+                    self.pending_non_vcl_prefix.clear();
+                    self.late_output_pending = true;
+                    self.idr_pending = true;
+                    return Err(Error::Timeout(started.elapsed()));
+                }
+                Err(err) => {
+                    // 输入已被吃掉、参考链已断：请求关键帧重建
+                    self.pending_non_vcl_prefix.clear();
+                    self.idr_pending = true;
+                    return Err(err);
+                }
+            }
+        }
+
+        // 循环跑满：最后一包已经从编码器取走却用不上，按「输出迟到」处理
+        self.pending_non_vcl_prefix.clear();
+        self.late_output_pending = true;
+        self.idr_pending = true;
+        Err(encoder_overload_drop(
+            "编码器连续输出过多非图像样本，等待下一帧图像切片",
+        ))
+    }
+
     /// 编一帧。第二个返回值是按码流 / 样本判定出来的「是不是关键帧」：`None` 表示判不了、
     /// 按请求算的（自测据此拒绝认不出关键帧的编码器）。
     fn encode_frame(
@@ -1413,6 +1570,7 @@ impl MfEncoder {
 
         // 上一次迟到的输出先取走丢弃：不取走，MFT 不会再要输入
         if std::mem::take(&mut self.late_output_pending) {
+            self.pending_non_vcl_prefix.clear();
             self.wait_event(METransformHaveOutput, Instant::now() + LATE_OUTPUT_WAIT)?;
             self.take_output()?;
         }
@@ -1436,19 +1594,7 @@ impl MfEncoder {
                 .map_err(mf_err("ProcessInput 失败"))?;
         }
 
-        // HaveOutput → ProcessOutput。输入已经被吃掉：等不到输出就超时返回，那份迟到
-        // 的输出下一帧丢弃，并请求 IDR 重建参考链。
-        if self.wait_event(METransformHaveOutput, deadline).is_err() {
-            self.late_output_pending = true;
-            self.idr_pending = true;
-            return Err(Error::Timeout(started.elapsed()));
-        }
-        let Some(output) = self.take_output()? else {
-            // 同步 MFT 攒着这一帧没吐：同样按「输出迟到」处理
-            self.late_output_pending = true;
-            self.idr_pending = true;
-            return Err(Error::Timeout(started.elapsed()));
-        };
+        let output = self.take_output_with_prefix(started, deadline)?;
 
         let elapsed_us = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
         let detected = detect_keyframe(self.cfg.codec, &output.data, output.picture_type);
@@ -1466,7 +1612,11 @@ impl MfEncoder {
                 self.cfg.fps.saturating_mul(2),
             );
         }
-        let is_keyframe = detected.unwrap_or(force_idr);
+        let is_keyframe = if is_annex_b_codec(self.cfg.codec) {
+            detected == Some(true)
+        } else {
+            detected.unwrap_or(force_idr)
+        };
         Ok((
             EncodedFrame {
                 data: output.data,
@@ -1599,6 +1749,7 @@ impl Encoder for MfEncoder {
         }
         self.queued_events.clear();
         self.late_output_pending = false;
+        self.pending_non_vcl_prefix.clear();
         self.idr_pending = true;
         Ok(Vec::new())
     }
@@ -1771,55 +1922,110 @@ unsafe fn locked_bytes(buffer: &IMFMediaBuffer) -> Result<Vec<u8>> {
 /// 按码流（解码端看的就是它）和样本上的图片类型判定这一帧是不是关键帧。
 ///
 /// 返回 `None` 表示两样都判不了，由调用方决定兜底（会话里按「请求过 IDR」算——驱动不支持
-/// 强制关键帧时，请求过不等于真是，所以只当最后手段）。
+fn is_annex_b_codec(codec: Codec) -> bool {
+    matches!(codec, Codec::H264 | Codec::Hevc)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnnexBNalClass {
+    IdrSlice,
+    NonIdrSlice,
+    NonVcl,
+}
+
+fn classify_annex_b_nal(nal: &[u8], is_hevc: bool) -> Option<AnnexBNalClass> {
+    if is_hevc {
+        if nal.len() < 2 || (nal[0] & 0x80) != 0 {
+            return None;
+        }
+        match (nal[0] >> 1) & 0x3F {
+            16..=21 => Some(AnnexBNalClass::IdrSlice),
+            0..=15 | 22..=31 => Some(AnnexBNalClass::NonIdrSlice),
+            _ => Some(AnnexBNalClass::NonVcl),
+        }
+    } else {
+        if nal.is_empty() || (nal[0] & 0x80) != 0 {
+            return None;
+        }
+        match nal[0] & 0x1F {
+            5 => Some(AnnexBNalClass::IdrSlice),
+            1..=4 => Some(AnnexBNalClass::NonIdrSlice),
+            _ => Some(AnnexBNalClass::NonVcl),
+        }
+    }
+}
+
+/// 扫描 Annex-B 码流中的所有完整 NAL 单元，存在图像切片时返回是否为 IDR。
+fn detect_annex_b_idr(data: &[u8], is_hevc: bool) -> Option<bool> {
+    let mut saw_vcl = false;
+    let mut pos = 0usize;
+    while pos + 3 < data.len() {
+        if data[pos] != 0 || data[pos + 1] != 0 || data[pos + 2] != 1 {
+            pos += 1;
+            continue;
+        }
+        let nal_start = pos + 3;
+        let mut nal_end = nal_start;
+        while nal_end + 2 < data.len() {
+            if data[nal_end] == 0 && data[nal_end + 1] == 0 && data[nal_end + 2] == 1 {
+                break;
+            }
+            nal_end += 1;
+        }
+        if nal_end + 2 >= data.len() {
+            nal_end = data.len();
+        }
+        if let Some(class) = classify_annex_b_nal(&data[nal_start..nal_end], is_hevc) {
+            match class {
+                AnnexBNalClass::IdrSlice => return Some(true),
+                AnnexBNalClass::NonIdrSlice => saw_vcl = true,
+                AnnexBNalClass::NonVcl => {}
+            }
+        }
+        pos = nal_end;
+    }
+    saw_vcl.then_some(false)
+}
+
+/// 从输出码流判定是否关键帧；码流判不了时回退样本上的图片类型。
 fn detect_keyframe(codec: Codec, data: &[u8], picture_type: Option<u32>) -> Option<bool> {
     let from_bitstream = match codec {
         Codec::H264 => h264_first_slice_is_idr(data),
         Codec::Hevc => hevc_first_slice_is_idr(data),
         Codec::Av1 => av1_first_frame_is_key(data),
     };
-    from_bitstream.or(picture_type
-        // 样本上的图片类型用的是 eAVEncH264PictureType：IDR = 0、P = 1、B = 2，别的值不认
+    from_bitstream.or_else(|| {
+        // H.264 / HEVC 找到了起始码但只有参数集：那是纯前导数据，判 `None`，不回退。
+        // 连起始码都没有（长度前缀 AVCC 之类的封装）才信样本标记。
+        let annex_b_without_start_code =
+            is_annex_b_codec(codec) && !data.is_empty() && !contains_start_code(data);
+        if annex_b_without_start_code || !is_annex_b_codec(codec) {
+            return sample_picture_type_is_idr(picture_type);
+        }
+        None
+    })
+}
+
+/// 样本上的图片类型（`eAVEncH264PictureType`：IDR = 0、P = 1、B = 2，别的值不认）。
+fn sample_picture_type_is_idr(picture_type: Option<u32>) -> Option<bool> {
+    picture_type
         .filter(|kind| *kind <= 2)
-        .map(|kind| kind == eAVEncH264PictureType_IDR.0 as u32))
+        .map(|kind| kind == eAVEncH264PictureType_IDR.0 as u32)
 }
 
-/// 按 NAL 单元类型判断 Annex-B 码流的首个片是不是 IDR（类型 5）。
-///
-/// 返回 `None` 表示没找到片（只有 SPS/PPS/SEI 等），由调用方回退到「是否请求过 IDR」。
+/// 码流里有没有 Annex-B 起始码。
+fn contains_start_code(data: &[u8]) -> bool {
+    data.windows(3).any(|window| window == [0, 0, 1])
+}
+
+/// 判断 Annex-B H.264 码流是否包含 IDR 图像切片，仅含参数集或非图像单元时返回 `None`。
 fn h264_first_slice_is_idr(data: &[u8]) -> Option<bool> {
-    let mut index = 0;
-    while index + 3 < data.len() {
-        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 {
-            match data[index + 3] & 0x1F {
-                5 => return Some(true),
-                1 => return Some(false),
-                _ => index += 3,
-            }
-        } else {
-            index += 1;
-        }
-    }
-    None
+    detect_annex_b_idr(data, false)
 }
 
-/// H.265 的 NAL 单元类型在第一个字节的第 1–6 位：IDR（19 / 20）、CRA（21）与 BLA（16–18）
-/// 都是随机接入点。
-/// 参数集（VPS 32 / SPS 33 / PPS 34）、AUD（35）、SEI（39 / 40）不是片，跳过。
+/// 判断 Annex-B HEVC 码流是否包含 IRAP/IDR 图像切片，仅含非图像单元时返回 `None`。
 fn hevc_first_slice_is_idr(data: &[u8]) -> Option<bool> {
-    let mut index = 0;
-    while index + 3 < data.len() {
-        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 {
-            match (data[index + 3] >> 1) & 0x3F {
-                16..=21 => return Some(true),
-                32 | 33 | 34 | 35 | 39 | 40 => index += 3,
-                _ => return Some(false),
-            }
-        } else {
-            index += 1;
-        }
-    }
-    None
+    detect_annex_b_idr(data, true)
 }
 
 /// AV1 的 OBU 类型（AV1 Spec §6.2.2）。
@@ -2326,6 +2532,20 @@ mod tests {
         assert_eq!(hevc_first_slice_is_idr(&[0, 0, 0, 1, 0x2A, 1]), Some(true));
         assert_eq!(hevc_first_slice_is_idr(&[0, 0, 0, 1, 0x20, 1]), Some(true));
         assert_eq!(hevc_first_slice_is_idr(&[0, 0, 0, 1, 0x40, 1]), None);
+        // 跳过 FD_NUT(38)、UNSPEC48(48)、SUFFIX_SEI(40) 等全部非图像单元后再定位 IRAP
+        let with_extra_non_vcl = [
+            0, 0, 0, 1, 0x4C, 1, 0, 0, 0, 1, 0x60, 1, 0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x26, 1, 0,
+            0, 0, 1, 0x50, 1,
+        ];
+        assert_eq!(hevc_first_slice_is_idr(&with_extra_non_vcl), Some(true));
+        // 纯参数集与非图像样本一律判 None
+        let params_only = [
+            0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42, 1, 0, 0, 0, 1, 0x44, 1, 0, 0, 0, 1, 0x4C, 1,
+        ];
+        assert_eq!(hevc_first_slice_is_idr(&params_only), None);
+        // 截断头或 forbidden_zero_bit 异常时忽略
+        assert_eq!(hevc_first_slice_is_idr(&[0, 0, 0, 1, 0x26]), None);
+        assert_eq!(hevc_first_slice_is_idr(&[0, 0, 0, 1, 0xA6, 1]), None);
     }
 
     #[test]
@@ -2378,13 +2598,47 @@ mod tests {
         // 码流说是 P 帧：样本和请求都说是关键帧也不算（解码端看的就是码流）
         let h264_p = [0, 0, 0, 1, 0x41, 0x9a];
         assert_eq!(detect_keyframe(Codec::H264, &h264_p, Some(0)), Some(false));
-        // 码流判不了：看样本上的图片类型（IDR = 0 / P = 1）
-        assert_eq!(detect_keyframe(Codec::H264, &[], Some(0)), Some(true));
-        assert_eq!(detect_keyframe(Codec::H264, &[], Some(1)), Some(false));
-        // 图片类型不是认识的三个值之一：等于没有
-        assert_eq!(detect_keyframe(Codec::H264, &[], Some(7)), None);
+        // H.264 / HEVC 无图像切片时即使样本标记为 IDR 也不认定为关键帧
+        let hevc_vps = [
+            0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42, 1, 0, 0, 0, 1, 0x44, 1,
+        ];
+        assert_eq!(detect_keyframe(Codec::H264, &[], Some(0)), None);
+        assert_eq!(detect_keyframe(Codec::Hevc, &hevc_vps, Some(0)), None);
+        assert_eq!(detect_keyframe(Codec::H264, &[], Some(1)), None);
         assert_eq!(detect_keyframe(Codec::H264, &[], None), None);
+        // AV1 在 OBU 无法判定时回退样本图片类型（IDR = 0 / P = 1）
+        assert_eq!(detect_keyframe(Codec::Av1, &[], Some(0)), Some(true));
+        assert_eq!(detect_keyframe(Codec::Av1, &[], Some(1)), Some(false));
+        assert_eq!(detect_keyframe(Codec::Av1, &[], Some(7)), None);
         assert_eq!(detect_keyframe(Codec::Av1, &[], None), None);
+        // 没有起始码的封装（长度前缀 AVCC）：码流判不了，回退样本标记——
+        // 否则真关键帧会被判成 P 帧，能力探测还会把这台编码器整体判为不可用
+        let avcc = [0, 0, 0, 4, 0x65, 0x88, 0x84, 0x00];
+        assert_eq!(detect_keyframe(Codec::H264, &avcc, Some(0)), Some(true));
+        assert_eq!(detect_keyframe(Codec::H264, &avcc, Some(1)), Some(false));
+        // 有起始码但只有参数集：仍不回退（那是纯前导数据）
+        assert_eq!(detect_keyframe(Codec::Hevc, &hevc_vps, Some(0)), None);
+    }
+
+    #[test]
+    fn non_vcl_prefix_coalescing_preserves_parameter_sets_and_classifies_slice() {
+        let mut prefix = vec![
+            0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42, 1, 0, 0, 0, 1, 0x44, 1,
+        ];
+        assert_eq!(detect_keyframe(Codec::Hevc, &prefix, Some(0)), None);
+        let merged_idr = super::merge_non_vcl_prefix(&mut prefix, vec![0, 0, 0, 1, 0x26, 1]);
+        assert!(prefix.is_empty());
+        assert_eq!(
+            detect_keyframe(Codec::Hevc, &merged_idr, Some(1)),
+            Some(true)
+        );
+
+        let mut prefix_p = vec![0, 0, 0, 1, 0x40, 1];
+        let merged_p = super::merge_non_vcl_prefix(&mut prefix_p, vec![0, 0, 0, 1, 0x02, 1]);
+        assert_eq!(
+            detect_keyframe(Codec::Hevc, &merged_p, Some(0)),
+            Some(false)
+        );
     }
 
     #[test]

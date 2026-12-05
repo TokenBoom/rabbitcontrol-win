@@ -15,7 +15,7 @@ use windows::UI::Xaml::Controls::{
 };
 use windows::UI::Xaml::RoutedEventHandler;
 
-use crate::app::{as_ui_element, panel_children, set_checked};
+use crate::app::{as_ui_element, panel_children};
 use crate::biz::session::{self as sess, NetworkSignalLevel, SessionView};
 use crate::ui::widgets;
 
@@ -844,21 +844,6 @@ impl App {
             "00:00:00".to_string()
         };
         self.label("SessionTimer", &elapsed)
-    }
-
-    /// 同步舞台底部 3 档连接模式分段按钮激活态。
-    pub(crate) fn sync_stage_conn_mode_buttons(&self) -> Result<()> {
-        let mode = self.prefs.lock().unwrap().connection_mode;
-        for (name, target) in [
-            ("StageConnAuto", ConnectionMode::Auto),
-            ("StageConnP2p", ConnectionMode::P2pOnly),
-            ("StageConnRelay", ConnectionMode::TcpRelay),
-        ] {
-            if let Some(btn) = self.find_opt::<ToggleButton>(name) {
-                set_checked(&btn, mode == target)?;
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn on_fit_session_window(&mut self) -> Result<()> {

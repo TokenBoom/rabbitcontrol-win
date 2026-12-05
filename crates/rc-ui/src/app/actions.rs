@@ -77,10 +77,6 @@ pub(crate) enum Action {
     /// 会话窗口的状态条就是标题栏：最小化 / 最大化 · 还原（按窗口当前的状态二选一）。
     SessionMinimize,
     SessionToggleMaximize,
-    /// 用户点了会话窗口的关闭：弹应用内的确认卡片（Alt+F4 / 任务栏里的关闭走同一条路）。
-    SessionCloseRequested,
-    SessionCloseCancel,
-    SessionCloseConfirm,
     ToolToggle,
     ToolTab(u8),
     /// 点了已经选中的工具 tab（ToggleButton 把它取消了选中）。
@@ -301,10 +297,6 @@ pub(crate) enum Action {
     SessionCancelConnect,
     /// 会话舞台：重连中立即重试。
     SessionRetryNow,
-    /// 会话舞台：断线/被接管常驻面板触发重连或接管。
-    SessionStageReconnect,
-    /// 会话舞台：关闭当前会话窗口。
-    SessionStageClose,
     /// 会话舞台：从纯工具模式原地热升级为完整远程桌面。
     SessionUpgradeToDesktop,
     /// 设置页：默认画质偏好变更。

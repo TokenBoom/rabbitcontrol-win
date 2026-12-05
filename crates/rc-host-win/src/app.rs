@@ -43,6 +43,10 @@ const WM_ENGINE_STOPPED: u32 = WM_APP + 0x11;
 const TIMER_APPROVAL: usize = 1;
 /// 一次性定时器：调试用，到点弹出托盘菜单。
 const TIMER_DEMO_TRAY_MENU: usize = 2;
+/// 托盘图标没挂上时的重试定时器 ID。
+const TIMER_TRAY_RETRY: usize = 3;
+/// 托盘图标重试周期：任务栏就绪 / 上一次的图标句柄释放完通常在几秒内。
+const TRAY_RETRY_MS: u32 = 2_000;
 static DEMO_TRAY_MENU_AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 引擎驱动周期（与 UI 节拍对齐 50ms）。
 const TICK: Duration = Duration::from_millis(50);
@@ -130,6 +134,35 @@ struct UiOnly<T>(T);
 unsafe impl<T> Send for UiOnly<T> {}
 
 static TRAY: Mutex<UiOnly<Option<TrayIcon>>> = Mutex::new(UiOnly(None));
+/// 托盘图标创建失败过没有：失败原因只记第一次。
+static TRAY_ADD_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// 托盘图标没挂上时的重试：挂上就停掉定时器，已经挂着什么都不做。
+fn try_add_tray(hwnd: HWND, view: &TrayView) {
+    if TRAY.lock().unwrap_or_else(|e| e.into_inner()).0.is_some() {
+        return;
+    }
+    match TrayIcon::add(hwnd, view.tooltip()) {
+        Ok(icon) => {
+            *TRAY.lock().unwrap_or_else(|e| e.into_inner()) = UiOnly(Some(icon));
+            TRAY_ADD_FAILED.store(false, Ordering::Relaxed);
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
+            }
+            diag_log!("托盘图标已挂上");
+        }
+        Err(err) => {
+            // 失败原因只在从「没失败过」变成「失败」时记一次，不刷屏
+            if !TRAY_ADD_FAILED.swap(true, Ordering::Relaxed) {
+                diag_log!("创建托盘图标失败（之后每 {TRAY_RETRY_MS}ms 重试）：{err}");
+            }
+            // 定时器起不来就没有重试了：记一行，别静默
+            if unsafe { SetTimer(hwnd, TIMER_TRAY_RETRY, TRAY_RETRY_MS, None) } == 0 {
+                diag_log!("托盘重试定时器起不来，托盘图标这次挂不上");
+            }
+        }
+    }
+}
 
 /// 界面线程共享状态（窗口过程通过它取队列与命令通道）。
 struct UiState {
@@ -201,9 +234,9 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
         Arc::clone(&queue),
     );
 
-    *TRAY.lock().unwrap_or_else(|e| e.into_inner()) = UiOnly(Some(
-        TrayIcon::add(hwnd, view.tooltip()).map_err(|err| format!("创建托盘图标失败：{err}"))?,
-    ));
+    // 托盘只是提示手段：挂不上（任务栏还没就绪、上一次的图标句柄还没释放完）时不能让整个
+    // 后台进程退出——被控服务、管道与审批窗都得照常工作。起一个定时器重试，挂上之后停掉。
+    try_add_tray(hwnd, &view);
     unsafe {
         SetTimer(hwnd, TIMER_APPROVAL, 1000, None);
     }
@@ -232,6 +265,7 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
     // 收尾：摘托盘、收审批窗、停引擎
     unsafe {
         let _ = KillTimer(hwnd, TIMER_APPROVAL);
+        let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
     }
     approval_window::hide();
     *TRAY.lock().unwrap_or_else(|e| e.into_inner()) = UiOnly(None);
@@ -402,15 +436,35 @@ unsafe extern "system" fn agent_wndproc(
                 }
                 return LRESULT(0);
             }
+            if wparam.0 == TIMER_TRAY_RETRY {
+                let (view, _) = state.queue.menu_state();
+                try_add_tray(hwnd, &view);
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_APPROVAL && approval_window::tick_countdown() {
                 approval_window::hide();
             }
             LRESULT(0)
         }
         _ if msg == tray::taskbar_created_msg() => {
-            // 资源管理器重启：图标得重新挂
-            if let Some(tray) = TRAY.lock().unwrap_or_else(|e| e.into_inner()).0.as_mut() {
-                tray.re_add();
+            // 资源管理器重启：图标得重新挂。重挂失败时清掉记录，否则「已有图标」会让重试永远不再补
+            let (view, _) = state.queue.menu_state();
+            let still_there = {
+                let mut tray = TRAY.lock().unwrap_or_else(|e| e.into_inner());
+                match tray.0.as_mut() {
+                    Some(icon) => {
+                        if icon.re_add() {
+                            true
+                        } else {
+                            *tray = UiOnly(None);
+                            false
+                        }
+                    }
+                    None => false,
+                }
+            };
+            if !still_there {
+                try_add_tray(hwnd, &view);
             }
             LRESULT(0)
         }

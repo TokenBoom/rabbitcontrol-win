@@ -48,10 +48,8 @@ const DEFAULT_LOGICAL_H: i32 = 800;
 
 /// 主窗口句柄（Shell::new 时登记；跨窗口通知路由用）。
 static MAIN_HWND: OnceLock<isize> = OnceLock::new();
-/// 「关闭会话窗口」已确认：App dispatch 每轮取走，释放输入、断开、销毁窗口。
+/// 用户请求关闭会话窗口（窗口关闭按钮 / Alt+F4 / 任务栏）：App dispatch 每轮取走，释放输入、断开并销毁窗口。
 static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// 用户点了关闭（窗口按钮 / Alt+F4 / 任务栏），等 App 弹确认卡片。
-static CLOSE_PROMPT: AtomicBool = AtomicBool::new(false);
 
 /// 全屏前的窗口几何与是否最大化。
 #[derive(Clone, Copy)]
@@ -69,25 +67,9 @@ pub fn set_main_hwnd(hwnd: HWND) {
     let _ = MAIN_HWND.set(hwnd.0);
 }
 
-/// 取出并清除「关闭已确认」（App dispatch 每轮调用）。
+/// 取出并清除关闭会话窗口请求（App dispatch 每轮调用）。
 pub fn take_close_request() -> bool {
     CLOSE_REQUESTED.swap(false, Ordering::SeqCst)
-}
-
-/// 取出并清除「用户点了关闭，等确认」（App dispatch 每轮调用；拿到就弹确认卡片）。
-pub fn take_close_prompt() -> bool {
-    CLOSE_PROMPT.swap(false, Ordering::SeqCst)
-}
-
-/// 用户在确认卡片上点了「断开连接」：走原来的收尾流程。
-pub fn confirm_close() {
-    CLOSE_REQUESTED.store(true, Ordering::SeqCst);
-    wake_main(2);
-}
-
-/// 用户取消了关闭：把「等确认」清掉（App 那边顺手调一下，免得别的路径又把它弹出来）。
-pub fn cancel_close_prompt() {
-    CLOSE_PROMPT.store(false, Ordering::SeqCst);
 }
 
 /// 唤醒主窗口的 UI 线程（`reason` 只是给日志看的）。
@@ -526,9 +508,9 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             DefWindowProcW(hwnd, msg, w, l)
         }
         WM_CLOSE => {
-            // 不弹系统对话框：告诉 App，由它在会话窗口里弹自己的确认卡片。App 决定何时 DestroyWindow。
-            CLOSE_PROMPT.store(true, Ordering::SeqCst);
-            wake_main(3);
+            // 直接通知 App 断开会话并销毁窗口（不再弹关闭确认卡片）。
+            CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+            wake_main(2);
             LRESULT(0)
         }
         WM_SETFOCUS | WM_ACTIVATE => {

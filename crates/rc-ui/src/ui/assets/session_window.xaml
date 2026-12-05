@@ -37,15 +37,6 @@
     <SolidColorBrush x:Key="ScrollBarButtonForegroundPointerOver" Color="#A9B4C4"/>
     <SolidColorBrush x:Key="ScrollBarButtonForegroundPressed" Color="#E7ECF4"/>
     <SolidColorBrush x:Key="ScrollBarButtonArrowForeground" Color="#6C7A90"/>
-    <Storyboard x:Name="SessionCloseCardIn">
-      <DoubleAnimation Storyboard.TargetName="SessionCloseCard" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.14"/>
-      <DoubleAnimation Storyboard.TargetName="SessionCloseCard" Storyboard.TargetProperty="(UIElement.RenderTransform).(CompositeTransform.ScaleX)" From="0.96" To="1" Duration="0:0:0.2">
-        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
-      </DoubleAnimation>
-      <DoubleAnimation Storyboard.TargetName="SessionCloseCard" Storyboard.TargetProperty="(UIElement.RenderTransform).(CompositeTransform.ScaleY)" From="0.96" To="1" Duration="0:0:0.2">
-        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
-      </DoubleAnimation>
-    </Storyboard>
     <Storyboard x:Name="PanelIn">
       <DoubleAnimation Storyboard.TargetName="ToolPanelContent" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.18">
         <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
@@ -152,11 +143,11 @@
           <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.log-out}"/></Viewbox>
         </Button>
         <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="6,0,4,0"/>
-        <Button x:Name="SessionMinimize" AutomationProperties.Name="最小化" Style="{StaticResource DarkCaptionButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.minimize}"/></Viewbox></Button>
-        <Button x:Name="SessionMaximize" AutomationProperties.Name="最大化" Style="{StaticResource DarkCaptionButton}">
-          <Viewbox x:Name="SessionMaximizeGlyph" HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.maximize}"/></Viewbox>
+        <Button x:Name="SessionMinimize" AutomationProperties.Name="最小化" ToolTipService.ToolTip="最小化" Style="{StaticResource DarkCaptionButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.window-minimize}"/></Viewbox></Button>
+        <Button x:Name="SessionMaximize" AutomationProperties.Name="最大化" ToolTipService.ToolTip="最大化" Style="{StaticResource DarkCaptionButton}">
+          <Viewbox x:Name="SessionMaximizeGlyph" HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.window-maximize}"/></Viewbox>
         </Button>
-        <Button x:Name="SessionClose" AutomationProperties.Name="关闭" Style="{StaticResource DarkCaptionCloseButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox></Button>
+        <Button x:Name="SessionClose" AutomationProperties.Name="关闭" ToolTipService.ToolTip="关闭" Style="{StaticResource DarkCaptionCloseButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox></Button>
       </StackPanel>
     </Grid>
   </Border>
@@ -352,24 +343,6 @@
             <Button x:Name="StageRetryNowBtn" Content="立即重试" Style="{StaticResource DarkPrimaryButton}" MinWidth="96"/>
             <Button x:Name="StageDisconnectBtn" Content="断开" Style="{StaticResource DarkSoftButton}" MinWidth="84"/>
           </StackPanel>
-
-          <!-- 连接失败 / 断开 / 被接管 常驻操作区（永不自动关窗） -->
-          <StackPanel x:Name="SessionEndedPanel" Spacing="12" Visibility="Collapsed">
-            <StackPanel x:Name="StageConnModeWrap" Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
-              <TextBlock Text="连接模式" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" VerticalAlignment="Center"/>
-              <Border Background="{ThemeResource DarkInsetBrush}" CornerRadius="8" Padding="2">
-                <StackPanel Orientation="Horizontal" Spacing="2">
-                  <ToggleButton x:Name="StageConnAuto" Content="自动" Style="{StaticResource DarkSegmentedButton}" IsChecked="True"/>
-                  <ToggleButton x:Name="StageConnP2p" Content="仅 P2P" Style="{StaticResource DarkSegmentedButton}"/>
-                  <ToggleButton x:Name="StageConnRelay" Content="TCP 中继" Style="{StaticResource DarkSegmentedButton}"/>
-                </StackPanel>
-              </Border>
-            </StackPanel>
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="10">
-              <Button x:Name="StageReconnectBtn" Content="重新连接" Style="{StaticResource DarkPrimaryButton}" MinWidth="104"/>
-              <Button x:Name="StageCloseBtn" Content="关闭窗口" Style="{StaticResource DarkSoftButton}" MinWidth="96"/>
-            </StackPanel>
-          </StackPanel>
         </StackPanel>
       </Border>
 
@@ -428,7 +401,7 @@
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
           <TextBlock Text="防窥模式" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
-          <ComboBox x:Name="SecPrivacyCombo" Grid.Column="1" Width="124" SelectedIndex="2">
+          <ComboBox x:Name="SecPrivacyCombo" Grid.Column="1" Width="124" SelectedIndex="2" Style="{StaticResource DarkComboBox}">
             <ComboBoxItem Content="隐私屏保"/>
             <ComboBoxItem Content="黑屏"/>
             <ComboBoxItem Content="关闭"/>
@@ -620,35 +593,6 @@
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
           <Button x:Name="PromptCancel" Content="取消" Style="{StaticResource DarkSoftButton}"/>
           <Button x:Name="PromptOk" Content="确定" Style="{StaticResource DarkPrimaryButton}" Width="90"/>
-        </StackPanel>
-      </StackPanel>
-    </Border>
-  </Grid>
-
-  <!-- 关闭会话窗口的确认 -->
-  <Grid x:Name="SessionCloseOverlay" Grid.RowSpan="2" Visibility="Collapsed" Background="{ThemeResource DarkScrimBrush}">
-    <Border x:Name="SessionCloseCard" Width="400" Style="{StaticResource DarkCardBorder}" Padding="24" RenderTransformOrigin="0.5,0.5"
-            HorizontalAlignment="Center" VerticalAlignment="Center">
-      <Border.RenderTransform>
-        <CompositeTransform/>
-      </Border.RenderTransform>
-      <StackPanel>
-        <StackPanel Orientation="Horizontal" Spacing="14">
-          <Border Width="44" Height="44" CornerRadius="12" Background="#26FF6B6B" VerticalAlignment="Top">
-            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="18" Height="18"><PathIcon Data="{StaticResource Geo.log-out}" Foreground="{ThemeResource DarkDangerBrush}"/></Viewbox>
-          </Border>
-          <StackPanel Spacing="6" VerticalAlignment="Center" MaxWidth="294">
-            <TextBlock Text="断开这次远程连接？" FontSize="17" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"/>
-            <TextBlock FontSize="12.5" LineHeight="19" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap">
-              <Run Text="关闭窗口会结束远程控制。"/><LineBreak/><Run Text="远端正在运行的程序不受影响。"/>
-            </TextBlock>
-            <TextBlock x:Name="SessionCloseLockNote" Text="按你的设置，断开时会锁定远程屏幕。" FontSize="12.5" LineHeight="19"
-                       Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" Visibility="Collapsed"/>
-          </StackPanel>
-        </StackPanel>
-        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,22,0,0">
-          <Button x:Name="SessionCloseCancel" Content="继续连接" Style="{StaticResource DarkSoftButton}" MinWidth="92"/>
-          <Button x:Name="SessionCloseConfirm" Content="断开连接" Style="{StaticResource DarkDangerSolidButton}" MinWidth="92"/>
         </StackPanel>
       </StackPanel>
     </Border>

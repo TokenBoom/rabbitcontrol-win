@@ -932,14 +932,586 @@
     <Setter Property="VerticalContentAlignment" Value="Center"/>
     <Setter Property="Template" Value="{StaticResource SoftPasswordBoxTemplate}"/>
   </Style>
+  <!-- ========== 下拉框 / 复选框 ==========
+       这两类控件此前用的是系统默认模板：下拉面板是直角、黑描边、选中项一条系统蓝；
+       复选框是黑粗边方块，和全应用的「填充式、无描边、靠底色分层」完全不是一套。
+       这里给它们各写一个模板，尺寸 / 圆角 / 配色都取上面的 tokens；深色会话窗口在自己的
+       根 Resources 里覆盖下面这批浮层键即可（与 MenuFlyout* 的做法一致）。 -->
+  <!-- 浮层（下拉面板）与其选项行：浅色默认值，会话窗口按窗口覆盖成深色 -->
+  <SolidColorBrush x:Key="PopoverBrush" Color="#FFFFFF"/>
+  <SolidColorBrush x:Key="PopoverStrokeBrush" Color="#E5E7EB"/>
+  <SolidColorBrush x:Key="PopoverItemHoverBrush" Color="#F2F3F5"/>
+  <SolidColorBrush x:Key="PopoverItemPressedBrush" Color="#E5E8EB"/>
+  <!-- 选项行的选中底色 / 选中悬停：与导航项选中态同一档蓝 -->
+  <SolidColorBrush x:Key="PopoverItemSelectedBrush" Color="#E6EFFE"/>
+  <SolidColorBrush x:Key="PopoverItemSelectedHoverBrush" Color="#DEE9FF"/>
+  <!-- 控件右侧的小箭头（与正文色区分开的一档） -->
+  <SolidColorBrush x:Key="ControlGlyphBrush" Color="#6E7685"/>
+  <!-- 品牌色的按下 / 禁用档（复选框、开关共用） -->
+  <SolidColorBrush x:Key="PrimaryPressedBrush" Color="#1F4FD9"/>
+  <SolidColorBrush x:Key="PrimaryDisabledBrush" Color="#AFC3F7"/>
+
+  <!-- 下拉框：填充式无描边，右侧一个线性箭头；展开的面板是圆角浮层，选项行与菜单项同一节奏（36 高 / 12 内边距）。
+       注意：选中项的 ContentPresenter 上不要绑 ContentTemplateSelector——UWP 在解析这个模板绑定时
+       直接访问违例（进程崩在解析期），本项目的选项都是纯文本，用不到模板选择器。 -->
+  <ControlTemplate x:Key="SoftComboBoxTemplate" TargetType="ComboBox">
+    <Grid x:Name="LayoutRoot">
+      <VisualStateManager.VisualStateGroups>
+        <VisualStateGroup x:Name="CommonStates">
+          <VisualState x:Name="Normal"/>
+          <VisualState x:Name="PointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Background" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource NeutralFillHoverBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Pressed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Background" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource NeutralFillHoverBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Disabled">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Opacity" To="0.45" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+        </VisualStateGroup>
+        <!-- 键盘焦点：一圈品牌色细线（鼠标点出来的焦点不显示） -->
+        <VisualStateGroup x:Name="FocusStates">
+          <VisualState x:Name="Focused">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="Focus" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="FocusedPressed">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="Focus" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="FocusedDropDown">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="Focus" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="PointerFocused"/>
+          <VisualState x:Name="Unfocused"/>
+        </VisualStateGroup>
+        <!-- 展开时面板打开、箭头翻上去；收起时还原 -->
+        <VisualStateGroup x:Name="DropDownStates">
+          <VisualState x:Name="Opened">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Popup" Storyboard.TargetProperty="IsOpen" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="True"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="DropDownGlyph" Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" To="180" Duration="0:0:0.14">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Closed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Popup" Storyboard.TargetProperty="IsOpen" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="False"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="DropDownGlyph" Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" To="0" Duration="0:0:0.14">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+            </Storyboard>
+          </VisualState>
+        </VisualStateGroup>
+      </VisualStateManager.VisualStateGroups>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <Border x:Name="Background" Grid.ColumnSpan="2" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}"/>
+      <!-- 系统模板里的同名部件：可编辑模式与聚焦高亮用，本项目不启用，保留名字让控件找得到 -->
+      <Border x:Name="HighlightBackground" Grid.ColumnSpan="2" Background="Transparent" Opacity="0"/>
+      <Border x:Name="Focus" Grid.ColumnSpan="2" BorderBrush="{ThemeResource PrimaryBrush}" BorderThickness="1" CornerRadius="{TemplateBinding CornerRadius}" Opacity="0" IsHitTestVisible="False"/>
+      <ContentPresenter x:Name="ContentPresenter" Grid.Column="0" Margin="{TemplateBinding Padding}"
+                        HorizontalAlignment="Left" VerticalAlignment="Center"
+                        Content="{TemplateBinding SelectionBoxItem}"
+                        ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                        Foreground="{TemplateBinding Foreground}"/>
+      <TextBox x:Name="EditableText" Grid.Column="0" Visibility="Collapsed"/>
+      <ContentPresenter x:Name="DescriptionPresenter" Grid.Column="0" Visibility="Collapsed"/>
+      <Viewbox Grid.Column="1" Width="12" Height="12" Margin="0,0,12,0" VerticalAlignment="Center" HorizontalAlignment="Center">
+        <PathIcon x:Name="DropDownGlyph" Data="{StaticResource Geo.chevron-down}" Foreground="{ThemeResource ControlGlyphBrush}" RenderTransformOrigin="0.5,0.5">
+          <PathIcon.RenderTransform>
+            <RotateTransform/>
+          </PathIcon.RenderTransform>
+        </PathIcon>
+      </Viewbox>
+      <Border x:Name="DropDownOverlay" Grid.Column="1" Width="30" Background="Transparent"/>
+      <Popup x:Name="Popup" VerticalOffset="4" ShouldConstrainToRootBounds="False">
+        <Border x:Name="PopupBorder" Background="{ThemeResource PopoverBrush}" BorderBrush="{ThemeResource PopoverStrokeBrush}" BorderThickness="1"
+                CornerRadius="10" Padding="4" HorizontalAlignment="Stretch">
+          <ScrollViewer x:Name="ScrollViewer" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
+            <ItemsPresenter/>
+          </ScrollViewer>
+        </Border>
+      </Popup>
+    </Grid>
+  </ControlTemplate>
+
+  <!-- 选项行：与菜单项同一节奏（36 高、12 内边距）；选中是浅蓝圆角底，不是一条系统蓝 -->
+  <ControlTemplate x:Key="SoftComboBoxItemTemplate" TargetType="ComboBoxItem">
+    <Grid x:Name="LayoutRoot" Background="Transparent" CornerRadius="6">
+      <VisualStateManager.VisualStateGroups>
+        <VisualStateGroup x:Name="CommonStates">
+          <VisualState x:Name="Normal"/>
+          <VisualState x:Name="PointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PopoverItemHoverBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Pressed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PopoverItemPressedBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Disabled">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Opacity" To="0.45" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Selected">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PopoverItemSelectedBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="SelectedUnfocused">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PopoverItemSelectedBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="SelectedPointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PopoverItemSelectedHoverBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="SelectedPressed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PopoverItemSelectedHoverBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="SelectedDisabled">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PopoverItemSelectedBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Opacity" To="0.45" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+        </VisualStateGroup>
+        <VisualStateGroup x:Name="InputModeStates">
+          <VisualState x:Name="InputModeDefault"/>
+          <VisualState x:Name="TouchInputMode"/>
+          <VisualState x:Name="GameControllerInputMode"/>
+        </VisualStateGroup>
+      </VisualStateManager.VisualStateGroups>
+      <ContentPresenter x:Name="ContentPresenter" Margin="{TemplateBinding Padding}"
+                        HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"
+                        Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                        ContentTransitions="{TemplateBinding ContentTransitions}" Foreground="{TemplateBinding Foreground}"/>
+    </Grid>
+  </ControlTemplate>
+
+  <Style x:Key="SoftComboBoxItem" TargetType="ComboBoxItem">
+    <Setter Property="Height" Value="36"/>
+    <Setter Property="Padding" Value="12,0"/>
+    <!-- 选中项上那圈黑色方框是系统的焦点视觉：改成品牌色的细环，鼠标点选时与界面其余部分一致 -->
+    <Setter Property="UseSystemFocusVisuals" Value="False"/>
+    <Setter Property="FocusVisualPrimaryBrush" Value="{ThemeResource PrimaryBrush}"/>
+    <Setter Property="FocusVisualPrimaryThickness" Value="1"/>
+    <Setter Property="FocusVisualSecondaryBrush" Value="Transparent"/>
+    <Setter Property="FocusVisualSecondaryThickness" Value="0"/>
+    <Setter Property="FocusVisualMargin" Value="-1"/>
+    <Setter Property="FontSize" Value="14"/>
+    <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
+    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Template" Value="{StaticResource SoftComboBoxItemTemplate}"/>
+  </Style>
+
   <Style x:Key="SoftComboBox" TargetType="ComboBox">
     <Setter Property="Background" Value="{ThemeResource NeutralFillBrush}"/>
     <Setter Property="BorderBrush" Value="Transparent"/>
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="CornerRadius" Value="8"/>
-    <Setter Property="Padding" Value="14,6"/>
+    <Setter Property="Padding" Value="12,0"/>
     <Setter Property="MinHeight" Value="36"/>
     <Setter Property="FontSize" Value="14"/>
+    <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
+    <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="ItemContainerStyle" Value="{StaticResource SoftComboBoxItem}"/>
+    <Setter Property="Template" Value="{StaticResource SoftComboBoxTemplate}"/>
+  </Style>
+  <!-- 深色会话窗口里的下拉框。弹出层是独立窗口：它既不在会话窗的资源范围里，也取不到控件自己的
+       Resources（实测模板里的 ThemeResource 在弹出层里仍解析成应用级的浅色值），所以深色版不用
+       ThemeResource 查表，弹出层与选项行直接写深色值；控件本身的表面色照常走样式。 -->
+  <ControlTemplate x:Key="DarkComboBoxItemTemplate" TargetType="ComboBoxItem">
+    <Grid x:Name="LayoutRoot" Background="Transparent" CornerRadius="6">
+      <VisualStateManager.VisualStateGroups>
+        <VisualStateGroup x:Name="CommonStates">
+          <VisualState x:Name="Normal"/>
+          <VisualState x:Name="PointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="#222A37"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Pressed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="#2B3442"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Disabled">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Opacity" To="0.45" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Selected">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="#2E346CFF"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="SelectedUnfocused">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="#2E346CFF"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="SelectedPointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="#403468FF"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="SelectedPressed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="#403468FF"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="SelectedDisabled">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="#2E346CFF"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Opacity" To="0.45" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+        </VisualStateGroup>
+        <VisualStateGroup x:Name="InputModeStates">
+          <VisualState x:Name="InputModeDefault"/>
+          <VisualState x:Name="TouchInputMode"/>
+          <VisualState x:Name="GameControllerInputMode"/>
+        </VisualStateGroup>
+      </VisualStateManager.VisualStateGroups>
+      <ContentPresenter x:Name="ContentPresenter" Margin="{TemplateBinding Padding}"
+                        HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"
+                        Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                        ContentTransitions="{TemplateBinding ContentTransitions}" Foreground="{TemplateBinding Foreground}"/>
+    </Grid>
+  </ControlTemplate>
+
+  <Style x:Key="DarkComboBoxItem" TargetType="ComboBoxItem" BasedOn="{StaticResource SoftComboBoxItem}">
+    <Setter Property="Foreground" Value="{ThemeResource DarkTextBrush}"/>
+    <Setter Property="Template" Value="{StaticResource DarkComboBoxItemTemplate}"/>
+  </Style>
+
+  <ControlTemplate x:Key="DarkComboBoxTemplate" TargetType="ComboBox">
+    <Grid x:Name="LayoutRoot">
+      <VisualStateManager.VisualStateGroups>
+        <VisualStateGroup x:Name="CommonStates">
+          <VisualState x:Name="Normal"/>
+          <VisualState x:Name="PointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Background" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="#2B3442"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Pressed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Background" Storyboard.TargetProperty="Background" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="#2B3442"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Disabled">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="LayoutRoot" Storyboard.TargetProperty="Opacity" To="0.45" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+        </VisualStateGroup>
+        <VisualStateGroup x:Name="FocusStates">
+          <VisualState x:Name="Focused">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="Focus" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="FocusedPressed">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="Focus" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="FocusedDropDown">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="Focus" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="PointerFocused"/>
+          <VisualState x:Name="Unfocused"/>
+        </VisualStateGroup>
+        <VisualStateGroup x:Name="DropDownStates">
+          <VisualState x:Name="Opened">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Popup" Storyboard.TargetProperty="IsOpen" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="True"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="DropDownGlyph" Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" To="180" Duration="0:0:0.14">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="Closed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="Popup" Storyboard.TargetProperty="IsOpen" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="False"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="DropDownGlyph" Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" To="0" Duration="0:0:0.14">
+                <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+              </DoubleAnimation>
+            </Storyboard>
+          </VisualState>
+        </VisualStateGroup>
+      </VisualStateManager.VisualStateGroups>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <Border x:Name="Background" Grid.ColumnSpan="2" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}"/>
+      <Border x:Name="HighlightBackground" Grid.ColumnSpan="2" Background="Transparent" Opacity="0"/>
+      <Border x:Name="Focus" Grid.ColumnSpan="2" BorderBrush="#5B86FF" BorderThickness="1" CornerRadius="{TemplateBinding CornerRadius}" Opacity="0" IsHitTestVisible="False"/>
+      <ContentPresenter x:Name="ContentPresenter" Grid.Column="0" Margin="{TemplateBinding Padding}"
+                        HorizontalAlignment="Left" VerticalAlignment="Center"
+                        Content="{TemplateBinding SelectionBoxItem}"
+                        ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                        Foreground="{TemplateBinding Foreground}"/>
+      <TextBox x:Name="EditableText" Grid.Column="0" Visibility="Collapsed"/>
+      <ContentPresenter x:Name="DescriptionPresenter" Grid.Column="0" Visibility="Collapsed"/>
+      <Viewbox Grid.Column="1" Width="12" Height="12" Margin="0,0,12,0" VerticalAlignment="Center" HorizontalAlignment="Center">
+        <PathIcon x:Name="DropDownGlyph" Data="{StaticResource Geo.chevron-down}" Foreground="#A3AFC2" RenderTransformOrigin="0.5,0.5">
+          <PathIcon.RenderTransform>
+            <RotateTransform/>
+          </PathIcon.RenderTransform>
+        </PathIcon>
+      </Viewbox>
+      <Border x:Name="DropDownOverlay" Grid.Column="1" Width="30" Background="Transparent"/>
+      <Popup x:Name="Popup" VerticalOffset="4" ShouldConstrainToRootBounds="False">
+        <Border x:Name="PopupBorder" Background="#171D27" BorderBrush="#2B3442" BorderThickness="1"
+                CornerRadius="10" Padding="4" HorizontalAlignment="Stretch">
+          <ScrollViewer x:Name="ScrollViewer" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
+            <ItemsPresenter/>
+          </ScrollViewer>
+        </Border>
+      </Popup>
+    </Grid>
+  </ControlTemplate>
+
+  <Style x:Key="DarkComboBox" TargetType="ComboBox" BasedOn="{StaticResource SoftComboBox}">
+    <Setter Property="Background" Value="{ThemeResource DarkRaisedBrush}"/>
+    <Setter Property="Foreground" Value="{ThemeResource DarkTextBrush}"/>
+    <Setter Property="ItemContainerStyle" Value="{StaticResource DarkComboBoxItem}"/>
+    <Setter Property="Template" Value="{StaticResource DarkComboBoxTemplate}"/>
+  </Style>
+
+  <!-- 复选框：18×18 的小方块（圆角 4），未选中是白底细描边，选中是品牌蓝底 + 白色对勾；
+       悬停 / 按下只动描边与底色，不加粗边框 -->
+  <ControlTemplate x:Key="SoftCheckBoxTemplate" TargetType="CheckBox">
+    <Grid x:Name="RootGrid" Background="Transparent">
+      <VisualStateManager.VisualStateGroups>
+        <VisualStateGroup x:Name="CombinedStates">
+          <VisualState x:Name="UncheckedNormal"/>
+          <VisualState x:Name="UncheckedPointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Stroke" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextTertiaryBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="UncheckedPressed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Stroke" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource TextSecondaryBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Fill" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource NeutralFillBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="UncheckedDisabled">
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Opacity" To="0.45" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="CheckedNormal">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Fill" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Stroke" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="CheckGlyph" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="CheckedPointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Fill" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryHoverBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Stroke" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryHoverBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="CheckGlyph" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="CheckedPressed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Fill" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryPressedBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Stroke" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryPressedBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="CheckGlyph" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="CheckedDisabled">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Fill" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryDisabledBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Stroke" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryDisabledBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="CheckGlyph" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Opacity" To="0.6" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="IndeterminateNormal">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Fill" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Stroke" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="IndeterminateGlyph" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="IndeterminatePointerOver">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Fill" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryHoverBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Stroke" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryHoverBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="IndeterminateGlyph" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="IndeterminatePressed">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Fill" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryPressedBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Stroke" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryPressedBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="IndeterminateGlyph" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+          <VisualState x:Name="IndeterminateDisabled">
+            <Storyboard>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Fill" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryDisabledBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <ObjectAnimationUsingKeyFrames Storyboard.TargetName="NormalRectangle" Storyboard.TargetProperty="Stroke" Duration="0">
+                <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource PrimaryDisabledBrush}"/>
+              </ObjectAnimationUsingKeyFrames>
+              <DoubleAnimation Storyboard.TargetName="IndeterminateGlyph" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+              <DoubleAnimation Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Opacity" To="0.6" Duration="0"/>
+            </Storyboard>
+          </VisualState>
+        </VisualStateGroup>
+      </VisualStateManager.VisualStateGroups>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <Grid Width="18" Height="18" VerticalAlignment="Center">
+        <Rectangle x:Name="NormalRectangle" Width="18" Height="18" RadiusX="4" RadiusY="4"
+                   Fill="{TemplateBinding Background}" Stroke="{TemplateBinding BorderBrush}" StrokeThickness="1"/>
+        <Viewbox x:Name="CheckGlyph" Width="12" Height="12" Opacity="0" HorizontalAlignment="Center" VerticalAlignment="Center">
+          <PathIcon Data="{StaticResource Geo.check}" Foreground="{ThemeResource TextOnPrimaryBrush}"/>
+        </Viewbox>
+        <Rectangle x:Name="IndeterminateGlyph" Width="10" Height="2" RadiusX="1" RadiusY="1" Opacity="0"
+                   Fill="{ThemeResource TextOnPrimaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+      </Grid>
+      <ContentPresenter x:Name="ContentPresenter" Grid.Column="1" Margin="{TemplateBinding Padding}"
+                        HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center"
+                        Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                        ContentTransitions="{TemplateBinding ContentTransitions}" Foreground="{TemplateBinding Foreground}"/>
+    </Grid>
+  </ControlTemplate>
+
+  <Style x:Key="SoftCheckBox" TargetType="CheckBox">
+    <Setter Property="Background" Value="{ThemeResource CardBackgroundBrush}"/>
+    <Setter Property="BorderBrush" Value="{ThemeResource OutlineLineBrush}"/>
+    <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
+    <Setter Property="FontSize" Value="14"/>
+    <Setter Property="Padding" Value="8,0"/>
+    <Setter Property="MinHeight" Value="32"/>
+    <Setter Property="HorizontalContentAlignment" Value="Left"/>
+    <Setter Property="VerticalContentAlignment" Value="Center"/>
+    <Setter Property="Template" Value="{StaticResource SoftCheckBoxTemplate}"/>
+  </Style>
+  <!-- 隐式样式：主窗口里所有复选框都走这一套，不再有漏网的系统默认方块 -->
+  <Style TargetType="CheckBox" BasedOn="{StaticResource SoftCheckBox}"/>
+  <!-- 深色会话窗口里由 XamlReader 单独装出来的行（不在窗口的资源范围里）：表面与文字色直接给深色。
+       复选框的选中底色是品牌色，不随表面变深，所以不需要带浮层键 -->
+  <Style x:Key="DarkCheckBox" TargetType="CheckBox" BasedOn="{StaticResource SoftCheckBox}">
+    <Setter Property="Background" Value="{ThemeResource DarkRaisedBrush}"/>
+    <Setter Property="BorderBrush" Value="{ThemeResource DarkStrokeStrongBrush}"/>
+    <Setter Property="Foreground" Value="{ThemeResource DarkTextBrush}"/>
   </Style>
   <!-- 幽灵图标按钮（深色会话窗口）：32×32、无边框，悬停出薄雾 -->
   <Style x:Key="GhostIconButton" TargetType="Button">
@@ -1304,6 +1876,29 @@
     <Setter Property="Background" Value="{ThemeResource MenuFlyoutSeparatorBackground}"/>
   </Style>
 
+  <!-- ========== 进度条 ==========
+       文件传输行的进度条此前是系统默认样式：直角、系统强调色（#0078D7）的实心条，压在深色卡片上很跳。
+       系统模板的结构是「DeterminateRoot 凹槽 + ProgressBarIndicator 指示条」，这两个部件名由控件自己
+       量宽度——自定义模板保留同名部件，控件的布局逻辑照旧生效，这里只换颜色、圆角与指示条的画法。 -->
+  <ControlTemplate x:Key="DarkTransferBarTemplate" TargetType="ProgressBar">
+    <Grid>
+      <Border x:Name="DeterminateRoot" Background="{TemplateBinding Background}" CornerRadius="1.5"/>
+      <Rectangle x:Name="ProgressBarIndicator" RadiusX="1.5" RadiusY="1.5"
+                 Fill="{TemplateBinding Foreground}" HorizontalAlignment="Left"/>
+    </Grid>
+  </ControlTemplate>
+
+  <!-- 传输行里的进度条：槽比卡片更深一层，指示条用品牌蓝，两端圆角 -->
+  <Style x:Key="DarkTransferBar" TargetType="ProgressBar">
+    <Setter Property="Background" Value="{ThemeResource DarkInsetBrush}"/>
+    <Setter Property="Foreground" Value="{ThemeResource DarkAccentBrush}"/>
+    <Setter Property="Height" Value="3"/>
+    <Setter Property="Minimum" Value="0"/>
+    <Setter Property="Maximum" Value="100"/>
+    <Setter Property="IsIndeterminate" Value="False"/>
+    <Setter Property="Template" Value="{StaticResource DarkTransferBarTemplate}"/>
+  </Style>
+
   <!-- ========== 空状态 ========== -->
   <!-- 空状态的图标：圆角软色块里一个线性图标（两个页面的空态共用） -->
   <Style x:Key="EmptyStateIcon" TargetType="Border">
@@ -1311,5 +1906,12 @@
     <Setter Property="Height" Value="56"/>
     <Setter Property="CornerRadius" Value="16"/>
     <Setter Property="Background" Value="{ThemeResource AccentSoftBrush}"/>
+  </Style>
+
+  <!-- 图标画布固定 24×24，防止 PathIcon 按路径外接矩形收缩而向右下偏心；
+       菜单图标已由 IcMenu.* 显式覆盖为 16×16。 -->
+  <Style TargetType="PathIcon">
+    <Setter Property="Width" Value="24"/>
+    <Setter Property="Height" Value="24"/>
   </Style>
 </ResourceDictionary>

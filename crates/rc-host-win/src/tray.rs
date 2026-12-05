@@ -26,7 +26,7 @@
 use rc_appcore::share_code::group_device_id;
 
 use windows::core::{Error, Result, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, E_FAIL, HWND, LPARAM, POINT, WIN32_ERROR, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS,
@@ -182,9 +182,16 @@ impl TrayIcon {
         };
         write_fixed(&mut data.szTip, tooltip);
         if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
-            return Err(Error::from_win32());
+            // 壳层失败时 last error 常为 0，报不出真实原因；另给一个可读的错误
+            return Err(match unsafe { GetLastError() } {
+                WIN32_ERROR(0) => Error::new(
+                    E_FAIL,
+                    "Shell_NotifyIconW(NIM_ADD) 返回失败，GetLastError 为 0",
+                ),
+                code => Error::from(code),
+            });
         }
-        // 不调 NIM_SETVERSION：用经典布局收回调（见模块说明）
+        // 不调 NIM_SETVERSION：回调按经典布局解码
         Ok(Self { data })
     }
 
@@ -209,11 +216,9 @@ impl TrayIcon {
         self.data.uFlags = base_flags();
     }
 
-    /// 资源管理器重启后重新挂上图标。
-    pub fn re_add(&mut self) {
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &self.data);
-        }
+    /// 资源管理器重启后重新挂上图标；挂不上时返回 `false`，调用方要把它当作「没有图标」。
+    pub fn re_add(&mut self) -> bool {
+        unsafe { Shell_NotifyIconW(NIM_ADD, &self.data) }.as_bool()
     }
 }
 

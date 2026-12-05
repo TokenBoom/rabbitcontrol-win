@@ -9,18 +9,15 @@ use std::sync::Arc;
 
 use rc_client_core::auth_client::AuthSessionManager;
 use rc_client_core::host_bridge::{
-    generate_temp_code, ActiveControllerSession, HostHandle, HostUpdate, UiHostConfig,
-    DEFAULT_HOST_PORT,
+    default_host_listen_addr, format_display_addr, generate_temp_code, ActiveControllerSession,
+    HostHandle, HostUpdate, UiHostConfig,
 };
 use rc_client_core::relay_transport::SessionMtlsBundle;
 use rc_client_core::signal_client::SignalClientHandle;
 use rc_session::auth::DEFAULT_AUTH_TIMEOUT_US;
 
-/// 被控默认监听地址（端口被占自动回退临时端口）。
-pub const DEFAULT_HOST_LISTEN: SocketAddr = SocketAddr::new(
-    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-    DEFAULT_HOST_PORT,
-);
+pub use rc_client_core::host_bridge::default_host_listen_addr as default_listen_addr;
+pub use rc_client_core::host_bridge::DEFAULT_HOST_PORT as HOST_PORT;
 
 /// 启动成功的被控服务：句柄 + 当前访问密码（自定义密码，或刚生成的临时码）。
 pub struct StartedHost {
@@ -28,6 +25,10 @@ pub struct StartedHost {
     pub handle: HostHandle,
     /// 当前访问密码（交给被控服务的那个；临时码在每次会话结束后由 core 轮换）。
     pub password: String,
+    /// 启动时配置的是否允许他人远程协助。
+    pub allow_remote_assist: bool,
+    /// 启动时是否要求密码校验。
+    pub requires_password: bool,
 }
 
 /// 被控运行时状态（持有方为 `None` 时表示未启用）。
@@ -37,12 +38,20 @@ pub struct HostRuntime {
     pub handle: Option<HostHandle>,
     /// 临时码（Listening 后上报）。
     pub temp_code: String,
+    /// 对端可展示与直连的本机地址。
+    pub display_addr: Option<String>,
     /// 被控会话进行中（Banner 计时展示）。
     pub session_active: bool,
     /// 正在控制本机的远端描述。
     pub connected_peer: Option<String>,
     /// 正在控制本机的会话（core 的权威名单）。新控制端会顶掉旧的，所以同一时刻至多一个。
     controllers: Vec<ActiveControllerSession>,
+    /// 实际绑定的监听端口。
+    listen_port: Option<u16>,
+    /// 是否允许他人远程协助。
+    allow_remote_assist: bool,
+    /// 当前验证模式是否需要密码。
+    requires_password: bool,
 }
 
 /// 启动被控服务的可调项（都来自用户设置；主界面与后台进程共用同一份偏好）。
@@ -135,8 +144,9 @@ impl HostRuntime {
         let owner_verifier = build_owner_verifier(manager);
         let (core_password, auto_rotate_password, temp_code) =
             resolve_host_password_config(password);
+        let requires_password = core_password.is_some();
         let handle = HostHandle::spawn(UiHostConfig {
-            listen_addr: DEFAULT_HOST_LISTEN,
+            listen_addr: default_host_listen_addr(),
             password: core_password,
             approval_timeout_us: DEFAULT_AUTH_TIMEOUT_US,
             prefer_hardware: true,
@@ -159,6 +169,8 @@ impl HostRuntime {
         Ok(StartedHost {
             handle,
             password: temp_code,
+            allow_remote_assist,
+            requires_password,
         })
     }
 
@@ -179,12 +191,14 @@ impl HostRuntime {
             return;
         };
         let (core_password, auto_rotate, temp_code) = resolve_host_password_config(password);
+        self.requires_password = core_password.is_some();
         handle.set_password_mode(core_password, auto_rotate);
         self.temp_code = temp_code;
     }
 
     /// 实时切换「允许他人远程协助」门控（被控服务未运行时什么都不做）。
     pub fn set_allow_remote_assist(&mut self, allow: bool) {
+        self.allow_remote_assist = allow;
         if let Some(handle) = self.handle.as_ref() {
             handle.set_allow_remote_assist(allow);
         }
@@ -226,8 +240,21 @@ impl HostRuntime {
     }
 
     /// 安放刚启动的被控服务（句柄 + 当前访问密码）。
+    /// 返回当前局域网发现广播目标 `(监听端口, 是否需要密码)`；未就绪或已停止返回 `None`。
+    pub fn advertising_target(&self) -> Option<(u16, bool)> {
+        self.handle.as_ref()?;
+        let port = self.listen_port.filter(|&port| port != 0)?;
+        Some((port, self.allow_remote_assist && self.requires_password))
+    }
+
+    /// 接管后台启动完成的被控句柄。
     pub fn install(&mut self, started: StartedHost) {
         self.temp_code = started.password;
+        self.allow_remote_assist = started.allow_remote_assist;
+        self.requires_password = started.requires_password;
+        let actual = started.handle.listen_addr();
+        self.listen_port = (actual.port() != 0).then_some(actual.port());
+        self.display_addr = Some(format_display_addr(actual));
         self.handle = Some(started.handle);
     }
 
@@ -256,7 +283,18 @@ impl HostRuntime {
     /// 「某个会话结束了」，名单空了才是「没人在控制」。core 收尾时先清名单、后报断开。
     fn absorb(&mut self, update: &HostUpdate) {
         match update {
-            HostUpdate::Listening { .. } => {}
+            HostUpdate::Listening {
+                listen_addr,
+                display_addr,
+                ..
+            } => {
+                if let Ok(parsed) = listen_addr.parse::<SocketAddr>() {
+                    if parsed.port() != 0 {
+                        self.listen_port = Some(parsed.port());
+                    }
+                }
+                self.display_addr = Some(display_addr.clone());
+            }
             HostUpdate::PasswordRotated { password } => {
                 self.temp_code = password.clone();
             }
@@ -279,6 +317,8 @@ impl HostRuntime {
             }
             HostUpdate::Stopped => {
                 self.session_active = false;
+                self.listen_port = None;
+                self.display_addr = None;
             }
             _ => {}
         }
@@ -312,6 +352,10 @@ impl HostRuntime {
         self.temp_code.clear();
         self.connected_peer = None;
         self.controllers.clear();
+        self.display_addr = None;
+        self.listen_port = None;
+        self.allow_remote_assist = false;
+        self.requires_password = false;
     }
 }
 
@@ -540,5 +584,24 @@ mod tests {
         assert_eq!(custom_pw.as_deref(), Some("secret"));
         assert!(!custom_rotate);
         assert!(custom_display.is_empty());
+    }
+
+    #[test]
+    fn host_listen_addr_defaults_to_dual_stack_and_listening_updates_display_addr() {
+        let addr = super::default_listen_addr();
+        assert_eq!(addr.port(), super::HOST_PORT);
+
+        let mut rt = HostRuntime::new();
+        assert!(rt.advertising_target().is_none());
+        rt.absorb(&HostUpdate::Listening {
+            listen_addr: "[::]:19901".to_string(),
+            display_addr: "[fd00::10]:19901".to_string(),
+            backend: "dxgi".to_string(),
+        });
+        assert_eq!(rt.listen_port, Some(19901));
+        assert_eq!(rt.display_addr.as_deref(), Some("[fd00::10]:19901"));
+        rt.absorb(&HostUpdate::Stopped);
+        assert!(rt.listen_port.is_none());
+        assert!(rt.display_addr.is_none());
     }
 }

@@ -279,16 +279,28 @@ impl Engine {
     /// 状态下也会走到——那时没有信令客户端，什么都不发生。被控端的直连复探由 core 的
     /// 被控会话自己跟着信令重连走，没有对外的通知口。
     fn on_network_changed(&mut self) {
-        if !self.net_debounce.should_trigger(
-            rc_win32core::net::default_route_interface().is_some(),
-            Instant::now(),
-        ) {
+        let fingerprint = rc_appcore::net_debounce::capture_network_fingerprint();
+        let has_connectivity = fingerprint.has_connectivity();
+        let triggered = self
+            .net_debounce
+            .should_trigger_fingerprint(fingerprint, Instant::now());
+        if !has_connectivity {
+            self.runtime.clear_and_refresh_lan();
             return;
         }
-        diag_log!("系统网络变化：信令快重连");
+        if !triggered {
+            return;
+        }
+        diag_log!("系统网络变化：信令快重连与 LAN 刷新");
+        self.runtime.clear_and_refresh_lan();
         if let Some(client) = self.runtime.signal_client() {
             client.trigger_reconnect("network_route_changed");
         }
+    }
+
+    fn sync_lan_advertising(&self) {
+        self.runtime
+            .set_lan_advertising(self.host.advertising_target());
     }
 
     /// 替换主界面探测函数。
@@ -354,6 +366,8 @@ impl Engine {
         let _ = self.runtime.set_wol_enabled(self.prefs.allow_wol);
         // 信令换了句柄：被控服务手里的那份跟着换（中继 → P2P 复探要用）
         self.host.set_signal_client(self.runtime.signal_client());
+        self.runtime
+            .set_lan_local_device_id(self.manager.server_config().cached_device_id);
         self.state = RunState::Active;
         diag_log!(
             "已接管：信令已启动，被控服务{}",
@@ -365,6 +379,8 @@ impl Engine {
         );
         if self.host_enabled {
             self.start_host();
+        } else {
+            self.sync_lan_advertising();
         }
         vec![EngineEvent::StateChanged]
     }
@@ -478,6 +494,7 @@ impl Engine {
             }
             self.signal_online = online;
             self.device_id = status.device_id;
+            self.runtime.set_lan_local_device_id(self.device_id.clone());
             if status.state == ServerConnectionState::Error {
                 self.last_error = status.error_message;
             }
@@ -485,8 +502,11 @@ impl Engine {
         let mut host_stopped = false;
         for update in self.host.poll() {
             match update {
-                HostUpdate::Listening { .. } => {}
-                HostUpdate::PasswordRotated { password } => self.temp_code = Some(password),
+                HostUpdate::Listening { .. } => self.sync_lan_advertising(),
+                HostUpdate::PasswordRotated { password } => {
+                    self.temp_code = Some(password);
+                    self.sync_lan_advertising();
+                }
                 HostUpdate::ApprovalRequested(prompt) => {
                     let deadline = Instant::now()
                         + Duration::from_micros(rc_session::auth::DEFAULT_AUTH_TIMEOUT_US);
@@ -555,7 +575,10 @@ impl Engine {
                         }
                     }
                 },
-                HostUpdate::Stopped => host_stopped = true,
+                HostUpdate::Stopped => {
+                    host_stopped = true;
+                    self.sync_lan_advertising();
+                }
                 HostUpdate::Error { message, .. } => self.last_error = Some(message),
             }
         }
@@ -620,6 +643,7 @@ impl Engine {
                 self.start_host();
             } else {
                 self.host.stop();
+                self.sync_lan_advertising();
                 self.connected_peer = None;
                 self.pending_approval = None;
                 self.temp_code = None;
@@ -683,6 +707,7 @@ impl Engine {
                     .set_allow_remote_assist(self.prefs.allow_remote_assist);
                 self.host
                     .set_allow_remote_assist(self.prefs.allow_remote_assist);
+                self.sync_lan_advertising();
             }
             if wol_changed {
                 let _ = self.runtime.set_wol_enabled(self.prefs.allow_wol);
@@ -699,6 +724,7 @@ impl Engine {
             if password_changed && self.host.handle.is_some() {
                 self.host
                     .set_password_mode(self.prefs.custom_host_password.clone());
+                self.sync_lan_advertising();
                 self.temp_code =
                     (!self.host.temp_code.is_empty()).then(|| self.host.temp_code.clone());
             }
@@ -795,6 +821,7 @@ impl Engine {
                 // 仅临时验证码模式写入可展示验证码；自定义/无密码模式置空
                 self.temp_code = (!started.password.is_empty()).then(|| started.password.clone());
                 self.host.install(started);
+                self.sync_lan_advertising();
                 self.host_restart_at = None;
             }
             Err(err) => {
@@ -817,6 +844,7 @@ impl Engine {
     /// 停掉被控、信令与后台维护线程，清空会话态。
     fn stop_services(&mut self) {
         self.host.stop();
+        self.sync_lan_advertising();
         self.runtime.stop();
         if let Some(mut handle) = self.maintainer.take() {
             handle.stop();

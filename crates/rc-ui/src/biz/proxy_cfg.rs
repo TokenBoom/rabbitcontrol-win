@@ -109,8 +109,14 @@ pub fn display(cfg: &ProxyConfig) -> String {
         _ => "http",
     };
     match cfg.username.as_deref().filter(|u| !u.is_empty()) {
-        Some(user) => format!("{scheme}://{user}@{}:{}", cfg.host, cfg.port),
-        None => format!("{scheme}://{}:{}", cfg.host, cfg.port),
+        Some(user) => format!(
+            "{scheme}://{user}@{}",
+            rc_client_core::server_config::format_host_port(&cfg.host, cfg.port)
+        ),
+        None => format!(
+            "{scheme}://{}",
+            rc_client_core::server_config::format_host_port(&cfg.host, cfg.port)
+        ),
     }
 }
 
@@ -245,5 +251,27 @@ mod tests {
             mode_caption(ProxyMode::System, None).contains("当前没有读到系统代理"),
             "没读到也要说清楚"
         );
+    }
+
+    #[test]
+    fn display_brackets_ipv6_proxy_host_with_and_without_username() {
+        let bare_v6 = ProxyConfig {
+            mode: ProxyMode::Manual,
+            protocol: Some(ProxyProtocol::Socks5),
+            host: "fd00::1".to_string(),
+            port: 1080,
+            username: Some("alice".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(display(&bare_v6), "socks5://alice@[fd00::1]:1080");
+
+        let bracketed_v6 = ProxyConfig {
+            mode: ProxyMode::Manual,
+            protocol: Some(ProxyProtocol::Http),
+            host: "[::1]".to_string(),
+            port: 7890,
+            ..Default::default()
+        };
+        assert_eq!(display(&bracketed_v6), "http://[::1]:7890");
     }
 }

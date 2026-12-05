@@ -7,6 +7,7 @@
 //! 递增代计数器；后台结果落地前必须校验代数一致，避免旧信令的事件
 //! 窜入新会话。GUI-free：不引用任何 windows 类型，可单测。
 
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,7 +39,9 @@ pub struct RuntimeEvents {
 
 struct Inner {
     signal: Option<Arc<SignalClientHandle>>,
-    lan: Option<LanDiscoveryHandle>,
+    lan: Option<Arc<LanDiscoveryHandle>>,
+    lan_advertising: Option<(u16, bool)>,
+    lan_device_id: Option<String>,
 }
 
 /// 信令运行时句柄。
@@ -71,6 +74,8 @@ impl SignalRuntime {
             inner: Mutex::new(Inner {
                 signal: None,
                 lan: None,
+                lan_advertising: None,
+                lan_device_id: None,
             }),
             generation: AtomicU64::new(0),
         }
@@ -121,14 +126,23 @@ impl SignalRuntime {
         });
         let device_pubkey = Some(self.manager.cert_manager().device_pubkey_hex());
 
-        let mut inner = self.inner.lock().expect("信令运行时锁");
-        retire_signal(inner.signal.take());
-        inner.lan = None;
+        // 此刻被控服务还没监听：默认端口被占用时 core 会回退到临时端口，把 9901 报出去等于给
+        // 对端一个没人监听的地址。注册帧里先不报局域网候选，等被控端真正监听后由
+        // `set_lan_advertising` 把实际端口补进广播。
+        let lan_addrs = Vec::new();
+        let (prev_signal, prev_lan) = {
+            let mut inner = self.inner.lock().expect("信令运行时锁");
+            (inner.signal.take(), inner.lan.take())
+        };
+        if let Some(lan) = prev_lan {
+            lan.set_advertising(None);
+        }
+        retire_signal(prev_signal);
 
         let signal = SignalClientHandle::spawn_with_options(
             cfg,
             auth_text::local_hostname(),
-            Vec::new(),
+            lan_addrs,
             SignalClientOptions {
                 token_provider: Some(token_provider),
                 token_refresher: Some(token_refresher),
@@ -140,21 +154,37 @@ impl SignalRuntime {
             },
             |_| {},
         );
+        let mut inner = self.inner.lock().expect("信令运行时锁");
+        // 期间有人调过 `stop()`（登出）：刚建好的信令不能装回去，否则登出后信令仍然在线。
+        // 代数已变就把它退掉，交给 `stop()` 之后的那次 sync 重建。
+        if self.generation.load(Ordering::SeqCst) != generation {
+            drop(inner);
+            retire_signal(Some(Arc::new(signal)));
+            return Ok(generation);
+        }
         inner.signal = Some(Arc::new(signal));
-        // 局域网发现只在服务器已配置时启动。发现线程一起来就绑定 UDP
-        // `0.0.0.0:19999`——服务器未配置时它没有任何用处，却会让 Windows
-        // 防火墙为每个新编译出的程序（包括 `cargo test` 的测试程序）弹一次
-        // 「允许入站连接」确认。
+        // 局域网发现只在服务器已配置时启动。发现线程一起来就绑定 UDP 发现端口，
+        // 避免无服务端配置时无谓触发防火墙告警弹窗。
         if server_configured {
             // 随机实例 ID 每进程唯一即可（对端按实例 ID 去重展示）。
             let instance_id: u64 = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            inner.lan = Some(LanDiscoveryHandle::spawn(
+            let lan = Arc::new(LanDiscoveryHandle::spawn(
                 instance_id,
                 auth_text::local_hostname(),
             ));
+            let initial_device_id = inner
+                .lan_device_id
+                .clone()
+                .or_else(|| self.manager.server_config().cached_device_id);
+            lan.set_local_device_id(initial_device_id.clone());
+            inner.lan_device_id = initial_device_id;
+            if let Some(target) = inner.lan_advertising {
+                lan.set_advertising(Some(target));
+            }
+            inner.lan = Some(lan);
         }
         Ok(generation)
     }
@@ -162,9 +192,16 @@ impl SignalRuntime {
     /// 登出：递增代数并停止信令与 LAN 发现。
     pub fn stop(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let mut inner = self.inner.lock().expect("信令运行时锁");
-        retire_signal(inner.signal.take());
-        inner.lan = None;
+        let (prev_signal, prev_lan) = {
+            let mut inner = self.inner.lock().expect("信令运行时锁");
+            inner.lan_advertising = None;
+            inner.lan_device_id = None;
+            (inner.signal.take(), inner.lan.take())
+        };
+        if let Some(lan) = prev_lan {
+            lan.set_advertising(None);
+        }
+        retire_signal(prev_signal);
     }
 
     /// 当前信令客户端句柄（未启动时返回 None）。
@@ -407,6 +444,45 @@ impl SignalRuntime {
         Ok(())
     }
 
+    /// 设置局域网 mDNS / 信标广播目标（`Some((port, requires_password))` 开启，`None` 停止广播）。
+    pub fn set_lan_advertising(&self, target: Option<(u16, bool)>) {
+        let lan = {
+            let mut inner = self.inner.lock().expect("信令运行时锁");
+            inner.lan_advertising = target;
+            inner.lan.clone()
+        };
+        if let Some(lan) = lan {
+            lan.set_advertising(target);
+        }
+    }
+
+    /// 同步本机设备码至局域网发现实例，供 mDNS TXT 与多播信标携带。
+    pub fn set_lan_local_device_id(&self, device_id: Option<String>) {
+        let lan = {
+            let mut inner = self.inner.lock().expect("信令运行时锁");
+            inner.lan_device_id = device_id.clone();
+            inner.lan.clone()
+        };
+        if let Some(lan) = lan {
+            lan.set_local_device_id(device_id);
+        }
+    }
+
+    /// 按 9 位设备码查询局域网直连候选地址列表（双栈多地址排序）。
+    pub fn lookup_lan_addrs(&self, device_id: &str) -> Vec<SocketAddr> {
+        let lan = self.inner.lock().expect("信令运行时锁").lan.clone();
+        lan.map(|lan| lan.lookup_lan_addrs(device_id))
+            .unwrap_or_default()
+    }
+
+    /// 切网后清空局域网缓存并重新探测网卡与 mDNS 记录。
+    pub fn clear_and_refresh_lan(&self) {
+        let lan = self.inner.lock().expect("信令运行时锁").lan.clone();
+        if let Some(lan) = lan {
+            lan.clear_and_refresh();
+        }
+    }
+
     /// LAN 发现的对端快照（直连加速候选）。
     pub fn lan_peers(&self) -> Vec<rc_client_core::lan_discovery::LanPeer> {
         self.inner
@@ -477,6 +553,23 @@ mod tests {
     }
 
     #[test]
+    fn stop_between_sync_phases_leaves_no_signal_running() {
+        let (runtime, dir) = test_runtime("stop-race");
+        // 复现竞态窗口：sync 已取出旧句柄、新句柄尚未装回时 stop() 插进来
+        runtime.sync(true).expect("sync 失败");
+        {
+            let mut inner = runtime.inner.lock().expect("信令运行时锁");
+            let _ = inner.signal.take();
+        }
+        runtime.stop();
+        assert!(
+            runtime.snapshot().is_none(),
+            "stop 之后不得留下仍在运行的信令"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn poll_returns_empty_before_signal_run() {
         let (runtime, dir) = test_runtime("poll");
         let events = runtime.poll();
@@ -527,6 +620,16 @@ mod tests {
     fn lan_peers_empty_when_stopped() {
         let (runtime, dir) = test_runtime("lan");
         assert!(runtime.lan_peers().is_empty());
+        assert!(runtime.lookup_lan_addrs("419450905").is_empty());
+        runtime.set_lan_local_device_id(Some("419450905".to_string()));
+        runtime.set_lan_advertising(Some((9901, true)));
+        runtime.clear_and_refresh_lan();
+        assert!(runtime.lookup_lan_addrs("419450905").is_empty());
+        runtime.stop();
+        let inner = runtime.inner.lock().expect("信令运行时锁");
+        assert!(inner.lan_advertising.is_none());
+        assert!(inner.lan_device_id.is_none());
+        drop(inner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

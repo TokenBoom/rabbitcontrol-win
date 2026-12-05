@@ -8,5 +8,40 @@
   "play": { "file": "lucide/play.svg" },
   "unlink": { "file": "lucide/unlink.svg" },
   "folder-plus": { "file": "lucide/folder-plus.svg" },
-  "minimize": { "file": "lucide/minimize.svg" }
+  "minimize": { "file": "lucide/minimize.svg" },
+  "bell": { "file": "lucide/bell.svg" },
+  "circle-help": { "file": "lucide/circle-help.svg" },
+  "clock": { "file": "lucide/clock.svg" },
+  "file": { "file": "lucide/file.svg" },
+  "globe": { "file": "lucide/globe.svg" },
+  "headphones": { "file": "lucide/headphones.svg" },
+  "key-round": { "file": "lucide/key-round.svg" },
+  "keyboard": { "file": "lucide/keyboard.svg" },
+  "pause": { "file": "lucide/pause.svg" },
+  "rotate-ccw": { "file": "lucide/rotate-ccw.svg" },
+  "rotate-cw": { "file": "lucide/rotate-cw.svg" },
+  "trash": { "file": "lucide/trash.svg" },
+  "user": { "file": "lucide/user.svg" },
+  "arrow-left": {
+    "shapes": [
+      ["path", { "d": "m12 19-7-7 7-7" }],
+      ["path", { "d": "M19 12H5" }]
+    ]
+  },
+  "window-minimize": {
+    "shapes": [
+      ["line", { "x1": "3", "y1": "12", "x2": "21", "y2": "12" }]
+    ]
+  },
+  "window-maximize": {
+    "shapes": [
+      ["rect", { "x": "3", "y": "3", "width": "18", "height": "18", "rx": "2" }]
+    ]
+  },
+  "window-restore": {
+    "shapes": [
+      ["rect", { "x": "3", "y": "7", "width": "14", "height": "14", "rx": "2" }],
+      ["path", { "d": "M7 7V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-2" }]
+    ]
+  }
 }

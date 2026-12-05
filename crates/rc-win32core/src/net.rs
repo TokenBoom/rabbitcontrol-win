@@ -27,14 +27,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GetBestInterface, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GetAdaptersAddresses, GetBestInterfaceEx, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
     GAA_FLAG_SKIP_MULTICAST, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_SOFTWARE_LOOPBACK,
-    IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+    IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_ADDRESS_TRANSIENT,
 };
 use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp, NET_IF_CONNECTION_DEDICATED};
 use windows::Win32::Networking::WinSock::{
-    setsockopt, IpDadStatePreferred, AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IP, IPPROTO_IPV6,
-    IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
+    setsockopt, IpDadStatePreferred, IpSuffixOriginRandom, AF_INET, AF_INET6, AF_UNSPEC, IN6_ADDR,
+    IN6_ADDR_0, IN_ADDR, IN_ADDR_0, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF,
+    NL_SUFFIX_ORIGIN, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET, SOCKET_ERROR,
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
@@ -369,7 +370,7 @@ unsafe fn collect_active_adapters(head: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<D
         }
 
         let mut ipv4s = Vec::new();
-        let mut global_ipv6s = Vec::new();
+        let mut ranked_v6s = Vec::new();
         let mut unicast = adapter.FirstUnicastAddress;
         while !unicast.is_null() {
             let address = unsafe { &*unicast };
@@ -392,13 +393,20 @@ unsafe fn collect_active_adapters(head: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<D
                     }
                 }
                 IpAddr::V6(v6) => {
-                    let is_global = (v6.segments()[0] & 0xe000) == 0x2000;
-                    if is_global && !global_ipv6s.contains(&v6) {
-                        global_ipv6s.push(v6);
+                    // 过滤零有效期或已停止优选的 IPv6，避免临时隐私地址轮换残留失效候选
+                    if address.PreferredLifetime == 0 || address.ValidLifetime == 0 {
+                        continue;
                     }
+                    if !is_usable_unicast_ipv6(v6) {
+                        continue;
+                    }
+                    let flags = unsafe { address.Anonymous.Anonymous.Flags };
+                    let rank = ipv6_stability_rank(address.SuffixOrigin, flags, v6);
+                    ranked_v6s.push((rank, v6));
                 }
             }
         }
+        let global_ipv6s = sort_and_dedup_ranked_v6s(ranked_v6s);
         if ipv4s.is_empty() && global_ipv6s.is_empty() {
             continue;
         }
@@ -478,20 +486,91 @@ unsafe fn sockaddr_ip(sa: *const SOCKADDR) -> Option<IpAddr> {
     None
 }
 
-/// 现在默认路由走哪块网卡（`GetBestInterface`，不发包也不开套接字）；没有路由是 `None`。
-///
-/// 目标用 TEST-NET-1（RFC 5737 保留段）：它不会被路由到任何真实主机，
-/// 但「有没有路由」的判断是真实的——没有默认路由时系统直接报错。
-/// 信令与会话的「断网不触发 / 恢复联网立即触发」靠它区分。只看 IPv4：
-/// 只有 IPv6 能出网的机器会被当成「没路由」，切网后不主动触发（靠 core 自己的心跳超时恢复）。
-pub fn default_route_interface() -> Option<u32> {
-    let octets = Ipv4Addr::new(192, 0, 2, 1).octets();
+/// 判断 IPv6 地址是否属于可用全球单播（GUA）或唯一本地地址（ULA）。
+fn is_usable_unicast_ipv6(v6: Ipv6Addr) -> bool {
+    let seg0 = v6.segments()[0];
+    let is_gua = (seg0 & 0xE000) == 0x2000;
+    let is_ula = (seg0 & 0xFE00) == 0xFC00;
+    (is_gua || is_ula)
+        && !v6.is_loopback()
+        && !v6.is_unspecified()
+        && !v6.is_multicast()
+        && v6.to_ipv4_mapped().is_none()
+}
+
+/// 按稳定性与作用域为 IPv6 候选分级：稳定地址优先于随机临时地址，同级时 GUA 优先于 ULA。
+fn ipv6_stability_rank(suffix_origin: NL_SUFFIX_ORIGIN, flags: u32, v6: Ipv6Addr) -> u8 {
+    let is_temporary =
+        suffix_origin == IpSuffixOriginRandom || (flags & IP_ADAPTER_ADDRESS_TRANSIENT) != 0;
+    let is_ula = (v6.segments()[0] & 0xFE00) == 0xFC00;
+    match (is_temporary, is_ula) {
+        (false, false) => 0,
+        (false, true) => 1,
+        (true, false) => 2,
+        (true, true) => 3,
+    }
+}
+
+/// 合并并按优先级稳定排序 IPv6 列表；重复地址保留最高优先级。
+fn sort_and_dedup_ranked_v6s(candidates: Vec<(u8, Ipv6Addr)>) -> Vec<Ipv6Addr> {
+    let mut best: Vec<(u8, Ipv6Addr)> = Vec::with_capacity(candidates.len());
+    for (rank, ip) in candidates {
+        if let Some(existing) = best.iter_mut().find(|(_, item)| *item == ip) {
+            if rank < existing.0 {
+                existing.0 = rank;
+            }
+        } else {
+            best.push((rank, ip));
+        }
+    }
+    best.sort_by_key(|(rank, _)| *rank);
+    best.into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// 查询到达指定目标 IP 的系统默认出站网卡索引（零发包、仅查内核路由表）。
+pub fn best_route_interface(dest: IpAddr) -> Option<u32> {
     let mut ifindex: u32 = 0;
-    // `GetBestInterface` 收的是 IPv4 的 DWORD，按网络字节序（大端）装进去
-    let dest = u32::from_be_bytes(octets);
-    // SAFETY: 输出指针有效；这个调用不开套接字也不发包。
-    let rc = unsafe { GetBestInterface(dest, &mut ifindex) };
+    let rc = match dest {
+        IpAddr::V4(v4) => {
+            let sa = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(v4.octets()),
+                    },
+                },
+                ..Default::default()
+            };
+            // SAFETY: sa 为完整有效的 SOCKADDR_IN，不创建套接字也不发包。
+            unsafe {
+                GetBestInterfaceEx(&sa as *const SOCKADDR_IN as *const SOCKADDR, &mut ifindex)
+            }
+        }
+        IpAddr::V6(v6) => {
+            let sa = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 { Byte: v6.octets() },
+                },
+                ..Default::default()
+            };
+            // SAFETY: sa 为完整有效的 SOCKADDR_IN6，不创建套接字也不发包。
+            unsafe {
+                GetBestInterfaceEx(&sa as *const SOCKADDR_IN6 as *const SOCKADDR, &mut ifindex)
+            }
+        }
+    };
     (rc == ERROR_SUCCESS.0 && ifindex != 0).then_some(ifindex)
+}
+
+/// 现在默认路由走哪块网卡（双栈探测 IPv4 与 IPv6 默认路由，不发包也不开套接字）；没有路由是 `None`。
+pub fn default_route_interface() -> Option<u32> {
+    const PROBE_TARGETS: [IpAddr; 3] = [
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
+    ];
+    PROBE_TARGETS.into_iter().find_map(best_route_interface)
 }
 
 /// 把出向套接字绑到指定网卡（core v0.2.28 Route C 的 Track B 旁路）。
@@ -532,10 +611,78 @@ pub fn bind_outbound_unicast_iface(
 mod tests {
     use super::{
         bind_outbound_unicast_iface, default_route_interface, interface_index_for_ip,
-        parse_proxy_server, primary_mac_address, system_proxy, SOCKET,
+        ipv6_stability_rank, is_usable_unicast_ipv6, parse_proxy_server, primary_mac_address,
+        sort_and_dedup_ranked_v6s, system_proxy, SOCKET,
     };
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use windows::Win32::Networking::WinSock::ADDRESS_FAMILY;
+    use windows::Win32::NetworkManagement::IpHelper::IP_ADAPTER_ADDRESS_TRANSIENT;
+    use windows::Win32::Networking::WinSock::{
+        IpSuffixOriginLinkLayerAddress, IpSuffixOriginManual, IpSuffixOriginRandom, ADDRESS_FAMILY,
+    };
+
+    #[test]
+    fn usable_ipv6_accepts_gua_and_ula_and_rejects_link_local() {
+        assert!(is_usable_unicast_ipv6("2001:db8::1".parse().unwrap()));
+        assert!(is_usable_unicast_ipv6("fd12:3456:789a::1".parse().unwrap()));
+        assert!(is_usable_unicast_ipv6("fc00::1".parse().unwrap()));
+        assert!(!is_usable_unicast_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_usable_unicast_ipv6("::1".parse().unwrap()));
+        assert!(!is_usable_unicast_ipv6("::ffff:192.0.2.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn stable_ipv6_addresses_outrank_temporary_privacy_and_dedup_keeps_best() {
+        let temp_gua: Ipv6Addr = "2001:db8::99".parse().unwrap();
+        let stable_ula: Ipv6Addr = "fd00::1".parse().unwrap();
+        let stable_gua: Ipv6Addr = "2001:db8::10".parse().unwrap();
+        let transient_ula: Ipv6Addr = "fd00::99".parse().unwrap();
+
+        let ranked = vec![
+            (
+                ipv6_stability_rank(IpSuffixOriginRandom, 0, temp_gua),
+                temp_gua,
+            ),
+            (
+                ipv6_stability_rank(
+                    IpSuffixOriginManual,
+                    IP_ADAPTER_ADDRESS_TRANSIENT,
+                    transient_ula,
+                ),
+                transient_ula,
+            ),
+            (
+                ipv6_stability_rank(IpSuffixOriginManual, 0, stable_ula),
+                stable_ula,
+            ),
+            (
+                ipv6_stability_rank(IpSuffixOriginLinkLayerAddress, 0, stable_gua),
+                stable_gua,
+            ),
+        ];
+        assert_eq!(
+            sort_and_dedup_ranked_v6s(ranked),
+            vec![stable_gua, stable_ula, temp_gua, transient_ula]
+        );
+
+        let deduped = vec![
+            (
+                ipv6_stability_rank(IpSuffixOriginRandom, 0, stable_gua),
+                stable_gua,
+            ),
+            (
+                ipv6_stability_rank(IpSuffixOriginManual, 0, stable_ula),
+                stable_ula,
+            ),
+            (
+                ipv6_stability_rank(IpSuffixOriginLinkLayerAddress, 0, stable_gua),
+                stable_gua,
+            ),
+        ];
+        assert_eq!(
+            sort_and_dedup_ranked_v6s(deduped),
+            vec![stable_gua, stable_ula]
+        );
+    }
 
     fn proxy(text: &str) -> Option<(bool, String, u16)> {
         parse_proxy_server(text).map(|p| (p.socks5, p.host, p.port))
@@ -776,7 +923,11 @@ mod tests {
                 assert!(!v4.is_loopback() && !v4.is_link_local());
             }
             for v6 in adapter.global_ipv6s {
-                assert_eq!(v6.segments()[0] & 0xe000, 0x2000);
+                let seg0 = v6.segments()[0];
+                assert!(
+                    (seg0 & 0xe000) == 0x2000 || (seg0 & 0xfe00) == 0xfc00,
+                    "期望仅包含 GUA 或 ULA：{v6}"
+                );
             }
         }
     }

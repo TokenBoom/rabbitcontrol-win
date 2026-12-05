@@ -186,8 +186,6 @@ pub struct App {
     session_host: Option<crate::ui::session_window::SessionWindow>,
     /// 会话窗口是否处于全屏（Esc 退出用）。
     fullscreen: bool,
-    /// 会话窗口的「关闭确认」卡片开着：期间按键不发远端，Esc = 继续连接。
-    session_close_prompt: bool,
     /// 状态条上一次同步时的（是否最大化，是否全屏）：变了才去改图标和可用状态。
     session_window_state: (bool, bool),
     /// M4 工具面板状态。
@@ -473,7 +471,6 @@ impl App {
             session_preempted: false,
             session_host: None,
             fullscreen: false,
-            session_close_prompt: false,
             session_window_state: (false, false),
             tool_panel_visible: false,
             tool_tab: 0,
@@ -859,22 +856,6 @@ impl App {
         self.click("StageCancelConnectBtn", Action::SessionCancelConnect)?;
         self.click("StageRetryNowBtn", Action::SessionRetryNow)?;
         self.click("StageDisconnectBtn", Action::SessionDisconnect)?;
-        self.click(
-            "StageConnAuto",
-            Action::SessionConnectionModePicked(rc_client_core::app_prefs::ConnectionMode::Auto),
-        )?;
-        self.click(
-            "StageConnP2p",
-            Action::SessionConnectionModePicked(rc_client_core::app_prefs::ConnectionMode::P2pOnly),
-        )?;
-        self.click(
-            "StageConnRelay",
-            Action::SessionConnectionModePicked(
-                rc_client_core::app_prefs::ConnectionMode::TcpRelay,
-            ),
-        )?;
-        self.click("StageReconnectBtn", Action::SessionStageReconnect)?;
-        self.click("StageCloseBtn", Action::SessionStageClose)?;
         self.click("StageUpgradeDesktopBtn", Action::SessionUpgradeToDesktop)?;
         self.click("StageDisconnectToolsBtn", Action::SessionDisconnect)?;
         // S2 安全气泡与网络详情浮层
@@ -918,9 +899,7 @@ impl App {
         }
         self.click("SessionMinimize", Action::SessionMinimize)?;
         self.click("SessionMaximize", Action::SessionToggleMaximize)?;
-        self.click("SessionClose", Action::SessionCloseRequested)?;
-        self.click("SessionCloseCancel", Action::SessionCloseCancel)?;
-        self.click("SessionCloseConfirm", Action::SessionCloseConfirm)?;
+        self.click("SessionClose", Action::SessionDisconnect)?;
         self.sync_session_window_buttons()?;
         // M4 工具面板
         self.click("ToolToggle", Action::ToolToggle)?;
@@ -1363,7 +1342,7 @@ impl App {
     }
 
     /// 给元素挂悬停提示：给会省略的文字（长邮箱、长错误信息）留一个看全的地方。
-    fn tooltip(&self, name: &str, text: &str) -> Result<()> {
+    pub(crate) fn tooltip(&self, name: &str, text: &str) -> Result<()> {
         let element: UIElement = self.find(name)?;
         ToolTipService::SetToolTip(
             &element,
@@ -1570,7 +1549,6 @@ impl App {
                             }
                             self.apply_session_view();
                             self.sync_quality_menu()?;
-                            self.sync_stage_conn_mode_buttons()?;
                             self.sync_session_timer()?;
                             self.render_p2_session_bar()?;
                             // 会话窗口是这一次调用里才建好的：此前触发的 SizeChanged 早于
@@ -1662,6 +1640,7 @@ impl App {
                                 "LocalIdText",
                                 &rc_client_core::server_config::format_device_id(&new_id),
                             );
+                            self.runtime.set_lan_local_device_id(Some(new_id.clone()));
                             self.install_devices(devices)?;
                             if restore_host {
                                 let _ = self.start_host_service();
@@ -1728,6 +1707,7 @@ impl App {
                     match result {
                         Ok(started) => {
                             self.host_rt.install(started);
+                            self.sync_lan_advertising();
                             self.set_host_error("")?;
                             self.render_p2_lan_sub()?;
                         }
@@ -1752,7 +1732,8 @@ impl App {
             match update {
                 rc_client_core::host_bridge::HostUpdate::Listening { .. }
                 | rc_client_core::host_bridge::HostUpdate::PasswordRotated { .. } => {
-                    // 会话结束后的临时码轮换也要刷到界面上，否则显示的还是已经作废的旧码
+                    // 监听状态变更或临时码轮换时同步刷新界面与局域网广播载荷
+                    self.sync_lan_advertising();
                     self.refresh_host_code()?;
                 }
                 rc_client_core::host_bridge::HostUpdate::ApprovalRequested(prompt) => {
@@ -1811,6 +1792,7 @@ impl App {
                     self.show_ui_error(&ui, "HostError")?;
                 }
                 rc_client_core::host_bridge::HostUpdate::Stopped => {
+                    self.sync_lan_advertising();
                     self.finish_disconnect_ui()?;
                     self.render_p2_lan_sub()?;
                     self.on_host_assist_active(false)?;
@@ -1875,9 +1857,16 @@ impl App {
     /// 退出登录（或被顶下线）时停掉被控服务，并把信令句柄从被控服务手里收回。
     ///
     /// 「允许被控」的落盘状态不动：下次登录时 `open_main` 自动续上。
+    /// 将当前被控监听状态与密码需求同步到局域网 mDNS / 信标广播。
+    pub(crate) fn sync_lan_advertising(&self) {
+        self.runtime
+            .set_lan_advertising(self.host_rt.advertising_target());
+    }
+
     pub(crate) fn stop_host_for_logout(&mut self) {
         self.host_rt.set_signal_client(None);
         self.host_rt.stop_for_logout();
+        self.sync_lan_advertising();
         self.approval_generation = None;
         let _ = self.set_visible("HostBanner", false);
         let _ = self.refresh_host_code();
@@ -1960,6 +1949,7 @@ impl App {
         }
         // 被控服务在跑：门控同步热切换（只对之后的新连接生效）；未跑且开启时兜底拉起
         self.host_rt.set_allow_remote_assist(on);
+        self.sync_lan_advertising();
         if on && self.host_rt.handle.is_none() {
             self.start_host_service()?;
         }
@@ -1989,13 +1979,9 @@ impl App {
     fn on_tick(&mut self) -> Result<()> {
         // M5：被控端事件泵
         self.poll_host()?;
-        // M3.6：会话窗口关闭确认 → 释放输入 + 断开 + 销毁窗口
-        // 用户点了会话窗口的关闭：弹应用内的确认卡片（不再用系统对话框）
-        if crate::ui::session_window::take_close_prompt() {
-            self.show_session_close_prompt()?;
-        }
+        // M3.6：会话窗口系统关闭请求 → 释放输入 + 断开 + 销毁窗口（不弹确认框，与 macOS 一致）
         if crate::ui::session_window::take_close_request() {
-            self.stage_close_action()?;
+            self.stage_close_action(true)?;
         }
         #[cfg(debug_assertions)]
         {
@@ -2424,7 +2410,16 @@ impl App {
                 self.start_session(&target)?;
             }
         }
-        if self.session.is_some() {
+        // 断线且不再自动重连：直接断开会话并关掉会话窗口，不留「已断开 / 重新连接」面板。
+        // 仍可恢复的断线走上面的自动重连，被占用或被接管这类不重连的会话同样直接退出。
+        let close_ended_session = self.session.is_some()
+            && !session_running
+            && matches!(self.session_view, SessionView::Ended(_))
+            && self.pending_reconnect_tick.is_none()
+            && !self.manual_disconnect;
+        if close_ended_session {
+            self.stage_close_action(false)?;
+        } else if self.session.is_some() {
             if !session_running
                 && !matches!(self.session_view, SessionView::Ended(_))
                 && self.pending_reconnect_tick.is_none()
@@ -2532,6 +2527,9 @@ impl App {
             let _ = self.label("AssistError", &format!("信令重启失败：{err}"));
         }
         let _ = self.runtime.set_wol_enabled(allow_wol);
+        self.runtime
+            .set_lan_local_device_id(self.auth.server_config().cached_device_id);
+        self.sync_lan_advertising();
         self.sync_host_signal_client();
     }
 
@@ -2541,6 +2539,7 @@ impl App {
         }
         self.assist_refresh_restore_host = self.host_rt.handle.is_some();
         self.host_rt.stop();
+        self.sync_lan_advertising();
         self.runtime.stop();
         if let Err(err) = self.auth.reset_device_identity_for_refresh() {
             self.assist_refresh_restore_host = false;
@@ -2733,20 +2732,7 @@ impl App {
                     Err(_) => Ok(()),
                 }
             }
-            Action::SessionDisconnect => {
-                self.manual_disconnect = true;
-                self.pending_reconnect_tick = None;
-                // 「断开后锁定远程屏幕」：先请被控端锁屏，再断开。仅观看的会话没有控制权，
-                // 不去锁对方的屏幕（和 macOS 一致；关闭确认卡片上也不提这一句）
-                let lock_on_exit = self.prefs.lock().unwrap().lock_on_exit;
-                if let Some(active) = self.session.as_ref() {
-                    if lock_on_exit && !active.watch_only {
-                        active.handle.request_lock_on_disconnect();
-                    }
-                    sess::disconnect(&active.handle);
-                }
-                Ok(())
-            }
+            Action::SessionDisconnect => self.stage_close_action(true),
             Action::SessionReconnect => self.trigger_stage_reconnect(None),
             Action::StreamSettingPicked(setting, index) => {
                 self.on_stream_setting_picked(setting, index)
@@ -2813,13 +2799,6 @@ impl App {
                 } else {
                     SC_MAXIMIZE as usize
                 })
-            }
-            Action::SessionCloseRequested => self.show_session_close_prompt(),
-            Action::SessionCloseCancel => self.hide_session_close_prompt(),
-            Action::SessionCloseConfirm => {
-                self.hide_session_close_prompt()?;
-                crate::ui::session_window::confirm_close();
-                Ok(())
             }
             Action::StageRectChanged(width, height) => {
                 if let Some(active) = self.session.as_ref() {
@@ -3018,7 +2997,7 @@ impl App {
                 }
                 if let Some(target) = self.p1_device_id.clone() {
                     if self.session.as_ref().is_some_and(|s| s.target_id == target) {
-                        self.stage_close_action()?;
+                        self.stage_close_action(false)?;
                     }
                     self.disconnect_p1_controller(&target, None, None)
                 } else {
@@ -3364,8 +3343,6 @@ impl App {
                 self.pending_reconnect_tick = None;
                 self.trigger_stage_reconnect(Some(false))
             }
-            Action::SessionStageReconnect => self.trigger_stage_reconnect(None),
-            Action::SessionStageClose => self.stage_close_action(),
             Action::SessionUpgradeToDesktop => self.upgrade_current_session_to_desktop(None),
             Action::DefaultCodecPrefChanged => self.on_default_codec_pref_changed(),
             Action::KeepAwakeChanged => self.on_keep_awake_changed(),

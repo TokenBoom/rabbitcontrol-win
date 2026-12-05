@@ -209,7 +209,7 @@
         <Button x:Name="TitleUpdate" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="有新版本可用" ToolTipService.ToolTip="发现新版本，点击查看" Visibility="Collapsed">
           <Grid Width="20" Height="20">
             <Ellipse Fill="#22C55E"/>
-            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="11" Height="11"><PathIcon Data="{StaticResource Geo.arrow-up-circle}" Foreground="White"/></Viewbox>
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.arrow-up-circle}" Foreground="White"/></Viewbox>
           </Grid>
         </Button>
         <Button x:Name="TitleCopyWindow" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="复制窗口" ToolTipService.ToolTip="多窗口">
@@ -249,8 +249,8 @@
           </Button.Flyout>
         </Button>
         <Rectangle x:Name="TitleDivider" Width="1" Height="16" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center" Margin="6,0,4,0"/>
-        <Button x:Name="Minimize" AutomationProperties.Name="最小化" Style="{StaticResource CaptionButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.minimize}"/></Viewbox></Button>
-        <Button x:Name="CloseWindow" AutomationProperties.Name="关闭" Style="{StaticResource CaptionCloseButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox></Button>
+        <Button x:Name="Minimize" AutomationProperties.Name="最小化" ToolTipService.ToolTip="最小化" Style="{StaticResource CaptionButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.window-minimize}"/></Viewbox></Button>
+        <Button x:Name="CloseWindow" AutomationProperties.Name="关闭" ToolTipService.ToolTip="关闭" Style="{StaticResource CaptionCloseButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox></Button>
       </StackPanel>
     </Grid>
   </Grid>
@@ -1613,8 +1613,8 @@
     <!-- 沉浸式：右上角最小化/关闭 + 顶部可拖动区（无标题栏文字与图标） -->
     <Border x:Name="LoginDragRegion" Height="40" VerticalAlignment="Top" Background="Transparent"/>
     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
-      <Button x:Name="LoginMinimize" AutomationProperties.Name="最小化" Style="{StaticResource CaptionButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.minimize}"/></Viewbox></Button>
-      <Button x:Name="LoginClose" AutomationProperties.Name="关闭" Style="{StaticResource CaptionCloseButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox></Button>
+      <Button x:Name="LoginMinimize" AutomationProperties.Name="最小化" ToolTipService.ToolTip="最小化" Style="{StaticResource CaptionButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.window-minimize}"/></Viewbox></Button>
+      <Button x:Name="LoginClose" AutomationProperties.Name="关闭" ToolTipService.ToolTip="关闭" Style="{StaticResource CaptionCloseButton}"><Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox></Button>
     </StackPanel>
     <!-- 启动视图：有保存的登录态时，窗口一出来先显示它（品牌 + 正在启动），恢复登录期间不露登录表单；
          恢复失败或没有登录态才切到下面的表单（代码：App::new / show_login_form） -->

@@ -295,7 +295,8 @@ const TRANSFER_ROW_XAML: &str = r##"<Border
     </Border>
     <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
       <TextBlock x:Name="RowName" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" TextTrimming="CharacterEllipsis"/>
-      <ProgressBar x:Name="RowBar" Height="3" Minimum="0" Maximum="100" Visibility="Collapsed"/>
+      <ProgressBar x:Name="RowBar" Height="3" Minimum="0" Maximum="100" Visibility="Collapsed"
+                   Style="{StaticResource DarkTransferBar}"/>
       <TextBlock x:Name="RowStatus" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" TextTrimming="CharacterEllipsis"/>
     </StackPanel>
     <Button x:Name="RowCancel" Grid.Column="2" Style="{StaticResource GhostSmallButton}" Visibility="Collapsed" VerticalAlignment="Center"
@@ -782,7 +783,8 @@ pub const SESSION_SHORTCUT_ROW_XAML: &str = r##"<Border
     <Border Grid.Column="1" Background="#252E3D" CornerRadius="5" Padding="8,2" VerticalAlignment="Center">
       <TextBlock x:Name="ShortcutKeyText" Text="" FontFamily="Consolas" FontSize="11.5" Foreground="#A9B7CC"/>
     </Border>
-    <CheckBox x:Name="ShortcutCheck" Grid.Column="2" MinWidth="24" Padding="0" VerticalAlignment="Center"/>
+    <CheckBox x:Name="ShortcutCheck" Grid.Column="2" MinWidth="24" Padding="0" VerticalAlignment="Center"
+              Style="{StaticResource DarkCheckBox}"/>
   </Grid>
 </Border>"##;
 

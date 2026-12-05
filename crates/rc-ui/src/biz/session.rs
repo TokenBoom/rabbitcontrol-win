@@ -37,8 +37,10 @@ pub struct ConnectParams {
     pub bitrate_bps: u32,
     /// 请求帧率。
     pub fps: u32,
-    /// LAN 直连候选地址（可选加速）。
+    /// LAN 直连候选地址（可选单地址兼容入口）。
     pub lan_direct: Option<String>,
+    /// 局域网直连多地址候选（按优先级排序，用于双栈并发竞速）。
+    pub lan_direct_addrs: Vec<std::net::SocketAddr>,
     /// 信令客户端句柄（core v0.2.6+：P2P → 中继降级时用它重新申请中继）。
     pub signal_client: Option<std::sync::Arc<SignalClientHandle>>,
     /// 是否开启端到端 mTLS / E2EE 加密（设置页「默认开启加密连接」）。
@@ -112,6 +114,24 @@ fn build_mtls_and_signer(
 /// - `mtls_config` 由设备证书 + 锚定 CA + 本账号 user_id 组装，
 ///   `expected_peer_device_id` 留空由会话桥按 `grant.target_id` 填充；
 /// - `grant.owner_grant` 存在时构造 OwnerTicket 签名器（同账号免密）。
+fn collect_lan_direct_candidates(params: &ConnectParams) -> Vec<std::net::SocketAddr> {
+    if params.connection_mode == ConnectionMode::TcpRelay {
+        return Vec::new();
+    }
+    let mut addrs = params.lan_direct_addrs.clone();
+    if let Some(primary) = params
+        .lan_direct
+        .as_deref()
+        .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
+    {
+        if !addrs.contains(&primary) {
+            addrs.insert(0, primary);
+        }
+    }
+    addrs
+}
+
+/// 根据信令授予构建控制端会话配置。
 pub fn build_session_config(
     manager: &AuthSessionManager,
     grant: ConnectGrant,
@@ -120,6 +140,8 @@ pub fn build_session_config(
     let (mtls_config, owner_signer) = build_mtls_and_signer(manager, grant.owner_grant.as_ref())?;
 
     let target_device_id = grant.target_id.clone();
+    let lan_direct_addrs = collect_lan_direct_candidates(params);
+    let lan_direct_addr = lan_direct_addrs.first().copied();
     Ok(UiSessionConfig {
         signal_client: params.signal_client.clone(),
         target_device_id: Some(target_device_id),
@@ -146,10 +168,8 @@ pub fn build_session_config(
         mtls_config: Some(mtls_config),
         owner_grant: None,
         owner_signer,
-        lan_direct_addr: params
-            .lan_direct
-            .as_deref()
-            .and_then(|addr| addr.parse().ok()),
+        lan_direct_addr,
+        lan_direct_addrs,
         force_relay: params.connection_mode == ConnectionMode::TcpRelay,
         self_device_id: params.self_device_id.clone(),
         self_device_name: params.self_device_name.clone(),
@@ -194,6 +214,7 @@ pub fn build_direct_session_config(
         owner_grant: None,
         owner_signer: None,
         lan_direct_addr: None,
+        lan_direct_addrs: Vec::new(),
         force_relay: false,
         self_device_id: params.self_device_id.clone(),
         self_device_name: params.self_device_name.clone(),
@@ -2547,5 +2568,34 @@ mod tests {
         assert_eq!(never.level, NetworkSignalLevel::Offline);
         let dropped = build_network_popover_model(&ended, None, &q, true);
         assert_eq!(dropped.level, NetworkSignalLevel::Poor);
+    }
+
+    #[test]
+    fn collect_lan_direct_candidates_merges_dual_stack_and_skips_when_forced_relay() {
+        let v4: std::net::SocketAddr = "192.168.1.10:9901".parse().unwrap();
+        let v6: std::net::SocketAddr = "[fd00::10]:9901".parse().unwrap();
+        let params = ConnectParams {
+            password: None,
+            watch_only: false,
+            bitrate_bps: 4_000_000,
+            fps: 60,
+            lan_direct: Some(v4.to_string()),
+            lan_direct_addrs: vec![v4, v6],
+            signal_client: None,
+            encrypt_connection: true,
+            self_device_id: None,
+            self_device_name: None,
+            still_refinement_enabled: false,
+            codec_selection_pref: CodecSelectionPref::Auto,
+            connection_mode: ConnectionMode::Auto,
+            tools_only: false,
+        };
+        assert_eq!(super::collect_lan_direct_candidates(&params), vec![v4, v6]);
+
+        let relay_params = ConnectParams {
+            connection_mode: ConnectionMode::TcpRelay,
+            ..params
+        };
+        assert!(super::collect_lan_direct_candidates(&relay_params).is_empty());
     }
 }

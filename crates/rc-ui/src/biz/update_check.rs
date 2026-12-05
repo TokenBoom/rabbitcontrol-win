@@ -156,11 +156,7 @@ fn build_curl_proxy_config(
         rc_client_core::proxy::ProxyProtocol::Socks5 => "socks5h",
         rc_client_core::proxy::ProxyProtocol::Http => "http",
     };
-    let authority = if proxy.host.contains(':') && !proxy.host.starts_with('[') {
-        format!("[{}]:{}", proxy.host, proxy.port)
-    } else {
-        format!("{}:{}", proxy.host, proxy.port)
-    };
+    let authority = rc_client_core::server_config::format_host_port(&proxy.host, proxy.port);
     let mut config = format!(
         "proxy = \"{}\"\n",
         escape_curl_config_value(&format!("{scheme}://{authority}"))

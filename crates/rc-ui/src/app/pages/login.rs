@@ -279,8 +279,14 @@ impl App {
         // 「允许远程唤醒本机」按保存的偏好上报：值先记进信令客户端，连上后的注册帧会带上
         let allow_wol = self.prefs.lock().unwrap().allow_wol;
         let _ = self.runtime.set_wol_enabled(allow_wol);
-        // 信令换了句柄：被控服务手里的那份跟着换
+        // 信令换了句柄：被控服务手里的那份跟着换，同时补齐本机设备码至 LAN 发现
         self.sync_host_signal_client();
+        self.runtime.set_lan_local_device_id(
+            account
+                .device_id
+                .clone()
+                .or_else(|| self.auth.server_config().cached_device_id),
+        );
         ctx("渲染设备列表", self.render_devices())?;
         ctx("渲染历史记录", self.render_history())?;
         // 对齐 macOS 默认落点：有可用远端计算机时直达 P1 控制页，否则留在「全部设备」
@@ -643,6 +649,7 @@ impl App {
         }
         if let Some(id) = snapshot.device_id.as_deref() {
             self.label("LocalIdText", &server_config::format_device_id(id))?;
+            self.runtime.set_lan_local_device_id(Some(id.to_string()));
             if online && self.online_override.get(id) != Some(&true) {
                 self.online_override.insert(id.to_string(), true);
                 self.render_devices()?;
