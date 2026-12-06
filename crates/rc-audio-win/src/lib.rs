@@ -21,8 +21,9 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rc_audio::{AudioBackendProvider, AudioCapture, AudioPlayer, PcmFrame};
+use rc_audio::{AppAudioFilter, AudioBackendProvider, AudioCapture, AudioPlayer, PcmFrame};
 mod capture;
+mod process_loopback;
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
@@ -262,6 +263,14 @@ struct WasapiProvider;
 impl AudioBackendProvider for WasapiProvider {
     fn create_system_audio_capture(&self) -> std::result::Result<Box<dyn AudioCapture>, String> {
         capture::LoopbackCapture::new().map(|c| Box::new(c) as Box<dyn AudioCapture>)
+    }
+
+    fn create_app_audio_capture(
+        &self,
+        filter: &AppAudioFilter,
+    ) -> std::result::Result<Box<dyn AudioCapture>, String> {
+        process_loopback::ProcessLoopbackCapture::new(filter)
+            .map(|c| Box::new(c) as Box<dyn AudioCapture>)
     }
 
     fn create_audio_player(

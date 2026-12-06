@@ -23,10 +23,10 @@ use rc_input::{InputCapture, InputEvent, InputInjector, MouseButton};
 use rc_types::{Error, Result};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
 };
 pub mod proxy;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -75,6 +75,38 @@ impl InputBridge {
         let ny = ((py - vy as f64) * 65535.0 / vh).round() as i32;
         (nx.clamp(0, 65535), ny.clamp(0, 65535))
     }
+}
+
+/// 将 UTF-8 文本编码为 `KEYEVENTF_UNICODE` 键盘输入序列（含代理对）。
+pub fn build_unicode_inputs(text: &str) -> Vec<INPUT> {
+    let mut inputs = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+    inputs
 }
 
 /// 构造鼠标 INPUT。
@@ -202,6 +234,24 @@ impl InputInjector for InputBridge {
         self.screen_w = w;
         self.screen_h = h;
     }
+
+    fn inject_unicode_text(&mut self, text: &str) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let inputs = build_unicode_inputs(text);
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != inputs.len() {
+            return Err(Error::InvalidConfig(format!(
+                "SendInput Unicode 只注入 {sent}/{} 条",
+                inputs.len()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Windows 输入捕获（低级钩子，暂未启用——win 主控走 XAML 事件）。
@@ -260,5 +310,31 @@ mod tests {
             MOUSEEVENTF_WHEEL.0
         };
         vec![mouse_input(flag, data, 0, 0)]
+    }
+
+    #[test]
+    fn build_unicode_inputs_encodes_ascii_cjk_and_surrogate_pair() {
+        // ASCII + 中文 + Emoji（代理对 U+1F600 = 0xD83D, 0xDE00）共 4 个 UTF-16 码元 = 8 条键鼠事件
+        let inputs = build_unicode_inputs("A中😀");
+        assert_eq!(inputs.len(), 8);
+        let units: Vec<(u16, u32)> = inputs
+            .iter()
+            .map(|inp| unsafe { (inp.Anonymous.ki.wScan, inp.Anonymous.ki.dwFlags.0) })
+            .collect();
+        let down = KEYEVENTF_UNICODE.0;
+        let up = KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0;
+        assert_eq!(
+            units,
+            vec![
+                ('A' as u16, down),
+                ('A' as u16, up),
+                ('中' as u16, down),
+                ('中' as u16, up),
+                (0xD83D, down),
+                (0xD83D, up),
+                (0xDE00, down),
+                (0xDE00, up),
+            ]
+        );
     }
 }

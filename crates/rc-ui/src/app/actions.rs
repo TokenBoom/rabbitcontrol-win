@@ -300,6 +300,18 @@ pub(crate) enum Action {
     SessionRetryNow,
     /// 会话舞台：从纯工具模式原地热升级为完整远程桌面。
     SessionUpgradeToDesktop,
+    /// 会话顶栏：打开单应用无缝窗口选择器并刷新远端应用列表。
+    SessionWindowModeOpen,
+    /// 单应用选择器：刷新应用列表。
+    AppPickerRefresh,
+    /// 单应用选择器：关闭弹窗。
+    AppPickerClose,
+    /// 单应用选择器：按关键字过滤应用。
+    AppPickerSearch(String),
+    /// 单应用选择器：打开指定远端应用窗口。
+    AppPickerOpenApp(String),
+    /// 单应用选择器：关闭指定远端应用窗口。
+    AppPickerCloseApp(String),
     /// 设置页：默认画质偏好变更。
     DefaultCodecPrefChanged,
     /// 设置页：保持唤醒时长模式变更。

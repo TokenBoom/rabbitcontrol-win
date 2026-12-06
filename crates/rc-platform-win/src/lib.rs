@@ -10,10 +10,11 @@
 //! COM/消息/时钟设施，由本 crate 保证初始化顺序。
 
 #![deny(missing_docs)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod media_caps;
 mod net_iface_win;
+mod window_mode;
 
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
@@ -27,7 +28,10 @@ use rc_client_core::platform::{
 use rc_decode::Decoder;
 use rc_encode::Encoder;
 use rc_input::InputInjector;
-use rc_pipeline::{CodecCapability, PipelineConfig, PlatformMediaProvider, RefinementCapability};
+use rc_pipeline::{
+    CodecCapability, PipelineConfig, PlatformMediaProvider, RefinementCapability,
+    WindowCaptureConfig,
+};
 use rc_render::Renderer;
 use rc_types::{Resolution, Result};
 
@@ -114,6 +118,26 @@ impl PlatformMediaProvider for WinMediaProvider {
             cursor_compositing: true,
         })?;
         Ok((Box::new(renderer), "d3d11"))
+    }
+
+    fn create_window_capture(
+        &self,
+        window_id: u32,
+        cfg: &WindowCaptureConfig,
+    ) -> Result<Box<dyn CaptureBackend>> {
+        rc_capture_win::new_window_backend(rc_capture_win::WindowCaptureConfigWin {
+            window_id,
+            target_fps: cfg.target_fps,
+            max_long_edge: cfg.max_long_edge,
+            clock_origin_us: cfg.clock_origin_us,
+        })
+    }
+
+    fn create_window_encoder(
+        &self,
+        cfg: &PipelineConfig,
+    ) -> Result<(Box<dyn Encoder>, &'static str)> {
+        self.create_encoder(cfg)
     }
 }
 
@@ -408,6 +432,9 @@ pub fn register_all() {
     let _ = rc_audio_win::register();
     let _ = rc_clipboard_win::register();
     let _ = rc_client_core::platform::register_platform_hooks(Arc::new(WinClientPlatformHooks));
+    let _ = rc_client_core::window_platform::register_window_platform_hooks(Arc::new(
+        window_mode::WinWindowPlatformHooks::new(),
+    ));
     net_iface_win::register();
     register_outbound_interface_binder();
 }

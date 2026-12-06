@@ -186,6 +186,8 @@ pub struct App {
     session_preempted: bool,
     /// M3.6 独立会话窗口宿主。
     session_host: Option<crate::ui::session_window::SessionWindow>,
+    /// 单应用无缝窗口模式控制器（状态缓存、独立原生多窗口、多流解码渲染）。
+    window_mode: window_mode::WindowModeController,
     /// 会话窗口是否处于全屏（Esc 退出用）。
     fullscreen: bool,
     /// 状态条上一次同步时的（是否最大化，是否全屏）：变了才去改图标和可用状态。
@@ -338,6 +340,7 @@ mod pages;
 mod preview;
 #[cfg(test)]
 mod types_test;
+mod window_mode;
 
 pub(crate) use actions::{Action, Event, Events, Page};
 use actions::{SessionKeyEvent, SessionPointerEvent};
@@ -473,6 +476,7 @@ impl App {
             manual_disconnect: false,
             session_preempted: false,
             session_host: None,
+            window_mode: window_mode::WindowModeController::new(),
             fullscreen: false,
             session_window_state: (false, false),
             tool_panel_visible: false,
@@ -560,6 +564,7 @@ impl App {
         // 登录浮层覆盖全窗：标题栏整个收起来（沉浸式）
         let _ = app.set_title_bar_visible(false);
         crate::ui::session_window::set_main_hwnd(shell.hwnd());
+        window_mode::set_main_hwnd_for_remote_windows(shell.hwnd().0);
         {
             let events = app.sender();
             thread::spawn(move || {
@@ -837,6 +842,22 @@ impl App {
         // 顶部状态条与控制中心接线（元素位于会话窗口根，find() 自动路由）。
         self.click("SessionShieldBtn", Action::SessionShieldToggle)?;
         self.click("SessionAddScreenBtn", Action::SessionAddVirtualDisplay)?;
+        self.click("SessionWindowModeBtn", Action::SessionWindowModeOpen)?;
+        self.click("AppPickerRefreshBtn", Action::AppPickerRefresh)?;
+        self.click("AppPickerModalClose", Action::AppPickerClose)?;
+        self.click("AppPickerCloseBtn", Action::AppPickerClose)?;
+        {
+            let box_: TextBox = self.find("AppPickerSearchBox")?;
+            let sender = self.sender();
+            let watched = box_.clone();
+            box_.TextChanged(windows::UI::Xaml::Controls::TextChangedEventHandler::new(
+                move |_, _| {
+                    let text = watched.Text().unwrap_or_default().to_string();
+                    sender.send(Event::Click(Action::AppPickerSearch(text)));
+                    Ok(())
+                },
+            ))?;
+        }
         self.click("SessionNetBtn", Action::SessionNetToggle)?;
         self.click("SessionDisconnect", Action::SessionDisconnect)?;
         self.click("SessionReconnect", Action::SessionReconnect)?;
@@ -1521,6 +1542,7 @@ impl App {
                             // 对端的工具权限在握手时就定了：先取一份，之后以通告为准
                             let tool_perms = handle.tool_permissions();
                             self.ensure_session_window(&target_name)?;
+                            self.window_mode.on_session_attached(&handle, watch_only);
                             self.session = Some(ActiveSession {
                                 handle,
                                 video: None,
@@ -2080,8 +2102,19 @@ impl App {
                 session_updates.push(update);
             }
         }
+        let mut window_mode_ui_dirty = false;
+        let mut window_mode_toasts: Vec<String> = Vec::new();
         for update in session_updates {
             self.apply_terminal_update(&update)?;
+            if let Some(active) = self.session.as_ref() {
+                let (wm_dirty, wm_toast) = self.window_mode.on_update(&update, &active.handle);
+                if wm_dirty {
+                    window_mode_ui_dirty = true;
+                }
+                if let Some(msg) = wm_toast {
+                    window_mode_toasts.push(msg);
+                }
+            }
             if let SessionUpdate::Hud(snap) = &update {
                 self.session_hud = Some(snap.clone());
                 hud_dirty = true;
@@ -2417,6 +2450,15 @@ impl App {
         if chrome_dirty {
             self.sync_quality_menu()?;
             self.sync_session_timer()?;
+            let _ = self.sync_window_mode_ui();
+        } else if window_mode_ui_dirty {
+            let _ = self.sync_window_mode_ui();
+        }
+        for msg in window_mode_toasts {
+            let _ = self.show_session_toast(&msg);
+        }
+        if let Some(active) = self.session.as_ref() {
+            self.window_mode.poll_actions(&active.handle);
         }
 
         // M3.7：到点触发自动重连（会话已结束时启动新连接）。
@@ -2458,6 +2500,8 @@ impl App {
             if !session_running {
                 self.pending_tool_tab = None;
                 self.release_pressed_input();
+                self.window_mode.reset();
+                let _ = self.sync_window_mode_ui();
                 self.sync_quality_menu()?;
                 self.reset_tools_state();
                 self.render_p2_session_bar()?;
@@ -3333,6 +3377,43 @@ impl App {
                 } else {
                     "已暂停剪贴板双向同步"
                 })
+            }
+            Action::SessionWindowModeOpen => {
+                self.set_app_picker_open(true)?;
+                if let Some(active) = self.session.as_ref() {
+                    self.window_mode.request_apps(&active.handle);
+                }
+                Ok(())
+            }
+            Action::AppPickerRefresh => {
+                if let Some(active) = self.session.as_ref() {
+                    self.window_mode.request_apps(&active.handle);
+                }
+                Ok(())
+            }
+            Action::AppPickerClose => self.set_app_picker_open(false),
+            Action::AppPickerSearch(query) => {
+                self.window_mode.set_search_query(query);
+                self.render_app_picker()
+            }
+            Action::AppPickerOpenApp(app_id) => {
+                if let Some(active) = self.session.as_ref() {
+                    if active.watch_only {
+                        return self.show_session_toast("观看模式下不可打开远端应用窗口");
+                    }
+                    self.window_mode.open_app(&active.handle, app_id);
+                    self.show_session_toast("正在请求打开应用窗口…")?;
+                }
+                Ok(())
+            }
+            Action::AppPickerCloseApp(app_id) => {
+                if let Some(active) = self.session.as_ref() {
+                    if active.watch_only {
+                        return self.show_session_toast("观看模式下不可关闭远端应用窗口");
+                    }
+                    self.window_mode.close_app(&active.handle, app_id);
+                }
+                Ok(())
             }
             Action::SessionToggleHud => {
                 let next = !self.prefs.lock().unwrap().show_hud;

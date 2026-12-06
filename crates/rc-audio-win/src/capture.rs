@@ -39,7 +39,7 @@ const READY_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// # Safety
 /// `fmt` 必须指向有效的 `WAVEFORMATEX`。
-unsafe fn probe_mix_format(fmt: *const WAVEFORMATEX) -> (u32, u16, bool) {
+pub(crate) unsafe fn probe_mix_format(fmt: *const WAVEFORMATEX) -> (u32, u16, bool) {
     let f = unsafe { &*fmt };
     let float = f.wFormatTag == WAVE_FORMAT_IEEE_FLOAT as u16
         // WAVE_FORMAT_EXTENSIBLE(0xFFFE)：常量在 KernelStreaming 模块，内联使用
@@ -163,7 +163,7 @@ unsafe fn pump_inner(
 }
 
 /// 泵主循环：轮询数据包 → float32 → i16 立体声 → 20ms 块入队。
-fn pump_loop(
+pub(crate) fn pump_loop(
     capture: &IAudioCaptureClient,
     queue: &Mutex<VecDeque<PcmFrame>>,
     stop: &AtomicBool,

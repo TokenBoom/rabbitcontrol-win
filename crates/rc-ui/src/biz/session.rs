@@ -441,6 +441,18 @@ pub fn view_state_of(update: &SessionUpdate, current: &SessionView) -> SessionVi
             // 低频网络诊断快照独立缓存与渲染，绝不覆盖主连接生命周期视图状态
             current.clone()
         }
+        SessionUpdate::WindowModeCapabilities(_)
+        | SessionUpdate::WindowAppsList { .. }
+        | SessionUpdate::WindowAppIcons { .. }
+        | SessionUpdate::WindowLiveIcon { .. }
+        | SessionUpdate::WindowOpenResult { .. }
+        | SessionUpdate::WindowTopology { .. }
+        | SessionUpdate::WindowNotification { .. }
+        | SessionUpdate::WindowBadge { .. }
+        | SessionUpdate::WindowDropEvent(_) => {
+            // 单应用窗口模式事件族独立消费，不覆盖顶层连接/协商状态快照
+            current.clone()
+        }
         other => {
             let _ = other;
             current.clone()
@@ -2916,5 +2928,70 @@ mod tests {
             ..params
         };
         assert!(super::collect_lan_direct_candidates(&relay_params).is_empty());
+    }
+
+    #[test]
+    fn window_mode_updates_do_not_override_view() {
+        use rc_client_core::display_ctrl::WindowModeCapabilities;
+        use rc_client_core::session_bridge::WindowDropUpdateEvent;
+
+        let connecting = SessionView::Connecting("连接中".into());
+        let negotiated = SessionView::Negotiated {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            backend: "MF".into(),
+            transport: "UDP P2P".into(),
+            mtls_active: true,
+            watch_only: false,
+            local_ip: None,
+            remote_ip: None,
+            peer_cert_fingerprint: None,
+        };
+        let updates = vec![
+            SessionUpdate::WindowModeCapabilities(WindowModeCapabilities::default()),
+            SessionUpdate::WindowAppsList { apps: vec![] },
+            SessionUpdate::WindowAppIcons { icons: vec![] },
+            SessionUpdate::WindowLiveIcon {
+                window_id: 1,
+                app_id: "app".into(),
+                live_icon_hash: "h".into(),
+                mime: "image/png".into(),
+                png_base64: String::new(),
+            },
+            SessionUpdate::WindowOpenResult {
+                app_id: "app".into(),
+                ok: true,
+                error: None,
+                windows: vec![],
+            },
+            SessionUpdate::WindowTopology {
+                revision: 1,
+                windows: vec![],
+            },
+            SessionUpdate::WindowNotification {
+                app_id: "app".into(),
+                window_id: None,
+                title: "t".into(),
+                subtitle: None,
+                body: "b".into(),
+                fingerprint: "fp".into(),
+                timestamp_ms: 0,
+            },
+            SessionUpdate::WindowBadge {
+                app_id: "app".into(),
+                badge_label: None,
+                count: None,
+            },
+            SessionUpdate::WindowDropEvent(WindowDropUpdateEvent::TransferCancelled {
+                blob_id: 1,
+                reason: "cancel".into(),
+            }),
+        ];
+        for view in [&connecting, &negotiated] {
+            for update in &updates {
+                assert_eq!(view_state_of(update, view), *view);
+            }
+        }
     }
 }

@@ -99,6 +99,9 @@
         <Button x:Name="SessionAddScreenBtn" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="创建虚拟屏" ToolTipService.ToolTip="创建虚拟屏">
           <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.plus}"/></Viewbox>
         </Button>
+        <Button x:Name="SessionWindowModeBtn" Style="{StaticResource GhostSmallButton}" Visibility="Collapsed" AutomationProperties.Name="单应用窗口" ToolTipService.ToolTip="单应用无缝窗口">
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.laptop}"/></Viewbox>
+        </Button>
       </StackPanel>
 
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="2">
@@ -591,6 +594,31 @@
           <Button x:Name="ShortcutsResetBtn" Content="恢复默认" Style="{StaticResource DarkSoftButton}"/>
           <Button x:Name="ShortcutsCancelBtn" Content="取消" Style="{StaticResource DarkSoftButton}"/>
           <Button x:Name="ShortcutsSaveBtn" Content="保存配置" Style="{StaticResource DarkPrimaryButton}"/>
+        </StackPanel>
+      </StackPanel>
+    </Border>
+  </Grid>
+
+  <!-- ===== 单应用无缝窗口选择器弹窗 ===== -->
+  <Grid x:Name="AppPickerModalOverlay" Grid.RowSpan="2" Visibility="Collapsed" Background="{ThemeResource DarkScrimBrush}">
+    <Border Width="520" Style="{StaticResource DarkCardBorder}" Padding="20" HorizontalAlignment="Center" VerticalAlignment="Center">
+      <StackPanel Spacing="12">
+        <Grid>
+          <TextBlock Text="单应用无缝窗口" Style="{StaticResource DarkSubtitleText}" VerticalAlignment="Center"/>
+          <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <Button x:Name="AppPickerRefreshBtn" Content="刷新" Style="{StaticResource DarkSoftButton}" Height="28"/>
+            <Button x:Name="AppPickerModalClose" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="关闭">
+              <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="11" Height="11"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
+            </Button>
+          </StackPanel>
+        </Grid>
+        <TextBlock x:Name="AppPickerCapsText" Text="正在协商对端单应用窗口能力…" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
+        <TextBox x:Name="AppPickerSearchBox" Style="{StaticResource SoftTextBox}" PlaceholderText="搜索远端应用名称或路径…"/>
+        <ScrollViewer MaxHeight="320" VerticalScrollBarVisibility="Auto">
+          <StackPanel x:Name="AppPickerList" Spacing="8"/>
+        </ScrollViewer>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+          <Button x:Name="AppPickerCloseBtn" Content="关闭" Style="{StaticResource DarkSoftButton}" MinWidth="84"/>
         </StackPanel>
       </StackPanel>
     </Border>

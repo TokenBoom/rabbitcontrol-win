@@ -26,6 +26,7 @@
 pub mod displays;
 pub mod dxgi;
 pub mod probe;
+pub mod wgc;
 
 mod dirty;
 
@@ -57,6 +58,25 @@ pub struct DxgiConfig {
     /// 把系统指针画进每一帧（控制端选「使用被控端鼠标」时的 `shows_cursor`）。关着时指针
     /// 不进画面，桌面不动、只有指针动的更新也不出帧（铁律 2）。
     pub shows_cursor: bool,
+}
+
+/// WGC 单窗口采集配置。
+#[derive(Debug, Clone, Copy)]
+pub struct WindowCaptureConfigWin {
+    /// 目标窗口 `HWND`（低 32 位 / usize 转换值）。
+    pub window_id: u32,
+    /// 目标帧率。
+    pub target_fps: u32,
+    /// 最大输出长边像素。
+    pub max_long_edge: u32,
+    /// 主机单调时钟原点（微秒）。
+    pub clock_origin_us: Option<u64>,
+}
+
+/// 构造 WGC 单窗口采集后端。
+pub fn new_window_backend(cfg: WindowCaptureConfigWin) -> Result<Box<dyn CaptureBackend>> {
+    let backend = wgc::WgcWindowBackend::new(cfg)?;
+    Ok(Box::new(backend))
 }
 
 /// 构造 DXGI 采集后端（duplication 立即建立，失败上抛由平台层降级）。

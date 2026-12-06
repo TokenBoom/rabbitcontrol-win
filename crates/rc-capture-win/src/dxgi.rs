@@ -104,10 +104,8 @@ use crate::DxgiConfig;
 const NO_CONTENT_FRAMES: u32 = 0;
 /// 锁屏 / 熄屏状态的查询间隔（两种查询都是系统调用，不必每帧都查）。
 const STATE_POLL_INTERVAL_US: u64 = 250_000;
-/// NV12 帧纹理环长度。同时活着的帧：采集交接 1 + 调度在途 2 + 正在编码 1；再留余量给
-/// 「输出迟到、MFT 还攥着输入没放」的帧。每帧必须有自己的纹理——复用同一张时，下一帧的
-/// 色彩转换要写入编码器正在读的纹理，驱动只能把两者串行化。
-const NV12_RING: usize = 6;
+/// 帧纹理环长度。
+pub(crate) const NV12_RING: usize = 6;
 
 /// 可恢复的采集错误（资源问题按「重建可解决」上报，不拆会话）。
 fn recoverable(msg: impl Into<String>) -> Error {
@@ -118,7 +116,7 @@ fn recoverable(msg: impl Into<String>) -> Error {
 }
 
 /// 纹理尺寸。
-fn texture_size(texture: &ID3D11Texture2D) -> (u32, u32) {
+pub(crate) fn texture_size(texture: &ID3D11Texture2D) -> (u32, u32) {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
     (desc.Width, desc.Height)
@@ -142,16 +140,16 @@ fn output_size(negotiated: Option<Resolution>, width: u32, height: u32) -> (u32,
 }
 
 /// 跨设备中转纹理：采集专用设备写、共享设备读。
-struct Relay {
+pub(crate) struct Relay {
     /// 采集专用设备上的写端。
-    writer: ID3D11Texture2D,
+    pub(crate) writer: ID3D11Texture2D,
     /// 共享设备上的读端。
-    reader: ID3D11Texture2D,
+    pub(crate) reader: ID3D11Texture2D,
 }
 
 impl Relay {
     /// 在 `device` 上建一张可共享的 BGRA 纹理，并在共享设备上打开它。
-    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+    pub(crate) fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
         let mut writer = None;
         unsafe {
             device.CreateTexture2D(
@@ -530,7 +528,7 @@ unsafe fn read_meta<T: Clone + Default>(
 }
 
 /// BGRA → NV12 视频处理器（输入为桌面尺寸，输出为协商分辨率；任一变化即重建）。
-struct VideoConverter {
+pub(crate) struct VideoConverter {
     context: ID3D11VideoContext1,
     processor: ID3D11VideoProcessor,
     /// 建输入视图要用的两样：指针图像的视图在会话中途按形状建。
@@ -543,7 +541,7 @@ struct VideoConverter {
 
 /// 画到画面上去的指针：图像的输入视图、它在输出画面上的落点，和它在桌面坐标里盖住的那块
 /// （报变化区域用）。
-struct PointerOverlay {
+pub(crate) struct PointerOverlay {
     view: ID3D11VideoProcessorInputView,
     placement: PointerPlacement,
     /// 盖住的区域（桌面像素坐标，已裁到桌面内）。
@@ -676,8 +674,8 @@ fn pointer_placement(
 }
 
 /// 帧纹理保活守卫（Arc 存入 CapturedFrame.resource_guard）。
-struct Nv12Guard {
-    _texture: ID3D11Texture2D,
+pub(crate) struct Nv12Guard {
+    pub(crate) _texture: ID3D11Texture2D,
 }
 // COM 引用自身线程安全（仅存活到编码器读取完本帧）
 unsafe impl Send for Nv12Guard {}
@@ -1073,7 +1071,7 @@ impl DxgiBackend {
 /// 色彩空间显式指定：输入是全范围 sRGB 桌面（BGRA），输出是 BT.709 有限范围 NV12——
 /// 与 macOS 被控端（`420v` + BT.709）及各平台渲染端着色器严格对齐；不指定的话驱动
 /// 默认按 BT.601 转换，会有色偏。
-unsafe fn create_converter(
+pub(crate) unsafe fn create_converter(
     device: &ID3D11Device,
     context: &ID3D11VideoContext1,
     input: &ID3D11Texture2D,
@@ -1595,7 +1593,7 @@ pub fn conversion_gpu_ms(
 }
 
 /// 在设备之间 / 设备内整张拷贝 BGRA 纹理。
-fn copy_resource(src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
+pub(crate) fn copy_resource(src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
     let src: ID3D11Resource = src
         .cast()
         .map_err(|e| Error::InvalidConfig(format!("源纹理转资源失败：{e}")))?;
@@ -1614,7 +1612,7 @@ fn copy_resource(src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
 
 /// 把视频处理器输入视图的内容转换到输出纹理环第 `index` 张（硬件转换 + 缩放）。`overlay`
 /// 是这一帧要叠上去的指针：当第二路输入，按 alpha 混在桌面上，落在算好的位置。
-fn blt_to(
+pub(crate) fn blt_to(
     converter: &VideoConverter,
     index: usize,
     overlay: Option<&PointerOverlay>,

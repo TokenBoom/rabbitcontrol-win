@@ -166,6 +166,7 @@ impl App {
                 "PrivacyModalOverlay",
                 "SecurityPopoverOverlay",
                 "NetDetailPopoverOverlay",
+                "AppPickerModalOverlay",
             ] {
                 if self
                     .find_opt::<UIElement>(name)
@@ -518,6 +519,7 @@ impl App {
         }
         self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
         self.release_pressed_input();
+        self.window_mode.reset();
         if let Some(active) = self.session.take() {
             sess::disconnect(&active.handle);
         }
@@ -812,6 +814,7 @@ impl App {
         if let Some(prev) = self.session.take() {
             sess::disconnect(&prev.handle);
         }
+        self.window_mode.reset();
         self.pending_reconnect_tick = None;
         self.manual_disconnect = false;
         self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
@@ -1024,6 +1027,7 @@ impl App {
     pub(crate) fn stage_close_action(&mut self, apply_lock_on_exit: bool) -> Result<()> {
         self.pending_tool_tab = None;
         self.release_pressed_input();
+        self.window_mode.reset();
         self.manual_disconnect = true;
         self.pending_reconnect_tick = None;
         if let Some(cancel) = self.connect_cancel_flag.take() {
@@ -1102,6 +1106,7 @@ impl App {
             active.watch_only = next;
             active.handle.set_watch_only(next);
         }
+        self.window_mode.set_watch_only(next);
         if let SessionView::Negotiated { watch_only, .. } = &mut self.session_view {
             *watch_only = next;
         }

@@ -53,6 +53,8 @@ struct SharedDeviceInner {
 pub struct SharedDevice {
     kind: DeviceKind,
     inner: Arc<Mutex<SharedDeviceInner>>,
+    /// immediate context 管线状态互斥锁，防止多窗口渲染线程并发覆盖渲染目标/视口。
+    render_lock: Mutex<()>,
 }
 
 static SHARED_DEVICE: OnceLock<std::result::Result<Arc<SharedDevice>, String>> = OnceLock::new();
@@ -94,6 +96,7 @@ impl SharedDevice {
                     return Ok(Self {
                         kind,
                         inner: Arc::new(Mutex::new(SharedDeviceInner { device, context })),
+                        render_lock: Mutex::new(()),
                     });
                 }
                 Err(err) => last_err = format!("{kind:?} 设备创建失败：{err}"),
@@ -150,6 +153,11 @@ impl SharedDevice {
             .expect("shared device lock")
             .context
             .clone()
+    }
+
+    /// 获取渲染管线互斥锁，确保多窗口线程不会并发修改 immediate context 全局状态。
+    pub fn lock_render(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.render_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 在共享设备所在的适配器上再开一个独立的 D3D11 设备（同样带多线程保护）。

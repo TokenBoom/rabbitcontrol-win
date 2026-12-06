@@ -290,6 +290,7 @@ struct StillLayer {
 
 /// Windows D3D11 渲染器。
 pub struct RendererWin {
+    shared: Arc<SharedDevice>,
     swapchain: IDXGISwapChain1,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -300,6 +301,8 @@ pub struct RendererWin {
     /// 带静止补丁叠加层的像素着色器。
     ps_still: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
+    blend_state: Option<ID3D11BlendState>,
+    raster_state: Option<ID3D11RasterizerState>,
     vsync: bool,
     video_size: (u32, u32),
     swap_size: (u32, u32),
@@ -331,7 +334,6 @@ impl RendererWin {
     pub fn new(swapchain_raw: Option<usize>) -> Result<Self> {
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
         let device = shared.device();
-        let context = shared.context();
 
         let swapchain = match swapchain_raw {
             Some(ptr) => {
@@ -343,6 +345,22 @@ impl RendererWin {
             None => create_composition_swapchain(&device, 640, 360)?,
         };
 
+        Self::from_swapchain(shared, swapchain)
+    }
+
+    /// 为指定原生 Win32 窗口创建关联的 HWND 交换链与渲染器。
+    pub fn from_hwnd(hwnd: usize, width: u32, height: u32) -> Result<Self> {
+        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let device = shared.device();
+        let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+        let swapchain = create_hwnd_swapchain(&device, hwnd, width.max(1), height.max(1))?;
+        Self::from_swapchain(shared, swapchain)
+    }
+
+    fn from_swapchain(shared: Arc<SharedDevice>, swapchain: IDXGISwapChain1) -> Result<Self> {
+        let device = shared.device();
+        let context = shared.context();
+
         let swap_size = swapchain_size_of(&swapchain);
         let rtv = Some(create_backbuffer_rtv(&device, &swapchain)?);
         let vs = compile_vs(&device)?;
@@ -352,8 +370,10 @@ impl RendererWin {
         let ps_single_tap = compile_ps(&device, PS_NV12_SINGLE_TAP_SRC)?;
         let sampler = create_sampler(&device)?;
         let blank = create_blank_srv(&device)?;
+        let (blend_state, raster_state) = create_render_states(&device);
 
         let r = Self {
+            shared,
             swapchain,
             device: device.clone(),
             context,
@@ -362,6 +382,8 @@ impl RendererWin {
             ps,
             ps_still,
             sampler,
+            blend_state,
+            raster_state,
             vsync: false,
             video_size: (0, 0),
             swap_size,
@@ -375,7 +397,10 @@ impl RendererWin {
             #[cfg(test)]
             force_single_tap: false,
         };
-        r.setup_states();
+        {
+            let _guard = r.shared.lock_render();
+            r.setup_states();
+        }
         Ok(r)
     }
 
@@ -386,45 +411,12 @@ impl RendererWin {
     }
 
     fn setup_states(&self) {
-        let blend = D3D11_BLEND_DESC {
-            AlphaToCoverageEnable: FALSE,
-            IndependentBlendEnable: FALSE,
-            RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: FALSE,
-                SrcBlend: D3D11_BLEND_ONE,
-                DestBlend: D3D11_BLEND_ZERO,
-                BlendOp: D3D11_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D11_BLEND_ONE,
-                DestBlendAlpha: D3D11_BLEND_ZERO,
-                BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            }; 8],
-        };
-        let mut blend_state: Option<ID3D11BlendState> = None;
-        let _ = unsafe { self.device.CreateBlendState(&blend, Some(&mut blend_state)) };
-        let raster = D3D11_RASTERIZER_DESC {
-            FillMode: D3D11_FILL_SOLID,
-            CullMode: D3D11_CULL_NONE,
-            FrontCounterClockwise: FALSE,
-            DepthBias: 0,
-            DepthBiasClamp: 0.0,
-            SlopeScaledDepthBias: 0.0,
-            DepthClipEnable: FALSE,
-            ScissorEnable: FALSE,
-            MultisampleEnable: FALSE,
-            AntialiasedLineEnable: FALSE,
-        };
-        let mut raster_state: Option<ID3D11RasterizerState> = None;
-        let _ = unsafe {
-            self.device
-                .CreateRasterizerState(&raster, Some(&mut raster_state))
-        };
         unsafe {
-            if let Some(b) = blend_state.as_ref() {
+            if let Some(b) = self.blend_state.as_ref() {
                 self.context
                     .OMSetBlendState(Some(b), Some(&[0.0; 4]), 0xFFFF_FFFF);
             }
-            if let Some(r) = raster_state.as_ref() {
+            if let Some(r) = self.raster_state.as_ref() {
                 self.context.RSSetState(r);
             }
         }
@@ -682,6 +674,71 @@ fn create_backbuffer_rtv(
     rtv.ok_or_else(|| Error::InvalidConfig("CreateRenderTargetView 未返回".into()))
 }
 
+fn create_render_states(
+    device: &ID3D11Device,
+) -> (Option<ID3D11BlendState>, Option<ID3D11RasterizerState>) {
+    let blend = D3D11_BLEND_DESC {
+        AlphaToCoverageEnable: FALSE,
+        IndependentBlendEnable: FALSE,
+        RenderTarget: [D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: FALSE,
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_ZERO,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_ZERO,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        }; 8],
+    };
+    let mut blend_state: Option<ID3D11BlendState> = None;
+    let _ = unsafe { device.CreateBlendState(&blend, Some(&mut blend_state)) };
+    let raster = D3D11_RASTERIZER_DESC {
+        FillMode: D3D11_FILL_SOLID,
+        CullMode: D3D11_CULL_NONE,
+        FrontCounterClockwise: FALSE,
+        DepthBias: 0,
+        DepthBiasClamp: 0.0,
+        SlopeScaledDepthBias: 0.0,
+        DepthClipEnable: FALSE,
+        ScissorEnable: FALSE,
+        MultisampleEnable: FALSE,
+        AntialiasedLineEnable: FALSE,
+    };
+    let mut raster_state: Option<ID3D11RasterizerState> = None;
+    let _ = unsafe { device.CreateRasterizerState(&raster, Some(&mut raster_state)) };
+    (blend_state, raster_state)
+}
+
+fn create_hwnd_swapchain(
+    device: &ID3D11Device,
+    hwnd: windows::Win32::Foundation::HWND,
+    width: u32,
+    height: u32,
+) -> Result<IDXGISwapChain1> {
+    let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice = device.cast().map_err(mfw)?;
+    let adapter = unsafe { dxgi.GetAdapter() }.map_err(mfw)?;
+    let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory2 =
+        unsafe { adapter.GetParent() }.map_err(mfw)?;
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width,
+        Height: height,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Stereo: FALSE,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
+        Flags: 0,
+    };
+    unsafe { factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }.map_err(mfw)
+}
+
 fn create_composition_swapchain(
     device: &ID3D11Device,
     width: u32,
@@ -883,6 +940,10 @@ impl Renderer for RendererWin {
                 frame.texture
             )));
         };
+        let shared = Arc::clone(&self.shared);
+        let _render_guard = shared.lock_render();
+        // 每次绘制确保混合与光栅状态未被其他窗口渲染器覆盖
+        self.setup_states();
         // 只借用、不接管引用计数：纹理由解码器的纹理环持有。之前这里把指针 transmute 成
         // COM 对象再 Drop，等于每帧多 Release 一次，解码器的纹理被提前销毁。
         let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }
@@ -915,6 +976,8 @@ impl Renderer for RendererWin {
         if size.0 == 0 || size.1 == 0 {
             return Err(Error::InvalidConfig("resize 尺寸非法".into()));
         }
+        let shared = Arc::clone(&self.shared);
+        let _render_guard = shared.lock_render();
         // ResizeBuffers 要求后台缓冲的所有引用都释放，包括上下文上的绑定
         unsafe { self.context.OMSetRenderTargets(None, None) };
         self.rtv = None;
@@ -951,6 +1014,9 @@ impl Renderer for RendererWin {
         if self.last_frame.is_none() {
             return Err(Error::InvalidFrame("还没有画面，叠不了补丁".into()));
         }
+        let shared = Arc::clone(&self.shared);
+        let _render_guard = shared.lock_render();
+        self.setup_states();
         let size = self.video_size;
         validate_still_tile(patch, size)?;
         self.ensure_still_layer()?;
@@ -985,6 +1051,8 @@ impl Renderer for RendererWin {
     }
 
     fn invalidate_still_tiles(&mut self, dirty_rects: &[Rect]) {
+        let shared = Arc::clone(&self.shared);
+        let _render_guard = shared.lock_render();
         let Some(layer) = self.still.as_mut() else {
             return;
         };
@@ -1012,6 +1080,8 @@ impl Renderer for RendererWin {
     }
 
     fn clear_still_tiles(&mut self) {
+        let shared = Arc::clone(&self.shared);
+        let _render_guard = shared.lock_render();
         if self.still.take().is_some() {
             // 画面上还贴着补丁（比如用户关了开关、而屏幕没动）：重画一遍把它们抹掉
             if let Err(err) = self.redraw() {
@@ -1059,6 +1129,13 @@ impl D3d11Renderer {
     pub fn from_raw_panel(raw: usize, _cfg: D3d11RendererConfig) -> Result<Self> {
         Ok(Self {
             inner: RendererWin::new(Some(raw))?,
+        })
+    }
+
+    /// 为原生 Win32 窗口创建绑定到 `HWND` 的渲染器。
+    pub fn from_hwnd(hwnd: usize, cfg: D3d11RendererConfig) -> Result<Self> {
+        Ok(Self {
+            inner: RendererWin::from_hwnd(hwnd, cfg.size.0, cfg.size.1)?,
         })
     }
 
