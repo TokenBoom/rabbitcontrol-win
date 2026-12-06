@@ -129,7 +129,7 @@ pub fn session_render_surface(
     let shared = rc_d3d11::SharedDevice::get()?;
     let device = shared.device();
     let native: PanelNative37 = panel.cast().map_err(|e| e.to_string())?;
-    let desc = windows58::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
+    let mut desc = windows58::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
         Format: windows58::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -140,7 +140,7 @@ pub fn session_render_surface(
         BufferUsage: windows58::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: 2,
         Scaling: windows58::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH,
-        SwapEffect: windows58::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        SwapEffect: windows58::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: windows58::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED,
         ..Default::default()
     };
@@ -151,8 +151,14 @@ pub fn session_render_surface(
             .GetAdapter()
             .and_then(|a| a.GetParent())
             .map_err(|e| e.to_string())?;
+        // 优先使用 FLIP_DISCARD 减少合成器缓冲保留，不兼容时回退 FLIP_SEQUENTIAL
         let chain = factory
             .CreateSwapChainForComposition(&device, &desc, None)
+            .or_else(|_| {
+                desc.SwapEffect =
+                    windows58::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                factory.CreateSwapChainForComposition(&device, &desc, None)
+            })
             .map_err(|e| e.to_string())?;
         // 跨 world：0.58 交换链裸指针 → 0.37 基础接口零所有权借用（不 Release）
         let raw = windows58::core::Interface::as_raw(&chain) as usize;

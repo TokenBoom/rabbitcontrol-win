@@ -92,6 +92,12 @@ impl SharedDevice {
                     let mt: ID3D11Multithread = device.cast().map_err(|e| e.to_string())?;
                     unsafe {
                         let _ = mt.SetMultithreadProtected(true);
+                        if let Ok(dxgi_dev) =
+                            device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice1>()
+                        {
+                            // 将呈现队列上限收敛至 1 帧，避免默认 3 帧排队引入额外显示延迟
+                            let _ = dxgi_dev.SetMaximumFrameLatency(1);
+                        }
                     }
                     return Ok(Self {
                         kind,

@@ -63,12 +63,12 @@
   </Grid.Resources>
 
   <Grid.RowDefinitions>
-    <RowDefinition Height="40"/>
+    <RowDefinition Height="Auto"/>
     <RowDefinition Height="*"/>
   </Grid.RowDefinitions>
 
   <!-- ===== 顶部状态条 = 标题栏：状态点 + 设备名 + S2安全盾 + 显示器选项卡/+虚拟屏 + 网络信号/计时器 + 工具/静音/S3控制中心/全屏/断开 + 窗口按钮 ===== -->
-  <Border Background="{ThemeResource DarkChromeBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="0,0,0,1">
+  <Border x:Name="SessionTopBar" Height="40" Background="{ThemeResource DarkChromeBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="0,0,0,1">
     <Grid x:Name="SessionDragRegion" Margin="12,0,0,0">
       <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
         <Ellipse x:Name="SessionDot" Width="8" Height="8" Fill="{ThemeResource DarkPendingBrush}" VerticalAlignment="Center"/>
@@ -306,6 +306,14 @@
               IsHitTestVisible="False" Visibility="Collapsed">
         <TextBlock Text="观看模式" FontSize="11.5" FontWeight="SemiBold" Foreground="#DCE7FF"/>
       </Border>
+
+      <!-- 全屏顶部居中悬浮退出按钮：不占用布局高度，保持舞台 1:1 像素 -->
+      <Button x:Name="SessionExitFullscreenBtn" Content="退出全屏 (Esc)"
+              HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,8,0,0"
+              Padding="14,6" FontSize="12" CornerRadius="14"
+              Background="#CC121721" Foreground="#E7ECF4"
+              BorderBrush="#44FFFFFF" BorderThickness="1"
+              Visibility="Collapsed"/>
 
       <!-- S1 阶段常驻交互面板：连接中可取消 / 重连中可重试或断开 / 失败与被接管常驻保留且可切换连接模式或一键接管 -->
       <Border x:Name="SessionOverlay" HorizontalAlignment="Center" VerticalAlignment="Center"

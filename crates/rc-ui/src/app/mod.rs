@@ -192,6 +192,10 @@ pub struct App {
     window_mode: window_mode::WindowModeController,
     /// 会话窗口是否处于全屏（Esc 退出用）。
     fullscreen: bool,
+    /// 全屏退出悬浮按钮当前是否可见。
+    fullscreen_exit_visible: bool,
+    /// 全屏退出悬浮按钮自动隐藏的到期 tick。
+    fullscreen_exit_hide_until: Option<u64>,
     /// 状态条上一次同步时的（是否最大化，是否全屏）：变了才去改图标和可用状态。
     session_window_state: (bool, bool),
     /// M4 工具面板状态。
@@ -481,6 +485,8 @@ impl App {
             session_host: None,
             window_mode: window_mode::WindowModeController::new(),
             fullscreen: false,
+            fullscreen_exit_visible: false,
+            fullscreen_exit_hide_until: None,
             session_window_state: (false, false),
             tool_panel_visible: false,
             tool_tab: 0,
@@ -872,6 +878,7 @@ impl App {
         self.click("SessionDisconnect", Action::SessionDisconnect)?;
         self.click("SessionReconnect", Action::SessionReconnect)?;
         self.click("SessionFullscreen", Action::SessionFullscreen)?;
+        self.click("SessionExitFullscreenBtn", Action::SessionFullscreen)?;
         // 远端声音静音（ToggleButton：选中 = 静音；点了之后状态由处理函数读）
         self.click("SessionMute", Action::SessionMuteClicked)?;
         self.sync_mute_button()?;
@@ -2031,6 +2038,14 @@ impl App {
             self.session_toast_until = None;
             let _ = self.set_visible("SessionToastBorder", false);
         }
+        if self
+            .fullscreen_exit_hide_until
+            .is_some_and(|due| self.tick >= due)
+        {
+            self.fullscreen_exit_hide_until = None;
+            self.fullscreen_exit_visible = false;
+            let _ = self.set_visible("SessionExitFullscreenBtn", false);
+        }
         // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走，并每秒刷新等宽计时器
         self.sync_session_window_buttons()?;
         if self.tick % 20 == 0 {
@@ -2211,6 +2226,9 @@ impl App {
                 ..
             } = &update
             {
+                tracing::info!(
+                    "[session] DisplayConfig: {width}×{height}@{fps} codec={codec:?} supported={supported_codecs:?} client_supports_hevc={client_supports_hevc}"
+                );
                 self.quality = sess::QualityState {
                     presets: presets.clone(),
                     width: *width,
@@ -2864,6 +2882,7 @@ impl App {
                 let _ = self.dismiss_session_popovers();
                 if let Some(host) = self.session_host.as_ref() {
                     self.fullscreen = host.toggle_fullscreen();
+                    self.sync_fullscreen_chrome();
                 }
                 self.sync_session_window_buttons()?;
                 self.sync_quality_menu()

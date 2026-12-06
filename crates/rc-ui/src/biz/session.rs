@@ -453,6 +453,34 @@ pub fn view_state_of(update: &SessionUpdate, current: &SessionView) -> SessionVi
             // 单应用窗口模式事件族独立消费，不覆盖顶层连接/协商状态快照
             current.clone()
         }
+        SessionUpdate::DisplayConfig {
+            width, height, fps, ..
+        } => match current {
+            SessionView::Negotiated {
+                width: cur_w,
+                height: cur_h,
+                fps: cur_fps,
+                backend,
+                transport,
+                mtls_active,
+                watch_only,
+                local_ip,
+                remote_ip,
+                peer_cert_fingerprint,
+            } => SessionView::Negotiated {
+                width: if *width > 0 { *width } else { *cur_w },
+                height: if *height > 0 { *height } else { *cur_h },
+                fps: if *fps > 0 { *fps } else { *cur_fps },
+                backend: backend.clone(),
+                transport: transport.clone(),
+                mtls_active: *mtls_active,
+                watch_only: *watch_only,
+                local_ip: local_ip.clone(),
+                remote_ip: remote_ip.clone(),
+                peer_cert_fingerprint: peer_cert_fingerprint.clone(),
+            },
+            _ => current.clone(),
+        },
         other => {
             let _ = other;
             current.clone()
@@ -2993,5 +3021,85 @@ mod tests {
                 assert_eq!(view_state_of(update, view), *view);
             }
         }
+    }
+
+    #[test]
+    fn view_state_updates_resolution_and_fps_on_display_config() {
+        let make_display_config =
+            |width: u32, height: u32, fps: u32| SessionUpdate::DisplayConfig {
+                width,
+                height,
+                fps,
+                native_width: 1440,
+                native_height: 810,
+                max_fps: 60,
+                presets: vec![],
+                codec: Some("h264".into()),
+                supported_codecs: vec!["h264".into()],
+                client_supports_hevc: false,
+                advisory: Default::default(),
+                display_width: 1440,
+                display_height: 810,
+                display_hidpi: true,
+                adaptive_reason: None,
+                requested_width: None,
+                requested_height: None,
+                requested_fps: None,
+                capture_backend: Some("SCK".into()),
+                encoder_hardware: Some(true),
+            };
+
+        let negotiated = SessionView::Negotiated {
+            width: 1440,
+            height: 810,
+            fps: 60,
+            backend: "MF".into(),
+            transport: "UDP LAN".into(),
+            mtls_active: true,
+            watch_only: false,
+            local_ip: None,
+            remote_ip: None,
+            peer_cert_fingerprint: None,
+        };
+
+        let updated = view_state_of(&make_display_config(1920, 1080, 60), &negotiated);
+        assert_eq!(
+            updated,
+            SessionView::Negotiated {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                backend: "MF".into(),
+                transport: "UDP LAN".into(),
+                mtls_active: true,
+                watch_only: false,
+                local_ip: None,
+                remote_ip: None,
+                peer_cert_fingerprint: None,
+            }
+        );
+
+        let partial = view_state_of(&make_display_config(0, 0, 30), &updated);
+        assert_eq!(
+            partial,
+            SessionView::Negotiated {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                backend: "MF".into(),
+                transport: "UDP LAN".into(),
+                mtls_active: true,
+                watch_only: false,
+                local_ip: None,
+                remote_ip: None,
+                peer_cert_fingerprint: None,
+            }
+        );
+
+        let connecting = SessionView::Connecting("连接中".into());
+        assert_eq!(
+            view_state_of(&make_display_config(1920, 1080, 60), &connecting),
+            connecting
+        );
     }
 }

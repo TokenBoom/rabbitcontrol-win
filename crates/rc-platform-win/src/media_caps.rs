@@ -208,10 +208,17 @@ fn probe_encode(codec: rc_encode::Codec, caps: &mut MediaCaps) {
                 ));
                 return;
             }
-            Err(err) => caps.notes.push(format!(
-                "{codec:?} 编码·硬件 {}×{} 不行：{err}",
-                size.width, size.height
-            )),
+            Err(err) => {
+                tracing::warn!(
+                    "[caps] {codec:?} 编码·硬件 {}×{} 自测失败：{err}",
+                    size.width,
+                    size.height
+                );
+                caps.notes.push(format!(
+                    "{codec:?} 编码·硬件 {}×{} 不行：{err}",
+                    size.width, size.height
+                ));
+            }
         }
     }
     let result = rc_encode_mf::probe_encoder(
@@ -237,7 +244,10 @@ fn probe_encode(codec: rc_encode::Codec, caps: &mut MediaCaps) {
                 describe_gop(probe.gop)
             ));
         }
-        Err(err) => caps.notes.push(format!("{codec:?} 编码·软件不行：{err}")),
+        Err(err) => {
+            tracing::warn!("[caps] {codec:?} 编码·软件自测失败：{err}");
+            caps.notes.push(format!("{codec:?} 编码·软件不行：{err}"));
+        }
     }
 }
 
@@ -269,21 +279,26 @@ fn probe_decode(
     // 实测：真解一段有分量的码流，看解码是不是真走显卡
     let measured_on_gpu = match decode_in_practice(codec) {
         Ok(measure) => {
+            let work = measure.work;
             let per_frame =
-                |total: std::time::Duration| rc_win32core::per_call_ms(total, measure.calls);
+                |total: std::time::Duration| rc_win32core::per_call_ms(total, work.calls);
+            let off_cpu = work.runs_off_cpu();
+            let on_gpu = off_cpu || measure.hw_surface;
+            let verdict = if off_cpu {
+                "走显卡"
+            } else if measure.hw_surface {
+                "走显卡（D3D11VA 硬件表面）"
+            } else {
+                "走 CPU"
+            };
             caps.notes.push(format!(
-                "{codec:?} 解码实测（{} 解 {} 帧）：CPU {:.2} ms/帧 · 墙钟 {:.2} ms/帧 → {}",
+                "{codec:?} 解码实测（{} 解 {} 帧）：CPU {:.2} ms/帧 · 墙钟 {:.2} ms/帧 → {verdict}",
                 info.mft,
-                measure.calls,
-                per_frame(measure.cpu),
-                per_frame(measure.wall),
-                if measure.runs_off_cpu() {
-                    "走显卡"
-                } else {
-                    "走 CPU"
-                }
+                work.calls,
+                per_frame(work.cpu),
+                per_frame(work.wall),
             ));
-            measure.runs_off_cpu()
+            on_gpu
         }
         Err(reason) => {
             caps.notes.push(format!(
@@ -319,10 +334,10 @@ fn probe_decode(
 /// 返回原因。
 fn decode_in_practice(
     codec: rc_encode::Codec,
-) -> std::result::Result<rc_decode_mf::DecodeMeasure, String> {
+) -> std::result::Result<rc_decode_mf::DecodeProbeMeasure, String> {
     let stream = rc_encode_mf::encode_test_stream(codec, DECODE_PROBE_SIZE, DECODE_PROBE_FRAMES)
         .map_err(|err| format!("本机编不出 {:?} 测试码流（{err}）", codec))?;
-    rc_decode_mf::measure_decode(codec, DECODE_PROBE_SIZE, &stream)
+    rc_decode_mf::measure_decode_detail(codec, DECODE_PROBE_SIZE, &stream)
         .map_err(|err| format!("测试码流解不出来（{err}）"))
 }
 

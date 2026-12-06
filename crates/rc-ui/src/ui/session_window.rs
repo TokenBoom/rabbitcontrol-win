@@ -17,7 +17,7 @@
 //! - 消息泵复用主窗口循环（GetMessageW 全线程分发，本窗口消息走默认处理）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::{
     core::{Error, Interface, Result, HSTRING, PCWSTR},
@@ -60,7 +60,7 @@ struct RestoreRect {
     height: i32,
     maximized: bool,
 }
-static RESTORE_RECT: OnceLock<RestoreRect> = OnceLock::new();
+static RESTORE_RECT: Mutex<Option<RestoreRect>> = Mutex::new(None);
 
 /// 登记主窗口句柄（App 通知路由）。
 pub fn set_main_hwnd(hwnd: HWND) {
@@ -362,13 +362,15 @@ impl SessionWindow {
                 }
                 let mut rect = RECT::default();
                 if GetWindowRect(self.hwnd, &mut rect).as_bool() {
-                    let _ = RESTORE_RECT.set(RestoreRect {
-                        left: rect.left,
-                        top: rect.top,
-                        width: rect.right - rect.left,
-                        height: rect.bottom - rect.top,
-                        maximized,
-                    });
+                    if let Ok(mut guard) = RESTORE_RECT.lock() {
+                        *guard = Some(RestoreRect {
+                            left: rect.left,
+                            top: rect.top,
+                            width: rect.right - rect.left,
+                            height: rect.bottom - rect.top,
+                            maximized,
+                        });
+                    }
                 }
                 SetWindowLongW(self.hwnd, GWL_STYLE, (style & !frame_bits) as i32);
                 set_corner_rounding(self.hwnd, false);
@@ -393,7 +395,7 @@ impl SessionWindow {
                 // 退出全屏：先把边框样式放回去，再回到全屏前的位置（之前是最大化的就重新最大化）
                 SetWindowLongW(self.hwnd, GWL_STYLE, (style | frame_bits) as i32);
                 set_corner_rounding(self.hwnd, true);
-                if let Some(r) = RESTORE_RECT.get() {
+                if let Some(r) = RESTORE_RECT.lock().ok().and_then(|g| *g) {
                     SetWindowPos(
                         self.hwnd,
                         None,

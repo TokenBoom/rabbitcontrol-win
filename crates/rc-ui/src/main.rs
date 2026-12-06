@@ -172,6 +172,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() {
+    let _high_res_timer = rc_win32core::HighResTimerGuard::new(1);
     // 无界面连接诊断：在初始化 XAML 之前处理（它不创建窗口）。它是给人看标准错误的，
     // 所以只有它还认环境变量 RC_TRACE（core 的内部事件也打到标准错误）；主界面的日志
     // 走设置页「日志」（见 init_app_log）。

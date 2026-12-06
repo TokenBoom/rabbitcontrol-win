@@ -23,7 +23,10 @@
 #![deny(missing_docs)]
 #![allow(unsafe_code)] // FFI 边界
 
+mod ffmpeg;
+mod ffmpeg_ffi;
 pub mod probe;
+mod ring;
 
 use std::collections::VecDeque;
 use std::ptr;
@@ -34,10 +37,9 @@ use rc_d3d11::SharedDevice;
 use rc_decode::{DecodeOutput, DecodeSubmitStatus, Decoder};
 use rc_encode::Codec;
 use rc_types::{Error, FrameKind, Resolution, Result, Timestamp};
+use ring::TextureRing;
 use windows::core::{Interface, GUID, VARIANT};
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Resource, ID3D11Texture2D, D3D11_BOX, D3D11_TEXTURE2D_DESC,
-};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVDecNumWorkerThreads, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIBuffer,
     IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, METransformHaveOutput,
@@ -51,9 +53,6 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
     MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
 };
-
-/// 交给上层后仍然有效的解码帧数量（纹理环长度）：第 N 帧的纹理在第 N+4 帧到来时才会改写。
-const TEXTURE_RING: usize = 4;
 
 /// 码流 → Media Foundation 输入子类型（H.264 / HEVC / AV1 三种都认）。
 pub fn input_subtype(codec: Codec) -> GUID {
@@ -157,8 +156,18 @@ impl Default for MfDecoderConfig {
     }
 }
 
-/// Media Foundation 硬件解码器。
+/// Windows 视频解码器（封装 Media Foundation 与 FFmpeg D3D11VA 双后端）。
 pub struct MfDecoder {
+    backend: DecoderBackend,
+}
+
+enum DecoderBackend {
+    MediaFoundation(Box<InnerMfDecoder>),
+    Ffmpeg(Box<ffmpeg::FfmpegDecoder>),
+}
+
+/// Media Foundation 硬件解码器内部实现。
+struct InnerMfDecoder {
     codec: Codec,
     info: DecoderInfo,
     /// 声明给解码器的画面尺寸（见 [`MfDecoderConfig::frame_size`]）。
@@ -174,10 +183,8 @@ pub struct MfDecoder {
     mft: rc_win32core::mf::ActivatedMft,
     /// 等待某类事件时顺手取到的其它事件，按原顺序留待后续使用。
     queued_events: VecDeque<MF_EVENT_TYPE>,
-    shared: Arc<SharedDevice>,
     /// 解码帧落地用的 NV12 纹理环（尺寸变化时重建）。
-    ring: Vec<ID3D11Texture2D>,
-    ring_next: usize,
+    ring: TextureRing,
     waiting_keyframe: bool,
     /// 流水线解码：已提交、尚未被领走的帧 token（FIFO，与解码顺序一致）。
     in_flight: VecDeque<u64>,
@@ -190,7 +197,7 @@ pub struct MfDecoder {
 }
 
 // COM 指针只在一次调用的线程上使用；Send 为满足 Decoder 契约的一次性移交。
-unsafe impl Send for MfDecoder {}
+unsafe impl Send for InnerMfDecoder {}
 
 fn mfw(e: windows::core::Error) -> Error {
     Error::InvalidConfig(format!("{e:?}"))
@@ -201,13 +208,6 @@ fn invalid(context: &str) -> impl Fn(windows::core::Error) -> Error + '_ {
         tracing::warn!("[decoder] {context}：{e}");
         Error::InvalidConfig(format!("{context}：{e}"))
     }
-}
-
-/// 纹理尺寸。
-fn texture_size(texture: &ID3D11Texture2D) -> (u32, u32) {
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { texture.GetDesc(&mut desc) };
-    (desc.Width, desc.Height)
 }
 
 /// 画面尺寸：输出类型的 `MF_MT_FRAME_SIZE`，再和最小显示光圈取交集（有的解码器把帧尺寸报成
@@ -238,14 +238,61 @@ fn picture_size_of(media_type: &IMFMediaType) -> Option<(u32, u32)> {
 }
 
 impl MfDecoder {
-    /// 构造解码器。枚举、建立、配置期间持有全进程的 MFT 建立锁。
+    /// 构造解码器。HEVC/AV1 优先使用 FFmpeg D3D11VA，H.264 优先使用 Media Foundation，
+    /// 任一路径不可用时自动回退至另一后端。
     pub fn new(cfg: MfDecoderConfig) -> Result<Self> {
+        rc_win32core::enable_high_res_timer();
         let _setup = rc_win32core::mf::lock_transform_setup();
         Self::new_locked(cfg)
     }
 
-    /// [`MfDecoder::new`] 的本体，调用方必须已经持有 MFT 建立锁（探测全程持锁时用）。
+    /// 构造解码器本体（调用方需已持有建立锁）。
     pub(crate) fn new_locked(cfg: MfDecoderConfig) -> Result<Self> {
+        let backend = match cfg.codec {
+            Codec::Hevc | Codec::Av1 => match ffmpeg::FfmpegDecoder::new(cfg) {
+                Ok(dec) => DecoderBackend::Ffmpeg(Box::new(dec)),
+                Err(ff_err) => {
+                    tracing::debug!(
+                        "[decoder] {:?} FFmpeg 解码器不可用，回退 Media Foundation：{ff_err}",
+                        cfg.codec
+                    );
+                    DecoderBackend::MediaFoundation(Box::new(InnerMfDecoder::new_locked(cfg)?))
+                }
+            },
+            Codec::H264 => match InnerMfDecoder::new_locked(cfg) {
+                Ok(dec) => DecoderBackend::MediaFoundation(Box::new(dec)),
+                Err(mf_err) => match ffmpeg::FfmpegDecoder::new(cfg) {
+                    Ok(dec) => {
+                        tracing::info!(
+                            "[decoder] H.264 Media Foundation 不可用，已回退 FFmpeg：{mf_err}"
+                        );
+                        DecoderBackend::Ffmpeg(Box::new(dec))
+                    }
+                    Err(_) => return Err(mf_err),
+                },
+            },
+        };
+        Ok(Self { backend })
+    }
+
+    /// 实际选中的解码器信息。
+    pub fn info(&self) -> &DecoderInfo {
+        match &self.backend {
+            DecoderBackend::MediaFoundation(dec) => dec.info(),
+            DecoderBackend::Ffmpeg(dec) => dec.info(),
+        }
+    }
+
+    pub(crate) fn used_hw_surface(&self) -> bool {
+        match &self.backend {
+            DecoderBackend::MediaFoundation(_) => false,
+            DecoderBackend::Ffmpeg(dec) => dec.used_hw_surface(),
+        }
+    }
+}
+
+impl InnerMfDecoder {
+    fn new_locked(cfg: MfDecoderConfig) -> Result<Self> {
         let input_subtype = input_subtype(cfg.codec);
         ensure_com();
         let mf_guard = rc_win32core::mf::MfGuard::startup().map_err(Error::InvalidConfig)?;
@@ -291,9 +338,7 @@ impl MfDecoder {
                 events: None,
                 mft,
                 queued_events: VecDeque::new(),
-                shared: Arc::clone(&shared),
-                ring: Vec::new(),
-                ring_next: 0,
+                ring: TextureRing::new(Arc::clone(&shared)),
                 waiting_keyframe: true,
                 in_flight: VecDeque::new(),
                 ready: VecDeque::new(),
@@ -377,7 +422,7 @@ impl MfDecoder {
                 .map_err(invalid("DXGIDeviceManager 失败"))?;
             let manager = manager.ok_or_else(|| Error::InvalidConfig("未返回设备管理器".into()))?;
             manager
-                .ResetDevice(&self.shared.device(), token)
+                .ResetDevice(&self.ring.shared().device(), token)
                 .map_err(invalid("ResetDevice 失败"))?;
             self.mft
                 .transform()
@@ -474,6 +519,7 @@ impl MfDecoder {
         let Some(events) = self.events.clone() else {
             return Ok(());
         };
+        let mut wait_start: Option<Instant> = None;
         loop {
             if let Some(position) = self.queued_events.iter().position(|kind| *kind == want) {
                 self.queued_events.remove(position);
@@ -490,10 +536,17 @@ impl MfDecoder {
                     self.queued_events.push_back(kind);
                 }
                 Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => {
-                    if Instant::now() >= limit {
+                    let now = Instant::now();
+                    if now >= limit {
                         return Err(Error::Timeout(INPUT_WAIT));
                     }
-                    std::thread::sleep(EVENT_POLL);
+                    let start = *wait_start.get_or_insert(now);
+                    // 前 300 微秒短让出，覆盖显卡硬件帧常见完成窗口后再睡眠，避免切核延迟
+                    if now.saturating_duration_since(start) < Duration::from_micros(300) {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(EVENT_POLL);
+                    }
                 }
                 Err(err) => {
                     return Err(invalid("事件等待失败")(err));
@@ -677,51 +730,15 @@ impl MfDecoder {
         // （微软的 H.264 解码器解 1080p 给的是 1920×1088），按纹理尺寸拷会把底下对齐出来的
         // 几行也当成画面：渲染器按帧尺寸做 letterbox，整幅会被压扁、底部多出几行。
         // 没拿到输出类型的尺寸（或它比纹理还大）就退回纹理尺寸
-        let (texture_width, texture_height) = texture_size(&source);
+        let (texture_width, texture_height) = TextureRing::texture_size(&source);
         let (width, height) = self
             .picture_size
             .map(|(width, height)| (width.min(texture_width), height.min(texture_height)))
             .unwrap_or((texture_width, texture_height));
-        let target = self.ring_target(width, height)?;
-        let source_resource: ID3D11Resource =
-            source.cast().map_err(invalid("解码源纹理转资源失败"))?;
-        let target_resource: ID3D11Resource = target.cast().map_err(invalid("纹理环转资源失败"))?;
-        self.shared.context().CopySubresourceRegion(
-            Some(&target_resource),
-            0,
-            0,
-            0,
-            0,
-            Some(&source_resource),
-            subresource,
-            Some(&D3D11_BOX {
-                left: 0,
-                top: 0,
-                front: 0,
-                right: width,
-                bottom: height,
-                back: 1,
-            }),
-        );
-        Ok((target, width, height))
-    }
-
-    /// 纹理环里下一张该用的纹理；尺寸变了先整套重建。
-    fn ring_target(&mut self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
-        let size_changed = self
+        let target = self
             .ring
-            .first()
-            .map_or(true, |texture| texture_size(texture) != (width, height));
-        if size_changed {
-            self.ring = (0..TEXTURE_RING)
-                .map(|_| self.shared.create_nv12_texture(width, height))
-                .collect::<std::result::Result<_, _>>()
-                .map_err(Error::InvalidConfig)?;
-            self.ring_next = 0;
-        }
-        let target = self.ring[self.ring_next].clone();
-        self.ring_next = (self.ring_next + 1) % TEXTURE_RING;
-        Ok(target)
+            .copy_subresource(&source, subresource, width, height)?;
+        Ok((target, width, height))
     }
 
     /// 解码样本落在系统内存里（不经 D3D11 的软件解码器）：按输出类型里的尺寸与行距
@@ -739,7 +756,6 @@ impl MfDecoder {
                 "解码器输出行距 {stride}（自下而上），暂不支持"
             )));
         }
-        let target = self.ring_target(width, height)?;
         let mut data: *mut u8 = ptr::null_mut();
         let mut capacity = 0u32;
         let mut current = 0u32;
@@ -753,17 +769,11 @@ impl MfDecoder {
                 "解码样本缓冲太小：要 {needed} 字节，只有 {current}"
             )));
         }
-        let target_resource: ID3D11Resource =
-            target.clone().cast().map_err(invalid("纹理环转资源失败"))?;
-        self.shared.context().UpdateSubresource(
-            &target_resource,
-            0,
-            None,
-            data.cast(),
-            stride as u32,
-            0,
-        );
+        let uploaded = self
+            .ring
+            .upload_nv12_packed(data, stride as u32, width, height);
         buffer.Unlock().map_err(invalid("解锁解码样本缓冲失败"))?;
+        let target = uploaded?;
         Ok((target, width, height))
     }
 
@@ -791,7 +801,7 @@ impl MfDecoder {
     }
 }
 
-impl Decoder for MfDecoder {
+impl InnerMfDecoder {
     fn decode(
         &mut self,
         data: &[u8],
@@ -877,6 +887,72 @@ impl Decoder for MfDecoder {
     }
 }
 
+impl Decoder for MfDecoder {
+    fn decode(
+        &mut self,
+        data: &[u8],
+        kind: FrameKind,
+        deadline_ts: Timestamp,
+    ) -> Result<DecodeOutput> {
+        match &mut self.backend {
+            DecoderBackend::MediaFoundation(dec) => dec.decode(data, kind, deadline_ts),
+            DecoderBackend::Ffmpeg(dec) => dec.decode(data, kind),
+        }
+    }
+
+    fn needs_keyframe(&self) -> bool {
+        match &self.backend {
+            DecoderBackend::MediaFoundation(dec) => dec.needs_keyframe(),
+            DecoderBackend::Ffmpeg(dec) => dec.needs_keyframe(),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        match &mut self.backend {
+            DecoderBackend::MediaFoundation(dec) => dec.flush(),
+            DecoderBackend::Ffmpeg(dec) => dec.flush(),
+        }
+    }
+
+    fn supports_pipelined_decode(&self) -> bool {
+        match &self.backend {
+            DecoderBackend::MediaFoundation(dec) => dec.supports_pipelined_decode(),
+            DecoderBackend::Ffmpeg(_) => false,
+        }
+    }
+
+    fn submit_decode(
+        &mut self,
+        token: u64,
+        data: &[u8],
+        kind: FrameKind,
+        deadline_ts: Timestamp,
+    ) -> Result<DecodeSubmitStatus> {
+        match &mut self.backend {
+            DecoderBackend::MediaFoundation(dec) => {
+                dec.submit_decode(token, data, kind, deadline_ts)
+            }
+            DecoderBackend::Ffmpeg(_) => Err(Error::InvalidConfig(
+                "FFmpeg 同步解码器不支持流水线提交".into(),
+            )),
+        }
+    }
+
+    fn recv_decoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<DecodeOutput>)>> {
+        match &mut self.backend {
+            DecoderBackend::MediaFoundation(dec) => dec.recv_decoded(timeout),
+            DecoderBackend::Ffmpeg(_) => Ok(None),
+        }
+    }
+
+    fn in_flight_count(&self) -> usize {
+        match &self.backend {
+            DecoderBackend::MediaFoundation(dec) => dec.in_flight_count(),
+            DecoderBackend::Ffmpeg(_) => 0,
+        }
+    }
+}
+
 /// 构造解码器。
 pub fn new_decoder(cfg: MfDecoderConfig) -> Result<MfDecoder> {
     MfDecoder::new(cfg)
@@ -935,16 +1011,21 @@ pub fn gpu_decode_ceiling(
 /// 真解一段码流量出来的数：`calls` 是解出的帧数，判定用 [`ThreadWork::runs_off_cpu`]。
 pub type DecodeMeasure = rc_win32core::thread::ThreadWork;
 
-/// 真解一段码流（`rc_encode_mf::encode_test_stream` 的产物），量调用线程的 CPU 时间与墙钟时间。
-///
-/// 探测用的解码器限成单线程（支持这个设置的），解码的 CPU 开销就全落在调用线程上，量得准。
-/// 「显卡支持 + 解码器认 D3D11」证明不了解码真走了显卡——实测里 HEVC 扩展解码器就满足这两条、
-/// 却在 CPU 上解——所以解码档按这里量出来的算。
-pub fn measure_decode(
+/// 实测解码统计结果，包含线程耗时与是否产出 D3D11 硬件表面。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeProbeMeasure {
+    /// 实测线程墙钟与 CPU 耗时统计。
+    pub work: DecodeMeasure,
+    /// 解码过程中实际产出了 D3D11 硬件解码表面。
+    pub hw_surface: bool,
+}
+
+/// 真解一段码流并记录耗时与硬件表面使用情况（见 [`measure_decode`]）。
+pub fn measure_decode_detail(
     codec: Codec,
     frame_size: Resolution,
     stream: &[(Vec<u8>, bool)],
-) -> Result<DecodeMeasure> {
+) -> Result<DecodeProbeMeasure> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
         .map_err(Error::InvalidConfig)?;
     // 整段解码期间持有 MFT 建立锁；守卫声明在最前面，最后才释放
@@ -976,7 +1057,23 @@ pub fn measure_decode(
     if measure.calls == 0 {
         return Err(Error::InvalidConfig(format!("{codec:?}: 一帧都没解出来")));
     }
-    Ok(measure)
+    Ok(DecodeProbeMeasure {
+        work: measure,
+        hw_surface: decoder.used_hw_surface(),
+    })
+}
+
+/// 真解一段码流（`rc_encode_mf::encode_test_stream` 的产物），量调用线程的 CPU 时间与墙钟时间。
+///
+/// 探测用的解码器限成单线程（支持这个设置的），解码的 CPU 开销就全落在调用线程上，量得准。
+/// 「显卡支持 + 解码器认 D3D11」证明不了解码真走了显卡——实测里 HEVC 扩展解码器就满足这两条、
+/// 却在 CPU 上解——所以解码档按这里量出来的算。
+pub fn measure_decode(
+    codec: Codec,
+    frame_size: Resolution,
+    stream: &[(Vec<u8>, bool)],
+) -> Result<DecodeMeasure> {
+    measure_decode_detail(codec, frame_size, stream).map(|detail| detail.work)
 }
 
 #[cfg(test)]

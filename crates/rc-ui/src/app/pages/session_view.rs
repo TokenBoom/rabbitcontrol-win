@@ -104,6 +104,21 @@ impl App {
             }
             _ => {}
         }
+        if self.fullscreen {
+            if let SessionPointerEvent::Move { y, .. } = event {
+                if y <= 10.0 {
+                    self.fullscreen_exit_hide_until = None;
+                    if !self.fullscreen_exit_visible {
+                        self.fullscreen_exit_visible = true;
+                        let _ = self.set_visible("SessionExitFullscreenBtn", true);
+                    }
+                } else if y > 56.0 && self.fullscreen_exit_visible {
+                    self.fullscreen_exit_visible = false;
+                    self.fullscreen_exit_hide_until = None;
+                    let _ = self.set_visible("SessionExitFullscreenBtn", false);
+                }
+            }
+        }
         // 直接字段访问：session 借用与 pressed_* 修改字段不相交。
         let Some(active) = self.session.as_ref() else {
             return Ok(());
@@ -374,6 +389,24 @@ impl App {
         })
     }
 
+    /// 全屏切换后同步顶栏显隐、焦点与舞台交换链尺寸。
+    pub(crate) fn sync_fullscreen_chrome(&mut self) {
+        let _ = self.set_visible("SessionTopBar", !self.fullscreen);
+        if self.fullscreen {
+            self.fullscreen_exit_visible = true;
+            self.fullscreen_exit_hide_until = Some(self.tick + 36);
+            let _ = self.set_visible("SessionExitFullscreenBtn", true);
+            // 顶栏按钮隐藏后需立即把键盘焦点交回舞台，保证按 Esc 可退出全屏
+            self.focus_stage_keyboard();
+            let _ = self.show_session_toast("已进入全屏，按 Esc 退出");
+        } else {
+            self.fullscreen_exit_visible = false;
+            self.fullscreen_exit_hide_until = None;
+            let _ = self.set_visible("SessionExitFullscreenBtn", false);
+        }
+        self.sync_stage_rect();
+    }
+
     /// Esc 退出全屏（在注入远端之前本地消费）。
     fn exit_fullscreen_if_active(&mut self) -> bool {
         if !self.fullscreen {
@@ -381,6 +414,7 @@ impl App {
         }
         if let Some(host) = self.session_host.as_ref() {
             self.fullscreen = host.toggle_fullscreen();
+            self.sync_fullscreen_chrome();
         }
         true
     }
@@ -1046,6 +1080,9 @@ impl App {
         if let Some(host) = self.session_host.take() {
             host.close();
         }
+        self.fullscreen = false;
+        self.fullscreen_exit_visible = false;
+        self.fullscreen_exit_hide_until = None;
         self.reset_tools_state();
         self.session_view = SessionView::Idle;
         self.session_hud = None;
@@ -1420,6 +1457,11 @@ impl App {
                         if let Some(codec) =
                             rc_client_core::display_ctrl::StreamCodec::parse_lossy(&raw)
                         {
+                            tracing::info!(
+                                "[session] 画质菜单 Codec(index={index}, raw={raw}) → SetCodec {{ codec: {codec:?} }} (client_supports_hevc={}, supported={:?})",
+                                self.quality.client_supports_hevc,
+                                self.quality.supported_codecs
+                            );
                             handle.send(SessionCommand::SetCodec { codec });
                             let label = match raw.as_str() {
                                 "hevc" => "HEVC".to_string(),

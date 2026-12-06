@@ -37,7 +37,7 @@ use rc_render::{RenderDiagCounters, Renderer, StillTilePatch};
 use rc_types::{Error, PixelFormat, Rect, Result, Timestamp};
 use windows::core::Interface;
 use windows::Win32::Foundation::{FALSE, RECT};
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
@@ -57,7 +57,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
 };
 
 /// 全屏三角形：三个顶点 (-1,-1)、(3,-1)、(-1,3)，盖住整个渲染目标（多出的部分在屏外）。
@@ -106,18 +106,37 @@ bool footprint_is_single(float2 per_px) {
     return per_px.x <= 1.0 + FOOTPRINT_EPSILON && per_px.y <= 1.0 + FOOTPRINT_EPSILON;
 }
 
-float luma_footprint(Texture2D y_tex, SamplerState s, float2 uv, float2 per_px, float2 tex_size) {
-    if (footprint_is_single(per_px)) {
-        return video_luma(y_tex, s, uv);
-    }
-    float2 taps = clamp(ceil(per_px), 1.0, float(MAX_TAPS));
+bool is_mild_downscale(float2 per_px) {
+    return per_px.x > 1.005 || per_px.y > 1.005;
+}
+
+float4 catmull_rom_weights(float t) {
+    return float4(
+        ((-0.5 * t + 1.0) * t - 0.5) * t,
+        ((1.5 * t - 2.5) * t) * t + 1.0,
+        ((-1.5 * t + 2.0) * t + 0.5) * t,
+        (0.5 * t - 0.5) * t * t
+    );
+}
+
+// 轻度微缩区间（1.005 < per_px <= 1.05）使用 4×4 Catmull-Rom 采样亮度，保留细笔画对比度。
+float luma_catmull_rom(Texture2D y_tex, SamplerState s, float2 uv, float2 tex_size) {
+    float2 pos = uv * tex_size - 0.5;
+    float2 f = frac(pos);
+    float2 base = (floor(pos) + 0.5) / tex_size;
+    float2 inv = 1.0 / tex_size;
+    float4 wx = catmull_rom_weights(f.x);
+    float4 wy = catmull_rom_weights(f.y);
     float sum = 0.0;
-    for (int iy = 0; iy < int(taps.y); ++iy) {
-        for (int ix = 0; ix < int(taps.x); ++ix) {
-            sum += video_luma(y_tex, s, footprint_tap(ix, iy, taps, per_px, tex_size, uv));
+    for (int iy = -1; iy <= 2; ++iy) {
+        float row = 0.0;
+        for (int ix = -1; ix <= 2; ++ix) {
+            float2 sample_uv = base + float2(float(ix), float(iy)) * inv;
+            row += video_luma(y_tex, s, sample_uv) * wx[ix + 1];
         }
+        sum += row * wy[iy + 1];
     }
-    return sum / (taps.x * taps.y);
+    return saturate(sum);
 }
 
 float3 yuv_to_rgb(float y, float2 c) {
@@ -135,13 +154,18 @@ float3 video_rgb(Texture2D y_tex, Texture2D uv_tex, SamplerState s, float2 uv) {
     return yuv_to_rgb(y, c);
 }
 
-// 亮度与色度各自在足迹内平均后再转 RGB：色度本来就只有一半分辨率，一起平均不额外变糊。
-float3 rgb_footprint(
+// 亮度与色度各自在足迹内平均后再转 RGB：一次返回 rgb 与中心亮度，避免后续锐化重复采样纹理。
+float4 rgb_luma_footprint(
     Texture2D y_tex, Texture2D uv_tex, SamplerState s,
     float2 uv, float2 per_px, float2 tex_size
 ) {
     if (footprint_is_single(per_px)) {
-        return video_rgb(y_tex, uv_tex, s, uv);
+        float y = is_mild_downscale(per_px)
+            ? luma_catmull_rom(y_tex, s, uv, tex_size)
+            : video_luma(y_tex, s, uv);
+        // UV 平面内存顺序是 [U, V]：采样后 c.x 是 U（Cb）、c.y 是 V（Cr）。
+        float2 c = (uv_tex.SampleLevel(s, uv, 0).rg - 0.5) * (255.0 / 224.0);
+        return float4(yuv_to_rgb(y, c), y);
     }
     float2 taps = clamp(ceil(per_px), 1.0, float(MAX_TAPS));
     float y = 0.0;
@@ -153,18 +177,35 @@ float3 rgb_footprint(
             c += (uv_tex.SampleLevel(s, t, 0).rg - 0.5) * (255.0 / 224.0);
         }
     }
-    return yuv_to_rgb(y / (taps.x * taps.y), c / (taps.x * taps.y));
+    float inv_n = 1.0 / (taps.x * taps.y);
+    float yl = y * inv_n;
+    return float4(yuv_to_rgb(yl, c * inv_n), yl);
 }
 
 float luma709(float3 rgb) {
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
 }
 
-// 亮度细节增强：只补亮度、不动色度（色度本来只有一半分辨率，放大只会出色边）。
-// lc 是中心亮度、lb 是上下左右四个邻居的平均亮度、amount 是幅度。
+// 对比度自适应锐化（CAS 风格）：只增强亮度细节并用局部极值钳位，抑制白边振铃与暗部块噪声。
+float3 sharpen_cas_rgb(
+    float3 rgb, float lc, float l0, float l1, float l2, float l3, float amount
+) {
+    float mn = min(lc, min(min(l0, l1), min(l2, l3)));
+    float mx = max(lc, max(max(l0, l1), max(l2, l3)));
+    float avg = 0.25 * (l0 + l1 + l2 + l3);
+    float detail = lc - avg;
+    // 不到两个量化级的细节视为编码噪声，不予放大
+    detail = abs(detail) > 2.0 / 255.0 ? detail : 0.0;
+    float range = max(mx - mn, 1e-4);
+    float headroom = min(mn, 1.0 - mx);
+    float cas = sqrt(saturate((headroom + 0.25 * range) / max(mx, 1e-4)));
+    float target_l = clamp(lc + amount * cas * detail, mn, mx);
+    return saturate(rgb + (target_l - lc));
+}
+
+// 兼容单抽头对照着色器的基础亮度锐化。
 float3 sharpen_rgb(float3 rgb, float lc, float lb, float amount) {
     float detail = lc - lb;
-    // 不到两个量化级的细节是编码噪声，不放大
     detail = abs(detail) > 2.0 / 255.0 ? detail : 0.0;
     return saturate(rgb + amount * detail);
 }
@@ -178,7 +219,8 @@ const PS_SETUP: &str = r"
     // 每个屏幕像素跨多少个视频纹素：>1 是缩小（双线性把文字抹糊），<1 是放大（锐化只出光晕）
     float2 per_px = tex_size * fwidth(uv);
     // 只有缩小时才锐化，1:1 与放大都原样输出（1:1 没有重采样损失，锐化只会放大编码噪声）
-    float sharpen = 0.35 * saturate((per_px.x - 1.0) / 0.05);
+    float scale_down = max(per_px.x, per_px.y);
+    float sharpen = 0.50 * saturate((scale_down - 1.005) / 0.03);
     float2 radius = clamp(per_px, 1.0, 2.0) / tex_size;
     float2 dx = float2(radius.x, 0.0);
     float2 dy = float2(0.0, radius.y);
@@ -201,14 +243,15 @@ VIDEO
 float4 main(PSIn i) : SV_Target {
     float2 uv = i.uv;
     SETUP
-    float3 rgb = rgb_footprint(texY, texUV, samp, uv, per_px, tex_size);
-    float lc = luma_footprint(texY, samp, uv, per_px, tex_size);
-    float lb = 0.25 * (
-        luma_footprint(texY, samp, uv + dx, per_px, tex_size) +
-        luma_footprint(texY, samp, uv - dx, per_px, tex_size) +
-        luma_footprint(texY, samp, uv + dy, per_px, tex_size) +
-        luma_footprint(texY, samp, uv - dy, per_px, tex_size));
-    return float4(sharpen_rgb(rgb, lc, lb, sharpen), 1.0);
+    float4 base = rgb_luma_footprint(texY, texUV, samp, uv, per_px, tex_size);
+    if (sharpen <= 0.0) {
+        return float4(base.rgb, 1.0);
+    }
+    float l0 = video_luma(texY, samp, uv + dx);
+    float l1 = video_luma(texY, samp, uv - dx);
+    float l2 = video_luma(texY, samp, uv + dy);
+    float l3 = video_luma(texY, samp, uv - dy);
+    return float4(sharpen_cas_rgb(base.rgb, base.w, l0, l1, l2, l3, sharpen), 1.0);
 }
 ";
 
@@ -257,18 +300,22 @@ float composite_luma(Texture2D y_tex, Texture2D still_tex, SamplerState s, float
 float4 main(PSIn i) : SV_Target {
     float2 uv = i.uv;
     SETUP
-    float3 rgb = rgb_footprint(texY, texUV, samp, uv, per_px, tex_size);
+    float4 base = rgb_luma_footprint(texY, texUV, samp, uv, per_px, tex_size);
+    float3 rgb = base.rgb;
+    float lc = base.w;
     float4 still = texStill.SampleLevel(samp, uv, 0);
     if (still.a > 0.0) {
         rgb = lerp(rgb, saturate(still.rgb / still.a), still.a);
+        lc = luma709(rgb);
     }
-    float lc = luma709(rgb);
-    float lb = 0.25 * (
-        composite_luma(texY, texStill, samp, uv + dx) +
-        composite_luma(texY, texStill, samp, uv - dx) +
-        composite_luma(texY, texStill, samp, uv + dy) +
-        composite_luma(texY, texStill, samp, uv - dy));
-    return float4(sharpen_rgb(rgb, lc, lb, sharpen), 1.0);
+    if (sharpen <= 0.0) {
+        return float4(rgb, 1.0);
+    }
+    float l0 = composite_luma(texY, texStill, samp, uv + dx);
+    float l1 = composite_luma(texY, texStill, samp, uv - dx);
+    float l2 = composite_luma(texY, texStill, samp, uv + dy);
+    float l3 = composite_luma(texY, texStill, samp, uv - dy);
+    return float4(sharpen_cas_rgb(rgb, lc, l0, l1, l2, l3, sharpen), 1.0);
 }
 ";
 
@@ -278,15 +325,21 @@ struct LastFrame {
     srvs: [ID3D11ShaderResourceView; 2],
 }
 
-/// 静止补丁的叠加层：视频尺寸的 BGRA 纹理（预乘 alpha），按需建。
+/// 静止补丁的叠加层：视频尺寸的 BGRA 纹理（预乘 alpha），按需建并跨帧复用显存。
 struct StillLayer {
     texture: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
-    /// 同一张纹理的渲染目标视图：按矩形作废补丁块时清零用（`ClearView` 对着色器资源视图
-    /// 不起作用，实测清了红块还在）。
+    /// 同一张纹理的渲染目标视图：按矩形作废或跨帧复用时清零用。
     rtv: ID3D11RenderTargetView,
     size: (u32, u32),
+    /// 当前帧是否存在有效的静止补丁。
+    active: bool,
+    /// 复用前是否需要先清零整张叠加层。
+    needs_clear: bool,
 }
+
+/// 缓存解码纹理环槽位的着色器视图上限（覆盖单倍及重建过渡槽位）。
+const SRV_CACHE_CAP: usize = 8;
 
 /// Windows D3D11 渲染器。
 pub struct RendererWin {
@@ -306,11 +359,13 @@ pub struct RendererWin {
     vsync: bool,
     video_size: (u32, u32),
     swap_size: (u32, u32),
+    /// NV12 纹理裸指针到双平面着色器视图的缓存，避免每帧重复创建 COM 对象。
+    srv_cache: Vec<(usize, [ID3D11ShaderResourceView; 2])>,
     #[allow(dead_code)] // 保活上一帧 SRV，防 GPU 引用悬垂
     prev_srvs: Option<[ID3D11ShaderResourceView; 2]>,
     /// 上一帧（成功呈现之后记下）：补丁块到了要用它重画。
     last_frame: Option<LastFrame>,
-    /// 叠加层；新的动态帧一到就丢。
+    /// 叠加层；新的动态帧到达后保留显存对象以便下次惰性清零复用。
     still: Option<StillLayer>,
     /// 1×1 的全透明纹理：没有叠加层时占着第三个槽。
     blank: ID3D11ShaderResourceView,
@@ -387,6 +442,7 @@ impl RendererWin {
             vsync: false,
             video_size: (0, 0),
             swap_size,
+            srv_cache: Vec::with_capacity(SRV_CACHE_CAP),
             prev_srvs: None,
             last_frame: None,
             still: None,
@@ -478,8 +534,31 @@ impl RendererWin {
         ])
     }
 
+    fn get_or_create_nv12_srvs(
+        &mut self,
+        raw: usize,
+        texture: &ID3D11Texture2D,
+    ) -> Result<[ID3D11ShaderResourceView; 2]> {
+        if let Some((_, srvs)) = self.srv_cache.iter().find(|(key, _)| *key == raw) {
+            return Ok(srvs.clone());
+        }
+        let srvs = Self::nv12_srvs(&self.device, texture).map_err(|err| {
+            tracing::warn!("[render] 创建 NV12 着色器视图失败：{err}");
+            mfw(err)
+        })?;
+        if self.srv_cache.len() >= SRV_CACHE_CAP {
+            self.srv_cache.remove(0);
+        }
+        self.srv_cache.push((raw, srvs.clone()));
+        Ok(srvs)
+    }
+
+    fn active_still(&self) -> Option<&StillLayer> {
+        self.still.as_ref().filter(|layer| layer.active)
+    }
+
     /// 画一笔：视频帧（三个纹理槽：Y、UV、叠加层或占位）按 letterbox 视口铺满整个渲染目标。
-    /// `clear`：先清成黑色（新帧）；重画时不清，整幅画面都会被这一笔盖住。
+    /// `clear`：存在黑边区域时清成黑色；全屏铺满时跳过全屏清屏以省去冗余写入。
     fn draw(
         &self,
         rtv: &ID3D11RenderTargetView,
@@ -488,11 +567,15 @@ impl RendererWin {
         clear: bool,
     ) {
         let viewport = self.viewport();
+        let has_letterbox = viewport.TopLeftX > 0.5
+            || viewport.TopLeftY > 0.5
+            || viewport.Width + 0.5 < self.swap_size.0 as f32
+            || viewport.Height + 0.5 < self.swap_size.1 as f32;
         // SAFETY: 渲染目标、着色器、采样器和三个视图都是活着的对象；视口按交换链尺寸算
         unsafe {
             self.context
                 .OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            if clear {
+            if clear && has_letterbox {
                 self.context
                     .ClearRenderTargetView(rtv, &[0.0f32, 0.0, 0.0, 1.0]);
             }
@@ -569,7 +652,7 @@ impl RendererWin {
         let Some(last) = self.last_frame.as_ref() else {
             return Err(Error::InvalidFrame("还没有画面，没法叠补丁".into()));
         };
-        let still = self.still.as_ref();
+        let still = self.active_still();
         let srvs = [
             last.srvs[0].clone(),
             last.srvs[1].clone(),
@@ -720,7 +803,7 @@ fn create_hwnd_swapchain(
     let adapter = unsafe { dxgi.GetAdapter() }.map_err(mfw)?;
     let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory2 =
         unsafe { adapter.GetParent() }.map_err(mfw)?;
-    let desc = DXGI_SWAP_CHAIN_DESC1 {
+    let mut desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -732,11 +815,19 @@ fn create_hwnd_swapchain(
         BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: 2,
         Scaling: DXGI_SCALING_STRETCH,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
         Flags: 0,
     };
-    unsafe { factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }.map_err(mfw)
+    unsafe {
+        factory
+            .CreateSwapChainForHwnd(device, hwnd, &desc, None, None)
+            .or_else(|_| {
+                desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)
+            })
+    }
+    .map_err(mfw)
 }
 
 fn create_composition_swapchain(
@@ -748,7 +839,7 @@ fn create_composition_swapchain(
     let adapter = unsafe { dxgi.GetAdapter() }.map_err(mfw)?;
     let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory2 =
         unsafe { adapter.GetParent() }.map_err(mfw)?;
-    let desc = DXGI_SWAP_CHAIN_DESC1 {
+    let mut desc = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
         Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -762,11 +853,19 @@ fn create_composition_swapchain(
         // `DXGI_SCALING_NONE` 在部分驱动上建不出 composition 交换链（GTX 970 / 560.94 报
         // 0x887A0001），与 `rc-ui` 的会话表面一致用 STRETCH
         Scaling: DXGI_SCALING_STRETCH,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
         Flags: 0,
     };
-    unsafe { factory.CreateSwapChainForComposition(device, &desc, None) }.map_err(mfw)
+    unsafe {
+        factory
+            .CreateSwapChainForComposition(device, &desc, None)
+            .or_else(|_| {
+                desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                factory.CreateSwapChainForComposition(device, &desc, None)
+            })
+    }
+    .map_err(mfw)
 }
 
 /// 建一张 `width × height` 的 BGRA 纹理（着色器资源；创建时内容全零）。
@@ -836,6 +935,8 @@ fn create_still_layer(device: &ID3D11Device, width: u32, height: u32) -> Result<
         srv,
         rtv,
         size: (width, height),
+        active: false,
+        needs_clear: false,
     })
 }
 
@@ -877,7 +978,7 @@ fn compile_blob(src: &str, entry: &str, target: &str) -> windows::core::Result<I
             None,
             windows::core::PCSTR::from_raw(entry_z.as_ptr()),
             windows::core::PCSTR::from_raw(target_z.as_ptr()),
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut blob,
             Some(&mut err),
@@ -951,14 +1052,20 @@ impl Renderer for RendererWin {
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
-        self.video_size = (desc.Width, desc.Height);
-        // 新的动态帧到了：上一帧的补丁块作废（它们是对着旧画面做的）
-        self.still = None;
+        let new_size = (desc.Width, desc.Height);
+        if self.video_size != new_size {
+            self.srv_cache.clear();
+            self.still = None;
+            self.video_size = new_size;
+        } else if let Some(layer) = self.still.as_mut() {
+            // 仅失活并标记惰性清零，复用已分配的叠加层显存
+            if layer.active {
+                layer.active = false;
+                layer.needs_clear = true;
+            }
+        }
 
-        let srvs = Self::nv12_srvs(&self.device, texture).map_err(|err| {
-            tracing::warn!("[render] 创建 NV12 着色器视图失败：{err}");
-            mfw(err)
-        })?;
+        let srvs = self.get_or_create_nv12_srvs(raw as usize, texture)?;
         let blank = self.blank.clone();
         let composite = self.composite(&[srvs[0].clone(), srvs[1].clone(), blank], false, true);
         if let Err(err) = composite {
@@ -1023,6 +1130,11 @@ impl Renderer for RendererWin {
         let Some(layer) = self.still.as_mut() else {
             return Err(Error::InvalidFrame("叠加层没建起来".into()));
         };
+        if layer.needs_clear {
+            // 复用旧纹理前清零透明通道，避免上一批静止补丁残留
+            unsafe { self.context.ClearRenderTargetView(&layer.rtv, &[0.0; 4]) };
+            layer.needs_clear = false;
+        }
         let rect = patch.rect;
         let pixels = tile_pixels_for_layer(patch);
         let resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
@@ -1046,6 +1158,7 @@ impl Renderer for RendererWin {
                 0,
             )
         };
+        layer.active = true;
         // 屏幕静止时没有新帧：立刻用上一帧重画，补丁才看得见
         self.redraw()
     }
@@ -1053,7 +1166,7 @@ impl Renderer for RendererWin {
     fn invalidate_still_tiles(&mut self, dirty_rects: &[Rect]) {
         let shared = Arc::clone(&self.shared);
         let _render_guard = shared.lock_render();
-        let Some(layer) = self.still.as_mut() else {
+        let Some(layer) = self.still.as_mut().filter(|layer| layer.active) else {
             return;
         };
         if dirty_rects.is_empty() {
@@ -1082,7 +1195,15 @@ impl Renderer for RendererWin {
     fn clear_still_tiles(&mut self) {
         let shared = Arc::clone(&self.shared);
         let _render_guard = shared.lock_render();
-        if self.still.take().is_some() {
+        let cleared = match self.still.as_mut() {
+            Some(layer) if layer.active => {
+                layer.active = false;
+                layer.needs_clear = true;
+                true
+            }
+            _ => false,
+        };
+        if cleared {
             // 画面上还贴着补丁（比如用户关了开关、而屏幕没动）：重画一遍把它们抹掉
             if let Err(err) = self.redraw() {
                 tracing::debug!("[render] 清掉叠加层后重画失败：{err}");
@@ -1403,12 +1524,11 @@ mod tests {
                 last.srvs[0].clone(),
                 last.srvs[1].clone(),
                 renderer
-                    .still
-                    .as_ref()
+                    .active_still()
                     .map(|layer| layer.srv.clone())
                     .unwrap_or_else(|| renderer.blank.clone()),
             ];
-            renderer.draw(&rtv, &srvs, renderer.still.is_some(), true);
+            renderer.draw(&rtv, &srvs, renderer.active_still().is_some(), true);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             let map_read = windows::Win32::Graphics::Direct3D11::D3D11_MAP_READ;
             unsafe {

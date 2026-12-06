@@ -275,6 +275,8 @@ pub struct MfEncoder {
     late_output_pending: bool,
     /// 驱动单独先吐出的非图像前导数据（如参数集），等待拼接到下一个图像切片前。
     pending_non_vcl_prefix: Vec<u8>,
+    /// 过载或非图像丢帧的累计次数，用于告警限频。
+    overload_warn_count: u32,
     /// 输出样本由谁提供（见 [`OutputSample`]）。
     output_sample_mode: OutputSample,
     /// 调用方提供的输出样本与它的缓冲容量（按需创建、逐帧复用）。
@@ -495,6 +497,76 @@ pub fn measured_throughput(codec: Codec, mft: &str) -> Option<u64> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&(codec, mft.to_string()))
         .and_then(|measured| measured.throughput)
+}
+
+/// 基准分辨率像素数（1080p）：若硬件编码器在此分辨率及以下自测失败，则全分辨率跳过。
+const BASELINE_HW_PIXELS: u64 = 1920 * 1080;
+
+/// 硬件编码 MFT 按分辨率记录的自测健康状态。
+#[derive(Debug, Default, Clone, Copy)]
+struct MftHealth {
+    /// 自测通过的最大像素数。
+    max_passed_pixels: u64,
+    /// 自测失败的最小像素数；`Some(0)` 表示全分辨率均不可用。
+    min_failed_pixels: Option<u64>,
+}
+
+impl MftHealth {
+    fn record_pass(&mut self, pixels: u64) {
+        self.max_passed_pixels = self.max_passed_pixels.max(pixels);
+    }
+
+    fn record_fail(&mut self, pixels: u64) {
+        let limit = if pixels <= BASELINE_HW_PIXELS && self.max_passed_pixels == 0 {
+            0
+        } else {
+            pixels
+        };
+        self.min_failed_pixels = Some(self.min_failed_pixels.map_or(limit, |prev| prev.min(limit)));
+    }
+
+    fn is_rejected(&self, pixels: u64) -> bool {
+        self.min_failed_pixels
+            .is_some_and(|limit| pixels >= limit && pixels > self.max_passed_pixels)
+    }
+}
+
+fn mft_health() -> &'static Mutex<HashMap<(Codec, String), MftHealth>> {
+    static TABLE: OnceLock<Mutex<HashMap<(Codec, String), MftHealth>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn resolution_pixels(resolution: Resolution) -> u64 {
+    u64::from(resolution.width) * u64::from(resolution.height)
+}
+
+/// 记录硬件编码 MFT 在指定分辨率自测通过。
+fn record_hw_mft_pass(codec: Codec, mft: &str, resolution: Resolution) {
+    mft_health()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((codec, mft.to_string()))
+        .or_default()
+        .record_pass(resolution_pixels(resolution));
+}
+
+/// 记录硬件编码 MFT 在指定分辨率自测失败。
+fn record_hw_mft_fail(codec: Codec, mft: &str, resolution: Resolution) {
+    mft_health()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((codec, mft.to_string()))
+        .or_default()
+        .record_fail(resolution_pixels(resolution));
+}
+
+/// 判断硬件编码 MFT 在目标分辨率是否因自测失败而被排除。
+fn is_hw_mft_rejected(codec: Codec, mft: &str, resolution: Resolution) -> bool {
+    mft_health()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(codec, mft.to_string()))
+        .is_some_and(|health| health.is_rejected(resolution_pixels(resolution)))
 }
 
 /// 一次码控实测量到的数。
@@ -862,6 +934,19 @@ impl MfEncoder {
             if selection.skips(&info) {
                 continue;
             }
+            if matches!(selection, Selection::Tier(EncoderTier::Auto))
+                && info.hardware
+                && is_hw_mft_rejected(cfg.codec, &info.friendly_name, cfg.resolution)
+            {
+                tracing::info!(
+                    "[encoder] 跳过自测未通过的硬件编码 MFT：{}（{:?} {}×{}）",
+                    info.friendly_name,
+                    cfg.codec,
+                    cfg.resolution.width,
+                    cfg.resolution.height
+                );
+                continue;
+            }
             // 软件编码器只在 1080p 以内兜底：再大 CPU 扛不动，宁可在这里报错让上层降分辨率 /
             // 换 codec，也别硬撑着出幻灯片。明确只要软件档（探测、诊断）时不受这条限制。
             if matches!(selection, Selection::Tier(EncoderTier::Auto))
@@ -1129,6 +1214,7 @@ impl MfEncoder {
                 queued_events: VecDeque::new(),
                 late_output_pending: false,
                 pending_non_vcl_prefix: Vec::new(),
+                overload_warn_count: 0,
                 output_sample_mode: OutputSample::MftAllocates,
                 output_sample: None,
                 mft,
@@ -1307,6 +1393,7 @@ impl MfEncoder {
                     if self.output_sample_mode == OutputSample::TryingProvided {
                         self.output_sample_mode = OutputSample::MftAllocates;
                     }
+                    tracing::warn!("[encoder] {} ProcessOutput 失败：{err}", self.info.mft);
                     return Err(Error::Capture {
                         recoverable: true,
                         msg: format!("ProcessOutput 失败：{err}"),
@@ -1397,12 +1484,6 @@ struct TakenOutput {
     picture_type: Option<u32>,
 }
 
-/// 异步等待后续样本的结果：可取下一包输出，或驱动已请求下一帧输入。
-enum NextOutputWait {
-    HaveOutput,
-    NeedMoreInput,
-}
-
 /// 连续合并非图像样本的上限，防止异常驱动只吐参数集造成死循环。
 const MAX_CONSECUTIVE_NON_VCL: usize = 8;
 
@@ -1420,42 +1501,18 @@ fn merge_non_vcl_prefix(prefix: &mut Vec<u8>, data: Vec<u8>) -> Vec<u8> {
 }
 
 impl MfEncoder {
-    /// 取出纯非图像样本后，检测同一帧内是否紧跟下一包输出或需等待下一帧输入。
-    fn wait_next_output_or_need_input(&mut self, deadline: Instant) -> Result<NextOutputWait> {
-        let Some(events) = self.event_gen.clone() else {
-            return Ok(NextOutputWait::HaveOutput);
-        };
-        loop {
-            if let Some(position) = self
-                .queued_events
-                .iter()
-                .position(|kind| *kind == METransformHaveOutput)
-            {
-                self.queued_events.remove(position);
-                return Ok(NextOutputWait::HaveOutput);
-            }
-            loop {
-                match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                    Ok(event) => {
-                        let kind = unsafe { event.GetType() }.map_err(mf_err("取事件类型失败"))?;
-                        let kind = MF_EVENT_TYPE(kind as i32);
-                        if kind == METransformHaveOutput {
-                            return Ok(NextOutputWait::HaveOutput);
-                        }
-                        self.queued_events.push_back(kind);
-                    }
-                    Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
-                    Err(err) => return Err(mf_err("事件等待失败")(err)),
-                }
-            }
-            // 保留已缓存的 NeedInput，留给下一帧入口配对输入阶段
-            if self.queued_events.contains(&METransformNeedInput) {
-                return Ok(NextOutputWait::NeedMoreInput);
-            }
-            if Instant::now() >= deadline {
-                return Err(Error::Timeout(EVENT_POLL));
-            }
-            std::thread::sleep(EVENT_POLL);
+    /// 限频记录编码过载或丢帧告警，防止逐帧刷屏的同时保留定位线索。
+    fn warn_overload(&mut self, detail: &str) {
+        let count = self.overload_warn_count;
+        self.overload_warn_count = count.saturating_add(1);
+        if count < 3 || count % 60 == 0 {
+            tracing::warn!(
+                "[encoder] {} {detail}（{}x{}，第 {} 次）",
+                self.info.mft,
+                self.cfg.resolution.width,
+                self.cfg.resolution.height,
+                count + 1
+            );
         }
     }
 
@@ -1496,19 +1553,22 @@ impl MfEncoder {
                 self.pending_non_vcl_prefix.clear();
                 self.late_output_pending = true;
                 self.idr_pending = true;
+                self.warn_overload("累计非图像参数集超过上限，丢弃本帧并请求关键帧");
                 return Err(encoder_overload_drop(
                     "编码器累计的非图像前缀超过上限，丢弃这一帧并请求关键帧",
                 ));
             }
             self.pending_non_vcl_prefix = merged;
 
-            match self.wait_next_output_or_need_input(deadline) {
-                Ok(NextOutputWait::HaveOutput) => match self.take_output() {
+            // 多输入槽位的异步 MFT 可能提前投递 NeedInput，此处必须在帧预算内继续等待后续切片。
+            match self.wait_event(METransformHaveOutput, deadline) {
+                Ok(()) => match self.take_output() {
                     Ok(Some(next)) => current = next,
                     // 输出没取全：输入已进编码器、参考链已断，下一帧重新要关键帧
                     Ok(None) => {
                         self.late_output_pending = true;
                         self.idr_pending = true;
+                        self.warn_overload("仅输出非图像参数集，等待图像切片时无输出");
                         return Err(encoder_overload_drop(
                             "编码器仅输出非图像参数集，等待下一帧图像切片",
                         ));
@@ -1520,14 +1580,6 @@ impl MfEncoder {
                         return Err(err);
                     }
                 },
-                Ok(NextOutputWait::NeedMoreInput) => {
-                    // 驱动要下一帧输入：这一帧的切片还在路上，按「输出迟到」处理
-                    self.late_output_pending = true;
-                    self.idr_pending = true;
-                    return Err(encoder_overload_drop(
-                        "编码器仅输出非图像参数集，等待下一帧图像切片",
-                    ));
-                }
                 Err(Error::Timeout(_)) => {
                     self.pending_non_vcl_prefix.clear();
                     self.late_output_pending = true;
@@ -1547,6 +1599,7 @@ impl MfEncoder {
         self.pending_non_vcl_prefix.clear();
         self.late_output_pending = true;
         self.idr_pending = true;
+        self.warn_overload("连续输出过多非图像样本，丢弃本帧并请求关键帧");
         Err(encoder_overload_drop(
             "编码器连续输出过多非图像样本，等待下一帧图像切片",
         ))
@@ -1576,14 +1629,24 @@ impl MfEncoder {
         // 上一次迟到的输出先取走丢弃：不取走，MFT 不会再要输入
         if std::mem::take(&mut self.late_output_pending) {
             self.pending_non_vcl_prefix.clear();
-            self.wait_event(METransformHaveOutput, Instant::now() + LATE_OUTPUT_WAIT)?;
-            self.take_output()?;
+            if let Err(err) =
+                self.wait_event(METransformHaveOutput, Instant::now() + LATE_OUTPUT_WAIT)
+            {
+                self.warn_overload(&format!("等待迟到输出失败：{err}"));
+                return Err(err);
+            }
+            if let Err(err) = self.take_output() {
+                self.warn_overload(&format!("读取迟到输出失败：{err}"));
+                return Err(err);
+            }
         }
 
         // NeedInput → ProcessInput。等不到输入机会说明 MFT 还没消化完：本帧从未进入编码器参考链，
         // 返回非致命过载丢帧以触发上层 Compute-BWE 自适应调整，而不破坏参考链或污染硬错误熔断计数。
-        self.wait_event(METransformNeedInput, deadline)
-            .map_err(|_| encoder_overload_drop("MF 编码器输入队列繁忙，丢弃未提交帧"))?;
+        if self.wait_event(METransformNeedInput, deadline).is_err() {
+            self.warn_overload("输入队列繁忙，丢弃未提交帧");
+            return Err(encoder_overload_drop("MF 编码器输入队列繁忙，丢弃未提交帧"));
+        }
 
         let sample = self.make_input_sample(frame)?;
         if force_idr {
@@ -2192,18 +2255,34 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
     };
     // 帧时间戳按帧率等间隔推进：码控按帧间隔分预算，每帧都得按正常帧率的预算编
     let mut frame_ts_us = SteppingTimestamp::new(cfg.fps);
+    let mft_name = encoder.info().mft.clone();
+    let is_hw = encoder.info().hardware;
     let deadline = Timestamp(1 + PROBE_BUDGET_US);
-    let (first, detected) = encoder.encode_frame(&frame, true, deadline)?;
+    let (first, detected) = match encoder.encode_frame(&frame, true, deadline) {
+        Ok(res) => res,
+        Err(err) => {
+            if is_hw {
+                record_hw_mft_fail(cfg.codec, &mft_name, cfg.resolution);
+            }
+            return Err(err);
+        }
+    };
     if first.data.is_empty() {
+        if is_hw {
+            record_hw_mft_fail(cfg.codec, &mft_name, cfg.resolution);
+        }
         return Err(Error::InvalidConfig(format!(
             "{} 建起来了但没吐出码流",
-            encoder.info().mft
+            mft_name
         )));
     }
     if detected != Some(true) {
+        if is_hw {
+            record_hw_mft_fail(cfg.codec, &mft_name, cfg.resolution);
+        }
         return Err(Error::InvalidConfig(format!(
             "{} 吐出的首帧认不出关键帧（解码端会一直等）",
-            encoder.info().mft
+            mft_name
         )));
     }
     let info = encoder.info().clone();
@@ -2213,8 +2292,12 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
         let burst = probe_burst(cfg.codec, &info.mft);
         let gop = gop_summary(cfg.codec, &info.mft);
         if let Some(gop) = &gop {
-            require_closed_gop(&info, gop)?;
+            if let Err(err) = require_closed_gop(&info, gop) {
+                record_hw_mft_fail(cfg.codec, &info.mft, cfg.resolution);
+                return Err(err);
+            }
         }
+        record_hw_mft_pass(cfg.codec, &info.mft, cfg.resolution);
         let measured_pixel_rate = measured_throughput(cfg.codec, &info.mft);
         return Ok(EncoderProbe {
             pixel_rate: hardware_pixel_rate(&info, measured_pixel_rate),
@@ -4632,5 +4715,41 @@ mod tests {
         assert_eq!(super::effective_encode_budget_us(80_000, false), 80_000);
         assert_eq!(super::effective_encode_budget_us(80_000, true), 200_000);
         assert_eq!(super::effective_encode_budget_us(300_000, true), 300_000);
+    }
+
+    #[test]
+    fn mft_health_rejects_failed_resolutions_and_all_below_1080p() {
+        let r4k = Resolution::new(3840, 2160);
+        let r1440 = Resolution::new(2560, 1440);
+        let r1080 = Resolution::new(1920, 1080);
+        let r864 = Resolution::new(1408, 864);
+        let r720 = Resolution::new(1280, 720);
+        let px = super::resolution_pixels;
+
+        // 场景一：4K 失败但 1080p 通过，只拒绝 4K，放行 1080p 与 720p
+        let mut only_4k_failed = super::MftHealth::default();
+        only_4k_failed.record_fail(px(r4k));
+        only_4k_failed.record_pass(px(r1080));
+        assert!(only_4k_failed.is_rejected(px(r4k)));
+        assert!(!only_4k_failed.is_rejected(px(r1080)));
+        assert!(!only_4k_failed.is_rejected(px(r720)));
+
+        // 场景二：4K / 1440p / 1080p 全部失败，1080p 及以下全部拒绝
+        let mut all_failed = super::MftHealth::default();
+        all_failed.record_fail(px(r4k));
+        all_failed.record_fail(px(r1440));
+        all_failed.record_fail(px(r1080));
+        assert!(all_failed.is_rejected(px(r4k)));
+        assert!(all_failed.is_rejected(px(r1080)));
+        assert!(all_failed.is_rejected(px(r864)));
+        assert!(all_failed.is_rejected(px(r720)));
+
+        // 场景三：1080p 先通过再测 4K 失败，1080p / 720p 仍通过，4K 被拒绝
+        let mut pass_then_fail_4k = super::MftHealth::default();
+        pass_then_fail_4k.record_pass(px(r1080));
+        pass_then_fail_4k.record_fail(px(r4k));
+        assert!(!pass_then_fail_4k.is_rejected(px(r1080)));
+        assert!(!pass_then_fail_4k.is_rejected(px(r720)));
+        assert!(pass_then_fail_4k.is_rejected(px(r4k)));
     }
 }

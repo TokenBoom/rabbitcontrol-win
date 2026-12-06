@@ -47,6 +47,7 @@ pub mod power;
 pub mod privacy_curtain;
 pub mod sysinfo;
 pub mod thread;
+pub mod timer;
 
 pub use com::ApartmentModel;
 pub use com::ComApartment;
@@ -54,6 +55,7 @@ pub use power::{
     display_is_asleep, lock_workstation, screen_is_locked, wake_display_if_asleep, PowerRequest,
 };
 pub use thread::{per_call_ms, thread_cpu_time, ThreadWork};
+pub use timer::{enable_high_res_timer, HighResTimerGuard};
 
 /// 宽字符（UTF-16）缓冲转 Rust 字符串，按首个 NUL 截断。
 ///
