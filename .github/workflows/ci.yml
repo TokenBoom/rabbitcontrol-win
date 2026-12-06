@@ -1,7 +1,7 @@
 # Windows CI 与发布流水线：
-# - PR：执行 check（fmt + clippy + test），文档改动自动跳过；
-# - push v* tag：必须先通过 check，再执行 build（setup.exe + zip + sha256）与 release（幂等发布 GitHub Release）；
-# - workflow_dispatch：先通过 check，默认同步打包上传 dist-x86_64 Artifact（保留 3 天）供真机测试。
+# - PR：并行执行 lint（fmt + clippy）与 test，文档改动自动跳过；
+# - push v* tag：lint、test、build 并行执行，release 在三者全部通过后再幂等发布 GitHub Release；
+# - workflow_dispatch：并行执行检查与可选打包上传 dist-x86_64 Artifact（保留 3 天）供真机测试。
 name: Windows CI & Release
 
 on:
@@ -26,10 +26,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  check:
-    name: Windows Client (fmt + clippy + test)
+  lint:
+    name: Windows Client (fmt + clippy)
     runs-on: windows-latest
     env:
       RUSTFLAGS: "-D warnings"
@@ -40,17 +41,28 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-client
+          shared-key: windows-lint
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Windows Client (test)
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-test
       - name: Test
         run: cargo test --workspace -- --test-threads=1
 
   build:
     name: Build Setup & ZIP (x86_64)
-    needs: [check]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.build_release)
     runs-on: windows-latest
     steps:
@@ -61,7 +73,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-x86_64-pc-windows-msvc
+          shared-key: windows-release-x86_64
 
       - name: Build (locked release)
         # 主界面 + 启动器 + 后台被控进程 + 守护服务：四个可执行文件必须一起发布
@@ -168,7 +180,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build]
+    needs: [lint, test, build]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
