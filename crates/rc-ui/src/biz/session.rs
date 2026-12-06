@@ -1809,6 +1809,21 @@ pub fn host_screen_hint(locked: bool, capture_suspended: bool) -> Option<&'stati
     })
 }
 
+/// 被控端的桌面远程解锁能力快照（core v0.2.63 `SessionUpdate::HostScreenState` 摘要）。
+///
+/// Windows 被控端不支持远程密码解锁（平台钩子保持默认 fail-closed），所以这份快照只在
+/// 控支持该能力的 macOS 被控端时才有意义；解锁提交本身由 core 二次校验（owner-only、
+/// 非观看模式、非登录前界面）。
+#[derive(Debug, Clone)]
+pub struct HostUnlockCaps {
+    /// 被控端是否支持远程密码解锁物理桌面。
+    pub supports: bool,
+    /// 被控端是否处于登录前界面（如 macOS 登录窗口）：此时严禁注入任何凭据。
+    pub login_window: bool,
+    /// 被控端系统登录用户名（预填解锁卡片用）。
+    pub username: Option<String>,
+}
+
 /// 输入几何：窗口（stage）坐标 → 归一化 0–65535（黑边补偿）。
 pub fn normalize_in_video(
     x: f64,

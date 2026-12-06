@@ -432,6 +432,17 @@
           <TextBlock x:Name="SecAutoLockValue" Grid.Column="1" Text="未开启" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" VerticalAlignment="Center"/>
           <ToggleSwitch x:Name="SecAutoLockToggle" Grid.Column="2" OnContent="" OffContent="" MinWidth="0"/>
         </Grid>
+        <Grid ColumnSpacing="8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <StackPanel Spacing="2" VerticalAlignment="Center">
+            <TextBlock Text="立即锁屏" FontSize="13" Foreground="{ThemeResource DarkTextBrush}"/>
+            <TextBlock Text="把被控端的物理屏幕锁上" FontSize="11.5" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
+          </StackPanel>
+          <Button x:Name="SecLockNowBtn" Grid.Column="1" Content="锁定" Style="{StaticResource DarkSoftButton}" Height="26" Padding="10,0" FontSize="11.5" VerticalAlignment="Center"/>
+        </Grid>
         <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}"/>
         <StackPanel Spacing="4">
           <Grid>
@@ -442,6 +453,18 @@
           </Grid>
           <TextBlock x:Name="SecMtlsStatus" Text="mTLS 1.3 双向证书已验证" FontSize="12" Foreground="#4ADE80"/>
           <TextBlock x:Name="SecPeerFingerprint" Text="对端证书指纹：--" FontSize="11" FontFamily="Consolas" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
+        </StackPanel>
+        <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}"/>
+        <!-- 本人自控解锁（core v0.2.63）：只在被控端支持远程密码解锁（当前仅 macOS）且非观看模式、
+             非登录前界面时显示（session_view::sync_desktop_unlock_card 控显隐）；提交走
+             SessionHandle::submit_desktop_unlock，owner-only 与防爆破由 core 与被控端二次校验 -->
+        <StackPanel x:Name="SecUnlockPanel" Spacing="6" Visibility="Collapsed">
+          <TextBlock Text="本人自控解锁" FontSize="13" Foreground="{ThemeResource DarkTextBrush}"/>
+          <TextBlock Text="被控端锁屏时，输入它的系统登录密码远程解锁桌面" FontSize="11.5" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
+          <TextBox x:Name="SecUnlockUser" Style="{StaticResource SoftTextBox}" PlaceholderText="系统用户名"/>
+          <PasswordBox x:Name="SecUnlockPassword" Style="{StaticResource SoftPasswordBox}" PlaceholderText="系统登录密码"/>
+          <TextBlock x:Name="SecUnlockStatus" Text="" FontSize="12" Foreground="{ThemeResource DarkDangerBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+          <Button x:Name="SecUnlockSubmit" Content="解锁桌面" Style="{StaticResource DarkPrimaryButton}" HorizontalAlignment="Right" Height="28"/>
         </StackPanel>
       </StackPanel>
     </Border>

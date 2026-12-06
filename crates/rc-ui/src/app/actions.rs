@@ -258,6 +258,8 @@ pub(crate) enum Action {
     SessionWatchOnlyToggle,
     /// 会话 S3：立即锁定被控端屏幕。
     SessionLockRemoteNow,
+    /// 会话 S2 安全盾：提交本人自控的远程密码解锁（密码从解锁卡片读）。
+    SessionUnlockDesktopSubmit,
     /// 会话 S3：切换退出后自动锁屏。
     SessionAutoLockExitToggle,
     /// 会话 S2：自动锁屏开关拨动。

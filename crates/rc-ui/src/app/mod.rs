@@ -133,6 +133,10 @@ pub struct App {
     session_net_diag: Option<rc_client_core::session_bridge::NetworkDiagnostics>,
     /// 被控端锁屏 / 熄屏导致画面挂起时的提示；画面正常为 `None`。
     host_screen_hint: Option<&'static str>,
+    /// 被控端的桌面远程解锁能力快照（控 macOS 被控端时才有意义；会话结束清空）。
+    host_unlock_caps: Option<sess::HostUnlockCaps>,
+    /// 桌面解锁请求在途标记（防重复提交；结果回执到达后清除）。
+    desktop_unlock_in_flight: bool,
     /// 设置页「被控验证方式」当前记着的模式；用来区分用户操作与载入设置时的拨动。
     host_verify_mode: Option<HostVerifyUiMode>,
     quality: sess::QualityState,
@@ -453,6 +457,8 @@ impl App {
             session_hud: None,
             session_net_diag: None,
             host_screen_hint: None,
+            host_unlock_caps: None,
+            desktop_unlock_in_flight: false,
             host_verify_mode: None,
             quality: sess::QualityState::default(),
             quality_fps_options: Vec::new(),
@@ -850,6 +856,8 @@ impl App {
             .ok_or_else(windows::core::Error::from_win32)?;
         // 顶部状态条与控制中心接线（元素位于会话窗口根，find() 自动路由）。
         self.click("SessionShieldBtn", Action::SessionShieldToggle)?;
+        self.click("SecLockNowBtn", Action::SessionLockRemoteNow)?;
+        self.click("SecUnlockSubmit", Action::SessionUnlockDesktopSubmit)?;
         self.click("SessionAddScreenBtn", Action::SessionAddVirtualDisplay)?;
         self.click("SessionWindowModeBtn", Action::SessionWindowModeOpen)?;
         self.click(
@@ -2415,6 +2423,8 @@ impl App {
             if matches!(update, SessionUpdate::Ended { .. }) {
                 session_running = false;
                 self.host_screen_hint = None;
+                self.host_unlock_caps = None;
+                self.desktop_unlock_in_flight = false;
                 chrome_dirty = true;
             }
             // core 在 `Ended` 之前先给一条结构化的断开说明。被别的设备接管或被占用拒连的会话不自动重连
@@ -2433,10 +2443,34 @@ impl App {
             if let SessionUpdate::HostScreenState {
                 locked,
                 capture_suspended,
-                ..
+                login_window,
+                username,
+                supports_desktop_unlock,
             } = &update
             {
                 self.host_screen_hint = sess::host_screen_hint(*locked, *capture_suspended);
+                self.host_unlock_caps = Some(sess::HostUnlockCaps {
+                    supports: *supports_desktop_unlock,
+                    login_window: *login_window,
+                    username: username.clone(),
+                });
+            }
+            // core v0.2.63：远程密码解锁物理桌面的结果（仅控 macOS 被控端且它支持该能力时会出现）
+            if let SessionUpdate::DesktopUnlockResult {
+                ok,
+                already_unlocked,
+                invalid_password,
+                error,
+                retry_after_secs,
+            } = &update
+            {
+                self.on_desktop_unlock_result(
+                    *ok,
+                    *already_unlocked,
+                    *invalid_password,
+                    error.as_deref(),
+                    *retry_after_secs,
+                )?;
             }
             // M3.7：远端切换桌面 → 短延迟自动重连（不计入次数）
             if let SessionUpdate::SessionSwitching { reason } = &update {
@@ -3216,7 +3250,10 @@ impl App {
                     Ok(())
                 }
             }
-            Action::SessionShieldToggle => self.toggle_session_popover("SecurityPopoverOverlay"),
+            Action::SessionShieldToggle => {
+                self.toggle_session_popover("SecurityPopoverOverlay")?;
+                self.sync_desktop_unlock_card()
+            }
             Action::SessionNetToggle => self.toggle_session_popover("NetDetailPopoverOverlay"),
             Action::SessionPopoversDismiss => self.dismiss_session_popovers(),
             Action::SessionControlCenterToggle => {
@@ -3319,6 +3356,7 @@ impl App {
                 }
                 Ok(())
             }
+            Action::SessionUnlockDesktopSubmit => self.on_desktop_unlock_submit(),
             Action::SessionAutoLockExitToggle => {
                 let next = !self.prefs.lock().unwrap().lock_on_exit;
                 self.save_prefs_patch(|prefs| {
