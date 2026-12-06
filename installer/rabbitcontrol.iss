@@ -43,6 +43,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+[Dirs]
+Name: "{app}\Update"; Permissions: users-modify
+
 [Files]
 Source: "{#MyStageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -59,6 +62,9 @@ Filename: "{app}\rabbitcontrol.exe"; Flags: nowait postinstall; Check: IsAutoUpd
 [UninstallRun]
 Filename: "{app}\rc-daemon.exe"; Parameters: "teardown"; Flags: runhidden waituntilterminated; RunOnceId: "TeardownDaemon"
 Filename: "taskkill.exe"; Parameters: "/F /IM rc-host-agent.exe /IM rabbitcontrol-win.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillRunningProcesses"
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\Update"
 
 [Code]
 function IsAutoUpdate(): Boolean;

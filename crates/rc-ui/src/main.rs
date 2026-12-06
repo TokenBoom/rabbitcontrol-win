@@ -129,6 +129,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     if !acquire_single_instance() {
         return Ok(());
     }
+    biz::update_check::cleanup_stale_installers();
     // 必须先于登录恢复与信令连接：否则主界面会与后台进程互踢信令。
     // 诊断时可以跳过（本进程用 RC_CONFIG_DIR 扮演第二台设备，不该让本机后台进程让位）。
     let no_handshake = std::env::args()

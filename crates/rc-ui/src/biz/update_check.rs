@@ -47,8 +47,8 @@ const MAX_RESPONSE_BYTES: u32 = 1024 * 1024;
 const MAX_SHA256_TEXT_BYTES: u32 = 256 * 1024;
 /// 更新说明在弹窗里最多显示这么多字符。
 const NOTES_LIMIT: usize = 1200;
-/// 更新安装包临时子目录名。
-const UPDATE_TEMP_DIR_NAME: &str = "RabbitControl-Update";
+/// 安装目录下的更新临时子目录名。
+const UPDATE_DIR_NAME: &str = "Update";
 
 /// PowerShell 5.1 兼容的请求脚本：首行输出 `STATUS:<HTTP 状态码>`（连不上为 0），
 /// 其后是响应正文。
@@ -553,11 +553,32 @@ pub fn format_bytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-/// 在临时目录下准备更新包保存路径，并清理上次遗留的旧安装包。
-pub fn prepare_download_path(asset_name: &str) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(UPDATE_TEMP_DIR_NAME);
-    fs::create_dir_all(&dir).map_err(|e| format!("创建更新临时目录失败 {}: {e}", dir.display()))?;
-    if let Ok(entries) = fs::read_dir(&dir) {
+/// 检查目标目录是否可创建并写入临时探针文件。
+fn is_dir_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+    if File::create(&probe).is_err() {
+        return false;
+    }
+    let _ = fs::remove_file(&probe);
+    true
+}
+
+/// 返回当前可执行文件所在安装目录下的 `Update` 目录路径。
+fn install_update_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+    let install_dir = exe
+        .parent()
+        .ok_or_else(|| "无法解析当前程序所在安装目录".to_string())?;
+    Ok(install_dir.join(UPDATE_DIR_NAME))
+}
+
+/// 在指定目录下生成更新包保存路径，并清理目录内遗留的旧文件。
+fn prepare_download_path_in(dir: &Path, asset_name: &str) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("创建更新目录失败 {}: {e}", dir.display()))?;
+    if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_file() {
@@ -575,6 +596,77 @@ pub fn prepare_download_path(asset_name: &str) -> Result<PathBuf, String> {
         .filter(|n| rc_client_core::updater::is_safe_asset_name(n))
         .unwrap_or("rabbitcontrol-win-update.exe");
     Ok(dir.join(format!("{}-{stamp}-{safe_name}", std::process::id())))
+}
+
+/// 在安装目录的 `Update` 文件夹下准备更新包保存路径，并清理上次遗留的旧文件。
+pub fn prepare_download_path(asset_name: &str) -> Result<PathBuf, String> {
+    let dir = install_update_dir()?;
+    if !is_dir_writable(&dir) {
+        return Err(format!(
+            "安装更新目录不可写（请检查目录权限或以管理员身份运行）: {}",
+            dir.display()
+        ));
+    }
+    prepare_download_path_in(&dir, asset_name)
+}
+
+/// 清理指定目录中残留的 `.exe` 安装程序与响应头临时文件，保留 `.zip` 便携包；返回是否已全部清理完成。
+///
+/// 目录清空且父目录可写时一并删除该目录；父目录不可写时保留空目录以维持安装期授予的写权限。
+fn cleanup_stale_files_in(dir: &Path) -> bool {
+    if !dir.exists() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut all_removed = true;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_exe = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        let is_header = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rc-update-hdr-"));
+        if (is_exe || is_header) && fs::remove_file(&path).is_err() {
+            all_removed = false;
+        }
+    }
+    if all_removed
+        && fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none())
+        && dir.parent().is_some_and(is_dir_writable)
+    {
+        let _ = fs::remove_dir(dir);
+    }
+    all_removed
+}
+
+/// 异步清理安装目录 `Update` 中残留的旧安装程序与临时头文件，并在短时间占用时自动重试。
+pub fn cleanup_stale_installers() {
+    let Ok(dir) = install_update_dir() else {
+        return;
+    };
+    if !dir.is_dir() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("rc-win-update-cleanup".to_string())
+        .spawn(move || {
+            for attempt in 0..6 {
+                if cleanup_stale_files_in(&dir) {
+                    break;
+                }
+                if attempt < 5 {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        });
 }
 
 /// 流式校验指定常规文件的 SHA-256 摘要及字节体积范围，返回实际字节大小。
@@ -658,8 +750,10 @@ fn download_once_with_curl(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let header_path =
-        std::env::temp_dir().join(format!("rc-update-hdr-{}-{stamp}.txt", std::process::id()));
+    let header_dir = dest_path
+        .parent()
+        .ok_or_else(|| format!("更新包路径缺少父目录: {}", dest_path.display()))?;
+    let header_path = header_dir.join(format!("rc-update-hdr-{}-{stamp}.txt", std::process::id()));
     struct CleanupFile(PathBuf);
     impl Drop for CleanupFile {
         fn drop(&mut self) {
@@ -1258,6 +1352,41 @@ mod tests {
     #[test]
     fn create_no_window_flag_matches_win32_constant() {
         assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+    }
+
+    #[test]
+    fn prepare_download_path_in_cleans_old_files_and_cleanup_keeps_zip() {
+        let root = std::env::temp_dir().join(format!("rc-update-dir-test-{}", std::process::id()));
+        let dir = root.join(UPDATE_DIR_NAME);
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&dir).unwrap();
+
+        let old_file = dir.join("old-installer.exe");
+        fs::write(&old_file, b"old").unwrap();
+
+        let next_path =
+            prepare_download_path_in(&dir, "rabbitcontrol-win-v1.0.0-setup.exe").unwrap();
+        assert_eq!(next_path.parent(), Some(dir.as_path()));
+        assert!(!old_file.exists(), "准备新下载路径时应清理旧文件");
+
+        let exe_file = dir.join("123-setup.exe");
+        let hdr_file = dir.join("rc-update-hdr-1.txt");
+        let zip_file = dir.join("456-portable.zip");
+        fs::write(&exe_file, b"exe").unwrap();
+        fs::write(&hdr_file, b"hdr").unwrap();
+        fs::write(&zip_file, b"zip").unwrap();
+
+        assert!(cleanup_stale_files_in(&dir));
+        assert!(!exe_file.exists(), "启动清理应删除残留 .exe 安装包");
+        assert!(!hdr_file.exists(), "启动清理应删除残留响应头临时文件");
+        assert!(zip_file.exists(), "启动清理应保留 .zip 便携包");
+        assert!(dir.exists(), "保留便携包时不应删除 Update 目录");
+
+        fs::remove_file(&zip_file).unwrap();
+        assert!(cleanup_stale_files_in(&dir));
+        assert!(!dir.exists(), "父目录可写且 Update 为空时应删除空目录");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// 真实网络请求：手动验证用。
