@@ -155,7 +155,7 @@ cargo run -p rc-cli -- relay-check                            # 采集跨设备�
 powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1
 ```
 
-`v*` tag push 触发 GitHub Actions 先执行 CI 检查（fmt + clippy + test），通过后自动构建直接安装程序（`-setup.exe`）与便携包（`.zip`）并发布 Release（`.github/workflows/ci.yml`）。
+`v*` tag push 触发 GitHub Actions 先执行 CI 检查（fmt + clippy + test），通过后自动构建直接安装程序（`-setup.exe`）与便携包（`.zip`）并发布 Release（`.github/workflows/ci.yml`）。附注 tag 与 Release 日志格式见 `.github/RELEASE_NOTES_TEMPLATE.md`（发版示例：`git tag -a vX.Y.Z -F <notes.txt> && git push origin vX.Y.Z`）。
 
 ### 启动方式（发布包）
 
