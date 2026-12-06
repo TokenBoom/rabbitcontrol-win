@@ -60,13 +60,17 @@ Filename: "{app}\rabbitcontrol.exe"; Description: "{cm:LaunchProgram,RabbitContr
 Filename: "{app}\rabbitcontrol.exe"; Flags: nowait postinstall; Check: IsAutoUpdate
 
 [UninstallRun]
+Filename: "{sys}\net.exe"; Parameters: "stop RabbitControlDaemon"; Flags: runhidden waituntilterminated; RunOnceId: "StopDaemon"
 Filename: "{app}\rc-daemon.exe"; Parameters: "teardown"; Flags: runhidden waituntilterminated; RunOnceId: "TeardownDaemon"
-Filename: "taskkill.exe"; Parameters: "/F /IM rc-host-agent.exe /IM rabbitcontrol-win.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillRunningProcesses"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM rabbitcontrol-win.exe /IM rc-host-agent.exe /IM rabbitcontrol.exe /IM rc-daemon.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillRunningProcesses"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\Update"
 
 [Code]
+var
+  DaemonWasRunning: Boolean;
+
 function IsAutoUpdate(): Boolean;
 var
   I: Integer;
@@ -82,15 +86,68 @@ begin
   end;
 end;
 
+function IsProcessRunning(const ImageName: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec(
+    ExpandConstant('{sys}\cmd.exe'),
+    '/C tasklist /NH /FI "IMAGENAME eq ' + ImageName + '" | findstr /I "' + ImageName + '"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  ) and (ResultCode = 0);
+end;
+
+procedure KillProcess(const ImageName: String);
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM ' + ImageName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
-  DaemonPath: String;
+  Retry: Integer;
 begin
   Result := '';
-  // 覆盖升级前先停掉已有后台服务与用户态进程，避免可执行文件被占用导致写入失败
-  DaemonPath := ExpandConstant('{app}\rc-daemon.exe');
-  if FileExists(DaemonPath) then
-    Exec(DaemonPath, 'stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/F /IM rc-host-agent.exe /IM rabbitcontrol-win.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  DaemonWasRunning := False;
+
+  // 停服前记录守护服务是否在跑，安装完成后按需恢复
+  if Exec(ExpandConstant('{sys}\cmd.exe'), '/C sc.exe query RabbitControlDaemon | findstr /I "RUNNING"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    if ResultCode = 0 then
+      DaemonWasRunning := True;
+  end;
+
+  // 同步停止后台服务并等待彻底退出，防止覆盖前仍被占用或再次拉起代理
+  Exec(ExpandConstant('{sys}\net.exe'), 'stop RabbitControlDaemon', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  KillProcess('rabbitcontrol-win.exe');
+  KillProcess('rc-host-agent.exe');
+  KillProcess('rabbitcontrol.exe');
+  KillProcess('rc-daemon.exe');
+
+  // 轮询确认主进程与后台进程均已退出，释放 FFmpeg 等 DLL 文件句柄后再进入安装阶段
+  for Retry := 1 to 15 do
+  begin
+    if (not IsProcessRunning('rabbitcontrol-win.exe')) and
+       (not IsProcessRunning('rc-host-agent.exe')) and
+       (not IsProcessRunning('rc-daemon.exe')) then
+      Break;
+    Sleep(200);
+  end;
+  Sleep(300);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and DaemonWasRunning then
+  begin
+    Exec(ExpandConstant('{sys}\net.exe'), 'start RabbitControlDaemon', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
 end;

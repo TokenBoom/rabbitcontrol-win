@@ -22,7 +22,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostMessageW, PostQuitMessage,
     SetTimer, TranslateMessage, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_TIMER,
+    WM_ENDSESSION, WM_QUERYENDSESSION, WM_TIMER,
 };
 
 use crate::approval_window::{self, Prompt};
@@ -465,6 +465,13 @@ unsafe extern "system" fn agent_wndproc(
             };
             if !still_there {
                 try_add_tray(hwnd, &view);
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION if wparam.0 != 0 => {
+            unsafe {
+                PostQuitMessage(0);
             }
             LRESULT(0)
         }

@@ -254,6 +254,7 @@ static AGENT_PROCESS: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(No
 
 /// 活动控制台会话监管：有会话 → 拉起 agent；会话消失 → 终止 agent。
 fn supervise_sessions(stop: &AtomicBool) {
+    let poll_step = Duration::from_millis(200);
     loop {
         if stop.load(Ordering::SeqCst) {
             terminate_agent();
@@ -266,7 +267,16 @@ fn supervise_sessions(stop: &AtomicBool) {
         } else {
             ensure_agent(session_id);
         }
-        std::thread::sleep(SUPERVISE_INTERVAL);
+        // 分段休眠以便收到停止信号后尽快回收代理并退出
+        let mut elapsed = Duration::ZERO;
+        while elapsed < SUPERVISE_INTERVAL {
+            if stop.load(Ordering::SeqCst) {
+                terminate_agent();
+                return;
+            }
+            std::thread::sleep(poll_step);
+            elapsed += poll_step;
+        }
     }
 }
 
@@ -417,6 +427,21 @@ pub fn install() -> Result<(), String> {
     Ok(())
 }
 
+/// 轮询等待服务彻底进入已停止状态，避免进程尚未退出导致文件仍被占用。
+unsafe fn wait_service_stopped(service: SC_HANDLE, timeout: Duration) {
+    let start = std::time::Instant::now();
+    let mut status = SERVICE_STATUS::default();
+    loop {
+        if QueryServiceStatus(service, &mut status).is_err()
+            || status.dwCurrentState == SERVICE_STOPPED
+            || start.elapsed() >= timeout
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// 卸载服务（先停后删）。
 pub fn uninstall() -> Result<(), String> {
     unsafe {
@@ -442,6 +467,7 @@ pub fn uninstall() -> Result<(), String> {
         let service = service?;
         let mut status = SERVICE_STATUS::default();
         let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
+        wait_service_stopped(service, Duration::from_secs(10));
         let deleted = DeleteService(service).is_ok();
         let _ = CloseServiceHandle(service);
         if deleted {
@@ -469,7 +495,19 @@ pub fn control(start: bool) -> Result<(), String> {
             StartServiceW(service, None).map_err(|e| e.to_string())
         } else {
             let mut status = SERVICE_STATUS::default();
-            ControlService(service, SERVICE_CONTROL_STOP, &mut status).map_err(|e| e.to_string())
+            match ControlService(service, SERVICE_CONTROL_STOP, &mut status) {
+                Ok(()) => {
+                    wait_service_stopped(service, Duration::from_secs(10));
+                    Ok(())
+                }
+                Err(e)
+                    if e.code()
+                        == windows::Win32::Foundation::ERROR_SERVICE_NOT_ACTIVE.to_hresult() =>
+                {
+                    Ok(())
+                }
+                Err(e) => Err(e.to_string()),
+            }
         };
         let _ = CloseServiceHandle(service);
         outcome

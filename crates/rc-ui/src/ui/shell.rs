@@ -775,6 +775,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             PostMessageW(hwnd, UI_EVENT, None, None);
         }
+        WM_QUERYENDSESSION => return LRESULT(1),
+        WM_ENDSESSION if w.0 != 0 => {
+            FORCE_EXIT.store(true, Ordering::SeqCst);
+            PostQuitMessage(0);
+        }
         WM_CLOSE => {
             if FORCE_EXIT.load(Ordering::SeqCst) {
                 PostQuitMessage(0);
