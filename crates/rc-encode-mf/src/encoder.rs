@@ -126,6 +126,10 @@ use crate::bitstream::{GopInspector, GopSummary};
 const EVENT_POLL: Duration = Duration::from_millis(1);
 /// 取走迟到输出的等待上限（它本来就已经产生了）。
 const LATE_OUTPUT_WAIT: Duration = Duration::from_millis(200);
+/// 普通帧输出等待下限（微秒）：低吞吐核显单帧耗时可能高于调度预算。
+const MIN_FRAME_OUTPUT_BUDGET_US: u32 = 60_000;
+/// 关键帧输出等待下限（微秒）：首帧或恢复帧耗时更长，避免超时丢弃触发连续重编。
+const MIN_IDR_OUTPUT_BUDGET_US: u32 = 200_000;
 /// 调用方提供的输出缓冲起步大小（4 MiB，再加半秒码率）：一帧码流再大也到不了这个数，
 /// 真不够（`MF_E_BUFFERTOOSMALL`）就翻倍。
 const OUTPUT_BUFFER_MIN: u32 = 4 * 1024 * 1024;
@@ -1563,10 +1567,11 @@ impl MfEncoder {
                 "MF 编码入口实时预算耗尽，丢弃未提交帧",
             ));
         }
-        let started = Instant::now();
-        let deadline = started + Duration::from_micros(u64::from(budget_us));
         ensure_com();
         let force_idr = force_idr || std::mem::take(&mut self.idr_pending);
+        let effective_budget_us = effective_encode_budget_us(budget_us, force_idr);
+        let started = Instant::now();
+        let deadline = started + Duration::from_micros(u64::from(effective_budget_us));
 
         // 上一次迟到的输出先取走丢弃：不取走，MFT 不会再要输入
         if std::mem::take(&mut self.late_output_pending) {
@@ -1594,7 +1599,22 @@ impl MfEncoder {
                 .map_err(mf_err("ProcessInput 失败"))?;
         }
 
-        let output = self.take_output_with_prefix(started, deadline)?;
+        let output = match self.take_output_with_prefix(started, deadline) {
+            Ok(output) => output,
+            Err(Error::Timeout(elapsed)) => {
+                tracing::warn!(
+                    "[encoder] {} 编码输出超时（{}x{}，关键帧={}，耗时 {}ms / 预算 {}ms）",
+                    self.info.mft,
+                    self.cfg.resolution.width,
+                    self.cfg.resolution.height,
+                    force_idr,
+                    elapsed.as_millis(),
+                    effective_budget_us / 1000
+                );
+                return Err(Error::Timeout(elapsed));
+            }
+            Err(err) => return Err(err),
+        };
 
         let elapsed_us = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
         let detected = detect_keyframe(self.cfg.codec, &output.data, output.picture_type);
@@ -1632,6 +1652,16 @@ impl MfEncoder {
             detected,
         ))
     }
+}
+
+/// 计算编码输出等待预算（微秒），对普通帧与关键帧分别兜底最小等待时间。
+fn effective_encode_budget_us(budget_us: u32, force_idr: bool) -> u32 {
+    let floor = if force_idr {
+        MIN_IDR_OUTPUT_BUDGET_US
+    } else {
+        MIN_FRAME_OUTPUT_BUDGET_US
+    };
+    budget_us.max(floor)
 }
 
 /// 构造非致命的编码入口过载丢帧错误（未进入参考链，供上层 Compute-BWE 识别）。
@@ -4593,5 +4623,14 @@ mod tests {
         let err = super::encoder_overload_drop("MF 编码入口繁忙");
         assert!(matches!(err, rc_types::Error::EncoderDroppedFrame { .. }));
         assert!(!err.is_fatal());
+    }
+
+    #[test]
+    fn effective_encode_budget_enforces_floors() {
+        assert_eq!(super::effective_encode_budget_us(15_000, false), 60_000);
+        assert_eq!(super::effective_encode_budget_us(15_000, true), 200_000);
+        assert_eq!(super::effective_encode_budget_us(80_000, false), 80_000);
+        assert_eq!(super::effective_encode_budget_us(80_000, true), 200_000);
+        assert_eq!(super::effective_encode_budget_us(300_000, true), 300_000);
     }
 }

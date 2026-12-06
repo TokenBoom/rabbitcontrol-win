@@ -40,7 +40,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVDecNumWorkerThreads, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIBuffer,
-    IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFMediaTypeHandler, IMFSample,
+    IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample,
     METransformHaveOutput, METransformNeedInput, MFCreateDXGIDeviceManager, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFVideoFormat_AV1, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12, MFT_CATEGORY_VIDEO_DECODER, MFT_MESSAGE_COMMAND_FLUSH,
@@ -579,7 +579,10 @@ impl MfDecoder {
                     self.ready.push_back(output);
                     return Ok(true);
                 }
-                None if Instant::now() < limit => std::thread::sleep(EVENT_POLL),
+                // 同步 MFT 未喂入新帧不会自行产出输出，直接返回免除无效轮询等待
+                None if self.events.is_some() && Instant::now() < limit => {
+                    std::thread::sleep(EVENT_POLL)
+                }
                 None => return Ok(false),
             }
         }
@@ -766,14 +769,8 @@ impl MfDecoder {
 
     /// 输出类型里的（宽，高，行距）；行距没写按宽度算。
     fn output_frame_layout(&self) -> Result<(u32, u32, i32)> {
-        // 取当前输出类型要经 IMFMediaTypeHandler（IMFTransform 实现了它，0.58 投影不把基类方法挂上来）
-        let handler: IMFMediaTypeHandler = self
-            .mft
-            .transform()
-            .cast()
-            .map_err(invalid("解码 MFT 没有媒体类型接口"))?;
-        let media_type =
-            unsafe { handler.GetCurrentMediaType() }.map_err(invalid("读取输出类型失败"))?;
+        let media_type = unsafe { self.mft.transform().GetOutputCurrentType(0) }
+            .map_err(invalid("读取输出类型失败"))?;
         let (size, stride) = unsafe {
             (
                 media_type
@@ -845,7 +842,8 @@ impl Decoder for MfDecoder {
     }
 
     fn supports_pipelined_decode(&self) -> bool {
-        true
+        // 仅异步事件驱动 MFT 走多帧在途流水线，同步 MFT 走单帧同步解码
+        self.events.is_some()
     }
 
     fn submit_decode(
