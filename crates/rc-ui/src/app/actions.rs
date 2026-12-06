@@ -232,6 +232,14 @@ pub(crate) enum Action {
     SessionNetToggle,
     /// 会话 S1/S2：点击外部空白关闭浮层。
     SessionPopoversDismiss,
+    /// 会话 S3：展开或收起控制中心双栏浮层。
+    SessionControlCenterToggle,
+    /// 会话 S3：打开控制中心并定位到指定分类（0 显示 / 1 画质 / 2 窗口与声音 / 3 安全 / 4 外设 / 5 工具与更多）。
+    SessionControlCenterOpenTab(u8),
+    /// 会话 S3：在控制中心内切换左侧分类。
+    SessionControlCenterSelectTab(u8),
+    /// 会话 S3：切换播放/静音远端声音（不依赖顶栏按钮选中态）。
+    SessionMuteToggle,
     /// 会话 S1：点击顶栏「+」创建虚拟显示器。
     SessionAddVirtualDisplay,
     /// 会话 S1/S3：切换到指定显示器 ID。

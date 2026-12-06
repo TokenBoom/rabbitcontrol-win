@@ -7,12 +7,9 @@ use super::{super::actions::*, super::App};
 use rc_client_core::app_prefs::{self, ConnectionMode, PeripheralsPrefsPatch, PrivacyPrefsPatch};
 use rc_client_core::codec_selector::CodecSelectionPref;
 use rc_client_core::display_ctrl::{base64_encode, DisplayControlMsg};
-use windows::core::{Interface, Result, HSTRING};
-use windows::UI::Xaml::Controls::Primitives::{FlyoutBase, ToggleButton};
-use windows::UI::Xaml::Controls::{
-    Control, IconElement, Image, MenuFlyout, MenuFlyoutItem, MenuFlyoutItemBase,
-    MenuFlyoutSeparator, MenuFlyoutSubItem, PathIcon, StackPanel,
-};
+use windows::core::{Interface, Result};
+use windows::UI::Xaml::Controls::Primitives::{ButtonBase, ToggleButton};
+use windows::UI::Xaml::Controls::{Control, Image, StackPanel};
 use windows::UI::Xaml::RoutedEventHandler;
 
 use crate::app::{as_ui_element, panel_children};
@@ -25,13 +22,21 @@ const PRIVACY_PRESET_COLORS: [&str; 6] = [
 ];
 
 impl App {
-    /// 统一接管 `sync_quality_menu` 入口：重建或刷新顶部「控制中心」菜单与当前会话顶栏状态。
+    /// 统一接管 `sync_quality_menu` 入口：刷新顶部控制中心按钮、双栏浮层与顶栏状态。
     pub(crate) fn sync_quality_menu(&mut self) -> Result<()> {
         let interactive = self.quality_menu_interactive();
         if let Some(button) = self.find_opt::<Control>("SessionControlCenterBtn") {
             button.SetIsEnabled(interactive)?;
         }
-        self.rebuild_control_center_menu()?;
+        if !interactive {
+            let _ = self.set_visible("ControlCenterPopoverOverlay", false);
+        } else if self
+            .find_opt::<windows::UI::Xaml::UIElement>("ControlCenterPopoverOverlay")
+            .and_then(|e| e.Visibility().ok())
+            == Some(windows::UI::Xaml::Visibility::Visible)
+        {
+            self.render_control_center()?;
+        }
         self.render_display_tabs()?;
         self.sync_net_signal_icon();
         if self
@@ -56,7 +61,7 @@ impl App {
         false
     }
 
-    /// 渲染 S1 顶部多屏选项卡条与激活屏快捷分辨率 Flyout。
+    /// 渲染 S1 顶部多屏选项卡条（激活屏点击直达控制中心「显示」分类）。
     pub(crate) fn render_display_tabs(&self) -> Result<()> {
         let Some(panel) = self.find_opt::<StackPanel>("SessionDisplayTabs") else {
             return Ok(());
@@ -64,9 +69,11 @@ impl App {
         let children = panel_children(&panel)?;
         children.Clear()?;
         let watch_only = self.session.as_ref().is_some_and(|s| s.watch_only);
-        let negotiating = matches!(self.session_view, SessionView::Negotiated { .. });
+        let negotiating = self.quality_menu_interactive();
         if let Some(add_btn) = self.find_opt::<Control>("SessionAddScreenBtn") {
-            let _ = add_btn.SetIsEnabled(negotiating && !watch_only);
+            let _ = add_btn.SetIsEnabled(
+                matches!(self.session_view, SessionView::Negotiated { .. }) && !watch_only,
+            );
         }
         if self.quality.display_items.is_empty() {
             let placeholder_name = if self.quality.displays.is_empty() {
@@ -81,12 +88,11 @@ impl App {
                 "当前显示画面 · 点击调整分辨率",
             )?;
             if negotiating {
-                let flyout = self.build_resolution_flyout()?;
-                if let Ok(base) = flyout.cast::<FlyoutBase>() {
-                    if let Ok(button) = btn.cast::<windows::UI::Xaml::Controls::Button>() {
-                        let _ = button.SetFlyout(&base);
-                    }
-                }
+                let sender = self.sender();
+                btn.Click(RoutedEventHandler::new(move |_, _| {
+                    sender.send(Event::Click(Action::SessionControlCenterOpenTab(0)));
+                    Ok(())
+                }))?;
             }
             children.Append(&as_ui_element(&tab_el)?)?;
             return Ok(());
@@ -96,7 +102,7 @@ impl App {
         for disp in &self.quality.display_items {
             let is_active = disp.id == active_id;
             let tooltip = if is_active {
-                format!("{} — 点击切换分辨率或消除黑边", disp.name)
+                format!("{} — 点击在控制中心调整分辨率", disp.name)
             } else {
                 format!("{} — 点击切换至此屏", disp.name)
             };
@@ -104,13 +110,11 @@ impl App {
                 widgets::session_display_tab(&disp.name, is_active, disp.is_virtual, &tooltip)?;
             if is_active {
                 if negotiating {
-                    let flyout = self.build_resolution_flyout()?;
-                    if let Ok(base) = flyout.cast::<FlyoutBase>() {
-                        if let Ok(button) = select_btn.cast::<windows::UI::Xaml::Controls::Button>()
-                        {
-                            let _ = button.SetFlyout(&base);
-                        }
-                    }
+                    let sender = self.sender();
+                    select_btn.Click(RoutedEventHandler::new(move |_, _| {
+                        sender.send(Event::Click(Action::SessionControlCenterOpenTab(0)));
+                        Ok(())
+                    }))?;
                 }
             } else {
                 let sender = self.sender();
@@ -133,73 +137,89 @@ impl App {
         Ok(())
     }
 
-    fn build_resolution_flyout(&self) -> Result<MenuFlyout> {
-        let flyout = MenuFlyout::new()?;
-        let items = flyout.Items()?;
-        self.append_resolution_items(&items)?;
-        items.Append(&MenuFlyoutSeparator::new()?.cast::<MenuFlyoutItemBase>()?)?;
-        self.append_menu_item(
-            &items,
-            "一键消除黑边",
-            Some("maximize"),
-            false,
-            true,
-            Action::SessionFitWindow,
-        )?;
-        Ok(flyout)
+    /// 打开控制中心并定位到指定分类（点击顶栏显示器胶囊等入口时调用）。
+    pub(crate) fn open_control_center_tab(&mut self, tab: u8) -> Result<()> {
+        if !self.quality_menu_interactive() {
+            return Ok(());
+        }
+        self.ctrl_center_tab = tab.min(5);
+        self.dismiss_session_popovers()?;
+        self.render_control_center()?;
+        self.set_visible("ControlCenterPopoverOverlay", true)
     }
 
-    fn append_resolution_items(
-        &self,
-        items: &windows::Foundation::Collections::IVector<MenuFlyoutItemBase>,
-    ) -> Result<()> {
-        let presets = sess::menu_presets(&self.quality);
-        let groups = sess::setting_groups(&self.quality, &self.quality_fps_options, "auto", false);
-        let res_group = groups
-            .into_iter()
-            .find(|g| g.setting == StreamSetting::Resolution);
-        let selected_idx = res_group.as_ref().map_or(0, |g| g.selected);
-        for (idx, preset) in presets.iter().take(4).enumerate() {
-            let checked = selected_idx == idx + 1;
-            let label = sess::preset_option_label(preset, &self.quality);
-            self.append_menu_item(
-                items,
-                &label,
-                None,
-                checked,
-                true,
-                Action::StreamSettingPicked(StreamSetting::Resolution, idx + 1),
-            )?;
-        }
-        if presets.len() > 4 {
-            let more_sub = MenuFlyoutSubItem::new()?;
-            more_sub.SetText(HSTRING::from("更多分辨率"))?;
-            let more_items = more_sub.Items()?;
-            for (offset, preset) in presets.iter().skip(4).enumerate() {
-                let idx = offset + 4;
-                let checked = selected_idx == idx + 1;
-                let label = sess::preset_option_label(preset, &self.quality);
-                self.append_menu_item(
-                    &more_items,
-                    &label,
+    /// 渲染 S3 深色双栏「控制中心」浮层。
+    pub(crate) fn render_control_center(&self) -> Result<()> {
+        const NAV_TABS: [(u8, &str, &str, &str); 6] = [
+            (0, "monitor", "显示", "当前显示器分辨率、多屏切换与窗口贴合"),
+            (
+                1,
+                "image",
+                "画质",
+                "画质模式、码率上限、目标帧率、编码器与连接通道",
+            ),
+            (
+                2,
+                "app-window",
+                "窗口与声音",
+                "窗口适配、全屏、远端声音与剪贴板同步",
+            ),
+            (
+                3,
+                "shield",
+                "安全",
+                "观看模式、锁屏策略、被控端静音与防窥屏保",
+            ),
+            (
+                4,
+                "joystick",
+                "外设",
+                "系统快捷键、鼠标光标模式与快捷发送组合键",
+            ),
+            (
+                5,
+                "box",
+                "工具与更多",
+                "远程工具抽屉、性能 HUD 与强制关键帧",
+            ),
+        ];
+        let active_tab = self.ctrl_center_tab.min(5);
+        self.label(
+            "CtrlCenterQuickFullscreenText",
+            if self.fullscreen {
+                "退出全屏幕"
+            } else {
+                "进入全屏幕"
+            },
+        )?;
+
+        if let Some(nav_panel) = self.find_opt::<StackPanel>("CtrlCenterNavList") {
+            let nav_children = panel_children(&nav_panel)?;
+            nav_children.Clear()?;
+            for &(tab_id, icon, title, _) in &NAV_TABS {
+                self.push_ctrl_row(
+                    &nav_children,
+                    title,
                     None,
-                    checked,
+                    Some(icon),
+                    tab_id == active_tab,
+                    false,
                     true,
-                    Action::StreamSettingPicked(StreamSetting::Resolution, idx + 1),
+                    Some(Action::SessionControlCenterSelectTab(tab_id)),
                 )?;
             }
-            items.Append(&more_sub.cast::<MenuFlyoutItemBase>()?)?;
         }
-        Ok(())
-    }
 
-    /// 重建 S3「控制中心」完整层级菜单（含显示/画质模式/编码器/连接模式/窗口/声音/安全/外设/工具/更多）。
-    fn rebuild_control_center_menu(&self) -> Result<()> {
-        let Some(flyout) = self.find_opt::<MenuFlyout>("ControlCenterMenu") else {
+        let (_, _, section_title, section_hint) = NAV_TABS[usize::from(active_tab)];
+        self.label("CtrlCenterSectionTitle", section_title)?;
+        self.label("CtrlCenterSectionHint", section_hint)?;
+
+        let Some(content_panel) = self.find_opt::<StackPanel>("CtrlCenterContent") else {
             return Ok(());
         };
-        let items = flyout.Items()?;
-        items.Clear()?;
+        let children = panel_children(&content_panel)?;
+        children.Clear()?;
+
         let (
             bitrate_preset,
             show_hud,
@@ -228,447 +248,514 @@ impl App {
             watch_only,
         );
 
-        // 当前屏幕分辨率与切屏
-        let active_disp_name = self
-            .quality
-            .display_items
-            .iter()
-            .find(|d| d.id == self.quality.active_display_id)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| "当前屏幕".to_string());
-        self.append_submenu(&items, &active_disp_name, Some("monitor"), true, |sub| {
-            self.append_resolution_items(sub)
-        })?;
-
-        let display_count = self
-            .quality
-            .display_items
-            .len()
-            .max(self.quality.displays.len());
-        if display_count > 1 {
-            let next_id = if !self.quality.display_items.is_empty() {
-                let cur = self
+        match active_tab {
+            0 => {
+                let active_disp_name = self
                     .quality
                     .display_items
                     .iter()
-                    .position(|d| d.id == self.quality.active_display_id)
-                    .unwrap_or(0);
-                self.quality.display_items[(cur + 1) % self.quality.display_items.len()].id
-            } else {
-                let cur = self
-                    .quality
-                    .displays
-                    .iter()
-                    .position(|(id, _)| *id == self.quality.active_display_id)
-                    .unwrap_or(0);
-                self.quality.displays[(cur + 1) % self.quality.displays.len()].0
-            };
-            self.append_menu_item(
-                &items,
-                "切换下一个屏幕",
-                Some("arrow-right-left"),
-                false,
-                true,
-                Action::SessionSwitchDisplay(next_id),
-            )?;
-        }
-        Self::append_menu_sep(&items)?;
+                    .find(|d| d.id == self.quality.active_display_id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "当前屏幕分辨率".to_string());
+                Self::push_ctrl_label(&children, &active_disp_name)?;
 
-        // 画质子菜单（码率 / 帧率 / 画质模式 / 编码器 / 静止锐化 / 连接模式）
-        self.append_submenu(&items, "画质", Some("image"), true, |q_items| {
-            self.append_submenu(q_items, "码率上限", None, true, |sub| {
+                let presets = sess::menu_presets(&self.quality);
+                let selected_idx = groups
+                    .iter()
+                    .find(|g| g.setting == StreamSetting::Resolution)
+                    .map_or(0, |g| g.selected);
+                for (idx, preset) in presets.iter().enumerate() {
+                    let label = sess::preset_option_label(preset, &self.quality);
+                    self.push_ctrl_row(
+                        &children,
+                        &label,
+                        None,
+                        None,
+                        selected_idx == idx + 1,
+                        true,
+                        true,
+                        Some(Action::StreamSettingPicked(
+                            StreamSetting::Resolution,
+                            idx + 1,
+                        )),
+                    )?;
+                }
+
+                Self::push_ctrl_label(&children, "屏幕与窗口操作")?;
+                let display_count = self
+                    .quality
+                    .display_items
+                    .len()
+                    .max(self.quality.displays.len());
+                if display_count > 1 {
+                    let next_id = if !self.quality.display_items.is_empty() {
+                        let cur = self
+                            .quality
+                            .display_items
+                            .iter()
+                            .position(|d| d.id == self.quality.active_display_id)
+                            .unwrap_or(0);
+                        self.quality.display_items[(cur + 1) % self.quality.display_items.len()].id
+                    } else {
+                        let cur = self
+                            .quality
+                            .displays
+                            .iter()
+                            .position(|(id, _)| *id == self.quality.active_display_id)
+                            .unwrap_or(0);
+                        self.quality.displays[(cur + 1) % self.quality.displays.len()].0
+                    };
+                    self.push_ctrl_row(
+                        &children,
+                        "切换下一个屏幕",
+                        None,
+                        Some("arrow-right-left"),
+                        false,
+                        false,
+                        true,
+                        Some(Action::SessionSwitchDisplay(next_id)),
+                    )?;
+                } else {
+                    self.push_ctrl_row(
+                        &children,
+                        "切换下一个屏幕（当前仅单屏）",
+                        None,
+                        Some("arrow-right-left"),
+                        false,
+                        false,
+                        false,
+                        None,
+                    )?;
+                }
+                self.push_ctrl_row(
+                    &children,
+                    "一键消除黑边",
+                    None,
+                    Some("maximize"),
+                    false,
+                    false,
+                    true,
+                    Some(Action::SessionFitWindow),
+                )?;
+            }
+            1 => {
+                Self::push_ctrl_label(&children, "画质模式")?;
+                let pref_seg: Vec<(&str, bool, bool, Action)> = sess::CODEC_PREF_OPTIONS
+                    .iter()
+                    .map(|&p| {
+                        (
+                            sess::codec_pref_label(p),
+                            codec_pref == p,
+                            true,
+                            Action::SessionCodecPrefPicked(p),
+                        )
+                    })
+                    .collect();
+                self.push_ctrl_seg(&children, &pref_seg)?;
+                Self::push_ctrl_hint(&children, sess::codec_pref_hint(codec_pref))?;
+
+                let refine_paused = codec_pref == CodecSelectionPref::UltraLowLatency;
+                self.push_ctrl_toggle(
+                    &children,
+                    "静止画面无损文字锐化",
+                    Some(if refine_paused {
+                        "游戏模式下已自动暂停"
+                    } else {
+                        "画面静止约 0.5 秒后无损补全文字细节"
+                    }),
+                    still_refine && !refine_paused,
+                    !refine_paused,
+                    Action::SessionStillRefinementToggle,
+                )?;
+
+                Self::push_ctrl_label(&children, "码率上限")?;
                 if let Some(bg) = groups.iter().find(|g| g.setting == StreamSetting::Bitrate) {
                     for (idx, opt) in bg.options.iter().enumerate() {
-                        self.append_menu_item(
-                            sub,
+                        self.push_ctrl_row(
+                            &children,
                             opt,
+                            None,
                             None,
                             idx == bg.selected,
                             true,
-                            Action::StreamSettingPicked(StreamSetting::Bitrate, idx),
+                            true,
+                            Some(Action::StreamSettingPicked(StreamSetting::Bitrate, idx)),
                         )?;
                     }
                 }
-                Ok(())
-            })?;
-            self.append_submenu(q_items, "目标帧率", None, true, |sub| {
+
+                Self::push_ctrl_label(&children, "目标帧率")?;
                 if let Some(fg) = groups.iter().find(|g| g.setting == StreamSetting::Fps) {
-                    let fg_selected = fg.selected;
                     for (idx, fps) in self.quality_fps_options.iter().enumerate() {
                         let label = sess::fps_option_label(*fps, self.quality.max_fps);
-                        self.append_menu_item(
-                            sub,
+                        self.push_ctrl_row(
+                            &children,
                             &label,
                             None,
-                            fg_selected == idx + 1,
+                            None,
+                            fg.selected == idx + 1,
                             true,
-                            Action::StreamSettingPicked(StreamSetting::Fps, idx + 1),
+                            true,
+                            Some(Action::StreamSettingPicked(StreamSetting::Fps, idx + 1)),
                         )?;
                     }
                 }
-                Ok(())
-            })?;
-            self.append_submenu(q_items, "画质模式", None, true, |sub| {
-                for &pref in &sess::CODEC_PREF_OPTIONS {
-                    self.append_menu_item(
-                        sub,
-                        sess::codec_pref_label(pref),
-                        None,
-                        codec_pref == pref,
+
+                Self::push_ctrl_label(&children, "视频编码器")?;
+                if let Some(cg) = groups.iter().find(|g| g.setting == StreamSetting::Codec) {
+                    if cg.enabled {
+                        for (idx, opt) in cg.options.iter().enumerate().skip(1) {
+                            self.push_ctrl_row(
+                                &children,
+                                opt,
+                                None,
+                                None,
+                                idx == cg.selected,
+                                true,
+                                true,
+                                Some(Action::StreamSettingPicked(StreamSetting::Codec, idx)),
+                            )?;
+                        }
+                    } else {
+                        Self::push_ctrl_hint(&children, "对端未上报可选编码器，当前使用自动协商")?;
+                    }
+                }
+
+                Self::push_ctrl_label(&children, "连接模式")?;
+                let conn_seg = [
+                    (
+                        "自动",
+                        conn_mode == ConnectionMode::Auto,
                         true,
-                        Action::SessionCodecPrefPicked(pref),
-                    )?;
-                }
-                Ok(())
-            })?;
-            if let Some(cg) = groups.iter().find(|g| g.setting == StreamSetting::Codec) {
-                self.append_submenu(q_items, "视频编码器", None, cg.enabled, |sub| {
-                    for (idx, opt) in
-                        cg.options
-                            .iter()
-                            .enumerate()
-                            .skip(if cg.enabled { 1 } else { 0 })
-                    {
-                        self.append_menu_item(
-                            sub,
-                            opt,
-                            None,
-                            idx == cg.selected,
-                            cg.enabled,
-                            Action::StreamSettingPicked(StreamSetting::Codec, idx),
-                        )?;
-                    }
-                    Ok(())
-                })?;
+                        Action::SessionConnectionModePicked(ConnectionMode::Auto),
+                    ),
+                    (
+                        "仅 P2P",
+                        conn_mode == ConnectionMode::P2pOnly,
+                        true,
+                        Action::SessionConnectionModePicked(ConnectionMode::P2pOnly),
+                    ),
+                    (
+                        "TCP 中继",
+                        conn_mode == ConnectionMode::TcpRelay,
+                        true,
+                        Action::SessionConnectionModePicked(ConnectionMode::TcpRelay),
+                    ),
+                ];
+                self.push_ctrl_seg(&children, &conn_seg)?;
+                Self::push_ctrl_hint(&children, "切换连接模式会持久化保存并按新模式重新连接")?;
             }
-            let refine_paused = codec_pref == CodecSelectionPref::UltraLowLatency;
-            let refine_label = if refine_paused {
-                "静止画面无损文字锐化（游戏模式已暂停）"
-            } else {
-                "静止画面无损文字锐化"
-            };
-            self.append_menu_item(
-                q_items,
-                refine_label,
-                None,
-                still_refine && !refine_paused,
-                !refine_paused,
-                Action::SessionStillRefinementToggle,
-            )?;
-            self.append_submenu(q_items, "连接模式", None, true, |sub| {
-                for (mode, label) in [
-                    (ConnectionMode::Auto, "自动"),
-                    (ConnectionMode::P2pOnly, "仅 P2P"),
-                    (ConnectionMode::TcpRelay, "TCP 中继"),
-                ] {
-                    self.append_menu_item(
-                        sub,
-                        label,
-                        None,
-                        conn_mode == mode,
-                        true,
-                        Action::SessionConnectionModePicked(mode),
-                    )?;
-                }
-                Ok(())
-            })
-        })?;
+            2 => {
+                Self::push_ctrl_label(&children, "窗口")?;
+                self.push_ctrl_row(
+                    &children,
+                    "一键消除黑边",
+                    None,
+                    Some("maximize"),
+                    false,
+                    false,
+                    true,
+                    Some(Action::SessionFitWindow),
+                )?;
+                self.push_ctrl_row(
+                    &children,
+                    if self.fullscreen {
+                        "退出全屏幕"
+                    } else {
+                        "进入全屏幕"
+                    },
+                    None,
+                    Some("maximize"),
+                    false,
+                    false,
+                    true,
+                    Some(Action::SessionFullscreen),
+                )?;
 
-        // 窗口子菜单
-        self.append_submenu(&items, "窗口", Some("app-window"), true, |sub| {
-            self.append_menu_item(
-                sub,
-                "一键消除黑边",
-                Some("maximize"),
-                false,
-                true,
-                Action::SessionFitWindow,
-            )?;
-            self.append_menu_item(
-                sub,
-                if self.fullscreen {
-                    "退出全屏幕"
-                } else {
-                    "进入全屏幕"
-                },
-                None,
-                false,
-                true,
-                Action::SessionFullscreen,
-            )
-        })?;
+                Self::push_ctrl_label(&children, "声音与剪贴板")?;
+                self.push_ctrl_toggle(
+                    &children,
+                    "播放远端声音",
+                    Some("关闭后本端静音，被控端同时暂停音频编码"),
+                    !self.chrome.local_prefs.audio_muted,
+                    true,
+                    Action::SessionMuteToggle,
+                )?;
+                self.push_ctrl_toggle(
+                    &children,
+                    "剪贴板同步",
+                    Some("开启后双向同步本端与被控端文本剪贴板"),
+                    self.session_clipboard_enabled,
+                    !watch_only,
+                    Action::SessionToggleClipboard,
+                )?;
+            }
+            3 => {
+                Self::push_ctrl_label(&children, "控制与锁屏")?;
+                self.push_ctrl_toggle(
+                    &children,
+                    "观看模式（禁止操作）",
+                    Some("只读观看远程画面，不发送任何键鼠输入"),
+                    watch_only,
+                    true,
+                    Action::SessionWatchOnlyToggle,
+                )?;
+                self.push_ctrl_row(
+                    &children,
+                    "立即锁定被控端屏幕",
+                    None,
+                    Some("lock"),
+                    false,
+                    false,
+                    !watch_only,
+                    Some(Action::SessionLockRemoteNow),
+                )?;
+                self.push_ctrl_toggle(
+                    &children,
+                    "远程结束后自动锁屏",
+                    None,
+                    lock_on_exit,
+                    true,
+                    Action::SessionAutoLockExitToggle,
+                )?;
 
-        // 声音子菜单
-        self.append_submenu(&items, "声音", Some("volume-2"), true, |sub| {
-            self.append_menu_item(
-                sub,
-                "播放远端声音",
-                None,
-                !self.chrome.local_prefs.audio_muted,
-                true,
-                Action::SessionMuteClicked,
-            )
-        })?;
+                Self::push_ctrl_label(&children, "被控端声音")?;
+                self.push_ctrl_toggle(
+                    &children,
+                    "被控端静音运行",
+                    None,
+                    self.session_host_muted,
+                    !watch_only,
+                    Action::SessionHostMuteToggle,
+                )?;
+                self.push_ctrl_toggle(
+                    &children,
+                    "远程结束后恢复声音设置",
+                    None,
+                    self.session_host_restore_audio,
+                    true,
+                    Action::SessionHostRestoreAudioToggle,
+                )?;
 
-        // 安全子菜单
-        self.append_submenu(&items, "安全", Some("shield"), true, |sec_items| {
-            self.append_menu_item(
-                sec_items,
-                "观看模式（禁止操作）",
-                None,
-                watch_only,
-                true,
-                Action::SessionWatchOnlyToggle,
-            )?;
-            self.append_menu_item(
-                sec_items,
-                "立即锁定被控端屏幕",
-                Some("lock"),
-                false,
-                !watch_only,
-                Action::SessionLockRemoteNow,
-            )?;
-            self.append_menu_item(
-                sec_items,
-                "远程结束后自动锁屏",
-                None,
-                lock_on_exit,
-                true,
-                Action::SessionAutoLockExitToggle,
-            )?;
-            Self::append_menu_sep(sec_items)?;
-            self.append_menu_item(
-                sec_items,
-                "被控端静音运行",
-                None,
-                self.session_host_muted,
-                !watch_only,
-                Action::SessionHostMuteToggle,
-            )?;
-            self.append_menu_item(
-                sec_items,
-                "远程结束后恢复声音设置",
-                None,
-                self.session_host_restore_audio,
-                true,
-                Action::SessionHostRestoreAudioToggle,
-            )?;
-            self.append_submenu(
-                sec_items,
-                "被控端防窥模式",
-                None,
-                true,
-                |priv_items| {
-                    for (mode_val, mode_title) in [
-                        ("off", "不启用"),
-                        ("privacy", "隐私屏保"),
-                        ("black", "黑屏防窥"),
-                    ] {
-                        self.append_menu_item(
-                            priv_items,
-                            mode_title,
-                            None,
-                            self.session_privacy_mode == mode_val,
-                            !watch_only,
-                            Action::SessionPrivacyModePicked(mode_val.to_string()),
-                        )?;
-                    }
-                    Self::append_menu_sep(priv_items)?;
-                    self.append_menu_item(
-                        priv_items,
-                        "设置隐私屏保…",
-                        Some("image"),
-                        false,
+                Self::push_ctrl_label(&children, "被控端防窥模式")?;
+                let priv_seg = [
+                    (
+                        "不启用",
+                        self.session_privacy_mode == "off",
                         !watch_only,
-                        Action::SessionPrivacyOpenModal,
-                    )
-                },
-            )
-        })?;
+                        Action::SessionPrivacyModePicked("off".to_string()),
+                    ),
+                    (
+                        "隐私屏保",
+                        self.session_privacy_mode == "privacy",
+                        !watch_only,
+                        Action::SessionPrivacyModePicked("privacy".to_string()),
+                    ),
+                    (
+                        "黑屏防窥",
+                        self.session_privacy_mode == "black",
+                        !watch_only,
+                        Action::SessionPrivacyModePicked("black".to_string()),
+                    ),
+                ];
+                self.push_ctrl_seg(&children, &priv_seg)?;
+                self.push_ctrl_action_btn(
+                    &children,
+                    "设置隐私屏保…",
+                    Some("image"),
+                    !watch_only,
+                    Action::SessionPrivacyOpenModal,
+                )?;
+            }
+            4 => {
+                Self::push_ctrl_label(&children, "系统快捷键")?;
+                self.push_ctrl_toggle(
+                    &children,
+                    "发送系统快捷键到被控端",
+                    Some("关闭时 Alt+Tab、Win 等系统热键保留在本机响应"),
+                    send_sys_shortcuts,
+                    !watch_only,
+                    Action::SessionSendSysShortcutsToggle,
+                )?;
+                self.push_ctrl_action_btn(
+                    &children,
+                    "配置快捷键例外…",
+                    Some("keyboard"),
+                    true,
+                    Action::SessionShortcutsOpenModal,
+                )?;
 
-        // 外设子菜单
-        self.append_submenu(&items, "外设", Some("joystick"), true, |peri_items| {
-            self.append_menu_item(
-                peri_items,
-                "发送系统快捷键到被控端",
-                None,
-                send_sys_shortcuts,
-                !watch_only,
-                Action::SessionSendSysShortcutsToggle,
-            )?;
-            self.append_menu_item(
-                peri_items,
-                "配置快捷键…",
-                None,
-                false,
-                true,
-                Action::SessionShortcutsOpenModal,
-            )?;
-            self.append_submenu(peri_items, "鼠标模式", None, true, |sub| {
+                Self::push_ctrl_label(&children, "鼠标模式")?;
                 if let Some(mg) = groups.iter().find(|g| g.setting == StreamSetting::Mouse) {
-                    for (idx, opt) in mg.options.iter().enumerate() {
-                        self.append_menu_item(
-                            sub,
-                            opt,
-                            None,
-                            idx == mg.selected,
-                            mg.enabled,
-                            Action::StreamSettingPicked(StreamSetting::Mouse, idx),
-                        )?;
-                    }
+                    let mouse_seg: Vec<(&str, bool, bool, Action)> = mg
+                        .options
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, opt)| {
+                            (
+                                opt.as_str(),
+                                idx == mg.selected,
+                                mg.enabled,
+                                Action::StreamSettingPicked(StreamSetting::Mouse, idx),
+                            )
+                        })
+                        .collect();
+                    self.push_ctrl_seg(&children, &mouse_seg)?;
                 }
-                Ok(())
-            })?;
-            self.append_submenu(peri_items, "快捷发送组合键", None, true, |sub| {
+
+                Self::push_ctrl_label(&children, "快捷发送组合键")?;
                 for (idx, (_, title, key_tip, _)) in sess::QUICK_COMBOS.iter().enumerate() {
-                    self.append_menu_item(
-                        sub,
-                        &format!("{title} ({key_tip})"),
+                    self.push_ctrl_row(
+                        &children,
+                        title,
+                        Some(key_tip),
                         None,
                         false,
+                        false,
                         !watch_only,
-                        Action::SessionSendCombo(idx),
+                        Some(Action::SessionSendCombo(idx)),
                     )?;
                 }
-                Ok(())
-            })
-        })?;
+            }
+            _ => {
+                Self::push_ctrl_label(&children, "远程工具")?;
+                self.push_ctrl_row(
+                    &children,
+                    "文件传输",
+                    None,
+                    Some("arrow-right-left"),
+                    false,
+                    false,
+                    self.tool_perms.allow_file_transfer && !watch_only,
+                    Some(Action::SessionOpenToolPanelTab(1)),
+                )?;
+                self.push_ctrl_row(
+                    &children,
+                    "远程终端",
+                    None,
+                    Some("terminal"),
+                    false,
+                    false,
+                    self.tool_perms.allow_terminal && !watch_only,
+                    Some(Action::SessionOpenToolPanelTab(0)),
+                )?;
+                self.push_ctrl_row(
+                    &children,
+                    "端口映射",
+                    None,
+                    Some("network"),
+                    false,
+                    false,
+                    self.tool_perms.allow_port_map && !watch_only,
+                    Some(Action::SessionOpenToolPanelTab(2)),
+                )?;
 
-        // 工具子菜单
-        self.append_submenu(&items, "工具", Some("box"), true, |sub| {
-            self.append_menu_item(
-                sub,
-                "文件传输",
-                Some("arrow-right-left"),
-                false,
-                self.tool_perms.allow_file_transfer && !watch_only,
-                Action::SessionOpenToolPanelTab(1),
-            )?;
-            self.append_menu_item(
-                sub,
-                "远程终端",
-                Some("terminal"),
-                false,
-                self.tool_perms.allow_terminal && !watch_only,
-                Action::SessionOpenToolPanelTab(0),
-            )?;
-            self.append_menu_item(
-                sub,
-                "端口映射",
-                Some("network"),
-                false,
-                self.tool_perms.allow_port_map && !watch_only,
-                Action::SessionOpenToolPanelTab(2),
-            )
-        })?;
-
-        // 剪贴板 / 更多 / 全屏 / 退出
-        self.append_menu_item(
-            &items,
-            "剪贴板同步",
-            Some("clipboard"),
-            self.session_clipboard_enabled,
-            !watch_only,
-            Action::SessionToggleClipboard,
-        )?;
-        self.append_submenu(&items, "更多", Some("layout-grid"), true, |sub| {
-            self.append_menu_item(
-                sub,
-                "显示网络状态",
-                None,
-                show_hud,
-                true,
-                Action::SessionToggleHud,
-            )?;
-            self.append_menu_item(
-                sub,
-                "请求强制关键帧 (IDR)",
-                None,
-                false,
-                true,
-                Action::SessionRequestIdr,
-            )
-        })?;
-        Self::append_menu_sep(&items)?;
-        self.append_menu_item(
-            &items,
-            if self.fullscreen {
-                "退出全屏幕"
-            } else {
-                "进入全屏幕"
-            },
-            Some("maximize"),
-            false,
-            true,
-            Action::SessionFullscreen,
-        )?;
-        Self::append_menu_sep(&items)?;
-        self.append_menu_item(
-            &items,
-            "退出远控",
-            Some("log-out"),
-            false,
-            true,
-            Action::SessionDisconnect,
-        )?;
+                Self::push_ctrl_label(&children, "诊断与调试")?;
+                self.push_ctrl_toggle(
+                    &children,
+                    "显示网络与性能 HUD",
+                    Some("在画面右下角显示帧率、码率、RTT 与丢包"),
+                    show_hud,
+                    true,
+                    Action::SessionToggleHud,
+                )?;
+                self.push_ctrl_row(
+                    &children,
+                    "请求强制关键帧 (IDR)",
+                    None,
+                    Some("refresh-cw"),
+                    false,
+                    false,
+                    true,
+                    Some(Action::SessionRequestIdr),
+                )?;
+            }
+        }
         Ok(())
     }
 
-    fn append_submenu<F>(
-        &self,
-        parent: &windows::Foundation::Collections::IVector<MenuFlyoutItemBase>,
-        text: &str,
-        icon: Option<&str>,
-        enabled: bool,
-        build: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(&windows::Foundation::Collections::IVector<MenuFlyoutItemBase>) -> Result<()>,
-    {
-        let sub = MenuFlyoutSubItem::new()?;
-        sub.SetText(HSTRING::from(text))?;
-        if let Some(name) = icon {
-            sub.SetIcon(&menu_icon(name, 16.0)?)?;
-        }
-        if !enabled {
-            sub.clone().cast::<Control>()?.SetIsEnabled(false)?;
-        }
-        build(&sub.Items()?)?;
-        parent.Append(&sub.cast::<MenuFlyoutItemBase>()?)
-    }
-
-    fn append_menu_sep(
-        items: &windows::Foundation::Collections::IVector<MenuFlyoutItemBase>,
+    fn push_ctrl_label(
+        children: &windows::UI::Xaml::Controls::UIElementCollection,
+        title: &str,
     ) -> Result<()> {
-        items.Append(&MenuFlyoutSeparator::new()?.cast::<MenuFlyoutItemBase>()?)
+        children.Append(&as_ui_element(&widgets::ctrl_section_label(title)?)?)
     }
 
-    fn append_menu_item(
-        &self,
-        items: &windows::Foundation::Collections::IVector<MenuFlyoutItemBase>,
+    fn push_ctrl_hint(
+        children: &windows::UI::Xaml::Controls::UIElementCollection,
         text: &str,
-        icon: Option<&str>,
+    ) -> Result<()> {
+        children.Append(&as_ui_element(&widgets::ctrl_hint_text(text)?)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_ctrl_row(
+        &self,
+        children: &windows::UI::Xaml::Controls::UIElementCollection,
+        label: &str,
+        trailing: Option<&str>,
+        icon_key: Option<&str>,
+        checked: bool,
+        show_check: bool,
+        enabled: bool,
+        action: Option<Action>,
+    ) -> Result<()> {
+        let (row, btn) =
+            widgets::ctrl_option_row(label, trailing, icon_key, checked, show_check, enabled)?;
+        if let Some(act) = action {
+            self.bind_ctrl_action(&btn, act)?;
+        }
+        children.Append(&as_ui_element(&row)?)
+    }
+
+    fn push_ctrl_toggle(
+        &self,
+        children: &windows::UI::Xaml::Controls::UIElementCollection,
+        label: &str,
+        subtitle: Option<&str>,
         checked: bool,
         enabled: bool,
         action: Action,
     ) -> Result<()> {
-        let item = MenuFlyoutItem::new()?;
-        item.SetText(HSTRING::from(text))?;
-        if checked {
-            item.SetIcon(&menu_icon("check", 14.0)?)?;
-        } else if let Some(name) = icon {
-            item.SetIcon(&menu_icon(name, 16.0)?)?;
-        } else {
-            // 无图标项：留一个同样大小的空位，文字才和其它项对齐
-            item.SetIcon(&menu_spacer()?)?;
+        let (row, btn) = widgets::ctrl_toggle_row(label, subtitle, checked, enabled)?;
+        self.bind_ctrl_action(&btn, action)?;
+        children.Append(&as_ui_element(&row)?)
+    }
+
+    fn push_ctrl_seg(
+        &self,
+        children: &windows::UI::Xaml::Controls::UIElementCollection,
+        items: &[(&str, bool, bool, Action)],
+    ) -> Result<()> {
+        let specs: Vec<(&str, bool, bool)> =
+            items.iter().map(|&(l, sel, en, _)| (l, sel, en)).collect();
+        let (seg_el, btns) = widgets::ctrl_segmented_group(&specs)?;
+        for (btn, (_, _, _, act)) in btns.iter().zip(items.iter()) {
+            self.bind_ctrl_action(btn, act.clone())?;
         }
-        item.clone().cast::<Control>()?.SetIsEnabled(enabled)?;
+        children.Append(&as_ui_element(&seg_el)?)
+    }
+
+    fn push_ctrl_action_btn(
+        &self,
+        children: &windows::UI::Xaml::Controls::UIElementCollection,
+        label: &str,
+        icon_key: Option<&str>,
+        enabled: bool,
+        action: Action,
+    ) -> Result<()> {
+        let (btn_el, btn) = widgets::ctrl_action_button(label, icon_key, enabled)?;
+        self.bind_ctrl_action(&btn, action)?;
+        children.Append(&as_ui_element(&btn_el)?)
+    }
+
+    fn bind_ctrl_action(&self, btn: &ButtonBase, action: Action) -> Result<()> {
         let sender = self.sender();
-        item.Click(RoutedEventHandler::new(move |_, _| {
+        btn.Click(RoutedEventHandler::new(move |_, _| {
             sender.send(Event::Click(action.clone()));
             Ok(())
         }))?;
-        items.Append(&item.cast::<MenuFlyoutItemBase>()?)
+        Ok(())
     }
 
     /// 刷新顶栏 3 柱信号图标与颜色，并与 4 段详情浮层一致。
@@ -795,11 +882,21 @@ impl App {
             .map(|s| format!("对端证书指纹：{}", &s[..s.len().min(16)]))
             .unwrap_or_else(|| "对端证书指纹：--".to_string());
         let _ = self.label("SecPeerFingerprint", &fp_text);
+        let watch_only = self.session.as_ref().is_some_and(|s| s.watch_only);
+        for name in [
+            "SecPrivacyCombo",
+            "SecPrivacyCustomizeBtn",
+            "SecHostMuteToggle",
+        ] {
+            if let Some(ctrl) = self.find_opt::<Control>(name) {
+                let _ = ctrl.SetIsEnabled(!watch_only);
+            }
+        }
         self.session_syncing_security_ui = false;
         Ok(())
     }
 
-    /// 打开或切换 S2 安全状态浮层 / 4 段网络详情浮层，并自动关闭对侧浮层。
+    /// 打开或切换 S2 安全状态 / S1 网络详情 / S3 控制中心浮层，并自动关闭其余浮层。
     pub(crate) fn toggle_session_popover(&mut self, target: &str) -> Result<()> {
         let was_visible = self
             .find_opt::<windows::UI::Xaml::UIElement>(target)
@@ -811,6 +908,11 @@ impl App {
                 self.render_net_detail_popover()?;
             } else if target == "SecurityPopoverOverlay" {
                 self.sync_security_popover_ui()?;
+            } else if target == "ControlCenterPopoverOverlay" {
+                if !self.quality_menu_interactive() {
+                    return Ok(());
+                }
+                self.render_control_center()?;
             }
             self.set_visible(target, true)?;
         }
@@ -820,6 +922,7 @@ impl App {
     pub(crate) fn dismiss_session_popovers(&self) -> Result<()> {
         let _ = self.set_visible("SecurityPopoverOverlay", false);
         let _ = self.set_visible("NetDetailPopoverOverlay", false);
+        let _ = self.set_visible("ControlCenterPopoverOverlay", false);
         Ok(())
     }
 
@@ -945,6 +1048,7 @@ impl App {
         muted: bool,
         restore_on_exit: bool,
     ) -> Result<()> {
+        let prev_muted = self.session_host_muted;
         self.session_host_muted = muted;
         self.session_host_restore_audio = restore_on_exit;
         self.save_prefs_patch(|prefs| {
@@ -963,7 +1067,15 @@ impl App {
                 });
         }
         self.sync_security_popover_ui()?;
-        self.sync_quality_menu()
+        self.sync_quality_menu()?;
+        if muted != prev_muted {
+            self.show_session_toast(if muted {
+                "已开启被控端静音运行"
+            } else {
+                "已关闭被控端静音运行"
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn open_privacy_modal(&mut self) -> Result<()> {
@@ -1116,24 +1228,4 @@ impl App {
         }
         Ok(())
     }
-}
-
-/// 菜单图标：只有这一档是展开后的填充轮廓。
-fn menu_icon(name: &str, _size: f64) -> Result<IconElement> {
-    let key = format!("IcMenu.{name}");
-    let icon = PathIcon::new()?;
-    let style = crate::ui::icon::lookup_style(&key)?;
-    icon.clone()
-        .cast::<windows::UI::Xaml::FrameworkElement>()?
-        .SetStyle(&style)?;
-    icon.cast()
-}
-
-/// 无图标菜单项的占位：与图标同样大小，文字才和其它项对齐。
-fn menu_spacer() -> Result<IconElement> {
-    let icon = menu_icon("x", 16.0)?;
-    icon.clone()
-        .cast::<windows::UI::Xaml::UIElement>()?
-        .SetOpacity(0.0)?;
-    Ok(icon)
 }

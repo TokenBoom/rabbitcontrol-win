@@ -170,6 +170,8 @@ pub struct App {
     session_host_restore_audio: bool,
     /// 当前会话剪贴板双向同步开关状态。
     session_clipboard_enabled: bool,
+    /// 控制中心当前选中的左侧分类（0 显示 / 1 画质 / 2 窗口与声音 / 3 安全 / 4 外设 / 5 工具与更多）。
+    ctrl_center_tab: u8,
     /// S2 安全气泡控件编程同步防抖标记。
     session_syncing_security_ui: bool,
     /// 系统快捷键例外弹窗内的复选框引用列表。
@@ -467,6 +469,7 @@ impl App {
             session_host_muted,
             session_host_restore_audio,
             session_clipboard_enabled: true,
+            ctrl_center_tab: 1,
             session_syncing_security_ui: false,
             session_shortcut_checks: Vec::new(),
             remote_cursor: None,
@@ -843,6 +846,13 @@ impl App {
         self.click("SessionShieldBtn", Action::SessionShieldToggle)?;
         self.click("SessionAddScreenBtn", Action::SessionAddVirtualDisplay)?;
         self.click("SessionWindowModeBtn", Action::SessionWindowModeOpen)?;
+        self.click(
+            "SessionControlCenterBtn",
+            Action::SessionControlCenterToggle,
+        )?;
+        self.click("CtrlCenterBackdropCloseBtn", Action::SessionPopoversDismiss)?;
+        self.click("CtrlCenterQuickFullscreenBtn", Action::SessionFullscreen)?;
+        self.click("CtrlCenterQuickDisconnectBtn", Action::SessionDisconnect)?;
         self.click("AppPickerRefreshBtn", Action::AppPickerRefresh)?;
         self.click("AppPickerModalClose", Action::AppPickerClose)?;
         self.click("AppPickerCloseBtn", Action::AppPickerClose)?;
@@ -2442,9 +2452,11 @@ impl App {
             }
             self.session_view = sess::view_state_of(&update, &self.session_view);
         }
-        // 舞台上的系统光标：鼠标模式 / 远端光标状态变了，或者会话状态变了（连上、断开）
+        // 舞台上的系统光标：仅会话状态变化时才刷新顶栏与控制中心，避免高频光标推送打断菜单交互
         if cursor_dirty || self.session_view != view_before {
             self.sync_stage_cursor()?;
+        }
+        if self.session_view != view_before {
             chrome_dirty = true;
         }
         if chrome_dirty {
@@ -2797,7 +2809,10 @@ impl App {
                     Err(_) => Ok(()),
                 }
             }
-            Action::SessionDisconnect => self.stage_close_action(true),
+            Action::SessionDisconnect => {
+                let _ = self.dismiss_session_popovers();
+                self.stage_close_action(true)
+            }
             Action::SessionReconnect => self.trigger_stage_reconnect(None),
             Action::StreamSettingPicked(setting, index) => {
                 self.on_stream_setting_picked(setting, index)
@@ -2846,10 +2861,12 @@ impl App {
             Action::HostReject => self.on_host_approval(false),
             Action::PromptCancel => self.on_prompt_cancel(),
             Action::SessionFullscreen => {
+                let _ = self.dismiss_session_popovers();
                 if let Some(host) = self.session_host.as_ref() {
                     self.fullscreen = host.toggle_fullscreen();
                 }
-                self.sync_session_window_buttons()
+                self.sync_session_window_buttons()?;
+                self.sync_quality_menu()
             }
             Action::SessionMuteClicked => self.on_session_mute_clicked(),
             Action::SessionMinimize => self.session_window_command(SC_MINIMIZE as usize),
@@ -3181,6 +3198,23 @@ impl App {
             Action::SessionShieldToggle => self.toggle_session_popover("SecurityPopoverOverlay"),
             Action::SessionNetToggle => self.toggle_session_popover("NetDetailPopoverOverlay"),
             Action::SessionPopoversDismiss => self.dismiss_session_popovers(),
+            Action::SessionControlCenterToggle => {
+                self.toggle_session_popover("ControlCenterPopoverOverlay")
+            }
+            Action::SessionControlCenterOpenTab(tab) => self.open_control_center_tab(tab),
+            Action::SessionControlCenterSelectTab(tab) => {
+                self.ctrl_center_tab = tab;
+                self.render_control_center()
+            }
+            Action::SessionMuteToggle => {
+                let next = !self.chrome.local_prefs.audio_muted;
+                self.set_audio_muted(next)?;
+                self.show_session_toast(if next {
+                    "已静音远端声音"
+                } else {
+                    "已开启远端声音播放"
+                })
+            }
             Action::SessionAddVirtualDisplay => {
                 if let Some(active) = self.session.as_ref() {
                     if active.watch_only {
@@ -3233,7 +3267,10 @@ impl App {
                 }
                 Ok(())
             }
-            Action::SessionFitWindow => self.on_fit_session_window(),
+            Action::SessionFitWindow => {
+                let _ = self.dismiss_session_popovers();
+                self.on_fit_session_window()
+            }
             Action::SessionCodecPrefPicked(pref) => self.on_codec_pref_picked(pref),
             Action::SessionConnectionModePicked(mode) => self.switch_session_connection_mode(mode),
             Action::SessionStillRefinementToggle => {
@@ -3249,6 +3286,7 @@ impl App {
             }
             Action::SessionWatchOnlyToggle => self.toggle_session_watch_only(),
             Action::SessionLockRemoteNow => {
+                let _ = self.dismiss_session_popovers();
                 if let Some(active) = self.session.as_ref() {
                     if active.watch_only {
                         return self.show_session_toast("观看模式下无法锁定远程屏幕");
@@ -3347,6 +3385,7 @@ impl App {
             Action::SessionShortcutsReset => self.reset_shortcuts_modal(),
             Action::SessionShortcutsSave => self.save_shortcuts_modal(),
             Action::SessionSendCombo(index) => {
+                let _ = self.dismiss_session_popovers();
                 let Some((_, label, _, dom_keys)) = sess::QUICK_COMBOS.get(index) else {
                     return Ok(());
                 };
@@ -3428,6 +3467,7 @@ impl App {
                 self.sync_quality_menu()
             }
             Action::SessionRequestIdr => {
+                let _ = self.dismiss_session_popovers();
                 if let Some(active) = self.session.as_ref() {
                     active
                         .handle
@@ -3437,6 +3477,7 @@ impl App {
                 Ok(())
             }
             Action::SessionOpenToolPanelTab(tab) => {
+                let _ = self.dismiss_session_popovers();
                 if !self.tool_panel_visible {
                     self.on_tool_toggle()?;
                 }

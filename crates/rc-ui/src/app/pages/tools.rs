@@ -133,7 +133,8 @@ impl App {
             _ => return Ok(()),
         };
         self.tool_denied_notes[slot] = Some(ui_error.message.clone());
-        self.sync_tool_actions()
+        self.sync_tool_actions()?;
+        self.sync_quality_menu()
     }
 
     /// 对端重新通告了工具权限：以它为准；重新放开的通道把之前的拒绝说法清掉。
@@ -148,7 +149,8 @@ impl App {
         if perms.allow_port_map {
             self.tool_denied_notes[1] = None;
         }
-        self.sync_tool_actions()
+        self.sync_tool_actions()?;
+        self.sync_quality_menu()
     }
 
     /// 放一段写在会话窗口 XAML 里的动画（按名字取）。

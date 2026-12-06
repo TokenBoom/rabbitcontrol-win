@@ -488,7 +488,8 @@ impl App {
             tracing::info!("[session] 远端声音：SetAudioMuted {{ muted: {muted} }}");
             active.handle.send(SessionCommand::SetAudioMuted { muted });
         }
-        self.sync_mute_button()
+        self.sync_mute_button()?;
+        self.sync_quality_menu()
     }
 
     /// 「静音」开关的外观跟着偏好走：选中 = 静音（喇叭划线），否则是喇叭。
@@ -1321,6 +1322,10 @@ impl App {
         let demo = false;
         // 这次选择要不要跟着重算自适应码率（流尺寸 / 帧率变了）
         let mut stream_changed = false;
+        // 鼠标模式切换后需同步更新舞台光标
+        let mut cursor_dirty = false;
+        // 切换完成后的轻提示文案
+        let mut toast_msg: Option<String> = None;
         // 自适应档这次下发的码率：记进偏好（0 = 固定档或没动）
         let mut auto_bps = 0;
         // 固定档位下发的码率
@@ -1365,6 +1370,11 @@ impl App {
                     if fps > 0 {
                         self.quality.fps = fps;
                     }
+                    toast_msg = Some(if setting == StreamSetting::Resolution {
+                        format!("已请求切换分辨率：{width}×{height}")
+                    } else {
+                        format!("已请求切换目标帧率：{fps} fps")
+                    });
                     stream_changed = true;
                 }
                 // 码率：自适应按流尺寸与帧率现算（还不知道尺寸就先给起步值），固定档直接下发
@@ -1396,30 +1406,43 @@ impl App {
                     if !is_auto {
                         fixed_bps = bps;
                     }
+                    toast_msg = Some(format!("已切换码率上限：{}", preset.label));
                 }
                 // 编解码：跟随当前（0）不下发
                 StreamSetting::Codec => {
-                    if let Some(codec) = self
+                    if let Some(raw) = self
                         .quality
                         .supported_codecs
                         .get(index.saturating_sub(1))
                         .filter(|_| index > 0)
-                        .and_then(|codec| {
-                            rc_client_core::display_ctrl::StreamCodec::parse_lossy(codec)
-                        })
+                        .cloned()
                     {
-                        handle.send(SessionCommand::SetCodec { codec });
+                        if let Some(codec) =
+                            rc_client_core::display_ctrl::StreamCodec::parse_lossy(&raw)
+                        {
+                            handle.send(SessionCommand::SetCodec { codec });
+                            let label = match raw.as_str() {
+                                "hevc" => "HEVC".to_string(),
+                                "h264" => "H.264".to_string(),
+                                "av1" => "AV1".to_string(),
+                                other => other.to_uppercase(),
+                            };
+                            toast_msg = Some(format!("已请求切换编码器：{label}"));
+                        }
                     }
                 }
-                // 鼠标模式：与当前生效一致时跳过
+                // 鼠标模式：与当前生效一致时跳过，下发后乐观更新本地状态并同步舞台光标
                 StreamSetting::Mouse => {
-                    if let Some((mode, _)) = sess::MOUSE_MODES.get(index) {
+                    if let Some((mode, label)) = sess::MOUSE_MODES.get(index) {
                         if self.quality.mouse_mode.as_deref() != Some(*mode) {
                             handle.send_display_ctrl(
                                 rc_client_core::display_ctrl::DisplayControlMsg::SetMouseMode {
                                     mode: (*mode).to_string(),
                                 },
                             );
+                            self.quality.mouse_mode = Some((*mode).to_string());
+                            cursor_dirty = true;
+                            toast_msg = Some(format!("已切换鼠标模式：{label}"));
                         }
                     }
                 }
@@ -1457,7 +1480,14 @@ impl App {
         if stream_changed {
             self.sync_auto_bitrate()?;
         }
-        self.sync_quality_menu()
+        if cursor_dirty {
+            self.sync_stage_cursor()?;
+        }
+        self.sync_quality_menu()?;
+        if let Some(msg) = toast_msg {
+            self.show_session_toast(&msg)?;
+        }
+        Ok(())
     }
 
     /// 状态条左侧的圆点：连接中琥珀色、已连上绿色、已断开红色。

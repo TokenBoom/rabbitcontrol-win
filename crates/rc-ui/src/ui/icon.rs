@@ -285,13 +285,6 @@ pub fn set_foreground(root: &FrameworkElement, element: &str, hex: &str) -> Resu
     set_foreground_on(&found, hex)
 }
 
-/// 按 `x:Key` 从应用级资源里取一个样式。
-pub fn lookup_style(key: &str) -> Result<windows::UI::Xaml::Style> {
-    let app = windows::UI::Xaml::Application::Current()?;
-    let key = windows::Foundation::PropertyValue::CreateString(HSTRING::from(key))?;
-    app.Resources()?.Lookup(&key)?.cast()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

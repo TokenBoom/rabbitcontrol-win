@@ -837,3 +837,212 @@ pub fn session_privacy_preset(
     btn.SetBorderBrush(&solid_brush(if selected { "#4B7BFF" } else { "#2B3442" })?)?;
     Ok((root.clone(), root.cast()?))
 }
+
+/// 构建控制中心右侧小节标题。
+pub fn ctrl_section_label(title: &str) -> Result<FrameworkElement> {
+    let xaml = r##"<TextBlock xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Text="" FontSize="11.5" FontWeight="SemiBold" Foreground="#6C7A90" Margin="2,4,2,0"/>"##;
+    let root: FrameworkElement = XamlReader::Load(xaml)?.cast()?;
+    let block: TextBlock = root.clone().cast()?;
+    block.SetText(HSTRING::from(title))?;
+    Ok(root)
+}
+
+/// 构建控制中心说明文字（灰字提示 / 当前模式说明）。
+pub fn ctrl_hint_text(text: &str) -> Result<FrameworkElement> {
+    let xaml = r##"<TextBlock xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Text="" FontSize="11.5" Foreground="#6C7A90" TextWrapping="Wrap" Margin="2,0,2,2"/>"##;
+    let root: FrameworkElement = XamlReader::Load(xaml)?.cast()?;
+    let block: TextBlock = root.clone().cast()?;
+    block.SetText(HSTRING::from(text))?;
+    Ok(root)
+}
+
+/// 控制中心单选 / 动作行模板。
+pub const CTRL_OPTION_ROW_XAML: &str = r##"<Button
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Style="{StaticResource DarkRowButton}" Height="32" Padding="10,0" CornerRadius="7">
+  <Grid ColumnSpacing="8">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="Auto"/>
+    </Grid.ColumnDefinitions>
+    <Viewbox x:Name="OptIcon" Width="14" Height="14" VerticalAlignment="Center" Visibility="Collapsed"><PathIcon Data="{StaticResource Geo.monitor}" Foreground="#A3AFC2"/></Viewbox>
+    <TextBlock x:Name="OptLabel" Grid.Column="1" Text="" FontSize="12.5" Foreground="#E7ECF4" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+    <TextBlock x:Name="OptTrailing" Grid.Column="2" Text="" FontFamily="Consolas" FontSize="11.5" Foreground="#6C7A90" VerticalAlignment="Center" Visibility="Collapsed"/>
+    <Viewbox x:Name="OptCheck" Grid.Column="3" Width="13" Height="13" VerticalAlignment="Center" Visibility="Collapsed"><PathIcon Data="{StaticResource Geo.check}" Foreground="#7FA6FF"/></Viewbox>
+  </Grid>
+</Button>"##;
+
+/// 构建控制中心导航、单选或动作行，`show_check` 控制选中态是否展示右侧勾选图标。
+pub fn ctrl_option_row(
+    label: &str,
+    trailing: Option<&str>,
+    icon_key: Option<&str>,
+    checked: bool,
+    show_check: bool,
+    enabled: bool,
+) -> Result<(FrameworkElement, ButtonBase)> {
+    let root: FrameworkElement = XamlReader::Load(CTRL_OPTION_ROW_XAML)?.cast()?;
+    if let Some(key) = icon_key {
+        show(&root, "OptIcon", true)?;
+        crate::ui::icon::set_icon(&root, "OptIcon", key)?;
+        paint_foreground(
+            &root,
+            "OptIcon",
+            if checked { "#7FA6FF" } else { "#A3AFC2" },
+        )?;
+    }
+    let lbl: TextBlock = named(&root, "OptLabel")?;
+    lbl.SetText(HSTRING::from(label))?;
+    lbl.SetForeground(&solid_brush(if checked { "#FFFFFF" } else { "#E7ECF4" })?)?;
+    if checked {
+        lbl.SetFontWeight(FontWeights::SemiBold()?)?;
+    }
+    if let Some(text) = trailing.filter(|s| !s.is_empty()) {
+        show(&root, "OptTrailing", true)?;
+        named::<TextBlock>(&root, "OptTrailing")?.SetText(HSTRING::from(text))?;
+    }
+    show(&root, "OptCheck", checked && show_check)?;
+    let ctrl: windows::UI::Xaml::Controls::Control = root.clone().cast()?;
+    ctrl.SetBorderBrush(&solid_brush(if checked {
+        "#2E346CFF"
+    } else {
+        "#00000000"
+    })?)?;
+    ctrl.SetIsEnabled(enabled)?;
+    Ok((root.clone(), root.cast()?))
+}
+
+/// 控制中心开关行模板（整行点击切换，右侧模拟胶囊避免动态重建 ToggleSwitch 误触发事件）。
+pub const CTRL_TOGGLE_ROW_XAML: &str = r##"<Button
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Style="{StaticResource DarkRowButton}" Height="Auto" MinHeight="36" Padding="10,7" CornerRadius="8">
+  <Grid ColumnSpacing="10">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
+    </Grid.ColumnDefinitions>
+    <StackPanel Spacing="1" VerticalAlignment="Center">
+      <TextBlock x:Name="TogLabel" Text="" FontSize="12.5" Foreground="#E7ECF4" TextWrapping="Wrap"/>
+      <TextBlock x:Name="TogSub" Text="" FontSize="11" Foreground="#6C7A90" TextWrapping="Wrap" Visibility="Collapsed"/>
+    </StackPanel>
+    <Border x:Name="TogTrack" Grid.Column="1" Width="34" Height="18" CornerRadius="9" Background="#2B3442" VerticalAlignment="Center" Padding="2">
+      <Ellipse x:Name="TogKnob" Width="14" Height="14" Fill="#FFFFFF" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+    </Border>
+  </Grid>
+</Button>"##;
+
+/// 构建控制中心开关行，返回根元素与可点击按钮。
+pub fn ctrl_toggle_row(
+    label: &str,
+    subtitle: Option<&str>,
+    checked: bool,
+    enabled: bool,
+) -> Result<(FrameworkElement, ButtonBase)> {
+    let root: FrameworkElement = XamlReader::Load(CTRL_TOGGLE_ROW_XAML)?.cast()?;
+    named::<TextBlock>(&root, "TogLabel")?.SetText(HSTRING::from(label))?;
+    if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+        show(&root, "TogSub", true)?;
+        named::<TextBlock>(&root, "TogSub")?.SetText(HSTRING::from(sub))?;
+    }
+    paint_background(
+        &root,
+        "TogTrack",
+        if checked { "#3370FF" } else { "#2B3442" },
+    )?;
+    named::<FrameworkElement>(&root, "TogKnob")?.SetHorizontalAlignment(if checked {
+        windows::UI::Xaml::HorizontalAlignment::Right
+    } else {
+        windows::UI::Xaml::HorizontalAlignment::Left
+    })?;
+    let ctrl: windows::UI::Xaml::Controls::Control = root.clone().cast()?;
+    ctrl.SetIsEnabled(enabled)?;
+    Ok((root.clone(), root.cast()?))
+}
+
+/// 构建控制中心等宽分段选择器（items 为 `(文案, 是否选中, 是否可用)`）。
+pub fn ctrl_segmented_group(
+    items: &[(&str, bool, bool)],
+) -> Result<(FrameworkElement, Vec<ButtonBase>)> {
+    let container_xaml = r##"<Border
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Background="#0B0E13" BorderBrush="#1E2530" BorderThickness="1" CornerRadius="8" Padding="3">
+  <Grid x:Name="SegGrid" ColumnSpacing="3"/>
+</Border>"##;
+    let item_xaml = r##"<Button
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Style="{StaticResource DarkRowButton}" Height="28" Padding="6,0" CornerRadius="6">
+  <TextBlock x:Name="SegText" Text="" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+</Button>"##;
+    let root: FrameworkElement = XamlReader::Load(container_xaml)?.cast()?;
+    let grid: windows::UI::Xaml::Controls::Grid = named(&root, "SegGrid")?;
+    let cols = grid.ColumnDefinitions()?;
+    let children = grid
+        .clone()
+        .cast::<windows::UI::Xaml::Controls::Panel>()?
+        .Children()?;
+    let mut buttons = Vec::with_capacity(items.len());
+    for (idx, &(label, selected, enabled)) in items.iter().enumerate() {
+        let col = windows::UI::Xaml::Controls::ColumnDefinition::new()?;
+        col.SetWidth(windows::UI::Xaml::GridLength {
+            Value: 1.0,
+            GridUnitType: windows::UI::Xaml::GridUnitType::Star,
+        })?;
+        cols.Append(&col)?;
+
+        let btn_el: FrameworkElement = XamlReader::Load(item_xaml)?.cast()?;
+        windows::UI::Xaml::Controls::Grid::SetColumn(&btn_el, idx as i32)?;
+        let txt: TextBlock = named(&btn_el, "SegText")?;
+        txt.SetText(HSTRING::from(label))?;
+        txt.SetForeground(&solid_brush(if selected { "#FFFFFF" } else { "#A3AFC2" })?)?;
+        if selected {
+            txt.SetFontWeight(FontWeights::SemiBold()?)?;
+        }
+        let ctrl: windows::UI::Xaml::Controls::Control = btn_el.clone().cast()?;
+        ctrl.SetBorderBrush(&solid_brush(if selected {
+            "#3370FF"
+        } else {
+            "#00000000"
+        })?)?;
+        ctrl.SetBackground(&solid_brush(if selected {
+            "#2962E8"
+        } else {
+            "#16FFFFFF"
+        })?)?;
+        ctrl.SetIsEnabled(enabled)?;
+        children.Append(&btn_el.clone().cast::<UIElement>()?)?;
+        buttons.push(btn_el.cast()?);
+    }
+    Ok((root, buttons))
+}
+
+/// 构建控制中心次要动作按钮（如「设置隐私屏保…」「配置快捷键…」）。
+pub fn ctrl_action_button(
+    label: &str,
+    icon_key: Option<&str>,
+    enabled: bool,
+) -> Result<(FrameworkElement, ButtonBase)> {
+    let xaml = r##"<Button
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Style="{StaticResource DarkSoftButton}" Height="30" Padding="12,0" HorizontalAlignment="Left">
+  <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+    <Viewbox x:Name="ActIcon" Width="13" Height="13" Visibility="Collapsed" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.monitor}" Foreground="#A3AFC2"/></Viewbox>
+    <TextBlock x:Name="ActLabel" Text="" FontSize="12" VerticalAlignment="Center"/>
+  </StackPanel>
+</Button>"##;
+    let root: FrameworkElement = XamlReader::Load(xaml)?.cast()?;
+    if let Some(key) = icon_key {
+        show(&root, "ActIcon", true)?;
+        crate::ui::icon::set_icon(&root, "ActIcon", key)?;
+    }
+    named::<TextBlock>(&root, "ActLabel")?.SetText(HSTRING::from(label))?;
+    let ctrl: windows::UI::Xaml::Controls::Control = root.clone().cast()?;
+    ctrl.SetIsEnabled(enabled)?;
+    Ok((root.clone(), root.cast()?))
+}
