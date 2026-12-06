@@ -32,6 +32,10 @@ use windows::{
             GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
         System::LibraryLoader::GetModuleHandleW,
+        System::RemoteDesktop::{
+            WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+            NOTIFY_FOR_THIS_SESSION,
+        },
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
     UI::Xaml::{FrameworkElement, Hosting::DesktopWindowXamlSource, Markup::XamlReader},
@@ -50,6 +54,9 @@ const DEFAULT_LOGICAL_H: i32 = 800;
 static MAIN_HWND: OnceLock<isize> = OnceLock::new();
 /// 用户请求关闭会话窗口（窗口关闭按钮 / Alt+F4 / 任务栏）：App dispatch 每轮取走，释放输入、断开并销毁窗口。
 static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// 本机（控制端所在系统会话）被系统锁屏（`WTS_SESSION_LOCK`）：App 取走后释放按住的键鼠——
+/// 非破坏性写门控：会话不断开、远端窗口不受影响，解锁后原地继续（对齐 macOS v0.2.52）。
+static HOST_LOCK_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// 全屏前的窗口几何与是否最大化。
 #[derive(Clone, Copy)]
@@ -70,6 +77,11 @@ pub fn set_main_hwnd(hwnd: HWND) {
 /// 取出并清除关闭会话窗口请求（App dispatch 每轮调用）。
 pub fn take_close_request() -> bool {
     CLOSE_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// 取出并清除「本机被系统锁屏」标记（App dispatch 每轮调用，释放按住的键鼠）。
+pub fn take_host_lock_request() -> bool {
+    HOST_LOCK_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
 /// 唤醒主窗口的 UI 线程（`reason` 只是给日志看的）。
@@ -134,6 +146,12 @@ impl SessionWindow {
             );
             if hwnd.0 == 0 {
                 return Err(Error::from_win32()).ctx(|| "会话窗口：CreateWindowExW".to_string());
+            }
+            // WTS 会话通知：本机被系统锁屏（WTS_SESSION_LOCK）时唤醒 App 释放按住的键鼠，
+            // 避免远端留下卡死的按键（非破坏性写门控：会话不断开，解锁后原地继续）。
+            // 注册失败只影响这一项兜底，不挡会话（Drop/销毁时反注册）。
+            if !WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).as_bool() {
+                tracing::warn!("WTS 会话通知注册失败（锁屏释放按键不可用）");
             }
             // 任务栏 / Alt+Tab 的图标：build.rs 嵌入的 exe 资源（ID 1）
             if let Ok(big) = LoadImageW(
@@ -515,6 +533,14 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             wake_main(2);
             LRESULT(0)
         }
+        // 0x02B7 = WM_WTSSESSION_CHANGE；wParam 0x7 = WTS_SESSION_LOCK（本机会话被锁屏）
+        0x02B7 => {
+            if w.0 == 0x7 {
+                HOST_LOCK_REQUESTED.store(true, Ordering::SeqCst);
+                wake_main(3);
+            }
+            LRESULT(0)
+        }
         WM_SETFOCUS | WM_ACTIVATE => {
             // 窗口回到前台、指针没动：把舞台上该显示的光标再设一遍（见 `ui::cursor::refresh`）
             super::cursor::refresh();
@@ -534,6 +560,10 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             // 远端光标形状不再有人用：光标回系统默认，句柄全销毁
             super::cursor::reset();
             super::cursor::detach_session_window();
+            // 反注册 WTS 会话通知（与 new() 里的注册配对）
+            unsafe {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, w, l),

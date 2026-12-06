@@ -61,7 +61,9 @@ pub(crate) enum RemoteWindowAction {
         width: u32,
         height: u32,
     },
-    Close(u32),
+    /// 本地关闭镜像窗口：仅脱离镜像（解除本地绑定），不关远端窗口——显式关闭远端走
+    /// 选择器的「关闭应用」（对齐 macOS v0.2.52 的语义分离）。
+    Detach(u32),
     FileDrop {
         window_id: u32,
         x: i32,
@@ -557,7 +559,9 @@ unsafe extern "system" fn remote_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            send(RemoteWindowAction::Close(data.window_id));
+            // 本地关闭只脱离镜像：远端应用继续运行，需要时从选择器重新打开/聚焦（显式
+            // 关闭远端窗口走选择器的「关闭应用」）——对齐 macOS v0.2.52 的语义分离
+            send(RemoteWindowAction::Detach(data.window_id));
             LRESULT(0)
         }
         WM_NCDESTROY => {

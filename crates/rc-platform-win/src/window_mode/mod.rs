@@ -7,7 +7,7 @@ mod input_router;
 mod topology;
 
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rc_client_core::display_ctrl::{
@@ -18,7 +18,7 @@ use rc_client_core::window_platform::{
     WindowPlatformHooks, WindowSilentInputRouter, WindowTopologyMonitor,
 };
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GlobalFree, HGLOBAL, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
 use windows::Win32::UI::Shell::{ShellExecuteW, DROPFILES};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -191,46 +191,119 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
         if window_id == 0 || !unsafe { IsWindow(hwnd) }.as_bool() {
             return Err("目标窗口已关闭".into());
         }
-        let path_str = file_path
-            .to_str()
-            .ok_or_else(|| "拖放文件路径包含非 UTF-8 字符".to_string())?;
-        // DROPFILES 的路径列表以双 `\0` 结尾
-        let wide: Vec<u16> = path_str
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .chain(std::iter::once(0))
-            .collect();
-        let header_size = size_of::<DROPFILES>();
-        let total_bytes = header_size + wide.len() * size_of::<u16>();
-        let hglobal: HGLOBAL = unsafe { GlobalAlloc(GHND, total_bytes) }
-            .map_err(|e| format!("GlobalAlloc 分配 DROPFILES 失败：{e}"))?;
-
-        let ptr = unsafe { GlobalLock(hglobal) };
-        if ptr.is_null() {
-            let _ = unsafe { GlobalFree(hglobal) };
-            return Err("GlobalLock 失败".into());
-        }
-        unsafe {
-            let header = ptr.cast::<DROPFILES>();
-            *header = DROPFILES {
-                pFiles: header_size as u32,
-                pt: POINT { x, y },
-                fNC: false.into(),
-                fWide: true.into(),
-            };
-            let dst = ptr.cast::<u8>().add(header_size).cast::<u16>();
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-            let _ = GlobalUnlock(hglobal);
-        }
-
-        if let Err(err) =
-            unsafe { PostMessageW(hwnd, WM_DROPFILES, WPARAM(hglobal.0 as usize), LPARAM(0)) }
-        {
-            let _ = unsafe { GlobalFree(hglobal) };
-            return Err(format!("PostMessageW(WM_DROPFILES) 失败：{err}"));
-        }
-        Ok(())
+        post_dropfiles(hwnd, x, y, file_path)
     }
+
+    /// core v0.2.62 的 `_named` 变体：`WindowDropWorker` 投递的是 `.part` 临时文件，
+    /// 且本调用返回后 RAII 守卫就会删除它——而 `WM_DROPFILES` 的目标应用是**异步按路径
+    /// 读取**的，直接透传等于给应用一个马上消失的 `.part` 文件。所以先把临时文件复制成
+    /// 带原始文件名的稳定副本再投递；复制失败才退回透传（好过直接报错丢文件）。
+    fn deliver_dropped_file_to_window_named(
+        &self,
+        window_id: u32,
+        x: f32,
+        y: f32,
+        temp_path: &Path,
+        original_filename: &str,
+    ) -> Result<(), String> {
+        let hwnd = hwnd_from_id(window_id);
+        if window_id == 0 || !unsafe { IsWindow(hwnd) }.as_bool() {
+            return Err("目标窗口已关闭".into());
+        }
+        let stable = stable_drop_copy(temp_path, original_filename).unwrap_or_else(|err| {
+            tracing::warn!("[window-mode] 拖放副本复制失败（退回临时路径）：{err}");
+            temp_path.to_path_buf()
+        });
+        post_dropfiles(hwnd, x.round() as i32, y.round() as i32, &stable)
+    }
+}
+
+/// 把 `.part` 临时文件复制成带原始文件名的稳定副本，返回副本路径。
+///
+/// 副本落在 `%TEMP%\RabbitControl\WindowDrops\`，重名按 `-2`、`-3` 依次避让；目标应用
+/// 读走后留在原地，随系统清理临时目录统一回收（`.part` 临时文件由 core 的 worker 删除）。
+fn stable_drop_copy(temp_path: &Path, original_filename: &str) -> std::io::Result<PathBuf> {
+    // 只取文件名成分：剥掉调用方可能携带的任何路径分隔，防止把副本写去别处
+    let safe = Path::new(original_filename)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("dropped-file");
+    let base_dir = std::env::temp_dir()
+        .join("RabbitControl")
+        .join("WindowDrops");
+    std::fs::create_dir_all(&base_dir)?;
+    let mut dest = None;
+    for suffix in 0..1000u32 {
+        let name = if suffix == 0 {
+            safe.to_string()
+        } else {
+            let stem = Path::new(safe)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(safe);
+            match Path::new(safe).extension().and_then(|s| s.to_str()) {
+                Some(ext) => format!("{stem}-{suffix}.{ext}"),
+                None => format!("{safe}-{suffix}"),
+            }
+        };
+        let path = base_dir.join(name);
+        if !path.exists() {
+            dest = Some(path);
+            break;
+        }
+    }
+    let Some(dest) = dest else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "拖放副本重名过多",
+        ));
+    };
+    std::fs::copy(temp_path, &dest)?;
+    Ok(dest)
+}
+
+/// 向目标窗口投递一条 `WM_DROPFILES`（`DROPFILES` 结构携带单条文件路径）。
+fn post_dropfiles(hwnd: HWND, x: i32, y: i32, file_path: &Path) -> Result<(), String> {
+    let path_str = file_path
+        .to_str()
+        .ok_or_else(|| "拖放文件路径包含非 UTF-8 字符".to_string())?;
+    // DROPFILES 的路径列表以双 `\0` 结尾
+    let wide: Vec<u16> = path_str
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .chain(std::iter::once(0))
+        .collect();
+    let header_size = size_of::<DROPFILES>();
+    let total_bytes = header_size + wide.len() * size_of::<u16>();
+    let hglobal: HGLOBAL = unsafe { GlobalAlloc(GHND, total_bytes) }
+        .map_err(|e| format!("GlobalAlloc 分配 DROPFILES 失败：{e}"))?;
+
+    let ptr = unsafe { GlobalLock(hglobal) };
+    if ptr.is_null() {
+        let _ = unsafe { GlobalFree(hglobal) };
+        return Err("GlobalLock 失败".into());
+    }
+    unsafe {
+        let header = ptr.cast::<DROPFILES>();
+        *header = DROPFILES {
+            pFiles: header_size as u32,
+            pt: POINT { x, y },
+            fNC: false.into(),
+            fWide: true.into(),
+        };
+        let dst = ptr.cast::<u8>().add(header_size).cast::<u16>();
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        let _ = GlobalUnlock(hglobal);
+    }
+
+    if let Err(err) =
+        unsafe { PostMessageW(hwnd, WM_DROPFILES, WPARAM(hglobal.0 as usize), LPARAM(0)) }
+    {
+        let _ = unsafe { GlobalFree(hglobal) };
+        return Err(format!("PostMessageW(WM_DROPFILES) 失败：{err}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

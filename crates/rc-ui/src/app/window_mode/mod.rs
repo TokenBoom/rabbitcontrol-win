@@ -221,11 +221,12 @@ impl WindowModeController {
                 } => {
                     self.hub.resize_window(stream_id, width, height);
                 }
-                RemoteWindowAction::Close(window_id) => {
+                // 本地关闭 = 仅脱离镜像（本地解绑渲染流），远端窗口保持运行；
+                // 显式关闭远端窗口走选择器的「关闭应用」（AppPickerCloseApp）
+                RemoteWindowAction::Detach(window_id) => {
                     if let Some(stream_id) = self.windows.remove_window(window_id) {
                         self.hub.unbind_stream(stream_id);
                     }
-                    self.send_ctrl(handle, DisplayControlMsg::WindowCloseReq { window_id });
                 }
                 RemoteWindowAction::FileDrop {
                     window_id,

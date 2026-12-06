@@ -2030,6 +2030,11 @@ impl App {
         if crate::ui::session_window::take_close_request() {
             self.stage_close_action(true)?;
         }
+        // 本机被系统锁屏 → 释放按住的键鼠（非破坏性写门控：会话不断开，解锁后原地继续）
+        if crate::ui::session_window::take_host_lock_request() {
+            tracing::info!("[session] 本机锁屏：释放按住的键鼠");
+            self.release_pressed_input();
+        }
         #[cfg(debug_assertions)]
         {
             self.pump_terminal_demo()?;
