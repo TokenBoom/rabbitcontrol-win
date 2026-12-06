@@ -2429,9 +2429,11 @@ impl App {
                 chrome_dirty = true;
             }
             // 被控端锁屏 / 熄屏 → 采集挂起、没有画面，说明原因而不是让人对着黑屏等
+            // （core v0.2.63 给锁屏状态加了 macOS 专属的登录窗口 / 用户名 / 桌面解锁字段，win 不用）
             if let SessionUpdate::HostScreenState {
                 locked,
                 capture_suspended,
+                ..
             } = &update
             {
                 self.host_screen_hint = sess::host_screen_hint(*locked, *capture_suspended);

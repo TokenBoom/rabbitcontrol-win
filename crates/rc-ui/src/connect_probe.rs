@@ -315,9 +315,11 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
                         }
                     }
                 }
+                // core v0.2.63 的 HostScreenState 多了 macOS 专属字段（登录窗口 / 用户名 / 解锁支持），win 忽略
                 SessionUpdate::HostScreenState {
                     locked,
                     capture_suspended,
+                    ..
                 } => {
                     if host_screen != Some((locked, capture_suspended)) {
                         host_screen = Some((locked, capture_suspended));
