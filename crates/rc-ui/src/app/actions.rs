@@ -318,6 +318,8 @@ pub(crate) enum Action {
     AppPickerClose,
     /// 单应用选择器：按关键字过滤应用。
     AppPickerSearch(String),
+    /// 单应用选择器：窗口采集显示方案下拉变更（按设备持久化，core v0.2.66）。
+    AppPickerSchemeChanged,
     /// 单应用选择器：打开指定远端应用窗口。
     AppPickerOpenApp(String),
     /// 单应用选择器：关闭指定远端应用窗口。

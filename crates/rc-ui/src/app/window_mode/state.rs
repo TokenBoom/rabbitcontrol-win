@@ -3,8 +3,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use rc_client_core::display_ctrl::{
-    DisplayControlMsg, RemoteAppInfo, WindowModeCapabilities, WindowTopologyItem,
-    MAX_APP_ICONS_PER_REQUEST,
+    DisplayControlMsg, RemoteAppInfo, WindowDisplaySchemeMode, WindowModeCapabilities,
+    WindowTopologyItem, MAX_APP_ICONS_PER_REQUEST,
 };
 use rc_client_core::session_bridge::{SessionUpdate, WindowDropUpdateEvent};
 
@@ -36,6 +36,10 @@ pub(crate) struct WindowModeState {
     pub(crate) picker_open: bool,
     pub(crate) search_query: String,
     pub(crate) watch_only: bool,
+    /// 本次会话的窗口采集显示方案（会话挂接时从按设备偏好加载；虚拟屏失败时当次回退物理屏）。
+    pub(crate) display_scheme: WindowDisplaySchemeMode,
+    /// 被控端 `DisplayConfig.display_hidpi`（未收到前按 true 处理，不弹 1× 引导横幅）。
+    pub(crate) display_hidpi: bool,
 }
 
 pub(crate) struct UpdateEffect {
@@ -49,6 +53,9 @@ pub(crate) struct UpdateEffect {
 impl WindowModeState {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+        // 显示方案回到默认物理屏；HiDPI 先按 true 处理，等 DisplayConfig 到达再校正
+        //（避免会话刚挂接、DisplayConfig 未到时就误弹 1× 清晰度引导横幅）
+        self.display_hidpi = true;
     }
 
     pub(crate) fn enqueue_missing_icons(&mut self) -> Option<Vec<String>> {

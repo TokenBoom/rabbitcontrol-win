@@ -871,6 +871,18 @@ impl App {
         self.click("AppPickerModalClose", Action::AppPickerClose)?;
         self.click("AppPickerCloseBtn", Action::AppPickerClose)?;
         {
+            // 显示方案下拉（core v0.2.66：按设备持久化，win#31）
+            let sender = self.sender();
+            let combo: windows::UI::Xaml::Controls::Primitives::Selector =
+                self.find("AppPickerSchemeCombo")?;
+            combo.SelectionChanged(
+                windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
+                    sender.send(Event::Click(Action::AppPickerSchemeChanged));
+                    Ok(())
+                }),
+            )?;
+        }
+        {
             let box_: TextBox = self.find("AppPickerSearchBox")?;
             let sender = self.sender();
             let watched = box_.clone();
@@ -1567,6 +1579,12 @@ impl App {
                             // 对端的工具权限在握手时就定了：先取一份，之后以通告为准
                             let tool_perms = handle.tool_permissions();
                             self.ensure_session_window(&target_name)?;
+                            // 按设备加载单应用窗口显示方案偏好（core v0.2.66；device_key = 9 位设备码）
+                            {
+                                let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
+                                self.window_mode
+                                    .load_display_scheme_for_device(&prefs, &target_id);
+                            }
                             self.window_mode.on_session_attached(&handle, watch_only);
                             self.session = Some(ActiveSession {
                                 handle,
@@ -2239,6 +2257,8 @@ impl App {
                 ..
             } = &update
             {
+                // 1× 非 HiDPI 被控端：应用选择器前置 2× 清晰度引导横幅（win#31）
+                self.window_mode.set_display_hidpi(*display_hidpi);
                 tracing::info!(
                     "[session] DisplayConfig: {width}×{height}@{fps} codec={codec:?} supported={supported_codecs:?} client_supports_hevc={client_supports_hevc}"
                 );
@@ -2459,6 +2479,15 @@ impl App {
                     login_window: *login_window,
                     username: username.clone(),
                 });
+            }
+            // core v0.2.66：远端虚拟屏创建 / 切换失败 → 当次会话回退物理屏（不覆写按设备持久化偏好）
+            if let SessionUpdate::VirtualDisplayError { message } = &update {
+                self.window_mode.set_display_scheme(
+                    rc_client_core::display_ctrl::WindowDisplaySchemeMode::PhysicalScreen,
+                );
+                self.show_session_toast(&format!(
+                    "远端虚拟屏不可用，本次会话回退到物理屏：{message}"
+                ))?;
             }
             // core v0.2.63：远程密码解锁物理桌面的结果（仅控 macOS 被控端且它支持该能力时会出现）
             if let SessionUpdate::DesktopUnlockResult {
@@ -3499,6 +3528,7 @@ impl App {
                 self.window_mode.set_search_query(query);
                 self.render_app_picker()
             }
+            Action::AppPickerSchemeChanged => self.on_app_picker_scheme_changed(),
             Action::AppPickerOpenApp(app_id) => {
                 if let Some(active) = self.session.as_ref() {
                     if active.watch_only {

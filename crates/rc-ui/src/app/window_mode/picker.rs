@@ -1,10 +1,12 @@
 //! 单应用无缝窗口模式应用选择器模态弹窗渲染。
 
 use windows::core::{Interface, Result};
-use windows::UI::Xaml::Controls::Primitives::ButtonBase;
-use windows::UI::Xaml::Controls::{Button, Control, StackPanel, TextBlock};
+use windows::UI::Xaml::Controls::Primitives::{ButtonBase, Selector};
+use windows::UI::Xaml::Controls::{Button, ComboBox, Control, StackPanel, TextBlock};
 use windows::UI::Xaml::Markup::XamlReader;
 use windows::UI::Xaml::{FrameworkElement, RoutedEventHandler, UIElement, Visibility};
+
+use rc_client_core::display_ctrl::WindowDisplaySchemeMode;
 
 use crate::app::{as_ui_element, panel_children, Action, App, Event};
 
@@ -60,6 +62,24 @@ impl App {
     pub(crate) fn render_app_picker(&self) -> Result<()> {
         let caps_text = self.window_mode.capabilities_summary();
         let _ = self.label("AppPickerCapsText", &caps_text);
+
+        let watch_only = self.session.as_ref().is_some_and(|s| s.watch_only);
+        // 1× 非 HiDPI 被控端：前置 2× 清晰度引导横幅（win#31；DisplayConfig 后按真实值显示）
+        let hidpi_banner = !watch_only
+            && !self.window_mode.state.display_hidpi
+            && self.window_mode.state.capabilities.supports_window_mode;
+        self.set_visible("AppPickerHidpiBanner", hidpi_banner)?;
+        // 显示方案下拉与当前会话方案对齐（程序化回填与用户操作的互斥由数值判等保证）
+        if let Some(combo) = self.find_opt::<ComboBox>("AppPickerSchemeCombo") {
+            let selector: Selector = combo.cast()?;
+            let idx = match self.window_mode.state.display_scheme {
+                WindowDisplaySchemeMode::VirtualDisplay => 1,
+                WindowDisplaySchemeMode::PhysicalScreen => 0,
+            };
+            if selector.SelectedIndex().ok() != Some(idx) {
+                selector.SetSelectedIndex(idx)?;
+            }
+        }
 
         let Some(panel) = self.find_opt::<StackPanel>("AppPickerList") else {
             return Ok(());
@@ -143,5 +163,43 @@ impl App {
             children.Append(&as_ui_element(&row)?)?;
         }
         Ok(())
+    }
+
+    /// 选择器「显示方案」下拉变更：按设备持久化（core v0.2.66），并即时生效到本会话后续的窗口打开。
+    ///
+    /// 远端虚拟屏不可用时（`SessionUpdate::VirtualDisplayError`）仅当次会话回退物理屏，
+    /// 不覆写这里持久化的按设备偏好（win#31）。
+    pub(crate) fn on_app_picker_scheme_changed(&mut self) -> Result<()> {
+        let Some(idx) = self.combo_index("AppPickerSchemeCombo") else {
+            return Ok(());
+        };
+        let scheme = match idx {
+            1 => WindowDisplaySchemeMode::VirtualDisplay,
+            _ => WindowDisplaySchemeMode::PhysicalScreen,
+        };
+        if scheme == self.window_mode.state.display_scheme {
+            // 程序化回填触发的事件：数值没变就不落盘
+            return Ok(());
+        }
+        self.window_mode.set_display_scheme(scheme);
+        let Some(device_key) = self.session.as_ref().map(|s| s.target_id.clone()) else {
+            return Ok(());
+        };
+        let scheme_str = match scheme {
+            WindowDisplaySchemeMode::VirtualDisplay => "virtual_display",
+            WindowDisplaySchemeMode::PhysicalScreen => "physical_screen",
+        };
+        self.save_prefs_patch(|prefs| {
+            prefs.set_window_display_scheme_for_device(&device_key, scheme_str);
+            Ok(())
+        })?;
+        self.show_session_toast(match scheme {
+            WindowDisplaySchemeMode::VirtualDisplay => {
+                "已选择虚拟屏：之后打开的应用会迁到 2× 虚拟屏（画面更清晰）"
+            }
+            WindowDisplaySchemeMode::PhysicalScreen => {
+                "已选择物理屏：之后打开的应用直接在物理屏采集"
+            }
+        })
     }
 }

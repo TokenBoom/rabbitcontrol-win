@@ -110,12 +110,40 @@ impl WindowModeController {
         self.send_ctrl(handle, DisplayControlMsg::WindowListAppsReq);
     }
 
+    /// 会话挂接 / 新会话准备：按设备偏好加载本次会话的窗口采集显示方案
+    /// （core v0.2.66 `AppPrefs` 按设备隔离；device_key 用目标设备的 9 位码）。
+    pub(crate) fn load_display_scheme_for_device(
+        &mut self,
+        prefs: &rc_client_core::app_prefs::AppPrefs,
+        device_key: &str,
+    ) {
+        self.state.display_scheme = prefs
+            .window_display_scheme_for_device(device_key)
+            .map(|scheme| match scheme {
+                "virtual_display" => WindowDisplaySchemeMode::VirtualDisplay,
+                _ => WindowDisplaySchemeMode::PhysicalScreen,
+            })
+            .unwrap_or(WindowDisplaySchemeMode::PhysicalScreen);
+        // 新会话先按 HiDPI 处理，等 DisplayConfig 到达后校正（1× 时选择器会弹引导横幅）
+        self.state.display_hidpi = true;
+    }
+
+    /// 更新本次会话的显示方案（选择器下拉变更时持久化，虚拟屏失败时当次回退）。
+    pub(crate) fn set_display_scheme(&mut self, scheme: WindowDisplaySchemeMode) {
+        self.state.display_scheme = scheme;
+    }
+
+    /// 记录被控端 DisplayConfig 的 HiDPI 标记（1× 时选择器前置清晰度引导横幅）。
+    pub(crate) fn set_display_hidpi(&mut self, hidpi: bool) {
+        self.state.display_hidpi = hidpi;
+    }
+
     pub(crate) fn open_app(&self, handle: &SessionHandle, app_id: String) {
         self.send_ctrl(
             handle,
             DisplayControlMsg::WindowOpenAppReq {
                 app_id,
-                display_scheme: WindowDisplaySchemeMode::PhysicalScreen,
+                display_scheme: self.state.display_scheme,
             },
         );
     }

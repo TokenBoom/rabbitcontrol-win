@@ -684,6 +684,22 @@
           </StackPanel>
         </Grid>
         <TextBlock x:Name="AppPickerCapsText" Text="正在协商对端单应用窗口能力…" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
+        <!-- 1× 非 HiDPI 被控端的 2× 清晰度引导（win#31；display_hidpi=false 且支持窗口模式时显示） -->
+        <Border x:Name="AppPickerHidpiBanner" Background="#22F0B429" CornerRadius="6" Padding="10,8" Visibility="Collapsed">
+          <TextBlock Text="远端为 1× 屏幕：把下方显示方案切换为「虚拟屏」，之后打开的应用会以 2× 采集、窗口画面更清晰" FontSize="12" Foreground="#F5C242" TextWrapping="Wrap"/>
+        </Border>
+        <!-- 按设备持久化的窗口采集显示方案（core v0.2.66；会话挂接时按 device_key 加载） -->
+        <Grid ColumnSpacing="8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Text="显示方案" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+          <ComboBox x:Name="AppPickerSchemeCombo" Grid.Column="1" Width="170" SelectedIndex="0" Style="{StaticResource DarkComboBox}">
+            <ComboBoxItem Content="物理屏幕"/>
+            <ComboBoxItem Content="虚拟屏（2× 高清）"/>
+          </ComboBox>
+        </Grid>
         <TextBox x:Name="AppPickerSearchBox" Style="{StaticResource SoftTextBox}" PlaceholderText="搜索远端应用名称或路径…"/>
         <ScrollViewer MaxHeight="320" VerticalScrollBarVisibility="Auto">
           <StackPanel x:Name="AppPickerList" Spacing="8"/>
