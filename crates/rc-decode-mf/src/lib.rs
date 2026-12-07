@@ -23,8 +23,6 @@
 #![deny(missing_docs)]
 #![allow(unsafe_code)] // FFI 边界
 
-mod ffmpeg;
-mod ffmpeg_ffi;
 pub mod probe;
 mod ring;
 
@@ -156,18 +154,8 @@ impl Default for MfDecoderConfig {
     }
 }
 
-/// Windows 视频解码器（封装 Media Foundation 与 FFmpeg D3D11VA 双后端）。
+/// Media Foundation 硬件解码器。
 pub struct MfDecoder {
-    backend: DecoderBackend,
-}
-
-enum DecoderBackend {
-    MediaFoundation(Box<InnerMfDecoder>),
-    Ffmpeg(Box<ffmpeg::FfmpegDecoder>),
-}
-
-/// Media Foundation 硬件解码器内部实现。
-struct InnerMfDecoder {
     codec: Codec,
     info: DecoderInfo,
     /// 声明给解码器的画面尺寸（见 [`MfDecoderConfig::frame_size`]）。
@@ -197,7 +185,7 @@ struct InnerMfDecoder {
 }
 
 // COM 指针只在一次调用的线程上使用；Send 为满足 Decoder 契约的一次性移交。
-unsafe impl Send for InnerMfDecoder {}
+unsafe impl Send for MfDecoder {}
 
 fn mfw(e: windows::core::Error) -> Error {
     Error::InvalidConfig(format!("{e:?}"))
@@ -238,8 +226,7 @@ fn picture_size_of(media_type: &IMFMediaType) -> Option<(u32, u32)> {
 }
 
 impl MfDecoder {
-    /// 构造解码器。HEVC/AV1 优先使用 FFmpeg D3D11VA，H.264 优先使用 Media Foundation，
-    /// 任一路径不可用时自动回退至另一后端。
+    /// 构造解码器。
     pub fn new(cfg: MfDecoderConfig) -> Result<Self> {
         rc_win32core::enable_high_res_timer();
         let _setup = rc_win32core::mf::lock_transform_setup();
@@ -248,51 +235,6 @@ impl MfDecoder {
 
     /// 构造解码器本体（调用方需已持有建立锁）。
     pub(crate) fn new_locked(cfg: MfDecoderConfig) -> Result<Self> {
-        let backend = match cfg.codec {
-            Codec::Hevc | Codec::Av1 => match ffmpeg::FfmpegDecoder::new(cfg) {
-                Ok(dec) => DecoderBackend::Ffmpeg(Box::new(dec)),
-                Err(ff_err) => {
-                    tracing::debug!(
-                        "[decoder] {:?} FFmpeg 解码器不可用，回退 Media Foundation：{ff_err}",
-                        cfg.codec
-                    );
-                    DecoderBackend::MediaFoundation(Box::new(InnerMfDecoder::new_locked(cfg)?))
-                }
-            },
-            Codec::H264 => match InnerMfDecoder::new_locked(cfg) {
-                Ok(dec) => DecoderBackend::MediaFoundation(Box::new(dec)),
-                Err(mf_err) => match ffmpeg::FfmpegDecoder::new(cfg) {
-                    Ok(dec) => {
-                        tracing::info!(
-                            "[decoder] H.264 Media Foundation 不可用，已回退 FFmpeg：{mf_err}"
-                        );
-                        DecoderBackend::Ffmpeg(Box::new(dec))
-                    }
-                    Err(_) => return Err(mf_err),
-                },
-            },
-        };
-        Ok(Self { backend })
-    }
-
-    /// 实际选中的解码器信息。
-    pub fn info(&self) -> &DecoderInfo {
-        match &self.backend {
-            DecoderBackend::MediaFoundation(dec) => dec.info(),
-            DecoderBackend::Ffmpeg(dec) => dec.info(),
-        }
-    }
-
-    pub(crate) fn used_hw_surface(&self) -> bool {
-        match &self.backend {
-            DecoderBackend::MediaFoundation(_) => false,
-            DecoderBackend::Ffmpeg(dec) => dec.used_hw_surface(),
-        }
-    }
-}
-
-impl InnerMfDecoder {
-    fn new_locked(cfg: MfDecoderConfig) -> Result<Self> {
         let input_subtype = input_subtype(cfg.codec);
         ensure_com();
         let mf_guard = rc_win32core::mf::MfGuard::startup().map_err(Error::InvalidConfig)?;
@@ -801,7 +743,7 @@ impl InnerMfDecoder {
     }
 }
 
-impl InnerMfDecoder {
+impl Decoder for MfDecoder {
     fn decode(
         &mut self,
         data: &[u8],
@@ -887,72 +829,6 @@ impl InnerMfDecoder {
     }
 }
 
-impl Decoder for MfDecoder {
-    fn decode(
-        &mut self,
-        data: &[u8],
-        kind: FrameKind,
-        deadline_ts: Timestamp,
-    ) -> Result<DecodeOutput> {
-        match &mut self.backend {
-            DecoderBackend::MediaFoundation(dec) => dec.decode(data, kind, deadline_ts),
-            DecoderBackend::Ffmpeg(dec) => dec.decode(data, kind),
-        }
-    }
-
-    fn needs_keyframe(&self) -> bool {
-        match &self.backend {
-            DecoderBackend::MediaFoundation(dec) => dec.needs_keyframe(),
-            DecoderBackend::Ffmpeg(dec) => dec.needs_keyframe(),
-        }
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        match &mut self.backend {
-            DecoderBackend::MediaFoundation(dec) => dec.flush(),
-            DecoderBackend::Ffmpeg(dec) => dec.flush(),
-        }
-    }
-
-    fn supports_pipelined_decode(&self) -> bool {
-        match &self.backend {
-            DecoderBackend::MediaFoundation(dec) => dec.supports_pipelined_decode(),
-            DecoderBackend::Ffmpeg(_) => false,
-        }
-    }
-
-    fn submit_decode(
-        &mut self,
-        token: u64,
-        data: &[u8],
-        kind: FrameKind,
-        deadline_ts: Timestamp,
-    ) -> Result<DecodeSubmitStatus> {
-        match &mut self.backend {
-            DecoderBackend::MediaFoundation(dec) => {
-                dec.submit_decode(token, data, kind, deadline_ts)
-            }
-            DecoderBackend::Ffmpeg(_) => Err(Error::InvalidConfig(
-                "FFmpeg 同步解码器不支持流水线提交".into(),
-            )),
-        }
-    }
-
-    fn recv_decoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<DecodeOutput>)>> {
-        match &mut self.backend {
-            DecoderBackend::MediaFoundation(dec) => dec.recv_decoded(timeout),
-            DecoderBackend::Ffmpeg(_) => Ok(None),
-        }
-    }
-
-    fn in_flight_count(&self) -> usize {
-        match &self.backend {
-            DecoderBackend::MediaFoundation(dec) => dec.in_flight_count(),
-            DecoderBackend::Ffmpeg(_) => 0,
-        }
-    }
-}
-
 /// 构造解码器。
 pub fn new_decoder(cfg: MfDecoderConfig) -> Result<MfDecoder> {
     MfDecoder::new(cfg)
@@ -1011,21 +887,16 @@ pub fn gpu_decode_ceiling(
 /// 真解一段码流量出来的数：`calls` 是解出的帧数，判定用 [`ThreadWork::runs_off_cpu`]。
 pub type DecodeMeasure = rc_win32core::thread::ThreadWork;
 
-/// 实测解码统计结果，包含线程耗时与是否产出 D3D11 硬件表面。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DecodeProbeMeasure {
-    /// 实测线程墙钟与 CPU 耗时统计。
-    pub work: DecodeMeasure,
-    /// 解码过程中实际产出了 D3D11 硬件解码表面。
-    pub hw_surface: bool,
-}
-
-/// 真解一段码流并记录耗时与硬件表面使用情况（见 [`measure_decode`]）。
-pub fn measure_decode_detail(
+/// 真解一段码流（`rc_encode_mf::encode_test_stream` 的产物），量调用线程的 CPU 时间与墙钟时间。
+///
+/// 探测用的解码器限成单线程（支持这个设置的），解码的 CPU 开销就全落在调用线程上，量得准。
+/// 「显卡支持 + 解码器认 D3D11」证明不了解码真走了显卡——实测里 HEVC 扩展解码器就满足这两条、
+/// 却在 CPU 上解——所以解码档按这里量出来的算。
+pub fn measure_decode(
     codec: Codec,
     frame_size: Resolution,
     stream: &[(Vec<u8>, bool)],
-) -> Result<DecodeProbeMeasure> {
+) -> Result<DecodeMeasure> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
         .map_err(Error::InvalidConfig)?;
     // 整段解码期间持有 MFT 建立锁；守卫声明在最前面，最后才释放
@@ -1057,23 +928,7 @@ pub fn measure_decode_detail(
     if measure.calls == 0 {
         return Err(Error::InvalidConfig(format!("{codec:?}: 一帧都没解出来")));
     }
-    Ok(DecodeProbeMeasure {
-        work: measure,
-        hw_surface: decoder.used_hw_surface(),
-    })
-}
-
-/// 真解一段码流（`rc_encode_mf::encode_test_stream` 的产物），量调用线程的 CPU 时间与墙钟时间。
-///
-/// 探测用的解码器限成单线程（支持这个设置的），解码的 CPU 开销就全落在调用线程上，量得准。
-/// 「显卡支持 + 解码器认 D3D11」证明不了解码真走了显卡——实测里 HEVC 扩展解码器就满足这两条、
-/// 却在 CPU 上解——所以解码档按这里量出来的算。
-pub fn measure_decode(
-    codec: Codec,
-    frame_size: Resolution,
-    stream: &[(Vec<u8>, bool)],
-) -> Result<DecodeMeasure> {
-    measure_decode_detail(codec, frame_size, stream).map(|detail| detail.work)
+    Ok(measure)
 }
 
 #[cfg(test)]

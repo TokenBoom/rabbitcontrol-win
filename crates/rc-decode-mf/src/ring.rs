@@ -17,7 +17,6 @@ pub(crate) struct TextureRing {
     shared: Arc<SharedDevice>,
     ring: Vec<ID3D11Texture2D>,
     next: usize,
-    staging_nv12: Vec<u8>,
 }
 
 impl TextureRing {
@@ -27,7 +26,6 @@ impl TextureRing {
             shared,
             ring: Vec::new(),
             next: 0,
-            staging_nv12: Vec::new(),
         }
     }
 
@@ -116,80 +114,5 @@ impl TextureRing {
             .context()
             .UpdateSubresource(&target_resource, 0, None, data.cast(), stride, 0);
         Ok(target)
-    }
-
-    /// 将分离的 NV12 双平面（带各自步长）规整并上传到下一张纹理。
-    ///
-    /// 调用方须保证两个平面指针按各自步长覆盖完整亮度与色度行。
-    pub(crate) unsafe fn upload_nv12_planes(
-        &mut self,
-        y_ptr: *const u8,
-        y_stride: usize,
-        uv_ptr: *const u8,
-        uv_stride: usize,
-        width: u32,
-        height: u32,
-    ) -> Result<ID3D11Texture2D> {
-        let w = width as usize;
-        let h = height as usize;
-        let uv_h = h / 2;
-        let total = w * h + w * uv_h;
-        self.staging_nv12.resize(total, 0);
-        let (dst_y, dst_uv) = self.staging_nv12.split_at_mut(w * h);
-        for row in 0..h {
-            std::ptr::copy_nonoverlapping(
-                y_ptr.add(row * y_stride),
-                dst_y[row * w..].as_mut_ptr(),
-                w,
-            );
-        }
-        for row in 0..uv_h {
-            std::ptr::copy_nonoverlapping(
-                uv_ptr.add(row * uv_stride),
-                dst_uv[row * w..].as_mut_ptr(),
-                w,
-            );
-        }
-        let ptr = self.staging_nv12.as_ptr();
-        self.upload_nv12_packed(ptr, width, width, height)
-    }
-
-    /// 将分离的 YUV420P 三平面转为 NV12 并上传到下一张纹理。
-    ///
-    /// 调用方须保证三个平面指针按各自步长覆盖完整帧尺寸。
-    pub(crate) unsafe fn upload_yuv420p_planes(
-        &mut self,
-        ptrs: [*const u8; 3],
-        strides: [usize; 3],
-        width: u32,
-        height: u32,
-    ) -> Result<ID3D11Texture2D> {
-        let [y_ptr, u_ptr, v_ptr] = ptrs;
-        let [y_stride, u_stride, v_stride] = strides;
-        let w = width as usize;
-        let h = height as usize;
-        let uv_h = h / 2;
-        let uv_w = w / 2;
-        let total = w * h + w * uv_h;
-        self.staging_nv12.resize(total, 0);
-        let (dst_y, dst_uv) = self.staging_nv12.split_at_mut(w * h);
-        for row in 0..h {
-            std::ptr::copy_nonoverlapping(
-                y_ptr.add(row * y_stride),
-                dst_y[row * w..].as_mut_ptr(),
-                w,
-            );
-        }
-        for row in 0..uv_h {
-            let u_row = std::slice::from_raw_parts(u_ptr.add(row * u_stride), uv_w);
-            let v_row = std::slice::from_raw_parts(v_ptr.add(row * v_stride), uv_w);
-            let dst_row = &mut dst_uv[row * w..(row + 1) * w];
-            for col in 0..uv_w {
-                dst_row[col * 2] = u_row[col];
-                dst_row[col * 2 + 1] = v_row[col];
-            }
-        }
-        let ptr = self.staging_nv12.as_ptr();
-        self.upload_nv12_packed(ptr, width, width, height)
     }
 }

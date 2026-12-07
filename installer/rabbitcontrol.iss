@@ -130,7 +130,7 @@ begin
   KillProcess('rabbitcontrol.exe');
   KillProcess('rc-daemon.exe');
 
-  // 轮询确认主进程与后台进程均已退出，释放 FFmpeg 等 DLL 文件句柄后再进入安装阶段
+  // 轮询确认主进程与后台进程均已退出，释放 DLL 文件句柄后再进入安装阶段
   for Retry := 1 to 15 do
   begin
     if (not IsProcessRunning('rabbitcontrol-win.exe')) and

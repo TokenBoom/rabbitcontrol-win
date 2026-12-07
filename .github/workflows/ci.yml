@@ -102,20 +102,6 @@ jobs:
             Copy-Item $src $stageDir
           }
 
-          # 拉取 FFmpeg 8.1 LGPL 共享库运行 HEVC/AV1 D3D11VA 硬解（仅携带最小 3 个 DLL）
-          $ffmpegZip = Join-Path $env:TEMP "ffmpeg-n8.1-lgpl-shared.zip"
-          $ffmpegExtract = Join-Path $env:TEMP "ffmpeg-n8.1-lgpl-shared"
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip" -OutFile $ffmpegZip -UseBasicParsing
-          if (Test-Path $ffmpegExtract) { Remove-Item -Recurse -Force $ffmpegExtract }
-          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
-          $ffmpegBin = Get-ChildItem -Path $ffmpegExtract -Filter "avcodec-62.dll" -Recurse | Select-Object -First 1 -ExpandProperty DirectoryName
-          if (-not $ffmpegBin) { throw "missing FFmpeg 8.1 bin dir" }
-          foreach ($dll in @("avutil-60.dll", "swresample-6.dll", "avcodec-62.dll")) {
-            $dllSrc = Join-Path $ffmpegBin $dll
-            if (-not (Test-Path $dllSrc)) { throw "missing $dllSrc" }
-            Copy-Item $dllSrc $stageDir
-          }
-
           if (Test-Path "README.md") { Copy-Item "README.md" $stageDir }
           if (Test-Path "LICENSE") { Copy-Item "LICENSE" $stageDir }
 
