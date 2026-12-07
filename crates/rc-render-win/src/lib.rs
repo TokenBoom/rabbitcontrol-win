@@ -722,7 +722,7 @@ fn validate_still_tile(patch: &StillTilePatch, frame: (u32, u32)) -> Result<()> 
 fn tile_pixels_for_layer(patch: &StillTilePatch) -> Vec<u8> {
     let mut pixels = patch.pixels.clone();
     let swap_red_blue = patch.format == PixelFormat::Rgba8;
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         if swap_red_blue {
             pixel.swap(0, 2);
         }
@@ -1776,7 +1776,7 @@ mod tests {
                 let mut plane = vec![y; luma_len];
                 // UV 平面：每像素一个 U、一个 V，交错排列
                 plane.resize(luma_len * 3 / 2, 0);
-                for pair in plane[luma_len..].chunks_exact_mut(2) {
+                for pair in plane[luma_len..].as_chunks_mut::<2>().0 {
                     pair[0] = u;
                     pair[1] = v;
                 }

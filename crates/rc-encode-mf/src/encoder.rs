@@ -1505,7 +1505,7 @@ impl MfEncoder {
     fn warn_overload(&mut self, detail: &str) {
         let count = self.overload_warn_count;
         self.overload_warn_count = count.saturating_add(1);
-        if count < 3 || count % 60 == 0 {
+        if count < 3 || count.is_multiple_of(60) {
             tracing::warn!(
                 "[encoder] {} {detail}（{}x{}，第 {} 次）",
                 self.info.mft,
@@ -2421,7 +2421,7 @@ pub fn encode_test_stream(
         }
         stream.push((encoded.data, encoded.is_keyframe));
     }
-    if stream.first().map_or(true, |(_, keyframe)| !keyframe) {
+    if stream.first().is_none_or(|(_, keyframe)| !keyframe) {
         return Err(Error::InvalidConfig(format!(
             "{} 吐出的首帧不是关键帧",
             encoder.info().mft
@@ -4294,7 +4294,12 @@ mod tests {
                 panic!("meta.txt 应该是 9 个数：{meta:?}");
             };
             let (width, height, bgr) = load_bmp24(&dir.join("desktop.bmp")).expect("desktop.bmp");
-            let base: Vec<u8> = bgr.chunks_exact(3).map(bt709_luma).collect();
+            let base: Vec<u8> = bgr
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|px| bt709_luma(px))
+                .collect();
             let (atlas_width, atlas_height, atlas_bgr) =
                 load_bmp24(&dir.join("atlas.bmp")).expect("atlas.bmp");
             assert_eq!(

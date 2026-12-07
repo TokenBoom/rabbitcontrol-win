@@ -117,9 +117,9 @@ impl App {
 
     /// 回到前台时用：距上次拿到设备列表不足 [`DEVICES_FOREGROUND_COOLDOWN_TICKS`]（30 秒）就不刷。
     pub(crate) fn refresh_devices_if_stale(&mut self) -> Result<()> {
-        let stale = self.devices_refreshed_tick.map_or(true, |tick| {
-            self.tick.saturating_sub(tick) >= DEVICES_FOREGROUND_COOLDOWN_TICKS
-        });
+        let stale = self
+            .devices_refreshed_tick
+            .is_none_or(|tick| self.tick.saturating_sub(tick) >= DEVICES_FOREGROUND_COOLDOWN_TICKS);
         if stale {
             self.refresh_devices_silently()
         } else {

@@ -80,7 +80,7 @@ fn decode_frame(bytes: &[u8], frame: FrameEntry) -> Option<(u32, u32, Vec<u8>)> 
             .copy_from_slice(&data[src_row * stride..(src_row + 1) * stride]);
     }
     // 直通 α → 预乘
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         let a = u16::from(px[3]);
         if a < 255 {
             px[0] = (u16::from(px[0]) * a / 255) as u8;

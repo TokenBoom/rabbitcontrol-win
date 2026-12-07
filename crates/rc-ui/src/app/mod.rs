@@ -1860,7 +1860,7 @@ impl App {
         }
         // 横幅与抽屉计时（每 ~1s 刷新一次）
         if (self.host_rt.session_active || !self.host_rt.controllers().is_empty())
-            && (self.tick == self.host_session_start_tick || self.tick % 20 == 0)
+            && (self.tick == self.host_session_start_tick || self.tick.is_multiple_of(20))
         {
             self.tick_host_banner_timers();
         }
@@ -2061,7 +2061,7 @@ impl App {
         }
         // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走，并每秒刷新等宽计时器
         self.sync_session_window_buttons()?;
-        if self.tick % 20 == 0 {
+        if self.tick.is_multiple_of(20) {
             let _ = self.tick_keep_awake();
             if self.session_host.is_some() {
                 let _ = self.sync_session_timer();
@@ -2069,7 +2069,7 @@ impl App {
             self.maybe_silent_update_check();
         }
         // 工具面板开着时每半秒按窗口的可用范围重夹一次面板宽度（窗口拉大 / 缩小后跟上）
-        if self.tool_panel_visible && self.tick % 10 == 0 {
+        if self.tool_panel_visible && self.tick.is_multiple_of(10) {
             self.apply_tool_width()?;
         }
         let generation = self.runtime.generation();
@@ -2583,7 +2583,7 @@ impl App {
         }
 
         // 每约 1s 刷新一次 LAN 直连候选与 P2 局域网地址提示。
-        if self.tick % 20 == 0 {
+        if self.tick.is_multiple_of(20) {
             let codes = self
                 .runtime
                 .lan_peers()

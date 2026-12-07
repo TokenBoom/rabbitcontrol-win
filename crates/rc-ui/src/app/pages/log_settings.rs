@@ -194,7 +194,7 @@ impl App {
 
     /// 每个界面 tick 调一次：跨了天就按保留时间清一次旧日志（常驻几天不关也能按期删）。
     pub(crate) fn daily_log_cleanup(&self) {
-        if self.tick % 200 != 0 {
+        if !self.tick.is_multiple_of(200) {
             // 每 10 秒看一眼日期就够，不用每个 tick 都取系统时间
             return;
         }

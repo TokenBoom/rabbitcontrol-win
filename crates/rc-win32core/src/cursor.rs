@@ -330,7 +330,7 @@ fn read_image(info: &ICONINFO) -> Option<CursorImage> {
     let (width, height) = size(&color);
     let mut bgra = color.data.clone();
     // alpha 全是 0：老式的「彩色位图 + AND 掩码」，透明与否在掩码里
-    if bgra.chunks_exact(4).all(|pixel| pixel[3] == 0) && mask.bits_per_pixel == 1 {
+    if bgra.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) && mask.bits_per_pixel == 1 {
         for row in 0..height.min(mask.height as u32) {
             for col in 0..width.min(mask.width as u32) {
                 bgra[(row * width + col) as usize * 4 + 3] =
@@ -454,7 +454,7 @@ impl Plane {
 
     /// 单色光标的掩码（上 AND、下 XOR 两块 1 位平面）转 BGRA。
     fn mono_to_bgra(&self) -> Option<Vec<u8>> {
-        if self.bits_per_pixel != 1 || self.height % 2 != 0 {
+        if self.bits_per_pixel != 1 || !self.height.is_multiple_of(2) {
             return None;
         }
         let height = self.height / 2;
@@ -506,7 +506,7 @@ mod tests {
             (first.hotspot_x, first.hotspot_y)
         );
         // 箭头有透明处也有不透明处；透明处的 alpha 是 0
-        let alphas: Vec<u8> = first.bgra.chunks_exact(4).map(|p| p[3]).collect();
+        let alphas: Vec<u8> = first.bgra.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
         assert!(alphas.contains(&0), "箭头该有透明像素");
         // Windows 自带的光标把不透明像素的 alpha 写成 254，不是 255
         assert!(alphas.iter().any(|&a| a >= 250), "箭头该有不透明像素");

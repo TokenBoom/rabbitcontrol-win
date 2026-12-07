@@ -43,9 +43,10 @@ impl TextureRing {
 
     /// 分配或复用下一个目标纹理，尺寸变化时重建整套纹理环。
     pub(crate) fn next_target(&mut self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
-        let size_changed = self.ring.first().map_or(true, |texture| {
-            Self::texture_size(texture) != (width, height)
-        });
+        let size_changed = self
+            .ring
+            .first()
+            .is_none_or(|texture| Self::texture_size(texture) != (width, height));
         if size_changed {
             self.ring = (0..TEXTURE_RING_LEN)
                 .map(|_| self.shared.create_nv12_texture(width, height))

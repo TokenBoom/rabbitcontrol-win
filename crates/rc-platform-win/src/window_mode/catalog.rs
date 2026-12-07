@@ -263,7 +263,7 @@ fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
         if lines == 0 {
             return None;
         }
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
         }
         Some((w, h, bgra))

@@ -175,7 +175,7 @@ impl Blink {
 
     /// 此刻光标是否亮着。
     pub fn visible(&self, tick: u64) -> bool {
-        tick.saturating_sub(self.last_active) / BLINK_TICKS % 2 == 0
+        (tick.saturating_sub(self.last_active) / BLINK_TICKS).is_multiple_of(2)
     }
 }
 

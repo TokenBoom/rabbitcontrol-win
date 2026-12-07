@@ -90,7 +90,7 @@ fn pick_metrics(mut advance: impl FnMut(f64) -> f64) -> Option<Metrics> {
         if leftover <= 0.03 {
             return Some(metrics);
         }
-        if best.map_or(true, |(ratio, _)| leftover < ratio) {
+        if best.is_none_or(|(ratio, _)| leftover < ratio) {
             best = Some((leftover, metrics));
         }
     }

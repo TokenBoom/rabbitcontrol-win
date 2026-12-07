@@ -155,6 +155,9 @@ pub fn build_session_config(
         relay_grant: Some(grant),
         password: params.password.clone(),
         watch_only: params.watch_only,
+        // 单会话架构：不出站剪贴板焦点门控（None = core 沿用原单会话行为；
+        // 1-to-N 多设备并发远控落地时再按焦点注入 ClipboardOutboundGate，见 win#29）
+        clipboard_outbound_gate: None,
         width: 0,
         height: 0,
         fps: params.fps,
@@ -201,6 +204,9 @@ pub fn build_direct_session_config(
         relay_grant: None,
         password: params.password.clone(),
         watch_only: params.watch_only,
+        // 单会话架构：不出站剪贴板焦点门控（None = core 沿用原单会话行为；
+        // 1-to-N 多设备并发远控落地时再按焦点注入 ClipboardOutboundGate，见 win#29）
+        clipboard_outbound_gate: None,
         width: 0,
         height: 0,
         fps: params.fps,
@@ -662,11 +668,13 @@ impl RemoteCursor {
         if self.width == 0 || self.height == 0 || self.width > 512 || self.height > 512 {
             return None;
         }
-        if rgba.len() != expected || rgba.chunks_exact(4).all(|px| px[3] == 0) {
+        if rgba.len() != expected || rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
             return None;
         }
         let bgra: Vec<u8> = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|px| [px[2], px[1], px[0], px[3]])
             .collect();
         Some(rc_win32core::cursor::CursorImage {

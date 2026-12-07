@@ -621,7 +621,7 @@ impl VtScreen {
                 CellWidth::Wide
                     if row
                         .get(col + 1)
-                        .map_or(true, |next| next.width != CellWidth::Continuation) =>
+                        .is_none_or(|next| next.width != CellWidth::Continuation) =>
                 {
                     row[col] = blank(row[col].style);
                 }
@@ -1096,9 +1096,9 @@ impl VtScreen {
                 2 => self.style.dim = true,
                 3 => self.style.italic = true,
                 4 => {
-                    self.style.underline = groups.get(i).map_or(true, |group| {
-                        group.len() < 2 || !matches!(group[1], 0 | 24 | 27)
-                    })
+                    self.style.underline = groups
+                        .get(i)
+                        .is_none_or(|group| group.len() < 2 || !matches!(group[1], 0 | 24 | 27))
                 }
                 5 | 6 | 8 => {} // 闪烁 / 隐藏：不影响静态显示
                 7 => self.style.inverse = true,
