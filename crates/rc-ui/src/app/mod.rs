@@ -145,8 +145,8 @@ pub struct App {
     connect_attempt_id: u64,
     /// 正在进行的信令连接取消开关。
     connect_cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// 最近一次会话连接参数 `(目标标识, 直连地址, 是否仅观看)`，供舞台重连与接管复用。
-    last_connect_target: Option<(String, Option<std::net::SocketAddr>, bool)>,
+    /// 最近一次会话连接参数 `(目标标识, 是否仅观看)`，供舞台重连与接管复用。
+    last_connect_target: Option<(String, bool)>,
     /// 最近一次发起会话是否为纯工具模式。
     last_connect_tools_only: bool,
     /// 「保持电脑唤醒状态」系统电源请求守卫与截止时刻。
@@ -754,7 +754,7 @@ impl App {
             }))?;
         }
         {
-            // 输入框：实时校验 9 位设备码或 ip:port 直连目标；回车统一提交连接。
+            // 输入框：仅接受 9 位设备码；回车统一提交连接。
             let sender = self.sender();
             let box_: TextBox = self.root.FindName("PeerCodeBox")?.cast()?;
             let connect: Control = self.root.FindName("ConnectPeerButton")?.cast()?;
@@ -763,7 +763,10 @@ impl App {
             box_.TextChanged(windows::UI::Xaml::Controls::TextChangedEventHandler::new(
                 move |_, _| {
                     let text = box_for_changed.Text().unwrap_or_default().to_string();
-                    let valid = rc_client_core::model::parse_connect_input(&text).is_ok();
+                    let valid = matches!(
+                        rc_client_core::model::parse_connect_input(&text),
+                        Ok(rc_client_core::model::ConnectTarget::DeviceId(_))
+                    );
                     let _ = connect_ref.SetIsEnabled(valid);
                     Ok(())
                 },
@@ -774,7 +777,7 @@ impl App {
                 if let Some(args) = args {
                     if args.Key()? == VirtualKey::Enter {
                         let text = box_for_key.Text().unwrap_or_default().to_string();
-                        if rc_client_core::model::parse_connect_input(&text).is_ok() {
+                        if !text.trim().is_empty() {
                             args.SetHandled(true)?;
                             let sender = sender.clone();
                             sender.send(Event::Click(Action::ConnectSubmit));
@@ -812,7 +815,6 @@ impl App {
         self.click("ClearLogButton", Action::ClearLog)?;
         self.switch_toggled("HudToggle", Action::HudToggled(true))?;
         self.switch_toggled("RefineToggle", Action::RefineToggled(true))?;
-        self.switch_toggled("EncryptToggle", Action::EncryptToggled(true))?;
         self.switch_toggled("LockOnExitToggle", Action::LockOnExitToggled(true))?;
         self.switch_toggled("HostSwitch", Action::HostToggle(true))?;
         self.switch_toggled("AutoStartToggle", Action::AutoStartToggled(true))?;
@@ -1971,11 +1973,10 @@ impl App {
         let events = self.sender();
         let signal_client = self.runtime.signal_client();
         // 先把两个值读出来：结构体字面量里的临时锁要活到整条语句结束，锁两次非重入互斥量会自己把自己锁死
-        let (allow_remote_assist, accept_mtls_lan, file_transfer_dir) = {
+        let (allow_remote_assist, file_transfer_dir) = {
             let prefs = self.prefs.lock().unwrap();
             (
                 prefs.allow_remote_assist,
-                prefs.default_encrypt_connection,
                 prefs
                     .file_transfer_dir
                     .as_deref()
@@ -1987,7 +1988,6 @@ impl App {
             password,
             allow_file_transfer: self.allow_file_transfer,
             allow_remote_assist,
-            accept_mtls_lan,
             file_transfer_dir,
             signal_client,
         };
@@ -2899,10 +2899,14 @@ impl App {
                     Ok(rc_client_core::model::ConnectTarget::DeviceId(digits)) => {
                         self.start_session(&digits)
                     }
-                    Ok(rc_client_core::model::ConnectTarget::Direct(addr)) => {
-                        self.start_direct_session(addr)
+                    Ok(rc_client_core::model::ConnectTarget::Direct(_)) | Err(_) => {
+                        let msg = rc_appcore::auth_text::ui_error_text(
+                            &rc_appcore::auth_text::validation_ui_error(
+                                "仅支持通过 9 位设备码建立 mTLS 加密连接",
+                            ),
+                        );
+                        self.label("AssistError", &msg)
                     }
-                    Err(_) => Ok(()),
                 }
             }
             Action::SessionDisconnect => {
@@ -3120,25 +3124,6 @@ impl App {
             }
             // 「静止画面无损文字锐化」：记进偏好，会话中当场开关（core v0.2.17）
             Action::RefineToggled(on) => self.on_refine_toggled(on),
-            // 安全 tab 的开关：写入偏好并落盘，成功后页内提示，失败把开关拨回原位
-            Action::EncryptToggled(on) => {
-                let saved = self.on_security_toggle(
-                    "EncryptToggle",
-                    |prefs| {
-                        prefs.apply_security_patch(rc_client_core::app_prefs::SecurityPrefsPatch {
-                            default_encrypt_connection: Some(on),
-                            ..Default::default()
-                        })
-                    },
-                    "已保存安全设置：新会话与被控端的局域网直连按新的加密设置生效",
-                )?;
-                if saved {
-                    // 被控端局域网直连监听是否强制 mTLS 跟着这个开关走
-                    let manager = self.auth.manager();
-                    let _ = self.host_rt.refresh_mtls(&manager, on);
-                }
-                Ok(())
-            }
             Action::LockOnExitToggled(on) => self
                 .on_security_toggle(
                     "LockOnExitToggle",

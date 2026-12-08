@@ -63,8 +63,6 @@ pub struct HostOptions {
     pub allow_file_transfer: bool,
     /// 是否允许非同账号的他人远程协助（`false` = 只允许同账号本人自控）。
     pub allow_remote_assist: bool,
-    /// 局域网直连监听是否强制 mTLS（与「默认开启加密连接」同一个开关）。
-    pub accept_mtls_lan: bool,
     /// 移动端/对端上传文件的默认接收目录。
     pub file_transfer_dir: Option<std::path::PathBuf>,
     /// 信令客户端句柄（core v0.2.6+：中继 → P2P 复探用）。
@@ -136,7 +134,6 @@ impl HostRuntime {
             password,
             allow_file_transfer,
             allow_remote_assist,
-            accept_mtls_lan,
             file_transfer_dir,
             signal_client,
         } = options;
@@ -161,7 +158,8 @@ impl HostRuntime {
             allow_assist_file_transfer: allow_file_transfer,
             owner_verifier,
             mtls_config: Some(mtls_config),
-            accept_mtls_lan,
+            // 全路径强制 mTLS 1.3
+            accept_mtls_lan: true,
             forbid_passwordless_auto_approve: false,
             file_transfer_dir,
             signal_client,
@@ -226,16 +224,12 @@ impl HostRuntime {
     }
 
     /// 设备证书续签后把新的 mTLS 束交给被控服务（会话中途换证书，不必重启被控服务）。
-    pub fn refresh_mtls(
-        &mut self,
-        manager: &AuthSessionManager,
-        accept_mtls_lan: bool,
-    ) -> Result<(), String> {
+    pub fn refresh_mtls(&mut self, manager: &AuthSessionManager) -> Result<(), String> {
         let Some(handle) = self.handle.as_ref() else {
             return Ok(());
         };
         let mtls_config = build_mtls(manager)?;
-        handle.set_mtls_config(Some(mtls_config), accept_mtls_lan);
+        handle.set_mtls_config(Some(mtls_config), true);
         Ok(())
     }
 
@@ -385,21 +379,26 @@ pub fn controller_mode_label(mode: &str) -> &'static str {
 
 /// mTLS 束（与主控连接共用一套设备证书链）。
 pub fn build_mtls(manager: &AuthSessionManager) -> Result<SessionMtlsBundle, String> {
+    let missing_err = |raw: &str| {
+        crate::auth_text::ui_error_text(&crate::auth_text::pki_cert_missing_ui_error(raw))
+    };
     let cfg = manager.server_config();
     let session = manager.current_session();
     let ca_cert_pem = cfg
         .ca_cert_pem
         .clone()
-        .ok_or_else(|| "服务器 CA 尚未锚定".to_string())?;
+        .ok_or_else(|| missing_err("服务器 CA 尚未锚定"))?;
     let cert_manager = manager.cert_manager();
     let (cert_pem, _) = cert_manager
         .load_device_cert()
-        .ok_or_else(|| "本机设备证书缺失".to_string())?;
-    let key_pem = cert_manager.tls_key_pem()?;
+        .ok_or_else(|| missing_err("本机设备证书缺失"))?;
+    let key_pem = cert_manager
+        .tls_key_pem()
+        .map_err(|err| missing_err(&err))?;
     let local_user_id = session
         .as_ref()
         .map(|s| s.user_id.clone())
-        .ok_or_else(|| "登录会话缺失".to_string())?;
+        .ok_or_else(|| missing_err("登录会话缺失"))?;
     Ok(SessionMtlsBundle {
         ca_cert_pem,
         cert_pem,

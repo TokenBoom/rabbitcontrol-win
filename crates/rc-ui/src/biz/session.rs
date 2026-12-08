@@ -45,8 +45,6 @@ pub struct ConnectParams {
     pub lan_direct_addrs: Vec<std::net::SocketAddr>,
     /// 信令客户端句柄（core v0.2.6+：P2P → 中继降级时用它重新申请中继）。
     pub signal_client: Option<std::sync::Arc<SignalClientHandle>>,
-    /// 是否开启端到端 mTLS / E2EE 加密（设置页「默认开启加密连接」）。
-    pub encrypt_connection: bool,
     /// 本端作为控制端的身份（core v0.2.8：被控端展示「谁在控制」）：设备码与设备名。
     /// 没拿到设备码（信令还没连上）时为 `None`，不上报。
     pub self_device_id: Option<String>,
@@ -75,30 +73,8 @@ fn build_mtls_and_signer(
     ),
     String,
 > {
-    let cfg = manager.server_config();
-    let session = manager.current_session();
-    let ca_cert_pem = cfg
-        .ca_cert_pem
-        .clone()
-        .ok_or_else(|| "服务器 CA 尚未锚定，请先在设置里重新探测保存".to_string())?;
+    let mtls_config = rc_appcore::host::build_mtls(manager)?;
     let cert_manager = manager.cert_manager();
-    let (cert_pem, _) = cert_manager
-        .load_device_cert()
-        .ok_or_else(|| "本机设备证书缺失，请重新登录以重新签发".to_string())?;
-    let key_pem = cert_manager.tls_key_pem()?;
-    let local_user_id = session
-        .as_ref()
-        .map(|s| s.user_id.clone())
-        .ok_or_else(|| "登录会话缺失，请重新登录".to_string())?;
-
-    let mtls_config = SessionMtlsBundle {
-        ca_cert_pem,
-        cert_pem,
-        key_pem,
-        local_user_id,
-        expected_peer_device_id: None,
-        expected_peer_user_id: None,
-    };
 
     let owner_signer = owner_grant
         .cloned()
@@ -110,12 +86,7 @@ fn build_mtls_and_signer(
 
 /// 组装 `UiSessionConfig`：凭据 + mTLS 束 + Owner 免密签名器。
 ///
-/// 语义对齐 iOS `SessionService.open`：
-/// - `encrypt_connection` 跟随设置页「默认开启加密连接」（服务端中继本身强制客户端证书，
-///   所以无论开关如何都要有设备证书）；
-/// - `mtls_config` 由设备证书 + 锚定 CA + 本账号 user_id 组装，
-///   `expected_peer_device_id` 留空由会话桥按 `grant.target_id` 填充；
-/// - `grant.owner_grant` 存在时构造 OwnerTicket 签名器（同账号免密）。
+/// 全路径无条件强制开启 mTLS 1.3，并校验目标为 9 位数字设备码。
 fn collect_lan_direct_candidates(params: &ConnectParams) -> Vec<std::net::SocketAddr> {
     if params.connection_mode == ConnectionMode::TcpRelay {
         return Vec::new();
@@ -139,9 +110,14 @@ pub fn build_session_config(
     grant: ConnectGrant,
     params: &ConnectParams,
 ) -> Result<UiSessionConfig, String> {
+    let target_device_id = grant.target_id.trim().to_string();
+    if target_device_id.len() != 9 || !target_device_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(rc_appcore::auth_text::ui_error_text(
+            &rc_appcore::auth_text::validation_ui_error("仅支持通过 9 位设备码建立 mTLS 加密连接"),
+        ));
+    }
     let (mtls_config, owner_signer) = build_mtls_and_signer(manager, grant.owner_grant.as_ref())?;
 
-    let target_device_id = grant.target_id.clone();
     let lan_direct_addrs = collect_lan_direct_candidates(params);
     let lan_direct_addr = lan_direct_addrs.first().copied();
     Ok(UiSessionConfig {
@@ -169,61 +145,13 @@ pub fn build_session_config(
         connection_mode: params.connection_mode,
         tools_only: params.tools_only,
         audio_enabled: !params.tools_only,
-        encrypt_connection: params.encrypt_connection,
+        encrypt_connection: true,
         mtls_config: Some(mtls_config),
         owner_grant: None,
         owner_signer,
         lan_direct_addr,
         lan_direct_addrs,
         force_relay: params.connection_mode == ConnectionMode::TcpRelay,
-        self_device_id: params.self_device_id.clone(),
-        self_device_name: params.self_device_name.clone(),
-        self_os: None,
-        still_refinement_enabled: params.still_refinement_enabled,
-        codec_selection_pref: params.codec_selection_pref,
-    })
-}
-
-/// 组装局域网/公网 `ip:port` 直连 `UiSessionConfig`（不经过信令中继授予，支持匿名或可选 mTLS）。
-pub fn build_direct_session_config(
-    manager: Option<&AuthSessionManager>,
-    addr: std::net::SocketAddr,
-    params: &ConnectParams,
-) -> Result<UiSessionConfig, String> {
-    let mtls_config = if params.encrypt_connection {
-        manager
-            .and_then(|mgr| build_mtls_and_signer(mgr, None).ok())
-            .map(|(mtls, _)| mtls)
-    } else {
-        None
-    };
-    Ok(UiSessionConfig {
-        signal_client: params.signal_client.clone(),
-        target_device_id: None,
-        connect_addr: addr,
-        relay_grant: None,
-        password: params.password.clone(),
-        watch_only: params.watch_only,
-        // 单会话架构：不出站剪贴板焦点门控（None = core 沿用原单会话行为；
-        // 1-to-N 多设备并发远控落地时再按焦点注入 ClipboardOutboundGate，见 win#29）
-        clipboard_outbound_gate: None,
-        width: 0,
-        height: 0,
-        fps: params.fps,
-        bitrate_bps: params.bitrate_bps,
-        prefer_hardware: true,
-        prefer_hardware_decode: true,
-        clipboard_enabled: true,
-        connection_mode: ConnectionMode::Auto,
-        tools_only: params.tools_only,
-        audio_enabled: !params.tools_only,
-        encrypt_connection: mtls_config.is_some(),
-        mtls_config,
-        owner_grant: None,
-        owner_signer: None,
-        lan_direct_addr: None,
-        lan_direct_addrs: Vec::new(),
-        force_relay: false,
         self_device_id: params.self_device_id.clone(),
         self_device_name: params.self_device_name.clone(),
         self_os: None,
@@ -2995,7 +2923,6 @@ mod tests {
             lan_direct: Some(v4.to_string()),
             lan_direct_addrs: vec![v4, v6],
             signal_client: None,
-            encrypt_connection: true,
             self_device_id: None,
             self_device_name: None,
             still_refinement_enabled: false,
@@ -3155,5 +3082,79 @@ mod tests {
             view_state_of(&make_display_config(1920, 1080, 60), &connecting),
             connecting
         );
+    }
+
+    fn test_auth_manager(tag: &str) -> (AuthSessionManager, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rc-win-sess-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cert = rc_client_core::cert_manager::CertManager::load_or_init(dir.clone())
+            .expect("证书初始化失败");
+        let cfg = rc_client_core::server_config::ServerConfig {
+            enabled: false,
+            server_host: String::new(),
+            signal_port: 21116,
+            relay_port: 21117,
+            api_port: 21118,
+            use_https: false,
+            ca_fingerprint_sha256: None,
+            ca_cert_pem: None,
+            server_auth_pubkey_hex: None,
+            device_key: String::new(),
+            cached_device_id: None,
+        };
+        let mgr = AuthSessionManager::new(cfg, dir.join("auth.json"), std::sync::Arc::new(cert));
+        (mgr, dir)
+    }
+
+    #[test]
+    fn build_session_config_rejects_non_nine_digit_target_with_validation_error() {
+        let (mgr, dir) = test_auth_manager("invalid-target");
+        let params = ConnectParams {
+            password: None,
+            watch_only: false,
+            bitrate_bps: 4_000_000,
+            fps: 60,
+            lan_direct: None,
+            lan_direct_addrs: Vec::new(),
+            signal_client: None,
+            self_device_id: None,
+            self_device_name: None,
+            still_refinement_enabled: false,
+            codec_selection_pref: CodecSelectionPref::Auto,
+            connection_mode: ConnectionMode::Auto,
+            tools_only: false,
+        };
+        let grant: ConnectGrant = serde_json::from_str(
+            r#"{
+                "session_id": "s-1",
+                "relay_addr": "127.0.0.1:21117",
+                "relay_token": "tok",
+                "target_id": "192.168.1.10:9901",
+                "peer_public_addr": null,
+                "peer_lan_addrs": [],
+                "local_udp_port": null,
+                "owner_grant": null,
+                "is_owner_connection": false
+            }"#,
+        )
+        .expect("测试 ConnectGrant 构造失败");
+        let err =
+            super::build_session_config(&mgr, grant, &params).expect_err("非 9 位目标应被拒绝");
+        let expected = rc_appcore::auth_text::ui_error_text(
+            &rc_appcore::auth_text::validation_ui_error("仅支持通过 9 位设备码建立 mTLS 加密连接"),
+        );
+        assert_eq!(err, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_mtls_returns_pki_cert_missing_text_when_ca_or_cert_absent() {
+        let (mgr, dir) = test_auth_manager("missing-cert");
+        let err = rc_appcore::host::build_mtls(&mgr).expect_err("缺证必须失败");
+        let expected = rc_appcore::auth_text::ui_error_text(
+            &rc_appcore::auth_text::pki_cert_missing_ui_error("服务器 CA 尚未锚定"),
+        );
+        assert_eq!(err, expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

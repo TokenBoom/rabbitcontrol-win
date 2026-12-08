@@ -812,7 +812,6 @@ impl Engine {
                 password,
                 allow_file_transfer: self.prefs.allow_assist_file_transfer,
                 allow_remote_assist: self.prefs.allow_remote_assist,
-                accept_mtls_lan: self.prefs.default_encrypt_connection,
                 file_transfer_dir: self.prefs.file_transfer_dir.as_deref().map(PathBuf::from),
                 signal_client: self.runtime.signal_client(),
             },

@@ -175,8 +175,6 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
         lan_direct: None,
         lan_direct_addrs: Vec::new(),
         signal_client: runtime.signal_client(),
-        // 探针自己登录签了设备证书：按默认设置走端到端加密
-        encrypt_connection: true,
         self_device_id: runtime.snapshot().and_then(|s| s.device_id),
         self_device_name: sess::local_device_name(),
         still_refinement_enabled: prefs.still_refinement_enabled,

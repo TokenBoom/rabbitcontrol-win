@@ -4,7 +4,6 @@ use super::{super::actions::*, super::App};
 use windows::core::Result;
 
 use std::{
-    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -873,51 +872,6 @@ impl App {
         self.launch_session_with_options(code, false, Some(true), false)
     }
 
-    /// 以 `ip:port` 直连目标发起会话（绕过信令中继授予，支持局域网或自定义端口直连）。
-    pub(crate) fn start_direct_session(&mut self, addr: SocketAddr) -> Result<()> {
-        self.pending_tool_tab = None;
-        if !self.logged_in {
-            self.label("AssistError", "请先登录。")?;
-            return Ok(());
-        }
-        let params = self.build_connect_params(None, None, false);
-        let addr_text = addr.to_string();
-        let (attempt_id, cancel) =
-            self.begin_connect_attempt(addr_text.clone(), Some(addr), params.watch_only, false);
-        let surface = self.prepare_session_window(&addr_text, "正在直连…", false)?;
-        let manager = self.auth.manager();
-        let events = self.sender();
-        thread::spawn(move || {
-            let result = if cancel.load(Ordering::Relaxed) {
-                Err("已取消连接".to_string())
-            } else {
-                sess::build_direct_session_config(Some(&manager), addr, &params)
-            };
-            let outcome = if cancel.load(Ordering::Relaxed) {
-                Err("已取消连接".to_string())
-            } else {
-                match result {
-                    Ok(cfg) => Ok(SessionHandle::spawn_with_surface(cfg, surface)),
-                    Err(err) => Err(err),
-                }
-            };
-            events.send(Event::SessionLaunched(
-                Box::new(SessionLaunchOutcome {
-                    result: outcome,
-                    target_id: addr_text.clone(),
-                    target_name: addr_text,
-                    takeover: false,
-                    attempt_id,
-                    tools_only: false,
-                    watch_only: params.watch_only,
-                }),
-                String::new(),
-                String::new(),
-            ));
-        });
-        Ok(())
-    }
-
     /// 针对目标设备打开工具面板（已有会话直接聚焦并切 Tab，否则先建纯工具后台会话并随时支持原地升级桌面）。
     pub(crate) fn start_tool_for_device(&mut self, code: &str, tab: u8) -> Result<()> {
         let same_running = self
@@ -1041,17 +995,10 @@ impl App {
                 .unwrap_or(false)
         });
         self.peer_watch_only = watch_only;
-        let (
-            bitrate_preset,
-            encrypt_connection,
-            still_refinement_enabled,
-            codec_selection_pref,
-            connection_mode,
-        ) = {
+        let (bitrate_preset, still_refinement_enabled, codec_selection_pref, connection_mode) = {
             let prefs = self.prefs.lock().unwrap();
             (
                 prefs.bitrate_preset.clone(),
-                prefs.default_encrypt_connection,
                 prefs.still_refinement_enabled,
                 prefs.codec_selection_pref,
                 prefs.connection_mode,
@@ -1074,7 +1021,6 @@ impl App {
             lan_direct,
             lan_direct_addrs,
             signal_client: self.runtime.signal_client(),
-            encrypt_connection,
             // core v0.2.8：告诉被控端是谁在控制（设备码 + 计算机名）
             self_device_id: self.runtime.snapshot().and_then(|s| s.device_id),
             self_device_name: sess::local_device_name(),
@@ -1088,7 +1034,6 @@ impl App {
     fn begin_connect_attempt(
         &mut self,
         target_id: String,
-        direct_addr: Option<SocketAddr>,
         watch_only: bool,
         tools_only: bool,
     ) -> (u64, Arc<AtomicBool>) {
@@ -1104,7 +1049,7 @@ impl App {
         self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
         let cancel = Arc::new(AtomicBool::new(false));
         self.connect_cancel_flag = Some(Arc::clone(&cancel));
-        self.last_connect_target = Some((target_id, direct_addr, watch_only));
+        self.last_connect_target = Some((target_id, watch_only));
         self.last_connect_tools_only = tools_only;
         self.session_ended_busy_controlled = false;
         self.session_seen_connected = false;
@@ -1178,7 +1123,7 @@ impl App {
             .map(|d| self.device_name_of(d))
             .unwrap_or_else(|| code.to_string());
         let (attempt_id, cancel) =
-            self.begin_connect_attempt(code.to_string(), None, params.watch_only, tools_only);
+            self.begin_connect_attempt(code.to_string(), params.watch_only, tools_only);
         let connecting_label = if takeover {
             "正在接管…"
         } else if tools_only {
@@ -1287,10 +1232,7 @@ impl App {
     pub(crate) fn trigger_stage_reconnect(&mut self, force_takeover: Option<bool>) -> Result<()> {
         let takeover =
             force_takeover.unwrap_or(self.session_preempted || self.session_ended_busy_controlled);
-        if let Some((target_id, direct_addr, watch_only)) = self.last_connect_target.clone() {
-            if let Some(addr) = direct_addr {
-                return self.start_direct_session(addr);
-            }
+        if let Some((target_id, watch_only)) = self.last_connect_target.clone() {
             return self.launch_session_with_options(
                 &target_id,
                 takeover,
@@ -1501,13 +1443,9 @@ impl App {
         let Some(current) = self.session.as_ref().map(|s| s.watch_only) else {
             return Ok(());
         };
-        let started_watch_only = self.last_connect_target.as_ref().is_some_and(|t| t.2);
+        let started_watch_only = self.last_connect_target.as_ref().is_some_and(|t| t.1);
         if current && started_watch_only {
-            if let Some((target_id, direct_addr, _)) = self.last_connect_target.clone() {
-                if direct_addr.is_some() {
-                    self.show_session_toast("直连仅观看会话不支持热切控制，请重新连接")?;
-                    return Ok(());
-                }
+            if let Some((target_id, _)) = self.last_connect_target.clone() {
                 self.show_session_toast("正在切换为控制模式重新连接…")?;
                 return self.launch_session_with_options(
                     &target_id,

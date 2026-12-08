@@ -30,6 +30,17 @@ pub fn validation_ui_error(raw: &str) -> UiError {
     )
 }
 
+/// 构造 mTLS 证书或 CA 缺失的结构化错误对象。
+pub fn pki_cert_missing_ui_error(raw: &str) -> UiError {
+    ui_error::resolve_ui_error(
+        codes::PKI_CERT_MISSING,
+        ErrorPlatform::Windows,
+        &[],
+        None,
+        Some(raw.to_string()),
+    )
+}
+
 /// 构造启动门禁认证失败的结构化错误对象。
 pub fn auth_gate_ui_error(raw: &str) -> UiError {
     let code = if raw.contains("修改密码") {
@@ -328,5 +339,24 @@ mod tests {
     #[test]
     fn resolves_non_empty_local_hostname() {
         assert!(!local_hostname().trim().is_empty());
+    }
+
+    #[test]
+    fn pki_cert_missing_and_validation_ui_errors_use_spec_codes() {
+        let missing = pki_cert_missing_ui_error("本机设备证书缺失");
+        assert_eq!(missing.code, codes::PKI_CERT_MISSING);
+        assert!(!ui_error_text(&missing).is_empty());
+
+        let invalid = validation_ui_error("仅支持通过 9 位设备码建立 mTLS 加密连接");
+        assert_eq!(invalid.code, codes::VALIDATION_INVALID_INPUT);
+        assert!(!ui_error_text(&invalid).is_empty());
+    }
+
+    #[test]
+    fn legacy_prefs_false_encrypt_deserializes_as_true() {
+        let json = r#"{"defaultEncryptConnection": false}"#;
+        let prefs: rc_client_core::app_prefs::AppPrefs =
+            serde_json::from_str(json).expect("旧版偏好 JSON 必须能反序列化");
+        assert!(prefs.default_encrypt_connection);
     }
 }

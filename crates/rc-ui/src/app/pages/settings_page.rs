@@ -147,9 +147,6 @@ impl App {
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("RefineToggle") {
             toggle.SetIsOn(prefs.still_refinement_enabled)?;
         }
-        if let Some(toggle) = self.find_opt::<ToggleSwitch>("EncryptToggle") {
-            toggle.SetIsOn(prefs.default_encrypt_connection)?;
-        }
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("LockOnExitToggle") {
             toggle.SetIsOn(prefs.lock_on_exit)?;
         }
@@ -533,11 +530,7 @@ impl App {
         match result {
             Ok(device_id) => {
                 // 被控服务留着的是旧证书的 mTLS 束：换成新的，在途会话不受影响
-                let accept_mtls_lan = self.prefs.lock().unwrap().default_encrypt_connection;
-                if let Err(err) = self
-                    .host_rt
-                    .refresh_mtls(&self.auth.manager(), accept_mtls_lan)
-                {
+                if let Err(err) = self.host_rt.refresh_mtls(&self.auth.manager()) {
                     return self.label(
                         "SecurityStatus",
                         &format!("设备证书续签成功，但被控服务更新证书失败：{err}"),

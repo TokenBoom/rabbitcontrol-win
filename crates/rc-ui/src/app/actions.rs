@@ -62,7 +62,6 @@ pub(crate) enum Action {
     HudToggled(bool),
     /// 「静止画面无损文字锐化」开关（设置页）：画面静止约半秒后把文字细节换成无损的。
     RefineToggled(bool),
-    EncryptToggled(bool),
     LockOnExitToggled(bool),
     ProbeServer,
     BannerDisconnect,
@@ -493,7 +492,6 @@ impl Action {
         match kind {
             Action::HudToggled(_) => Some(Action::HudToggled(on)),
             Action::RefineToggled(_) => Some(Action::RefineToggled(on)),
-            Action::EncryptToggled(_) => Some(Action::EncryptToggled(on)),
             Action::LockOnExitToggled(_) => Some(Action::LockOnExitToggled(on)),
             Action::HostToggle(_) => Some(Action::HostToggle(on)),
             Action::AutoStartToggled(_) => Some(Action::AutoStartToggled(on)),
@@ -521,7 +519,6 @@ impl Action {
             self,
             Action::HudToggled(_)
                 | Action::RefineToggled(_)
-                | Action::EncryptToggled(_)
                 | Action::LockOnExitToggled(_)
                 | Action::AssistToggled(_)
                 | Action::FileTransferToggled(_)
@@ -553,7 +550,6 @@ impl Action {
                 | Action::LockOnExitToggled(_)
                 | Action::HudToggled(_)
                 | Action::RefineToggled(_)
-                | Action::EncryptToggled(_)
                 | Action::AutoStartToggled(_)
                 | Action::QualityChanged
                 | Action::DefaultCodecPrefChanged
@@ -613,7 +609,6 @@ mod switch_tests {
     fn every_switch_action_carries_the_switch_state() {
         let cases: &[Action] = &[
             Action::HudToggled(true),
-            Action::EncryptToggled(true),
             Action::LockOnExitToggled(true),
             Action::HostToggle(true),
             Action::AutoStartToggled(true),
@@ -628,7 +623,6 @@ mod switch_tests {
                 matches!(
                     (kind, &on),
                     (Action::HudToggled(_), Action::HudToggled(true))
-                        | (Action::EncryptToggled(_), Action::EncryptToggled(true))
                         | (
                             Action::LockOnExitToggled(_),
                             Action::LockOnExitToggled(true)
@@ -647,7 +641,6 @@ mod switch_tests {
                 matches!(
                     (kind, &off),
                     (Action::HudToggled(_), Action::HudToggled(false))
-                        | (Action::EncryptToggled(_), Action::EncryptToggled(false))
                         | (
                             Action::LockOnExitToggled(_),
                             Action::LockOnExitToggled(false)
@@ -772,7 +765,6 @@ mod switch_tests {
     fn only_instant_toggles_pass_the_busy_gate() {
         for light in [
             Action::HudToggled(true),
-            Action::EncryptToggled(false),
             Action::LockOnExitToggled(true),
             Action::AssistToggled(false),
             Action::FileTransferToggled(true),

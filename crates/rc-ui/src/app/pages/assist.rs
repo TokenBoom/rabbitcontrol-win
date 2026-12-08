@@ -16,7 +16,7 @@ use crate::biz::history;
 use crate::ui::widgets;
 
 impl App {
-    /// 「连接」按钮能不能点：接受 9 位设备码或 `ip:port` 直连目标。
+    /// 「连接」按钮能不能点：仅接受 9 位设备码。
     ///
     /// `force` = 把视觉状态重新推一遍，防止自定义模板首屏禁用态未进入 `Disabled`。
     pub(crate) fn sync_connect_enabled(&self, force: bool) -> Result<()> {
@@ -25,7 +25,10 @@ impl App {
             .and_then(|box_| box_.Text().ok())
             .map(|t| t.to_string())
             .unwrap_or_default();
-        let enabled = rc_client_core::model::parse_connect_input(&text).is_ok();
+        let enabled = matches!(
+            rc_client_core::model::parse_connect_input(&text),
+            Ok(rc_client_core::model::ConnectTarget::DeviceId(_))
+        );
         let connect: Control = self.find("ConnectPeerButton")?;
         connect.SetIsEnabled(enabled)?;
         if force {

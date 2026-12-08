@@ -80,6 +80,10 @@ jobs:
         run: cargo build --locked --release -p rc-ui -p rc-daemon -p rc-host-win
         shell: pwsh
 
+      - name: Verify zero dev private key in release binaries
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/check-release-no-dev-key.ps1
+        shell: pwsh
+
       - name: Stage dist and generate SHA256 checksum
         shell: pwsh
         run: |

@@ -26,6 +26,10 @@ try {
     if (-not (Test-Path $daemon)) { throw "未找到产物 $daemon（开机自启服务）" }
     if (-not (Test-Path $agent)) { throw "未找到产物 $agent（后台被控进程）" }
 
+    Write-Host "==> 校验构建产物零仓库开发私钥残留"
+    & (Join-Path $PSScriptRoot "check-release-no-dev-key.ps1") -Binaries @($launcher, $exe, $agent, $daemon)
+    if ($LASTEXITCODE -ne 0) { throw "开发私钥零残留门禁失败" }
+
     # 主程序是图形程序，终端里跑 --version 的输出收不进变量：版本直接从工作区清单读
     $version = (Select-String -Path (Join-Path $repoRoot "Cargo.toml") -Pattern '^\s*version\s*=\s*"([^"]+)"' |
         Select-Object -First 1).Matches.Groups[1].Value

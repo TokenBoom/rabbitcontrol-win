@@ -17,7 +17,7 @@ use super::chrome::Modal;
 
 /// 锁定期间禁用的控件：设置页的开关与输入、本设备卡片上和验证有关的控件。
 /// 日志的「打开目录 / 导出 / 清空」不在其中——它们不改设置。
-const LOCKED_CONTROLS: [&str; 28] = [
+const LOCKED_CONTROLS: [&str; 27] = [
     "HostSwitch",
     "AssistRotateCode",
     "AssistVerifySettings",
@@ -29,7 +29,6 @@ const LOCKED_CONTROLS: [&str; 28] = [
     "AssistToggle",
     "FileTransferToggle",
     "LockOnExitToggle",
-    "EncryptToggle",
     "HudToggle",
     "RefineToggle",
     "AutoStartToggle",
