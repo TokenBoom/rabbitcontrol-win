@@ -509,11 +509,11 @@
           <TextBlock Text="加密通道：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
           <TextBlock x:Name="PopNetChannel" Grid.Column="1" Text="--" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
         </Grid>
-        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <Grid x:Name="PopNetRemoteIpRow" ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <TextBlock Text="被控端 IP：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
           <TextBlock x:Name="PopNetRemoteIp" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
         </Grid>
-        <Grid ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <Grid x:Name="PopNetLocalIpRow" ColumnSpacing="8"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <TextBlock Text="控制端 IP：" FontSize="12" Foreground="{ThemeResource DarkText3Brush}"/>
           <TextBlock x:Name="PopNetLocalIp" Grid.Column="1" Text="--" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}"/>
         </Grid>

@@ -1391,6 +1391,9 @@ pub struct NetworkPopoverModel {
     pub bitrate_text: String,
     pub loss_text: String,
     pub channel_text: String,
+    /// 是否展示「被控端 / 控制端 IP」两行：仅直连（UDP LAN / UDP P2P / TCP P2P）展示，
+    /// mTLS 中继（`TCP Relay`）时隐藏——对齐 macOS v0.2.63（macos#23 / win#33）的隐私策略。
+    pub show_ip_rows: bool,
     pub remote_ip_text: String,
     pub local_ip_text: String,
     pub self_nat_text: String,
@@ -1473,7 +1476,10 @@ pub fn build_network_popover_model(
         ),
     };
     let tag = codec_hud_tag(quality.codec.as_deref());
+    // 中继走服务端转发，两端 IP 本就互不可达且属隐私信息：中继时收起 IP 两行（win#33 对齐 macOS）
+    let show_ip_rows = !transport.contains("Relay");
     NetworkPopoverModel {
+        show_ip_rows,
         level,
         rtt_text: rtt
             .filter(|v| v.is_finite())
@@ -2779,6 +2785,31 @@ mod tests {
             normalize_shortcut_signature(1 | 2, "Escape"),
             "ctrl+shift+escape"
         );
+        // 直连展示 IP 两行；中继（TCP Relay）按隐私策略收起（win#33 对齐 macOS v0.2.63）
+        assert!(model.show_ip_rows);
+    }
+
+    #[test]
+    fn network_popover_hides_ip_rows_on_relay_and_shows_on_direct() {
+        let q = QualityState::default();
+        let view_for = |transport: &str| SessionView::Negotiated {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            backend: "mf+d3d11".into(),
+            transport: transport.into(),
+            mtls_active: true,
+            watch_only: false,
+            local_ip: Some("192.168.1.10".into()),
+            remote_ip: Some("192.168.1.20".into()),
+            peer_cert_fingerprint: None,
+        };
+        let relay = build_network_popover_model(&view_for("TCP Relay"), None, &q, None, true);
+        assert!(!relay.show_ip_rows, "中继时应收起 IP 两行");
+        for direct in ["UDP P2P", "TCP P2P", "UDP LAN"] {
+            let model = build_network_popover_model(&view_for(direct), None, &q, None, true);
+            assert!(model.show_ip_rows, "{direct} 是直连，应展示 IP 两行");
+        }
     }
 
     #[test]

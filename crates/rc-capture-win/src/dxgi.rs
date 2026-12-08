@@ -89,7 +89,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
@@ -979,7 +979,7 @@ impl DxgiBackend {
             // 视频处理器上的状态，换过去、转完立刻换回来，下一帧视频不受影响
             converter.context.VideoProcessorSetOutputColorSpace1(
                 &converter.processor,
-                DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
             );
             let blit = blt_into(converter, &still.view, self.last_overlay.as_ref());
             converter.context.VideoProcessorSetOutputColorSpace1(
@@ -1131,7 +1131,7 @@ pub(crate) unsafe fn create_converter(
     context.VideoProcessorSetStreamColorSpace1(
         &processor,
         0,
-        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
     );
     context.VideoProcessorSetOutputColorSpace1(
         &processor,
@@ -1451,7 +1451,7 @@ pub fn still_snapshot_self_check() -> std::result::Result<[[u8; 3]; 2], String> 
     unsafe {
         converter.context.VideoProcessorSetOutputColorSpace1(
             &converter.processor,
-            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
         );
     }
     blt_into(&converter, &view, None).map_err(|e| e.to_string())?;
@@ -1640,7 +1640,7 @@ fn blt_into(
             context.VideoProcessorSetStreamColorSpace1(
                 processor,
                 POINTER_STREAM,
-                DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
             );
             context.VideoProcessorSetStreamAutoProcessingMode(
                 processor,

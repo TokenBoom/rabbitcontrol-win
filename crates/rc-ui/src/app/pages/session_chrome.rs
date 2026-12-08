@@ -803,6 +803,9 @@ impl App {
         self.label("PopNetBitrate", &model.bitrate_text)?;
         self.label("PopNetLoss", &model.loss_text)?;
         self.label("PopNetChannel", &model.channel_text)?;
+        // IP 两行仅直连展示；mTLS 中继时两端互不可达，按隐私策略收起（win#33 对齐 macOS v0.2.63）
+        self.set_visible("PopNetRemoteIpRow", model.show_ip_rows)?;
+        self.set_visible("PopNetLocalIpRow", model.show_ip_rows)?;
         self.label("PopNetRemoteIp", &model.remote_ip_text)?;
         self.label("PopNetLocalIp", &model.local_ip_text)?;
         self.label("PopNetSelfNat", &model.self_nat_text)?;
