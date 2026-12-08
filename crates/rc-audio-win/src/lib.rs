@@ -27,12 +27,12 @@ mod process_loopback;
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    eConsole, eRender, IAudioClient, IAudioClient3, IAudioRenderClient, IMMDeviceEnumerator,
+    MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 
 /// WASAPI 共享模式播放器（push 驱动泵送，无独立泵线程）。
 ///
@@ -83,38 +83,15 @@ impl WasapiPlayer {
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| format!("激活 AudioClient 失败：{e}"))?;
 
-        let channels = channels.max(1);
-        let write_format = WAVEFORMATEX {
-            wFormatTag: WAVE_FORMAT_PCM as u16,
-            nChannels: u16::from(channels),
-            nSamplesPerSec: sample_rate,
-            wBitsPerSample: 16,
-            nBlockAlign: u16::from(channels) * 2,
-            nAvgBytesPerSec: sample_rate * u32::from(channels) * 2,
-            cbSize: 0,
-        };
-        let autoconv = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-        let init = client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            autoconv,
-            0,
-            0,
-            &write_format,
-            None,
-        );
-        let (is_float, device_rate, device_channels) = match init {
-            Ok(()) => (false, sample_rate, u16::from(channels)),
-            Err(_) => {
-                // 回退：设备 mix 格式（float32）+ 手动 i16→f32 与最近邻重采样
-                let mix = client
-                    .GetMixFormat()
-                    .map_err(|e| format!("GetMixFormat 失败：{e}"))?;
-                let (rate, ch, float) = probe_mix_format(mix);
-                client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix, None)
-                    .map_err(|e| format!("mix 格式初始化失败：{e}"))?;
-                (float, rate, ch)
+        let low_latency_pref = rc_appcore::perf_flags::PerfFlags::from_env().audio_low_latency;
+        let (is_float, device_rate, device_channels) = if low_latency_pref {
+            if let Some(res) = unsafe { try_init_low_latency_stream(&client) } {
+                res
+            } else {
+                init_standard_stream(&client, sample_rate, channels)?
             }
+        } else {
+            init_standard_stream(&client, sample_rate, channels)?
         };
 
         let render: IAudioRenderClient = client
@@ -146,6 +123,80 @@ unsafe fn probe_mix_format(fmt: *const WAVEFORMATEX) -> (u32, u16, bool) {
     let float = f.wFormatTag == WAVE_FORMAT_IEEE_FLOAT as u16
         || (f.wFormatTag == WAVE_FORMAT_EXTENSIBLE_VAL as u16 && f.wBitsPerSample == 32);
     (f.nSamplesPerSec, f.nChannels, float)
+}
+
+unsafe fn try_init_low_latency_stream(client: &IAudioClient) -> Option<(bool, u32, u16)> {
+    use windows::core::Interface;
+
+    let client3: IAudioClient3 = client.cast().ok()?;
+    let mix = client.GetMixFormat().ok()?;
+    let (rate, ch, float) = probe_mix_format(mix);
+    let mut default_frames = 0u32;
+    let mut fundamental_frames = 0u32;
+    let mut min_frames = 0u32;
+    let mut max_frames = 0u32;
+    let period_res = client3.GetSharedModeEnginePeriod(
+        mix,
+        &mut default_frames,
+        &mut fundamental_frames,
+        &mut min_frames,
+        &mut max_frames,
+    );
+    let init_res = if period_res.is_ok() && min_frames > 0 {
+        client3.InitializeSharedAudioStream(0, min_frames, mix, None)
+    } else {
+        CoTaskMemFree(Some(mix.cast()));
+        return None;
+    };
+    CoTaskMemFree(Some(mix.cast()));
+    if let Err(err) = init_res {
+        tracing::debug!("[audio] IAudioClient3 低延迟流初始化失败，回退普通共享模式：{err}");
+        return None;
+    }
+    let period_ms = f64::from(min_frames) * 1000.0 / f64::from(rate.max(1));
+    tracing::info!(
+        "[audio] 已启用 WASAPI IAudioClient3 低延迟共享播放：周期 {min_frames} 帧（约 {period_ms:.2} ms @ {rate} Hz）"
+    );
+    Some((float, rate, ch))
+}
+
+unsafe fn init_standard_stream(
+    client: &IAudioClient,
+    sample_rate: u32,
+    channels: u8,
+) -> std::result::Result<(bool, u32, u16), String> {
+    let channels = channels.max(1);
+    let write_format = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: u16::from(channels),
+        nSamplesPerSec: sample_rate,
+        wBitsPerSample: 16,
+        nBlockAlign: u16::from(channels) * 2,
+        nAvgBytesPerSec: sample_rate * u32::from(channels) * 2,
+        cbSize: 0,
+    };
+    let autoconv = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    let init = client.Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        autoconv,
+        0,
+        0,
+        &write_format,
+        None,
+    );
+    match init {
+        Ok(()) => Ok((false, sample_rate, u16::from(channels))),
+        Err(_) => {
+            let mix = client
+                .GetMixFormat()
+                .map_err(|e| format!("GetMixFormat 失败：{e}"))?;
+            let (rate, ch, float) = probe_mix_format(mix);
+            let res = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, mix, None);
+            CoTaskMemFree(Some(mix.cast()));
+            res.map_err(|e| format!("mix 格式初始化失败：{e}"))?;
+            Ok((float, rate, ch))
+        }
+    }
 }
 
 /// `WAVE_FORMAT_EXTENSIBLE`（Multimedia 模块，u32 常量）。

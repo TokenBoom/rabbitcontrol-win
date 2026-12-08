@@ -28,6 +28,7 @@ pub mod dxgi;
 pub mod probe;
 pub mod wgc;
 
+mod csc;
 mod dirty;
 
 pub use displays::{

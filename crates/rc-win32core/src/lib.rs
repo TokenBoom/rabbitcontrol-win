@@ -12,9 +12,9 @@
 //!   会话锁屏 `WTS_SESSION_LOCK`）只通过窗口消息派发。本类型提供隐藏
 //!   消息窗口与专用消息泵线程，各后端以订阅方式接入，而不是各自创建
 //!   隐藏窗口。
-//! - **线程 QoS** [`promote_current_thread_qos`]：采集/编码/渲染线程经
-//!   MMCSS（`AvSetMmThreadCharacteristics`，"Pro Audio"/"Playback" 类别）
-//!   注册，获得比普通优先级更稳定的调度延迟。
+//! - **线程 QoS** [`promote_current_thread_qos`] / [`promote_current_thread_audio`]：
+//!   采集/编码/渲染与音频线程经 MMCSS（`AvSetMmThreadCharacteristics`，
+//!   `"Games"` / `"Pro Audio"` 类别）注册，获得比普通优先级更稳定的调度延迟。**已实现**。
 //! - **电源与桌面状态** [`power`]：[`PowerRequest`]（被控会话期间用
 //!   `PowerSetRequest` 阻止系统休眠/关屏导致采集中断）、显示器熄屏状态与
 //!   唤醒、锁屏查询与锁定桌面。**已实现**。
@@ -28,8 +28,8 @@
 //!
 //! # 当前状态
 //!
-//! [`ComApartment`]、[`mf`]、[`power`]、[`net`]、[`sysinfo`]、[`thread`]、[`cursor`] 已实现；
-//! [`MessageWindow`] 与 MMCSS 线程 QoS（[`promote_current_thread_qos`]）仍是骨架占位。
+//! [`ComApartment`]、[`mf`]、[`power`]、[`net`]、[`sysinfo`]、[`thread`]、[`cursor`]、[`qos`] 已实现；
+//! [`MessageWindow`] 仍是骨架占位。
 //! unsafe 策略：crate 级 `deny(unsafe_code)`，FFI 边界模块
 //! （`com`/`cursor`/`mf`/`power`/`net`/`sysinfo`）定点 `allow` 并在模块头注明安全不变量。
 
@@ -45,6 +45,7 @@ pub mod net;
 pub mod net_monitor;
 pub mod power;
 pub mod privacy_curtain;
+mod qos;
 pub mod sysinfo;
 pub mod thread;
 pub mod timer;
@@ -53,9 +54,11 @@ pub use com::ApartmentModel;
 pub use com::ComApartment;
 pub use power::{
     display_is_asleep, lock_workstation, screen_is_locked, wake_display_if_asleep, PowerRequest,
+    PowerThrottlingGuard,
 };
+pub use qos::{promote_current_thread_audio, promote_current_thread_qos};
 pub use thread::{per_call_ms, thread_cpu_time, ThreadWork};
-pub use timer::{enable_high_res_timer, HighResTimerGuard};
+pub use timer::{enable_high_res_timer, precise_wait_until, HighResTimerGuard};
 
 /// 宽字符（UTF-16）缓冲转 Rust 字符串，按首个 NUL 截断。
 ///
@@ -94,17 +97,7 @@ impl MessageWindow {
     }
 }
 
-/// 提升当前线程调度质量（MMCSS）。
-///
-/// 采集、编码、渲染线程在启动时调用一次即可。
-/// TODO: `AvSetMmThreadCharacteristicsW("Pro Audio")`，句柄线程退出前
-/// `AvRevertMmThreadCharacteristics`。
-pub fn promote_current_thread_qos() {}
-
 /// 主机单调时钟（微秒），采集帧时间戳与管线时钟的统一基准。
-///
-/// TODO: `QueryPerformanceCounter`/`QueryPerformanceFrequency`（启动时缓存
-/// 频率倒数避免每次除法）。骨架期以进程内单调时钟代替。
 pub fn host_time_us() -> u64 {
     use std::sync::OnceLock;
     use std::time::Instant;

@@ -27,16 +27,20 @@
 #![deny(missing_docs)]
 #![allow(unsafe_code)] // FFI 边界
 
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+pub mod hud;
 
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use hud::{HudOverlay, HudState};
+use rc_appcore::perf_flags::{PerfFlags, PresentModePref};
 use rc_capture::FrameTexture;
 use rc_d3d11::SharedDevice;
 use rc_decode::DecodedFrame;
 use rc_render::{RenderDiagCounters, Renderer, StillTilePatch};
 use rc_types::{Error, PixelFormat, Rect, Result, Timestamp};
 use windows::core::Interface;
-use windows::Win32::Foundation::{FALSE, RECT};
+use windows::Win32::Foundation::{CloseHandle, BOOL, FALSE, HANDLE, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -56,9 +60,13 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGISwapChain1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain2, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
 };
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
 
 /// 全屏三角形：三个顶点 (-1,-1)、(3,-1)、(-1,3)，盖住整个渲染目标（多出的部分在屏外）。
 ///
@@ -338,6 +346,98 @@ struct StillLayer {
     needs_clear: bool,
 }
 
+/// 渲染表面目标：用于窗口模式与沉浸全屏模式间热切换交换链。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceTarget {
+    /// XAML 组合交换链原始 COM 指针。
+    Panel(usize),
+    /// 独立顶层 Win32 窗口句柄及物理像素尺寸。
+    Hwnd {
+        /// 原生 HWND 值。
+        hwnd: usize,
+        /// 物理像素宽。
+        width: u32,
+        /// 物理像素高。
+        height: u32,
+    },
+}
+
+/// 会话渲染控制句柄：由 UI 线程下发目标切换与 HUD 状态更新，渲染线程异步消费。
+#[derive(Debug, Default)]
+pub struct RenderControl {
+    pending_target: Mutex<Option<SurfaceTarget>>,
+    hud: Arc<HudState>,
+}
+
+impl RenderControl {
+    /// 请求切换呈现表面；渲染线程将在下一帧或重画前安全执行切换。
+    pub fn request_retarget(&self, target: SurfaceTarget) {
+        if let Ok(mut slot) = self.pending_target.lock() {
+            *slot = Some(target);
+        }
+    }
+
+    /// 清除尚未消费的切换请求，避免旧请求串入新会话。
+    pub fn clear_pending_retarget(&self) {
+        if let Ok(mut slot) = self.pending_target.lock() {
+            *slot = None;
+        }
+    }
+
+    /// 取走挂起的表面切换请求。
+    fn take_pending_retarget(&self) -> Option<SurfaceTarget> {
+        self.pending_target
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    /// 获取关联的自绘 HUD 状态句柄。
+    pub fn hud(&self) -> &Arc<HudState> {
+        &self.hud
+    }
+}
+
+static ACTIVE_RENDER_CONTROL: OnceLock<Arc<RenderControl>> = OnceLock::new();
+
+/// 获取进程级活跃会话渲染控制句柄，供界面层在不改动核心抽象的前提下下发切换与 HUD 更新。
+pub fn active_render_control() -> Arc<RenderControl> {
+    Arc::clone(ACTIVE_RENDER_CONTROL.get_or_init(|| Arc::new(RenderControl::default())))
+}
+
+struct SwapchainOutcome {
+    swapchain: IDXGISwapChain1,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    tearing: bool,
+    waitable: Option<HANDLE>,
+}
+
+/// 探测当前适配器与工厂是否支持无垂直同步撕裂呈现，结果进程级缓存。
+pub fn supports_allow_tearing(device: &ID3D11Device) -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let Ok(dxgi) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() else {
+            return false;
+        };
+        let Ok(adapter) = (unsafe { dxgi.GetAdapter() }) else {
+            return false;
+        };
+        let Ok(factory) = (unsafe { adapter.GetParent::<IDXGIFactory5>() }) else {
+            return false;
+        };
+        let mut allow: BOOL = FALSE;
+        let ok = unsafe {
+            factory.CheckFeatureSupport(
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                (&mut allow as *mut BOOL).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            )
+        }
+        .is_ok();
+        ok && allow.as_bool()
+    })
+}
+
 /// 缓存解码纹理环槽位的着色器视图上限（覆盖单倍及重建过渡槽位）。
 const SRV_CACHE_CAP: usize = 8;
 
@@ -345,6 +445,9 @@ const SRV_CACHE_CAP: usize = 8;
 pub struct RendererWin {
     shared: Arc<SharedDevice>,
     swapchain: IDXGISwapChain1,
+    swapchain_flags: DXGI_SWAP_CHAIN_FLAG,
+    tearing_enabled: bool,
+    waitable: Option<HANDLE>,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     /// 后台缓冲的渲染目标视图；`resize` 期间（ResizeBuffers 前后）短暂为 `None`。
@@ -371,12 +474,22 @@ pub struct RendererWin {
     blank: ID3D11ShaderResourceView,
     /// 渲染层无锁诊断计数器（core v0.2.26：1 秒帧级对账调试日志）。
     diag: Arc<RenderDiagCounters>,
+    control: Arc<RenderControl>,
+    hud_overlay: HudOverlay,
     /// 单抽头的像素着色器（不带足迹滤波），供实测用例与它对照。
     #[cfg(test)]
     ps_single_tap: ID3D11PixelShader,
     /// 绘制时强制走单抽头着色器；只有实测用例打开。
     #[cfg(test)]
     force_single_tap: bool,
+}
+
+impl Drop for RendererWin {
+    fn drop(&mut self) {
+        if let Some(handle) = self.waitable.take() {
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
 }
 
 unsafe impl Send for RendererWin {}
@@ -390,17 +503,18 @@ impl RendererWin {
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
         let device = shared.device();
 
-        let swapchain = match swapchain_raw {
+        let outcome = match swapchain_raw {
             Some(ptr) => {
                 let raw = ptr as *mut core::ffi::c_void;
-                unsafe { IDXGISwapChain1::from_raw_borrowed(&raw) }
+                let swapchain = unsafe { IDXGISwapChain1::from_raw_borrowed(&raw) }
                     .ok_or_else(|| Error::InvalidConfig("交换链指针无效".into()))?
-                    .clone()
+                    .clone();
+                inspect_external_swapchain(swapchain)
             }
             None => create_composition_swapchain(&device, 640, 360)?,
         };
 
-        Self::from_swapchain(shared, swapchain)
+        Self::from_outcome(shared, outcome)
     }
 
     /// 为指定原生 Win32 窗口创建关联的 HWND 交换链与渲染器。
@@ -408,16 +522,16 @@ impl RendererWin {
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
         let device = shared.device();
         let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
-        let swapchain = create_hwnd_swapchain(&device, hwnd, width.max(1), height.max(1))?;
-        Self::from_swapchain(shared, swapchain)
+        let outcome = create_hwnd_swapchain(&device, hwnd, width.max(1), height.max(1))?;
+        Self::from_outcome(shared, outcome)
     }
 
-    fn from_swapchain(shared: Arc<SharedDevice>, swapchain: IDXGISwapChain1) -> Result<Self> {
+    fn from_outcome(shared: Arc<SharedDevice>, outcome: SwapchainOutcome) -> Result<Self> {
         let device = shared.device();
         let context = shared.context();
 
-        let swap_size = swapchain_size_of(&swapchain);
-        let rtv = Some(create_backbuffer_rtv(&device, &swapchain)?);
+        let swap_size = swapchain_size_of(&outcome.swapchain);
+        let rtv = Some(create_backbuffer_rtv(&device, &outcome.swapchain)?);
         let vs = compile_vs(&device)?;
         let ps = compile_ps(&device, PS_NV12_SRC)?;
         let ps_still = compile_ps(&device, PS_NV12_STILL_SRC)?;
@@ -426,10 +540,14 @@ impl RendererWin {
         let sampler = create_sampler(&device)?;
         let blank = create_blank_srv(&device)?;
         let (blend_state, raster_state) = create_render_states(&device);
+        let vsync = matches!(PerfFlags::from_env().present_mode, PresentModePref::Vsync);
 
         let r = Self {
             shared,
-            swapchain,
+            swapchain: outcome.swapchain,
+            swapchain_flags: outcome.flags,
+            tearing_enabled: outcome.tearing,
+            waitable: outcome.waitable,
             device: device.clone(),
             context,
             rtv,
@@ -439,7 +557,7 @@ impl RendererWin {
             sampler,
             blend_state,
             raster_state,
-            vsync: false,
+            vsync,
             video_size: (0, 0),
             swap_size,
             srv_cache: Vec::with_capacity(SRV_CACHE_CAP),
@@ -448,6 +566,8 @@ impl RendererWin {
             still: None,
             blank,
             diag: Arc::new(RenderDiagCounters::default()),
+            control: active_render_control(),
+            hud_overlay: HudOverlay::new(),
             #[cfg(test)]
             ps_single_tap,
             #[cfg(test)]
@@ -458,6 +578,64 @@ impl RendererWin {
             r.setup_states();
         }
         Ok(r)
+    }
+
+    /// 热切换呈现目标（可在 `Panel` 与独立 `HWND` 间无缝切换且复用当前设备与最后一帧）。
+    pub fn retarget(&mut self, target: SurfaceTarget) -> Result<()> {
+        let shared = Arc::clone(&self.shared);
+        let _render_guard = shared.lock_render();
+        self.retarget_locked(target)
+    }
+
+    fn retarget_locked(&mut self, target: SurfaceTarget) -> Result<()> {
+        // 切换交换链前必须释放后台缓冲与上下文绑定，避免 DXGI 拒绝重建。
+        unsafe { self.context.OMSetRenderTargets(None, None) };
+        self.rtv = None;
+        if let Some(handle) = self.waitable.take() {
+            let _ = unsafe { CloseHandle(handle) };
+        }
+
+        let outcome = match target {
+            SurfaceTarget::Panel(ptr) => {
+                let raw = ptr as *mut core::ffi::c_void;
+                let swapchain = unsafe { IDXGISwapChain1::from_raw_borrowed(&raw) }
+                    .ok_or_else(|| Error::InvalidConfig("目标面板交换链指针无效".into()))?
+                    .clone();
+                inspect_external_swapchain(swapchain)
+            }
+            SurfaceTarget::Hwnd {
+                hwnd,
+                width,
+                height,
+            } => {
+                let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+                create_hwnd_swapchain(&self.device, hwnd, width.max(1), height.max(1))?
+            }
+        };
+
+        self.swap_size = swapchain_size_of(&outcome.swapchain);
+        self.rtv = Some(create_backbuffer_rtv(&self.device, &outcome.swapchain)?);
+        self.swapchain = outcome.swapchain;
+        self.swapchain_flags = outcome.flags;
+        self.tearing_enabled = outcome.tearing;
+        self.waitable = outcome.waitable;
+        tracing::info!(
+            "[render] 呈现目标已切换：size={}x{} tearing={} waitable={}",
+            self.swap_size.0,
+            self.swap_size.1,
+            self.tearing_enabled,
+            self.waitable.is_some()
+        );
+        Ok(())
+    }
+
+    fn apply_pending_retarget(&mut self) {
+        let Some(target) = self.control.take_pending_retarget() else {
+            return;
+        };
+        if let Err(err) = self.retarget_locked(target) {
+            tracing::warn!("[render] 热切换呈现目标失败：{err}");
+        }
     }
 
     /// 让绘制走单抽头着色器（改动之前的纯双线性路径），供实测用例对照。
@@ -616,24 +794,41 @@ impl RendererWin {
 
     /// 画一笔并呈现。
     fn composite(
-        &self,
+        &mut self,
         srvs: &[ID3D11ShaderResourceView; 3],
         with_still: bool,
         clear: bool,
+        nonblocking_wait: bool,
     ) -> Result<()> {
-        let Some(rtv) = self.rtv.as_ref() else {
+        let Some(rtv) = self.rtv.as_ref().cloned() else {
             self.diag.no_drawable_drops.fetch_add(1, Ordering::Relaxed);
             return Err(Error::InvalidFrame(
                 "渲染目标未就绪（交换链正在调整尺寸）".into(),
             ));
         };
-        self.draw(rtv, srvs, with_still, clear);
-        let interval = if self.vsync { 1u32 } else { 0u32 };
-        // SAFETY: 交换链有效
-        let present_result = unsafe {
-            self.swapchain
-                .Present(interval, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+        if let Some(handle) = self.waitable {
+            let timeout_ms = if nonblocking_wait { 1 } else { 8 };
+            let wait = unsafe { WaitForSingleObjectEx(handle, timeout_ms, false) };
+            if wait == WAIT_TIMEOUT {
+                self.diag.no_drawable_drops.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+        }
+        self.draw(&rtv, srvs, with_still, clear);
+        self.hud_overlay.draw_onto_backbuffer(
+            &self.device,
+            &self.swapchain,
+            self.swap_size,
+            &self.control.hud,
+        );
+        let allow_tearing = !self.vsync && self.tearing_enabled;
+        let (interval, flags) = if allow_tearing {
+            (0u32, DXGI_PRESENT_ALLOW_TEARING)
+        } else {
+            (if self.vsync { 1u32 } else { 0u32 }, DXGI_PRESENT(0))
         };
+        // SAFETY: 交换链有效
+        let present_result = unsafe { self.swapchain.Present(interval, flags) };
         if present_result.is_err() {
             self.diag.no_drawable_drops.fetch_add(1, Ordering::Relaxed);
             let err = windows::core::Error::from_hresult(present_result);
@@ -648,19 +843,19 @@ impl RendererWin {
 
     /// 用保留的上一帧重画一遍（带上现在的叠加层）并呈现。屏幕静止时没有新帧，补丁块
     /// 叠上去之后全靠这一下才看得见。
-    fn redraw(&self) -> Result<()> {
+    fn redraw(&mut self) -> Result<()> {
         let Some(last) = self.last_frame.as_ref() else {
             return Err(Error::InvalidFrame("还没有画面，没法叠补丁".into()));
         };
-        let still = self.active_still();
         let srvs = [
             last.srvs[0].clone(),
             last.srvs[1].clone(),
-            still
+            self.active_still()
                 .map(|layer| layer.srv.clone())
                 .unwrap_or_else(|| self.blank.clone()),
         ];
-        self.composite(&srvs, still.is_some(), false)
+        let with_still = self.active_still().is_some();
+        self.composite(&srvs, with_still, false, false)
     }
 
     /// 叠加层还没有、或者尺寸和视频对不上：按视频尺寸建一张。
@@ -793,79 +988,167 @@ fn create_render_states(
     (blend_state, raster_state)
 }
 
+fn inspect_external_swapchain(swapchain: IDXGISwapChain1) -> SwapchainOutcome {
+    let flags = match unsafe { swapchain.GetDesc1() } {
+        Ok(desc) => DXGI_SWAP_CHAIN_FLAG(desc.Flags as i32),
+        Err(_) => DXGI_SWAP_CHAIN_FLAG(0),
+    };
+    let tearing = (flags.0 & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0) != 0;
+    let waitable = if (flags.0 & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0) != 0 {
+        init_waitable_latency(&swapchain)
+    } else {
+        None
+    };
+    SwapchainOutcome {
+        swapchain,
+        flags,
+        tearing,
+        waitable,
+    }
+}
+
+fn init_waitable_latency(swapchain: &IDXGISwapChain1) -> Option<HANDLE> {
+    let sc2: IDXGISwapChain2 = swapchain.cast().ok()?;
+    unsafe {
+        let _ = sc2.SetMaximumFrameLatency(1);
+        let h = sc2.GetFrameLatencyWaitableObject();
+        (!h.is_invalid()).then_some(h)
+    }
+}
+
 fn create_hwnd_swapchain(
     device: &ID3D11Device,
     hwnd: windows::Win32::Foundation::HWND,
     width: u32,
     height: u32,
-) -> Result<IDXGISwapChain1> {
+) -> Result<SwapchainOutcome> {
     let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice = device.cast().map_err(mfw)?;
     let adapter = unsafe { dxgi.GetAdapter() }.map_err(mfw)?;
     let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory2 =
         unsafe { adapter.GetParent() }.map_err(mfw)?;
-    let mut desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: width,
-        Height: height,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        Stereo: FALSE,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
-        Scaling: DXGI_SCALING_STRETCH,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
-    };
-    unsafe {
-        factory
-            .CreateSwapChainForHwnd(device, hwnd, &desc, None, None)
-            .or_else(|_| {
-                desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-                factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)
-            })
+    let want_tearing = !matches!(PerfFlags::from_env().present_mode, PresentModePref::Vsync)
+        && supports_allow_tearing(device);
+
+    let mut candidate_flags = Vec::new();
+    if want_tearing {
+        candidate_flags.push((
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+            true,
+        ));
     }
-    .map_err(mfw)
+    candidate_flags.push((DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, false));
+    if want_tearing {
+        candidate_flags.push((DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, true));
+    }
+    candidate_flags.push((DXGI_SWAP_CHAIN_FLAG(0), false));
+
+    let mut last_err = None;
+    for (flags, tearing) in candidate_flags {
+        for swap_effect in [
+            DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        ] {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: FALSE,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: swap_effect,
+                AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
+                Flags: flags.0 as u32,
+            };
+            match unsafe { factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) } {
+                Ok(swapchain) => {
+                    let waitable =
+                        if (flags.0 & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0) != 0 {
+                            init_waitable_latency(&swapchain)
+                        } else {
+                            None
+                        };
+                    return Ok(SwapchainOutcome {
+                        swapchain,
+                        flags,
+                        tearing,
+                        waitable,
+                    });
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+    }
+    Err(mfw(last_err.unwrap_or_else(|| {
+        windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "创建 HWND 交换链失败")
+    })))
 }
 
 fn create_composition_swapchain(
     device: &ID3D11Device,
     width: u32,
     height: u32,
-) -> Result<IDXGISwapChain1> {
+) -> Result<SwapchainOutcome> {
     let dxgi: windows::Win32::Graphics::Dxgi::IDXGIDevice = device.cast().map_err(mfw)?;
     let adapter = unsafe { dxgi.GetAdapter() }.map_err(mfw)?;
     let factory: windows::Win32::Graphics::Dxgi::IDXGIFactory2 =
         unsafe { adapter.GetParent() }.map_err(mfw)?;
-    let mut desc = DXGI_SWAP_CHAIN_DESC1 {
-        Width: width,
-        Height: height,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        Stereo: FALSE,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        BufferCount: 2,
-        // `DXGI_SCALING_NONE` 在部分驱动上建不出 composition 交换链（GTX 970 / 560.94 报
-        // 0x887A0001），与 `rc-ui` 的会话表面一致用 STRETCH
-        Scaling: DXGI_SCALING_STRETCH,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
-    };
-    unsafe {
-        factory
-            .CreateSwapChainForComposition(device, &desc, None)
-            .or_else(|_| {
-                desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-                factory.CreateSwapChainForComposition(device, &desc, None)
-            })
+
+    let mut last_err = None;
+    for flags in [
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+        DXGI_SWAP_CHAIN_FLAG(0),
+    ] {
+        for swap_effect in [
+            DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        ] {
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: FALSE,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: windows::Win32::Graphics::Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                // `DXGI_SCALING_NONE` 在部分驱动上建不出 composition 交换链，与会话表面一致用 STRETCH
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: swap_effect,
+                AlphaMode: windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE,
+                Flags: flags.0 as u32,
+            };
+            match unsafe { factory.CreateSwapChainForComposition(device, &desc, None) } {
+                Ok(swapchain) => {
+                    let waitable =
+                        if (flags.0 & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0) != 0 {
+                            init_waitable_latency(&swapchain)
+                        } else {
+                            None
+                        };
+                    return Ok(SwapchainOutcome {
+                        swapchain,
+                        flags,
+                        tearing: false,
+                        waitable,
+                    });
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
     }
-    .map_err(mfw)
+    Err(mfw(last_err.unwrap_or_else(|| {
+        windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            "创建 composition 交换链失败",
+        )
+    })))
 }
 
 /// 建一张 `width × height` 的 BGRA 纹理（着色器资源；创建时内容全零）。
@@ -1043,6 +1326,7 @@ impl Renderer for RendererWin {
         };
         let shared = Arc::clone(&self.shared);
         let _render_guard = shared.lock_render();
+        self.apply_pending_retarget();
         // 每次绘制确保混合与光栅状态未被其他窗口渲染器覆盖
         self.setup_states();
         // 只借用、不接管引用计数：纹理由解码器的纹理环持有。之前这里把指针 transmute 成
@@ -1067,7 +1351,12 @@ impl Renderer for RendererWin {
 
         let srvs = self.get_or_create_nv12_srvs(raw as usize, texture)?;
         let blank = self.blank.clone();
-        let composite = self.composite(&[srvs[0].clone(), srvs[1].clone(), blank], false, true);
+        let composite = self.composite(
+            &[srvs[0].clone(), srvs[1].clone(), blank],
+            false,
+            true,
+            !cfg!(test),
+        );
         if let Err(err) = composite {
             // Present 失败后后台缓冲的视图可能已经失效：重建，下一个帧才画得出来
             self.recover_after_present_failure();
@@ -1085,6 +1374,7 @@ impl Renderer for RendererWin {
         }
         let shared = Arc::clone(&self.shared);
         let _render_guard = shared.lock_render();
+        self.apply_pending_retarget();
         // ResizeBuffers 要求后台缓冲的所有引用都释放，包括上下文上的绑定
         unsafe { self.context.OMSetRenderTargets(None, None) };
         self.rtv = None;
@@ -1095,7 +1385,7 @@ impl Renderer for RendererWin {
                 size.0,
                 size.1,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_SWAP_CHAIN_FLAG(0),
+                self.swapchain_flags,
             )
         }
         .map_err(mfw)?;

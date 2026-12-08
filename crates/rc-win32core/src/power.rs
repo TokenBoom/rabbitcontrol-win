@@ -38,7 +38,10 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::Threading::{
-    POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+    GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+    POWER_REQUEST_CONTEXT_SIMPLE_STRING, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, REASON_CONTEXT, REASON_CONTEXT_0,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, DEVICE_NOTIFY_CALLBACK, PBT_POWERSETTINGCHANGE,
@@ -356,6 +359,72 @@ impl Drop for PowerRequest {
     }
 }
 
+/// 进程级电源节流豁免引用计数，保证并发会话交错退出时不提前恢复节流。
+static THROTTLING_OPT_OUT_REFS: Mutex<usize> = Mutex::new(0);
+
+/// 进程级电源节流退出守卫，析构时按引用计数归还默认调度策略。
+pub struct PowerThrottlingGuard {
+    _private: (),
+}
+
+unsafe impl Send for PowerThrottlingGuard {}
+
+fn apply_power_throttling(control_mask: u32, state_mask: u32) -> windows::core::Result<()> {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: control_mask,
+        StateMask: state_mask,
+    };
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    }
+}
+
+impl PowerThrottlingGuard {
+    /// 退出 Win11 后台执行降速（EcoQoS）与隐藏窗口定时器分辨率降频，失败时静默降级。
+    pub fn opt_out() -> Self {
+        if let Ok(mut refs) = THROTTLING_OPT_OUT_REFS.lock() {
+            if *refs == 0 {
+                let both = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                    | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+                if let Err(err) = apply_power_throttling(both, 0) {
+                    // 旧版 Windows 10 不识别 IGNORE_TIMER_RESOLUTION，回退为仅退出执行降速。
+                    if let Err(fallback_err) =
+                        apply_power_throttling(PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0)
+                    {
+                        tracing::debug!(
+                            "[power] 退出后台电源节流失败（{err} / 回退 {fallback_err}）"
+                        );
+                    }
+                }
+            }
+            *refs += 1;
+        }
+        Self { _private: () }
+    }
+}
+
+impl Drop for PowerThrottlingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut refs) = THROTTLING_OPT_OUT_REFS.lock() {
+            if *refs > 0 {
+                *refs -= 1;
+                if *refs == 0 {
+                    // 控制掩码置 0 以交还给系统默认电源节流策略。
+                    if let Err(err) = apply_power_throttling(0, 0) {
+                        tracing::debug!("[power] 恢复默认电源节流策略失败：{err}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +453,16 @@ mod tests {
         let _ = display_is_asleep();
         let _ = screen_is_locked();
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn power_throttling_guard_supports_nested_sessions() {
+        let g1 = PowerThrottlingGuard::opt_out();
+        let g2 = PowerThrottlingGuard::opt_out();
+        assert_eq!(*THROTTLING_OPT_OUT_REFS.lock().expect("锁未被污染"), 2);
+        drop(g1);
+        assert_eq!(*THROTTLING_OPT_OUT_REFS.lock().expect("锁未被污染"), 1);
+        drop(g2);
+        assert_eq!(*THROTTLING_OPT_OUT_REFS.lock().expect("锁未被污染"), 0);
     }
 }

@@ -10,7 +10,20 @@ license.workspace = true
 # 分级日志（见 rc-appcore::app_log）
 tracing.workspace = true
 
-windows.workspace = true
+windows = { version = "0.58", features = [
+    "Foundation_Numerics",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Threading",
+] }
+rc-appcore = { path = "../rc-appcore" }
 rc-capture.workspace = true
 rc-decode.workspace = true
 rc-render.workspace = true

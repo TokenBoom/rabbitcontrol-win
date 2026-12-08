@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.12"
+version = "0.2.13"
 edition = "2021"
 # 对齐 core / apple-media / macos 的工具链（core main 与本仓 CI 都在跑 1.100 稳定版）
 rust-version = "1.100"

@@ -163,6 +163,13 @@ impl DisplayModeSessionGuard for WinDisplayModeGuardWrapper {
 
 struct WinClientPlatformHooks;
 
+/// 会话级性能守卫：统一保持电源唤醒、关闭后台节流并锁定 1ms 系统定时器精度。
+struct SessionPerfGuard {
+    _power: Option<rc_win32core::PowerRequest>,
+    _throttling: rc_win32core::PowerThrottlingGuard,
+    _timer: rc_win32core::HighResTimerGuard,
+}
+
 impl ClientPlatformHooks for WinClientPlatformHooks {
     fn promote_current_thread_qos(&self) {
         rc_win32core::promote_current_thread_qos();
@@ -173,9 +180,12 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
         reason: &str,
         interactive: bool,
     ) -> Option<Box<dyn Any + Send>> {
-        rc_win32core::PowerRequest::begin(reason, interactive)
-            .ok()
-            .map(|r| Box::new(r) as Box<dyn Any + Send>)
+        let guard = SessionPerfGuard {
+            _power: rc_win32core::PowerRequest::begin(reason, interactive).ok(),
+            _throttling: rc_win32core::PowerThrottlingGuard::opt_out(),
+            _timer: rc_win32core::HighResTimerGuard::new(1),
+        };
+        Some(Box::new(guard))
     }
 
     fn main_display_logical_resolution(&self) -> Option<Resolution> {

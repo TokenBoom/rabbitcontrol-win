@@ -67,6 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rc_appcore::perf_flags::{CscBackendPref, PerfFlags};
 use rc_capture::{
     CaptureBackend, CaptureDiagCounters, CapturedFrame, DisplayInfo, FrameTexture,
     InvalidationReason, StillSnapshotSource,
@@ -76,17 +77,18 @@ use rc_types::{CpuFrame, DisplayId, Error, PixelFormat, Rect, Resolution, Result
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Resource, ID3D11Texture2D,
-    ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_RESOURCE_MISC_SHARED, D3D11_TEX2D_VPIV,
-    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Resource, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
@@ -543,6 +545,8 @@ pub(crate) struct VideoConverter {
 /// （报变化区域用）。
 pub(crate) struct PointerOverlay {
     view: ID3D11VideoProcessorInputView,
+    srv: ID3D11ShaderResourceView,
+    cursor_size: (u32, u32),
     placement: PointerPlacement,
     /// 盖住的区域（桌面像素坐标，已裁到桌面内）。
     rect: RawRect,
@@ -693,8 +697,14 @@ pub struct DxgiBackend {
     nv12_ring: Vec<ID3D11Texture2D>,
     ring_next: usize,
     converter: Option<VideoConverter>,
-    /// 指针图像的输入视图，按形状标识复用（形状没变就不重传纹理）。
-    overlay: Option<(u64, ID3D11VideoProcessorInputView)>,
+    shader_converter: Option<crate::csc::ShaderConverter>,
+    /// 指针图像的输入视图与着色器视图，按形状标识复用（形状没变就不重传纹理）。
+    overlay: Option<(
+        u64,
+        ID3D11VideoProcessorInputView,
+        ID3D11ShaderResourceView,
+        (u32, u32),
+    )>,
     /// 上一帧画上去的指针：形状标识 + 盖住的区域（桌面像素坐标）。没画是 `None`。
     drawn: Option<(u64, RawRect)>,
     /// 上一帧的指针叠加（视图和落点）：抓静止快照时照原样再叠一遍，快照才和视频帧一个样。
@@ -741,6 +751,7 @@ impl DxgiBackend {
             nv12_ring: Vec::new(),
             ring_next: 0,
             converter: None,
+            shader_converter: None,
             overlay: None,
             drawn: None,
             last_overlay: None,
@@ -760,6 +771,7 @@ impl DxgiBackend {
     /// 丢弃全部帧相关的 GPU 资源（duplication 重建 / 尺寸变化时调用）。
     fn drop_frame_resources(&mut self) {
         self.converter = None;
+        self.shader_converter = None;
         self.nv12_ring.clear();
         self.ring_next = 0;
         self.bgra_copy = None;
@@ -839,10 +851,34 @@ impl DxgiBackend {
             .map_err(|e| Error::InvalidConfig(format!("上下文无视频接口：{e}")))?;
         let converter =
             unsafe { create_converter(&device, &context, &bgra, &nv12_ring, &content_desc)? };
+        let shader_converter =
+            if matches!(PerfFlags::from_env().csc_backend, CscBackendPref::Shader) {
+                match crate::csc::ShaderConverter::new(
+                    &device,
+                    &shared.context(),
+                    &bgra,
+                    &nv12_ring,
+                    (out_width, out_height),
+                ) {
+                    Ok(sc) => {
+                        tracing::info!("[capture] 已启用 HLSL 着色器色彩转换路径 (RC_CSC=shader)");
+                        Some(sc)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "[capture] 初始化 HLSL 着色器色彩转换失败，回退 VideoProcessor：{err}"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
         self.bgra_copy = Some(bgra);
         self.nv12_ring = nv12_ring;
         self.ring_next = 0;
         self.converter = Some(converter);
+        self.shader_converter = shader_converter;
         Ok(())
     }
 
@@ -867,7 +903,17 @@ impl DxgiBackend {
             return Err(Error::InvalidConfig("NV12 帧纹理环缺失".into()));
         };
         copy_resource(&relay, bgra)?;
-        blt_to(converter, index, overlay)?;
+        if let Some(sc) = self.shader_converter.as_ref() {
+            let ptr = overlay.map(|o| crate::csc::ShaderPointer {
+                srv: &o.srv,
+                cursor_size: o.cursor_size,
+                source: o.placement.source,
+                dest: o.placement.dest,
+            });
+            sc.convert(index, ptr.as_ref())?;
+        } else {
+            blt_to(converter, index, overlay)?;
+        }
         Ok(nv12.clone())
     }
 
@@ -901,16 +947,19 @@ impl DxgiBackend {
             return Ok(None);
         };
         let shape_id = image.shape_id();
-        let view = match &self.overlay {
-            Some((known, view)) if *known == shape_id => view.clone(),
+        let (view, srv, cursor_size) = match &self.overlay {
+            Some((known, view, srv, size)) if *known == shape_id => {
+                (view.clone(), srv.clone(), *size)
+            }
             _ => {
                 let converter = self
                     .converter
                     .as_ref()
                     .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
-                let view = upload_pointer(converter, &image)?;
-                self.overlay = Some((shape_id, view.clone()));
-                view
+                let (view, srv) = upload_pointer(converter, &image)?;
+                let size = (image.width, image.height);
+                self.overlay = Some((shape_id, view.clone(), srv.clone(), size));
+                (view, srv, size)
             }
         };
         // 盖住的区域：桌面坐标，裁到桌面内（报变化区域用）
@@ -922,6 +971,8 @@ impl DxgiBackend {
         };
         Ok(Some(PointerOverlay {
             view,
+            srv,
+            cursor_size,
             placement,
             rect,
             shape_id,
@@ -1151,12 +1202,13 @@ pub(crate) unsafe fn create_converter(
 fn upload_pointer(
     converter: &VideoConverter,
     image: &rc_win32core::cursor::CursorImage,
-) -> Result<ID3D11VideoProcessorInputView> {
+) -> Result<(ID3D11VideoProcessorInputView, ID3D11ShaderResourceView)> {
     if image.width == 0 || image.height == 0 {
         return Err(Error::InvalidConfig("指针图像是空的".into()));
     }
     let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
-    let texture = create_bgra_texture(&shared.device(), image.width, image.height, 0)?;
+    let device = shared.device();
+    let texture = create_bgra_texture(&device, image.width, image.height, 0)?;
     let resource: ID3D11Resource = texture
         .cast()
         .map_err(|e| Error::InvalidConfig(format!("指针纹理转资源失败：{e}")))?;
@@ -1172,6 +1224,7 @@ fn upload_pointer(
             0,
         )
     };
+    let srv = crate::csc::create_bgra_srv(&device, &texture)?;
     let mut view = None;
     // SAFETY: 纹理、枚举器和描述都是有效的对象，输出指针指向一个合法的 Option
     unsafe {
@@ -1192,7 +1245,8 @@ fn upload_pointer(
         )
     }
     .map_err(|e| Error::InvalidConfig(format!("指针输入视图创建失败：{e}")))?;
-    view.ok_or_else(|| Error::InvalidConfig("指针输入视图未返回".into()))
+    let view = view.ok_or_else(|| Error::InvalidConfig("指针输入视图未返回".into()))?;
+    Ok((view, srv))
 }
 
 /// 指针作为第二路输入时视频处理器的流号。
@@ -1860,7 +1914,7 @@ pub fn pointer_overlay_self_check() -> std::result::Result<[u8; 4], String> {
         hotspot_y: 0,
         bgra,
     };
-    let view = upload_pointer(&converter, &image).map_err(|e| e.to_string())?;
+    let (view, srv) = upload_pointer(&converter, &image).map_err(|e| e.to_string())?;
     let placement = pointer_placement(
         (8, 8),
         (0, 0),
@@ -1871,6 +1925,8 @@ pub fn pointer_overlay_self_check() -> std::result::Result<[u8; 4], String> {
     .ok_or("指针落点算不出来")?;
     let overlay = PointerOverlay {
         view,
+        srv,
+        cursor_size: (8, 8),
         placement,
         rect: RawRect {
             left: AT.0,
@@ -1932,7 +1988,7 @@ pub fn pointer_overlay_self_check() -> std::result::Result<[u8; 4], String> {
 }
 
 /// 在 `device` 上建一张 BGRA 纹理（`misc_flags`：跨设备共享时传 `D3D11_RESOURCE_MISC_SHARED`）。
-fn create_bgra_texture(
+pub(crate) fn create_bgra_texture(
     device: &ID3D11Device,
     width: u32,
     height: u32,

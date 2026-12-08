@@ -192,6 +192,10 @@ pub struct App {
     session_preempted: bool,
     /// M3.6 独立会话窗口宿主。
     session_host: Option<crate::ui::session_window::SessionWindow>,
+    /// 全屏独立顶层 HWND 沉浸窗口（绕过 XAML 合成层以触发 Independent Flip）。
+    immersive_window: Option<crate::ui::immersive_window::ImmersiveWindow>,
+    /// 会话窗口面板的原始交换链 COM 指针，用于退出沉浸全屏时切回。
+    session_panel_raw: Option<usize>,
     /// 单应用无缝窗口模式控制器（状态缓存、独立原生多窗口、多流解码渲染）。
     window_mode: window_mode::WindowModeController,
     /// 会话窗口是否处于全屏（Esc 退出用）。
@@ -489,6 +493,8 @@ impl App {
             manual_disconnect: false,
             session_preempted: false,
             session_host: None,
+            immersive_window: None,
+            session_panel_raw: None,
             window_mode: window_mode::WindowModeController::new(),
             fullscreen: false,
             fullscreen_exit_visible: false,
@@ -1445,6 +1451,7 @@ impl App {
         if crate::ui::shell::take_close_blocked() && self.client_lock.locked {
             self.explain_lock()?;
         }
+        self.pump_immersive_window()?;
         while let Ok(event) = self.inbox.try_recv() {
             match event {
                 // 轻量开关类操作在忙碌时也照常生效：它们的控件此刻并未禁用，拦下来只会让
@@ -2175,6 +2182,7 @@ impl App {
                 self.session_hud = Some(snap.clone());
                 hud_dirty = true;
                 self.sync_net_signal_icon();
+                self.sync_immersive_hud();
                 let _ = self.sync_session_timer();
                 if self
                     .find_opt::<windows::UI::Xaml::UIElement>("NetDetailPopoverOverlay")
@@ -2950,10 +2958,7 @@ impl App {
             Action::PromptCancel => self.on_prompt_cancel(),
             Action::SessionFullscreen => {
                 let _ = self.dismiss_session_popovers();
-                if let Some(host) = self.session_host.as_ref() {
-                    self.fullscreen = host.toggle_fullscreen();
-                    self.sync_fullscreen_chrome();
-                }
+                self.toggle_session_fullscreen();
                 self.sync_session_window_buttons()?;
                 self.sync_quality_menu()
             }

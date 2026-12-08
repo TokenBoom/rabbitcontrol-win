@@ -168,7 +168,8 @@ pub fn run(
 
     let stats = host.sched_stats();
     let displayed = controller.displayed();
-    let summary = rc_pipeline::merge_traces(host.trace(), controller.trace(), trace_cap).summary();
+    let merged = rc_pipeline::merge_traces(host.trace(), controller.trace(), trace_cap);
+    let summary = merged.summary();
     let seconds = duration.as_secs_f64();
     println!(
         "采集 {} 帧 · 编码 {} 帧 · 丢弃（重复 {} / 过期 {} / 预算 {} / 被取代 {}）· 关键帧请求 {}",
@@ -190,6 +191,7 @@ pub fn run(
         summary.lost_in_network,
         summary.decode_errors
     );
+    print_stage_report(&merged);
     if stats.captured == 0 {
         return Err(
             "没有采到任何帧（桌面锁屏或显示器熄屏时采集会挂起，可改用 --source synthetic）"
@@ -217,6 +219,73 @@ fn millis(micros: Option<u32>) -> String {
     micros.map_or("—".to_string(), |value| {
         format!("{:.1}", f64::from(value) / 1000.0)
     })
+}
+
+fn percentile_us(sorted: &[u32], p: f64) -> Option<u32> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = (p / 100.0 * sorted.len() as f64).ceil() as usize;
+    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
+    Some(sorted[idx])
+}
+
+/// 统计成功上屏帧的分段耗时与呈现节拍抖动，供阶段性性能对比。
+fn print_stage_report(merged: &rc_trace::TraceCollector) {
+    use rc_trace::{Mark, Outcome};
+
+    const STAGES: [(Mark, Mark, &str); 5] = [
+        (Mark::Captured, Mark::EncodeStart, "采集→编码前"),
+        (Mark::EncodeStart, Mark::EncodeDone, "编码"),
+        (Mark::EncodeDone, Mark::Sent, "打包发送"),
+        (Mark::Received, Mark::Decoded, "解码"),
+        (Mark::Decoded, Mark::Presented, "呈现"),
+    ];
+    let mut stage_samples: [Vec<u32>; 5] = Default::default();
+    let mut present_intervals: Vec<u32> = Vec::new();
+    let mut prev_presented: Option<u32> = None;
+
+    for frame in merged.frames() {
+        if frame.outcome() != Some(Outcome::Displayed) {
+            continue;
+        }
+        for (idx, &(from, to, _)) in STAGES.iter().enumerate() {
+            if let (Some(a), Some(b)) = (frame.at(from), frame.at(to)) {
+                stage_samples[idx].push(b.0.saturating_sub(a.0));
+            }
+        }
+        if let Some(presented) = frame.at(Mark::Presented) {
+            if let Some(prev) = prev_presented {
+                present_intervals.push(presented.0.saturating_sub(prev));
+            }
+            prev_presented = Some(presented.0);
+        }
+    }
+
+    println!("分段耗时（仅成功上屏帧）：");
+    for (idx, &(_, _, label)) in STAGES.iter().enumerate() {
+        let samples = &mut stage_samples[idx];
+        samples.sort_unstable();
+        println!(
+            "  {label:<12} n={:<4} p50={} ms  p95={} ms  p99={} ms",
+            samples.len(),
+            millis(percentile_us(samples, 50.0)),
+            millis(percentile_us(samples, 95.0)),
+            millis(percentile_us(samples, 99.0)),
+        );
+    }
+
+    present_intervals.sort_unstable();
+    let p50 = percentile_us(&present_intervals, 50.0);
+    let p99 = percentile_us(&present_intervals, 99.0);
+    let jitter = p50.zip(p99).map(|(lo, hi)| hi.saturating_sub(lo));
+    println!(
+        "呈现间隔：n={}  p50={} ms  p99={} ms  抖动(p99-p50)={} ms",
+        present_intervals.len(),
+        millis(p50),
+        millis(p99),
+        millis(jitter),
+    );
 }
 
 /// 选采集后端。

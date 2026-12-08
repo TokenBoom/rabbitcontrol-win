@@ -109,6 +109,7 @@ fn pump_and_run(
     stop: &AtomicBool,
     ready: &mpsc::Sender<Result<(u32, u8), String>>,
 ) {
+    rc_win32core::promote_current_thread_audio();
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let owns = hr.is_ok();

@@ -49,6 +49,9 @@ impl App {
     /// 渲染器的 letterbox 按交换链物理像素算，输入映射按舞台的逻辑尺寸（DIP）算——两者
     /// 宽高比必须一致，否则黑边比例对不上、远端指针落点偏移。
     pub(crate) fn stage_physical_size(&self) -> Option<(u32, u32)> {
+        if let Some(imm) = self.immersive_window.as_ref() {
+            return Some(imm.physical_size());
+        }
         let (w, h) = self.stage_size();
         if w <= 0.0 || h <= 0.0 {
             return None;
@@ -378,19 +381,78 @@ impl App {
     ///
     /// 交换链按面板此刻的物理像素尺寸建（拿不到尺寸时回退 1280×720），免得预分配的
     /// 16:9 尺寸被拉伸进任意宽高比的舞台——渲染层和输入映射的黑边比例就此对不上。
-    fn session_surface(&self) -> Result<PreallocatedRenderSurface> {
+    fn session_surface(&mut self) -> Result<PreallocatedRenderSurface> {
         let panel: SwapChainPanel = self.find("SessionPanel")?;
         let (width, height) = self.stage_physical_size().unwrap_or((1280, 720));
-        crate::media::graphics::session_render_surface(&panel, width, height).map_err(|err| {
-            windows::core::Error::new(
-                windows::core::HRESULT(0x8000_4005u32 as i32), // E_FAIL
-                format!("会话画面表面：{err}").into(),
-            )
-        })
+        let surface = crate::media::graphics::session_render_surface(&panel, width, height)
+            .map_err(|err| {
+                windows::core::Error::new(
+                    windows::core::HRESULT(0x8000_4005u32 as i32), // E_FAIL
+                    format!("会话画面表面：{err}").into(),
+                )
+            })?;
+        self.session_panel_raw = Some(surface.raw_ptr());
+        rc_render_win::active_render_control().clear_pending_retarget();
+        Ok(surface)
     }
 
-    /// 全屏切换后同步顶栏显隐、焦点与舞台交换链尺寸。
+    /// 切换全屏：优先走独立沉浸 HWND + tearing 路径，开关关闭时回退原窗口全屏。
+    pub(crate) fn toggle_session_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        self.sync_fullscreen_chrome();
+    }
+
+    /// 全屏切换后同步顶栏显隐、沉浸窗口与舞台交换链尺寸。
     pub(crate) fn sync_fullscreen_chrome(&mut self) {
+        let use_immersive = rc_appcore::perf_flags::PerfFlags::from_env().immersive_hwnd
+            && self.session_panel_raw.is_some();
+        if use_immersive {
+            if self.fullscreen {
+                if self.immersive_window.is_none() {
+                    if let Some(host) = self.session_host.as_ref() {
+                        match crate::ui::immersive_window::ImmersiveWindow::open_on_monitor(
+                            host.hwnd(),
+                        ) {
+                            Ok(imm) => {
+                                let (w, h) = imm.physical_size();
+                                let hwnd_raw = imm.hwnd_raw();
+                                self.immersive_window = Some(imm);
+                                let ctrl = rc_render_win::active_render_control();
+                                ctrl.hud().set_visible(true);
+                                ctrl.hud().set_show_perf_bar(true);
+                                ctrl.hud().show_exit_hint(std::time::Duration::from_secs(4));
+                                self.sync_immersive_hud();
+                                ctrl.request_retarget(rc_render_win::SurfaceTarget::Hwnd {
+                                    hwnd: hwnd_raw,
+                                    width: w,
+                                    height: h,
+                                });
+                                unsafe {
+                                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                                        host.hwnd(),
+                                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                                    );
+                                }
+                                self.sync_stage_rect();
+                                return;
+                            }
+                            Err(err) => {
+                                tracing::warn!("[ui] 创建沉浸全屏窗口失败，回退窗口全屏：{err}");
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.leave_immersive_fullscreen();
+                return;
+            }
+        }
+
+        if let Some(host) = self.session_host.as_ref() {
+            // 非沉浸路径沿用原窗口去边框铺满行为。
+            let actual = host.toggle_fullscreen();
+            self.fullscreen = actual;
+        }
         let _ = self.set_visible("SessionTopBar", !self.fullscreen);
         if self.fullscreen {
             self.fullscreen_exit_visible = true;
@@ -407,15 +469,191 @@ impl App {
         self.sync_stage_rect();
     }
 
+    pub(crate) fn leave_immersive_fullscreen(&mut self) {
+        if let Some(imm) = self.immersive_window.take() {
+            imm.close();
+        }
+        let ctrl = rc_render_win::active_render_control();
+        ctrl.hud().set_visible(false);
+        if let Some(raw) = self.session_panel_raw {
+            ctrl.request_retarget(rc_render_win::SurfaceTarget::Panel(raw));
+        }
+        if let Some(host) = self.session_host.as_ref() {
+            host.show();
+        }
+        let _ = self.set_visible("SessionTopBar", true);
+        self.fullscreen_exit_visible = false;
+        self.fullscreen_exit_hide_until = None;
+        let _ = self.set_visible("SessionExitFullscreenBtn", false);
+        self.sync_stage_rect();
+        self.focus_stage_keyboard();
+    }
+
+    pub(crate) fn sync_immersive_hud(&self) {
+        if self.immersive_window.is_none() {
+            return;
+        }
+        let ctrl = rc_render_win::active_render_control();
+        let hud = ctrl.hud();
+        let model = sess::build_network_popover_model(
+            &self.session_view,
+            self.session_hud.as_ref(),
+            &self.quality,
+            self.session_net_diag.as_ref(),
+            self.session_seen_connected,
+        );
+        let bars = match model.level {
+            sess::NetworkSignalLevel::Good => 3,
+            sess::NetworkSignalLevel::Warn => 2,
+            sess::NetworkSignalLevel::Poor => 1,
+            sess::NetworkSignalLevel::Offline => 0,
+        };
+        let rtt_ms = self
+            .session_hud
+            .as_ref()
+            .and_then(|s| s.rtt_ms)
+            .map(|ms| ms.round() as u32);
+        let fps = self.session_hud.as_ref().map(|s| s.fps.round() as u32);
+        hud.set_network_stats(bars, rtt_ms, fps);
+    }
+
+    pub(crate) fn pump_immersive_window(&mut self) -> Result<()> {
+        let Some(mut imm) = self.immersive_window.take() else {
+            return Ok(());
+        };
+        let events = imm.poll_events();
+        let logical = imm.logical_size();
+        self.immersive_window = Some(imm);
+
+        let mut exit_fs = false;
+        for ev in events {
+            use crate::ui::immersive_window::ImmersiveEvent;
+            match ev {
+                ImmersiveEvent::PointerMove { x, y } => {
+                    self.forward_immersive_move(x, y, logical);
+                }
+                ImmersiveEvent::RelativeMove {
+                    dx: _,
+                    dy: _,
+                    mapped_x,
+                    mapped_y,
+                } => {
+                    self.forward_immersive_move(mapped_x, mapped_y, logical);
+                }
+                ImmersiveEvent::PointerButton {
+                    x,
+                    y,
+                    button,
+                    pressed,
+                } => {
+                    self.forward_immersive_button(x, y, button, pressed, logical);
+                }
+                ImmersiveEvent::Wheel { delta } => {
+                    self.on_session_pointer(SessionPointerEvent::Wheel { delta })?;
+                }
+                ImmersiveEvent::Key { vk, pressed } => {
+                    self.on_session_key(SessionKeyEvent {
+                        key: VirtualKey(i32::from(vk)),
+                        pressed,
+                    })?;
+                }
+                ImmersiveEvent::ExitFullscreen => {
+                    exit_fs = true;
+                }
+                ImmersiveEvent::ToggleRelativeMouse(on) => {
+                    let msg = if on {
+                        "已开启相对鼠标锁定（Esc 解除）"
+                    } else {
+                        "已解除相对鼠标锁定"
+                    };
+                    rc_render_win::active_render_control()
+                        .hud()
+                        .show_toast(msg, std::time::Duration::from_secs(3));
+                }
+                ImmersiveEvent::FocusLost => {
+                    self.release_pressed_input();
+                }
+                ImmersiveEvent::Resized { width, height } => {
+                    if let Some(active) = self.session.as_ref() {
+                        active
+                            .handle
+                            .send(SessionCommand::StageRect { width, height });
+                    }
+                }
+            }
+        }
+        if exit_fs {
+            self.fullscreen = false;
+            self.leave_immersive_fullscreen();
+            self.sync_session_window_buttons()?;
+            self.sync_quality_menu()?;
+        }
+        Ok(())
+    }
+
+    fn forward_immersive_move(&self, x: f64, y: f64, stage: (f64, f64)) {
+        let Some(active) = self.session.as_ref() else {
+            return;
+        };
+        if !matches!(self.session_view, SessionView::Negotiated { .. })
+            || active.watch_only
+            || stage.0 <= 0.0
+            || stage.1 <= 0.0
+        {
+            return;
+        }
+        let (nx, ny) = sess::normalize_in_video(x, y, stage.0, stage.1, active.video);
+        active
+            .handle
+            .send_input(InputEvent::MouseMove { x: nx, y: ny });
+    }
+
+    fn forward_immersive_button(
+        &mut self,
+        x: f64,
+        y: f64,
+        button: u8,
+        pressed: bool,
+        stage: (f64, f64),
+    ) {
+        let Some(active) = self.session.as_ref() else {
+            return;
+        };
+        if !matches!(self.session_view, SessionView::Negotiated { .. })
+            || active.watch_only
+            || stage.0 <= 0.0
+            || stage.1 <= 0.0
+        {
+            return;
+        }
+        let (nx, ny) = sess::normalize_in_video(x, y, stage.0, stage.1, active.video);
+        active
+            .handle
+            .send_input(InputEvent::MouseMove { x: nx, y: ny });
+        if pressed {
+            if !self.pressed_buttons.contains(&button) {
+                self.pressed_buttons.push(button);
+            }
+        } else {
+            self.pressed_buttons.retain(|b| *b != button);
+        }
+        active.handle.send_input(InputEvent::MouseButton {
+            button: match button {
+                0 => rc_input::MouseButton::Left,
+                1 => rc_input::MouseButton::Right,
+                _ => rc_input::MouseButton::Middle,
+            },
+            pressed,
+        });
+    }
+
     /// Esc 退出全屏（在注入远端之前本地消费）。
     fn exit_fullscreen_if_active(&mut self) -> bool {
         if !self.fullscreen {
             return false;
         }
-        if let Some(host) = self.session_host.as_ref() {
-            self.fullscreen = host.toggle_fullscreen();
-            self.sync_fullscreen_chrome();
-        }
+        self.fullscreen = false;
+        self.sync_fullscreen_chrome();
         true
     }
 
@@ -548,6 +786,19 @@ impl App {
     /// 退出前的收尾（主窗口的消息循环结束之后调用）：断开会话、销毁会话窗口。
     /// 会话窗口是独立的顶层窗口，必须在界面框架关闭之前自己销毁，否则进程会在系统的输入组件里
     /// 快速失败退出。
+    fn close_session_windows(&mut self) {
+        if let Some(imm) = self.immersive_window.take() {
+            imm.close();
+        }
+        let ctrl = rc_render_win::active_render_control();
+        ctrl.hud().set_visible(false);
+        ctrl.clear_pending_retarget();
+        self.session_panel_raw = None;
+        if let Some(host) = self.session_host.take() {
+            host.close();
+        }
+    }
+
     pub fn shutdown(&mut self) -> Result<()> {
         if let Some(cancel) = self.connect_cancel_flag.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -558,9 +809,7 @@ impl App {
         if let Some(active) = self.session.take() {
             sess::disconnect(&active.handle);
         }
-        if let Some(host) = self.session_host.take() {
-            host.close();
-        }
+        self.close_session_windows();
         // 先撤掉系统网络变化监听：它的回调还挂着往事件通道发消息，得赶在界面框架收尾之前
         self.net_monitor.take();
         Ok(())
@@ -1079,13 +1328,9 @@ impl App {
             }
             sess::disconnect(&active.handle);
         }
-        if let Some(host) = self.session_host.take() {
-            host.close();
-        }
-        self.fullscreen = false;
-        self.fullscreen_exit_visible = false;
-        self.fullscreen_exit_hide_until = None;
         self.reset_tools_state();
+        self.close_session_windows();
+        self.fullscreen = false;
         self.session_view = SessionView::Idle;
         self.session_hud = None;
         self.session_net_diag = None;
@@ -1335,9 +1580,7 @@ impl App {
             ),
         )?;
         // 会话窗口先收掉：确认之后会重新建连，留着它只会显示一句「连接失败」
-        if let Some(host) = self.session_host.take() {
-            host.close();
-        }
+        self.close_session_windows();
         self.open_modal(super::chrome::Modal::Takeover, "接管设备")
     }
 
