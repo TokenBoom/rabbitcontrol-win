@@ -270,8 +270,8 @@ unsafe fn pump_inner(
     let fmt_ptr = mix
         .map(|ptr| ptr as *const WAVEFORMATEX)
         .unwrap_or(&fallback_fmt);
-    let (rate, channels, is_float) = crate::capture::probe_mix_format(fmt_ptr);
-    let channels = channels.clamp(1, 2);
+    let (rate, raw_channels, is_float) = crate::capture::probe_mix_format(fmt_ptr);
+    let src_channels = raw_channels.max(1);
 
     let init_res = client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
@@ -293,8 +293,8 @@ unsafe fn pump_inner(
         .Start()
         .map_err(|e| format!("进程回环 Start 失败：{e}"))?;
 
-    let _ = ready.send(Ok((rate, channels as u8)));
-    crate::capture::pump_loop(&capture, queue, stop, rate, channels, is_float);
+    let _ = ready.send(Ok((rate, 2)));
+    crate::capture::pump_loop(&capture, queue, stop, rate, src_channels, is_float);
     let _ = client.Stop();
     let _ = client.Reset();
     Ok(())

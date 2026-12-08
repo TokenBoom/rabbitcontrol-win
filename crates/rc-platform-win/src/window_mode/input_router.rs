@@ -5,7 +5,9 @@
 use rc_client_core::window_platform::WindowSilentInputRouter;
 use rc_input::{InputEvent, InputInjector};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, SetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowRect, IsWindow, SetForegroundWindow,
+};
 
 pub(crate) fn hwnd_from_id(window_id: u32) -> HWND {
     HWND(window_id as usize as *mut core::ffi::c_void)
@@ -39,7 +41,11 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
         self.bridge
             .set_screen_bounds(rect.left as f64, rect.top as f64, w, h);
 
-        if matches!(event, InputEvent::MouseButton { pressed: true, .. }) {
+        if matches!(
+            event,
+            InputEvent::MouseButton { pressed: true, .. } | InputEvent::Key { pressed: true, .. }
+        ) && unsafe { GetForegroundWindow() } != hwnd
+        {
             let _ = unsafe { SetForegroundWindow(hwnd) };
         }
         if let Err(err) = self.bridge.inject(&[event]) {

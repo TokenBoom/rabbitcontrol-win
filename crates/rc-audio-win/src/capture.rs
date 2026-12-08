@@ -23,7 +23,8 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED,
 };
 
 /// 泵线程轮询间隔。
@@ -111,11 +112,12 @@ fn pump_and_run(
     unsafe {
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         let owns = hr.is_ok();
-        let outcome = pump_inner(queue, stop, ready);
+        if let Err(err) = pump_inner(queue, stop, ready) {
+            let _ = ready.send(Err(err));
+        }
         if owns {
             CoUninitialize();
         }
-        let _ = outcome;
     }
 }
 
@@ -135,43 +137,119 @@ unsafe fn pump_inner(
     let mix = client
         .GetMixFormat()
         .map_err(|e| format!("GetMixFormat 失败：{e}"))?;
-    let (rate, channels, is_float) = probe_mix_format(mix);
-    let channels = channels.clamp(1, 2);
+    let (rate, raw_channels, is_float) = probe_mix_format(mix);
+    let src_channels = raw_channels.max(1);
 
-    client
-        .Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            1_000_000,
-            0,
-            mix,
-            None,
-        )
-        .map_err(|e| format!("LOOPBACK 初始化失败：{e}"))?;
+    let init_res = client.Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_LOOPBACK,
+        1_000_000,
+        0,
+        mix,
+        None,
+    );
+    CoTaskMemFree(Some(mix.cast()));
+    init_res.map_err(|e| format!("LOOPBACK 初始化失败：{e}"))?;
     let capture: IAudioCaptureClient = client
         .GetService()
         .map_err(|e| format!("获取 CaptureClient 失败：{e}"))?;
     client.Start().map_err(|e| format!("Start 失败：{e}"))?;
 
-    // Start 成功即发就绪（pump 循环随后持续运行到 stop）
-    let _ = ready.send(Ok((rate, channels as u8)));
+    // 输出固定打包为双声道立体声
+    let _ = ready.send(Ok((rate, 2)));
 
-    pump_loop(&capture, queue, stop, rate, channels, is_float);
+    pump_loop(&capture, queue, stop, rate, src_channels, is_float);
     let _ = client.Stop();
     let _ = client.Reset();
-    Ok((rate, channels as u8))
+    Ok((rate, 2))
 }
 
-/// 泵主循环：轮询数据包 → float32 → i16 立体声 → 20ms 块入队。
+/// 将采集缓冲区的原始采样按原始声道步进下混为交错立体声并追加到暂存队列。
+pub(crate) fn append_capture_samples(
+    staging: &mut Vec<i16>,
+    raw: &[u8],
+    frames: usize,
+    src_channels: usize,
+    is_float: bool,
+) {
+    let ch = src_channels.max(1);
+    if is_float {
+        let sample_count = frames.saturating_mul(ch);
+        let needed_bytes = sample_count.saturating_mul(4);
+        if raw.len() < needed_bytes {
+            return;
+        }
+        staging.reserve(frames.saturating_mul(2));
+        for frame_idx in 0..frames {
+            let base = frame_idx * ch * 4;
+            let l = f32::from_le_bytes([raw[base], raw[base + 1], raw[base + 2], raw[base + 3]]);
+            let r = if ch >= 2 {
+                let r_off = base + 4;
+                f32::from_le_bytes([raw[r_off], raw[r_off + 1], raw[r_off + 2], raw[r_off + 3]])
+            } else {
+                l
+            };
+            staging.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
+            staging.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
+        }
+    } else {
+        let sample_count = frames.saturating_mul(ch);
+        let needed_bytes = sample_count.saturating_mul(2);
+        if raw.len() < needed_bytes {
+            return;
+        }
+        staging.reserve(frames.saturating_mul(2));
+        for frame_idx in 0..frames {
+            let base = frame_idx * ch * 2;
+            let l = i16::from_le_bytes([raw[base], raw[base + 1]]);
+            let r = if ch >= 2 {
+                let r_off = base + 2;
+                i16::from_le_bytes([raw[r_off], raw[r_off + 1]])
+            } else {
+                l
+            };
+            staging.push(l);
+            staging.push(r);
+        }
+    }
+}
+
+/// 按当前采样率的 20ms 块切分出队，不足一块的余数保留给下一轮拼接。
+pub(crate) fn drain_staging_chunks(
+    staging: &mut Vec<i16>,
+    queue: &Mutex<VecDeque<PcmFrame>>,
+    rate: u32,
+    timestamp_us: u32,
+) {
+    let chunk_frames = ((rate as usize) * 20 / 1000).max(1);
+    let chunk_samples = chunk_frames * 2;
+    while staging.len() >= chunk_samples {
+        let chunk: Vec<i16> = staging.drain(..chunk_samples).collect();
+        let mut guard = queue.lock().expect("audio queue 锁");
+        if guard.len() >= QUEUE_CAP {
+            guard.pop_front();
+        }
+        guard.push_back(PcmFrame {
+            sample_rate: rate,
+            channels: 2,
+            timestamp_us,
+            samples: chunk,
+        });
+    }
+}
+
+/// 泵主循环：轮询数据包 → 转为 i16 立体声 → 20ms 块入队。
 pub(crate) fn pump_loop(
     capture: &IAudioCaptureClient,
     queue: &Mutex<VecDeque<PcmFrame>>,
     stop: &AtomicBool,
     rate: u32,
     channels: u16,
-    _is_float: bool,
+    is_float: bool,
 ) {
     let mut staging: Vec<i16> = Vec::with_capacity(CHUNK_FRAMES * 2);
+    let src_channels = usize::from(channels.max(1));
+    let sample_bytes = if is_float { 4 } else { 2 };
     loop {
         if stop.load(Ordering::SeqCst) {
             return;
@@ -201,23 +279,12 @@ pub(crate) fn pump_loop(
                 return;
             }
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-            let ch = channels as usize;
             if silent || data.is_null() {
                 staging.resize(staging.len() + frames as usize * 2, 0);
             } else {
-                let total = frames as usize * ch;
-                let f32_slice = unsafe { std::slice::from_raw_parts(data.cast::<f32>(), total) };
-                for i in 0..frames as usize {
-                    let base = i * ch;
-                    let l = f32_slice.get(base).copied().unwrap_or(0.0);
-                    let r = if ch >= 2 {
-                        f32_slice.get(base + 1).copied().unwrap_or(l)
-                    } else {
-                        l
-                    };
-                    staging.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
-                    staging.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
-                }
+                let byte_len = frames as usize * src_channels * sample_bytes;
+                let raw = unsafe { std::slice::from_raw_parts(data, byte_len) };
+                append_capture_samples(&mut staging, raw, frames as usize, src_channels, is_float);
             }
             let _ = unsafe { capture.ReleaseBuffer(frames) };
             packet = match unsafe { capture.GetNextPacketSize() } {
@@ -228,22 +295,12 @@ pub(crate) fn pump_loop(
                 }
             };
         }
-        // 20ms 块出队（立体声 2 采样/帧）
-        let chunk_samples = CHUNK_FRAMES * 2;
-        while staging.len() >= chunk_samples {
-            let chunk: Vec<i16> = staging.drain(..chunk_samples).collect();
-            let mut guard = queue.lock().expect("audio queue 锁");
-            if guard.len() >= QUEUE_CAP {
-                guard.pop_front();
-            }
-            guard.push_back(PcmFrame {
-                sample_rate: rate,
-                channels: 2,
-                timestamp_us: rc_win32core::host_time_us() as u32,
-                samples: chunk,
-            });
-        }
-        staging.clear();
+        drain_staging_chunks(
+            &mut staging,
+            queue,
+            rate,
+            rc_win32core::host_time_us() as u32,
+        );
     }
 }
 
@@ -298,5 +355,88 @@ mod tests {
         assert!(!capture.is_stopped(), "泵线程还在跑，不算停");
         capture.stop();
         assert!(capture.is_stopped(), "显式 stop 之后要报告已停止");
+    }
+
+    #[test]
+    fn staging_accumulates_across_10ms_polls() {
+        let mut staging = Vec::new();
+        let queue = Mutex::new(VecDeque::new());
+
+        let mut raw_10ms = Vec::with_capacity(480 * 2 * 4);
+        for _ in 0..480 {
+            raw_10ms.extend_from_slice(&0.5_f32.to_le_bytes());
+            raw_10ms.extend_from_slice(&(-0.5_f32).to_le_bytes());
+        }
+
+        // 首次 10ms（480 帧）未满 20ms，不应出队，但必须保留余数
+        append_capture_samples(&mut staging, &raw_10ms, 480, 2, true);
+        drain_staging_chunks(&mut staging, &queue, 48_000, 1000);
+        assert_eq!(queue.lock().unwrap().len(), 0);
+        assert_eq!(staging.len(), 960);
+
+        // 第二次 10ms（480 帧）拼满 20ms（1920 采样），应出队 1 帧且余数归零
+        append_capture_samples(&mut staging, &raw_10ms, 480, 2, true);
+        drain_staging_chunks(&mut staging, &queue, 48_000, 2000);
+        assert_eq!(staging.len(), 0);
+        let guard = queue.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].sample_rate, 48_000);
+        assert_eq!(guard[0].channels, 2);
+        assert_eq!(guard[0].samples.len(), 1920);
+        drop(guard);
+
+        // 第三次 10ms 应继续在 staging 中保留 960 采样等待后续拼接
+        append_capture_samples(&mut staging, &raw_10ms, 480, 2, true);
+        drain_staging_chunks(&mut staging, &queue, 48_000, 3000);
+        assert_eq!(queue.lock().unwrap().len(), 1);
+        assert_eq!(staging.len(), 960);
+    }
+
+    #[test]
+    fn multichannel_and_44k1_chunking() {
+        let mut staging = Vec::new();
+        let queue = Mutex::new(VecDeque::new());
+
+        // 6 声道 @ 44.1kHz，共 882 帧（20ms）
+        let mut raw = Vec::with_capacity(882 * 6 * 4);
+        for i in 0..882 {
+            let l = if i % 2 == 0 { 0.25_f32 } else { 0.5_f32 };
+            let r = -0.25_f32;
+            raw.extend_from_slice(&l.to_le_bytes());
+            raw.extend_from_slice(&r.to_le_bytes());
+            // 其余 4 个环绕声道填干扰值，验证不会被误读为下一帧的左右声道
+            for _ in 2..6 {
+                raw.extend_from_slice(&0.99_f32.to_le_bytes());
+            }
+        }
+
+        append_capture_samples(&mut staging, &raw, 882, 6, true);
+        drain_staging_chunks(&mut staging, &queue, 44_100, 4000);
+        let guard = queue.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].sample_rate, 44_100);
+        assert_eq!(guard[0].samples.len(), 882 * 2);
+        assert_eq!(guard[0].samples[0], (0.25_f32 * 32767.0) as i16);
+        assert_eq!(guard[0].samples[1], (-0.25_f32 * 32767.0) as i16);
+        assert_eq!(guard[0].samples[2], (0.5_f32 * 32767.0) as i16);
+    }
+
+    #[test]
+    fn pcm16_capture_samples_convert_to_stereo() {
+        // 单声道 i16 复制为立体声
+        let mut mono_staging = Vec::new();
+        let mut mono_raw = Vec::new();
+        mono_raw.extend_from_slice(&1234_i16.to_le_bytes());
+        mono_raw.extend_from_slice(&(-5678_i16).to_le_bytes());
+        append_capture_samples(&mut mono_staging, &mono_raw, 2, 1, false);
+        assert_eq!(mono_staging, vec![1234, 1234, -5678, -5678]);
+
+        // 双声道 i16 原样提取
+        let mut stereo_staging = Vec::new();
+        let mut stereo_raw = Vec::new();
+        stereo_raw.extend_from_slice(&100_i16.to_le_bytes());
+        stereo_raw.extend_from_slice(&200_i16.to_le_bytes());
+        append_capture_samples(&mut stereo_staging, &stereo_raw, 1, 2, false);
+        assert_eq!(stereo_staging, vec![100, 200]);
     }
 }
