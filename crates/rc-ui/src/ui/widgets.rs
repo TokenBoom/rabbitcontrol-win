@@ -207,7 +207,10 @@ pub const RECENT_ROW_XAML_STR: &str = concat!(
       <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.monitor}" Foreground="{ThemeResource AccentStrongBrush}"/></Viewbox>
     </Border>
     <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-      <TextBlock x:Name="RowName" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="360" TextTrimming="CharacterEllipsis"/>
+      <!-- 名字与下面的设备码必须同一条左对齐轴（对齐 UU）：显式声明，别依赖默认值；
+           360 的 MaxWidth 在这台 Insider 上渲染出过「名字右移一截」的怪布局，去掉它
+           让名字随列宽走，超长仍然由 TextTrimming 截断。 -->
+      <TextBlock x:Name="RowName" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" HorizontalAlignment="Left" TextAlignment="Left" TextTrimming="CharacterEllipsis"/>
       <StackPanel Orientation="Horizontal" Spacing="10">
         <TextBlock x:Name="RowCode" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource TextTertiaryBrush}"/>
         <TextBlock x:Name="RowWhen" FontSize="12" Foreground="{ThemeResource TextTertiaryBrush}"/>
