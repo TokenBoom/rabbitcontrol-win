@@ -113,9 +113,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_TYPE,
     MF_E_BUFFERTOOSMALL, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
-    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VIDEO_MAX_MB_PER_SEC,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_UNSUPPORTED_D3D_TYPE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VIDEO_MAX_MB_PER_SEC,
 };
 
 use rc_win32core::mf::{MfGuard, MftInfo};
@@ -1233,6 +1234,43 @@ impl MfEncoder {
         &self.info
     }
 
+    /// 提交一帧输入，对 `MF_E_UNSUPPORTED_D3D_TYPE`（0xC00D6D76）做一次有界重试。
+    ///
+    /// NVIDIA HEVC Encoder MFT 2（偶发 H.264 也有）会在内部 NVENC 会话尚未完全绑定
+    /// D3D 设备时**提前**投递 `METransformNeedInput`，此时首个 `ProcessInput` 会被该
+    /// 错误拒绝（实测约 1/4 概率，2026-12-08 开发机）。按微软异步 MFT 契约，客户端
+    /// 应等下一次 `NeedInput` 再重投同一份样本：这里清掉陈旧事件、等一个新鲜的
+    /// `NeedInput` 后重试一次；仍失败按原错误上抛（真不支持 D3D 纹理的机器不该被
+    /// 无限重试掩盖）。
+    fn process_input_retrying_transient(
+        &mut self,
+        sample: &IMFSample,
+        deadline: Instant,
+    ) -> Result<()> {
+        let result = unsafe { self.mft.transform().ProcessInput(0, sample, 0) };
+        let Err(err) = result else {
+            return Ok(());
+        };
+        if err.code() != MF_E_UNSUPPORTED_D3D_TYPE {
+            return Err(mf_err("ProcessInput 失败")(err));
+        }
+        tracing::warn!(
+            "[encoder] {} ProcessInput 被暂时拒绝（{}），等待新的 NeedInput 后重试一次",
+            self.info.mft,
+            err
+        );
+        self.queued_events.clear();
+        self.wait_event(METransformNeedInput, deadline)
+            .map_err(|_| mf_err("ProcessInput 失败")(err))?;
+        unsafe {
+            self.mft
+                .transform()
+                .ProcessInput(0, sample, 0)
+                .map_err(mf_err("ProcessInput 重试失败"))?;
+        }
+        Ok(())
+    }
+
     /// 等到指定事件（1ms 轮询）；超过截止时间返回 `Error::Timeout`。同步 MFT 立刻返回。
     fn wait_event(&mut self, want: MF_EVENT_TYPE, deadline: Instant) -> Result<()> {
         let Some(events) = self.event_gen.clone() else {
@@ -1655,12 +1693,7 @@ impl MfEncoder {
             // P 帧。驱动不支持也不要紧：关键帧按码流判定，真的不理的话下面会记下来、改走固定 GOP
             let _ = set_u32(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, 1);
         }
-        unsafe {
-            self.mft
-                .transform()
-                .ProcessInput(0, &sample, 0)
-                .map_err(mf_err("ProcessInput 失败"))?;
-        }
+        self.process_input_retrying_transient(&sample, deadline)?;
 
         let output = match self.take_output_with_prefix(started, deadline) {
             Ok(output) => output,
@@ -1774,6 +1807,15 @@ impl Encoder for MfEncoder {
     ) -> Result<EncodedFrame> {
         self.encode_frame(frame, force_idr, deadline_ts)
             .map(|(encoded, _)| encoded)
+            // trait 边界统一错误形态：MFT 的失败以 `Error::Encoder` 上抛，core v0.2.71 的
+            // `classify_host_pipeline_init_error` 据此精确归因为 `codec.encoder_init_failed`
+            //（`InvalidConfig` 只能靠文案含「编码」的启发式识别，MF 的错误文案认不上）。
+            // 过载丢帧与超时保持原样：管线对这两者有各自的恢复路径，不能改判。
+            .map_err(|err| match err {
+                Error::Encoder(_) | Error::EncoderDroppedFrame { .. } | Error::Timeout(_) => err,
+                Error::InvalidConfig(msg) => Error::Encoder(msg),
+                other => Error::Encoder(other.to_string()),
+            })
     }
 
     fn capabilities(&self) -> EncoderCaps {
