@@ -27,7 +27,15 @@ pub struct LocalPrefs {
     pub log_retention_days: u32,
     /// 远端声音静音（会话状态条的开关）：开着时会话里不播远端的声音，也让被控端暂停编码音频。
     pub audio_muted: bool,
+    /// 「更多工具」的显示顺序（工具键列表）：同时决定弹层顺序与详情页工具条的顺序。
+    /// 空表 = 默认顺序；缺的键按默认序补齐，多余的键忽略。
+    pub more_tools_order: Vec<String>,
 }
+
+/// 更多工具的键与默认顺序（预览台工具条只显示前四个的相对顺序）。
+pub const MORE_TOOL_KEYS_DEFAULT: [&str; 7] = [
+    "files", "watch", "terminal", "portmap", "wol", "reboot", "shutdown",
+];
 
 impl Default for LocalPrefs {
     fn default() -> Self {
@@ -37,6 +45,7 @@ impl Default for LocalPrefs {
             log_level: LogLevel::Info,
             log_retention_days: DEFAULT_RETENTION_DAYS,
             audio_muted: false,
+            more_tools_order: Vec::new(),
         }
     }
 }
@@ -175,6 +184,7 @@ mod tests {
             log_level: LogLevel::Warn,
             log_retention_days: 0,
             audio_muted: true,
+            more_tools_order: Vec::new(),
         };
         prefs.save_to(&path).unwrap();
         assert_eq!(LocalPrefs::load_from(&path), prefs);

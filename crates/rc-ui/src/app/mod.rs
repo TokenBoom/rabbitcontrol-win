@@ -3236,9 +3236,31 @@ impl App {
                     4 => self.open_device_info(&id),
                     5 => self.on_click(Action::DeviceRename(id)),
                     6 => self.open_remove_confirm(&id),
+                    // 远程开机：复用 WolWake（经信令转发唤醒请求；按钮的置灰条件
+                    // 已经确认被控端开启了远程开机）
+                    7 => {
+                        self.on_click(Action::WolWake(id))?;
+                        Ok(())
+                    }
+                    // 重启 / 关机：等待核心提供远程电源指令（按钮置灰，见 TODO）
+                    8 | 9 => Ok(()),
                     _ => Ok(()),
                 }
             }
+            Action::MoreToolsReorderToggle => {
+                self.chrome.more_tools_reorder = !self.chrome.more_tools_reorder;
+                self.sync_more_tools_reorder_mode()?;
+                Ok(())
+            }
+            Action::MoreToolMove(key, up) => {
+                self.move_more_tool(&key, up)?;
+                self.chrome.local_prefs.more_tools_order = self.ordered_more_tools();
+                self.save_local_prefs()?;
+                self.reorder_more_tools_list()?;
+                self.sync_p1_toolbar_order()?;
+                Ok(())
+            }
+            Action::MoreToolsClose => self.close_modal(),
             Action::FocusSessionWindow => self.focus_session_window(),
             Action::P3GroupToggle(mobile) => self.toggle_p3_group(mobile),
             Action::DeviceOpenTool(id, tab) => self.start_tool_for_device(&id, tab),

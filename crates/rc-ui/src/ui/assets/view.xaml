@@ -557,28 +557,28 @@
                     <TextBlock Text="文件传输" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
-                <Rectangle Grid.Column="1" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
+                <Rectangle x:Name="P1ToolSep0" Grid.Column="1" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
                 <Button x:Name="P1ToolWatch" Grid.Column="2" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                     <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.eye}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                     <TextBlock Text="观看模式" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
-                <Rectangle Grid.Column="3" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
+                <Rectangle x:Name="P1ToolSep1" Grid.Column="3" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
                 <Button x:Name="P1ToolTerminal" Grid.Column="4" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                     <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.square-terminal}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                     <TextBlock Text="终端" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
-                <Rectangle Grid.Column="5" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
+                <Rectangle x:Name="P1ToolSep2" Grid.Column="5" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
                 <Button x:Name="P1ToolPortmap" Grid.Column="6" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                     <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.unplug}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                     <TextBlock Text="端口映射" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
-                <Rectangle Grid.Column="7" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
+                <Rectangle x:Name="P1ToolSep3" Grid.Column="7" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
                 <Button x:Name="P1ToolMore" Grid.Column="8" Style="{StaticResource P1ToolbarButton}" AutomationProperties.Name="更多工具" ToolTipService.ToolTip="更多工具">
                   <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.ellipsis}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                 </Button>
@@ -1592,17 +1592,163 @@
               </StackPanel>
             </StackPanel>
 
-            <!-- O1 更多工具弹窗 -->
+            <!-- O1 更多工具弹窗（对齐 UU：图标行 + 右箭头 + 可调整顺序） -->
             <StackPanel x:Name="ModalMoreTools" Spacing="10" Visibility="Collapsed">
-              <TextBlock x:Name="MoreToolsDeviceLabel" Text="" Style="{StaticResource CaptionText}" TextTrimming="CharacterEllipsis"/>
-              <Button x:Name="MoreToolFilesBtn" Content="文件传输" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
-              <Button x:Name="MoreToolWatchBtn" Content="观看模式" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
-              <Button x:Name="MoreToolTerminalBtn" Content="远程终端" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
-              <Button x:Name="MoreToolPortmapBtn" Content="端口映射" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
+              <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="MoreToolsDeviceLabel" Text="" Style="{StaticResource CaptionText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                <Button x:Name="MoreToolsReorderBtn" Grid.Column="1" Content="调整顺序" Style="{StaticResource SecondaryButton}" Height="30" Padding="12,0" FontSize="12.5"/>
+              </Grid>
+              <StackPanel x:Name="MoreToolsListHost" Spacing="8">
+      <Button x:Name="MoreToolFilesBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
+        <Grid ColumnSpacing="12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.folder-symlink}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="1" Text="文件传输" FontSize="14.5" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+            <Button x:Name="MoreToolFilesUp" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="上移文件传输">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-up}"/></Viewbox>
+            </Button>
+            <Button x:Name="MoreToolFilesDown" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="下移文件传输">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-down}"/></Viewbox>
+            </Button>
+            <Viewbox x:Name="MoreToolFilesChevron" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
+          </StackPanel>
+        </Grid>
+      </Button>
+      <Button x:Name="MoreToolWatchBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
+        <Grid ColumnSpacing="12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.cast}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="1" Text="观看模式" FontSize="14.5" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+            <Button x:Name="MoreToolWatchUp" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="上移观看模式">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-up}"/></Viewbox>
+            </Button>
+            <Button x:Name="MoreToolWatchDown" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="下移观看模式">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-down}"/></Viewbox>
+            </Button>
+            <Viewbox x:Name="MoreToolWatchChevron" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
+          </StackPanel>
+        </Grid>
+      </Button>
+      <Button x:Name="MoreToolTerminalBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
+        <Grid ColumnSpacing="12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.square-terminal}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="1" Text="远程终端" FontSize="14.5" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+            <Button x:Name="MoreToolTerminalUp" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="上移远程终端">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-up}"/></Viewbox>
+            </Button>
+            <Button x:Name="MoreToolTerminalDown" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="下移远程终端">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-down}"/></Viewbox>
+            </Button>
+            <Viewbox x:Name="MoreToolTerminalChevron" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
+          </StackPanel>
+        </Grid>
+      </Button>
+      <Button x:Name="MoreToolPortmapBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
+        <Grid ColumnSpacing="12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.unplug}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="1" Text="端口映射" FontSize="14.5" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+            <Button x:Name="MoreToolPortmapUp" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="上移端口映射">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-up}"/></Viewbox>
+            </Button>
+            <Button x:Name="MoreToolPortmapDown" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="下移端口映射">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-down}"/></Viewbox>
+            </Button>
+            <Viewbox x:Name="MoreToolPortmapChevron" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
+          </StackPanel>
+        </Grid>
+      </Button>
+      <Button x:Name="MoreToolWolBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
+        <Grid ColumnSpacing="12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.power}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="1" Text="远程开机" FontSize="14.5" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+            <Button x:Name="MoreToolWolUp" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="上移远程开机">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-up}"/></Viewbox>
+            </Button>
+            <Button x:Name="MoreToolWolDown" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="下移远程开机">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-down}"/></Viewbox>
+            </Button>
+            <Viewbox x:Name="MoreToolWolChevron" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
+          </StackPanel>
+        </Grid>
+      </Button>
+      <Button x:Name="MoreToolRebootBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
+        <Grid ColumnSpacing="12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.rotate-cw}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="1" Text="重启" FontSize="14.5" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+            <Button x:Name="MoreToolRebootUp" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="上移重启">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-up}"/></Viewbox>
+            </Button>
+            <Button x:Name="MoreToolRebootDown" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="下移重启">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-down}"/></Viewbox>
+            </Button>
+            <Viewbox x:Name="MoreToolRebootChevron" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
+          </StackPanel>
+        </Grid>
+      </Button>
+      <Button x:Name="MoreToolShutdownBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
+        <Grid ColumnSpacing="12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.power}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="1" Text="关机" FontSize="14.5" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+            <Button x:Name="MoreToolShutdownUp" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="上移关机">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-up}"/></Viewbox>
+            </Button>
+            <Button x:Name="MoreToolShutdownDown" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="下移关机">
+              <Viewbox Width="12" Height="12"><PathIcon Data="{StaticResource Geo.chevron-down}"/></Viewbox>
+            </Button>
+            <Viewbox x:Name="MoreToolShutdownChevron" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
+          </StackPanel>
+        </Grid>
+      </Button>
+              </StackPanel>
               <Border Height="1" Background="{ThemeResource DividerBrush}" Margin="0,2"/>
               <Button x:Name="MoreToolInfoBtn" Content="设备详情" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
               <Button x:Name="MoreToolRenameBtn" Content="修改备注" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
               <Button x:Name="MoreToolRemoveBtn" Content="移除设备" Style="{StaticResource DangerLinkButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="36"/>
+              <Button x:Name="MoreToolsCloseBtn" Content="关闭" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" Height="38" Margin="0,4,0,0"/>
             </StackPanel>
 
             <!-- 关于 -->

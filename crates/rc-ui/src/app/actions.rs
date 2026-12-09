@@ -343,6 +343,12 @@ pub(crate) enum Action {
     QuitApp,
     /// 占位按钮统一轻提示。
     PlaceholderToast(&'static str),
+    /// 更多工具弹层：进入 / 退出「调整顺序」模式。
+    MoreToolsReorderToggle,
+    /// 更多工具弹层：把一个工具上移 / 下移一位（键见 MORE_TOOL_KEYS_DEFAULT）。
+    MoreToolMove(String, bool),
+    /// 更多工具弹层：关闭弹层。
+    MoreToolsClose,
 }
 
 pub(crate) enum Event {

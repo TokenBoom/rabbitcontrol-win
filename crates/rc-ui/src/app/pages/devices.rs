@@ -732,6 +732,8 @@ impl App {
         self.set_enabled("P1EnterDesktopBtn", online)?;
         self.set_visible("P1FocusSessionBtn", has_active_session)?;
         self.set_visible("P1WolBtn", show_wol)?;
+        // 工具条的按钮顺序跟随「更多工具」里调整过的顺序
+        self.sync_p1_toolbar_order()?;
         if show_wol {
             if let Some(btn) = self.find_opt::<windows::UI::Xaml::Controls::Control>("P1WolBtn") {
                 let _ = btn.SetIsEnabled(!wol_inflight);

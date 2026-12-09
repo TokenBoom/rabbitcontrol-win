@@ -135,6 +135,8 @@ pub(crate) struct Chrome {
     pub last_silent_update_ok: Option<Instant>,
     /// 最近一次发起静默检查的时间点。
     pub last_silent_update_attempt: Option<Instant>,
+    /// 更多工具弹层的「调整顺序」模式：行上显示上移 / 下移按钮、隐藏右箭头。
+    pub more_tools_reorder: bool,
 }
 
 impl Chrome {
@@ -201,6 +203,64 @@ impl App {
         self.click("MoreToolInfoBtn", Action::MoreToolsPick(4))?;
         self.click("MoreToolRenameBtn", Action::MoreToolsPick(5))?;
         self.click("MoreToolRemoveBtn", Action::MoreToolsPick(6))?;
+        self.click("MoreToolWolBtn", Action::MoreToolsPick(7))?;
+        // 重启 / 关机：等待核心提供远程电源指令，按钮恒定置灰（见 open_more_tools）
+        self.click("MoreToolRebootBtn", Action::MoreToolsPick(8))?;
+        self.click("MoreToolShutdownBtn", Action::MoreToolsPick(9))?;
+        self.click("MoreToolsReorderBtn", Action::MoreToolsReorderToggle)?;
+        self.click("MoreToolsCloseBtn", Action::MoreToolsClose)?;
+        // 上移 / 下移按钮逐个显式绑定：names_test 靠源码字面量核对 XAML 控件被引用，
+        // 动态拼出来的名字它看不到。
+        self.click(
+            "MoreToolFilesUp",
+            Action::MoreToolMove("files".into(), true),
+        )?;
+        self.click(
+            "MoreToolFilesDown",
+            Action::MoreToolMove("files".into(), false),
+        )?;
+        self.click(
+            "MoreToolWatchUp",
+            Action::MoreToolMove("watch".into(), true),
+        )?;
+        self.click(
+            "MoreToolWatchDown",
+            Action::MoreToolMove("watch".into(), false),
+        )?;
+        self.click(
+            "MoreToolTerminalUp",
+            Action::MoreToolMove("terminal".into(), true),
+        )?;
+        self.click(
+            "MoreToolTerminalDown",
+            Action::MoreToolMove("terminal".into(), false),
+        )?;
+        self.click(
+            "MoreToolPortmapUp",
+            Action::MoreToolMove("portmap".into(), true),
+        )?;
+        self.click(
+            "MoreToolPortmapDown",
+            Action::MoreToolMove("portmap".into(), false),
+        )?;
+        self.click("MoreToolWolUp", Action::MoreToolMove("wol".into(), true))?;
+        self.click("MoreToolWolDown", Action::MoreToolMove("wol".into(), false))?;
+        self.click(
+            "MoreToolRebootUp",
+            Action::MoreToolMove("reboot".into(), true),
+        )?;
+        self.click(
+            "MoreToolRebootDown",
+            Action::MoreToolMove("reboot".into(), false),
+        )?;
+        self.click(
+            "MoreToolShutdownUp",
+            Action::MoreToolMove("shutdown".into(), true),
+        )?;
+        self.click(
+            "MoreToolShutdownDown",
+            Action::MoreToolMove("shutdown".into(), false),
+        )?;
         // 安全锁定（流程在 client_lock.rs）
         self.switch_toggled("LockAutoAssistToggle", Action::LockAutoAssistToggled(true))?;
         self.switch_toggled("LockAutoStartToggle", Action::LockAutoStartToggled(true))?;
@@ -390,7 +450,130 @@ impl App {
         self.set_enabled("MoreToolTerminalBtn", online)?;
         self.set_enabled("MoreToolPortmapBtn", online)?;
         self.set_visible("MoreToolRemoveBtn", !is_local)?;
+        // 远程开机：被控端在设置里开启了「允许远程唤醒本机」（服务端已综合
+        // 出 wol_capable）即可尝试——唤醒请求经信令转给服务端发送。
+        // TODO(同网段判定)：控制端 / 服务端与被控端是否同网段目前没有数据
+        // 可判（被控端不下发 IP），等核心 / 服务端提供后再把条件收紧到
+        // 「同网段才可点」，见 rabbitcontrol-core 的相关 issue。
+        let wol_ready = !is_local && device.wol_capable;
+        self.set_enabled("MoreToolWolBtn", wol_ready)?;
+        // 重启 / 关机：核心还没有远程电源指令（TODO，已提 core issue），恒定置灰
+        self.set_enabled("MoreToolRebootBtn", false)?;
+        self.set_enabled("MoreToolShutdownBtn", false)?;
+        self.reorder_more_tools_list()?;
+        self.sync_more_tools_reorder_mode()?;
         self.open_modal(Modal::MoreTools, "更多工具")
+    }
+
+    /// 更多工具的显示顺序（弹层行序 = 预览台工具条的相对顺序）。
+    ///
+    /// 以持久化的偏好为主，缺的键按默认序补齐、多余的键忽略。
+    pub(crate) fn ordered_more_tools(&self) -> Vec<String> {
+        let saved = self.chrome.local_prefs.more_tools_order.clone();
+        let mut out: Vec<String> = saved
+            .into_iter()
+            .filter(|k| rc_appcore::local_prefs::MORE_TOOL_KEYS_DEFAULT.contains(&k.as_str()))
+            .collect();
+        for key in rc_appcore::local_prefs::MORE_TOOL_KEYS_DEFAULT {
+            let key = key.to_string();
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    /// 按 [`Self::ordered_more_tools`] 重排弹层的工具行（事件绑定在元素上，不丢）。
+    pub(crate) fn reorder_more_tools_list(&self) -> Result<()> {
+        let host: windows::UI::Xaml::Controls::StackPanel = self.find("MoreToolsListHost")?;
+        let children = crate::app::panel_children(&host)?;
+        // 先把行全部摘下来，再按顺序放回去（摘除时事件绑定仍在元素上）。
+        children.Clear()?;
+        let keys = self.ordered_more_tools();
+        for key in &keys {
+            let row_name = match key.as_str() {
+                "files" => "MoreToolFilesBtn",
+                "watch" => "MoreToolWatchBtn",
+                "terminal" => "MoreToolTerminalBtn",
+                "portmap" => "MoreToolPortmapBtn",
+                "wol" => "MoreToolWolBtn",
+                "reboot" => "MoreToolRebootBtn",
+                "shutdown" => "MoreToolShutdownBtn",
+                _ => continue,
+            };
+            if let Some(row_el) = self.find_opt::<windows::UI::Xaml::UIElement>(row_name) {
+                children.Append(&row_el)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 「调整顺序」模式的行外观：显示上移 / 下移、隐藏右箭头。
+    pub(crate) fn sync_more_tools_reorder_mode(&self) -> Result<()> {
+        let reorder = self.chrome.more_tools_reorder;
+        for key in [
+            "Files", "Watch", "Terminal", "Portmap", "Wol", "Reboot", "Shutdown",
+        ] {
+            let _ = self.set_visible(&format!("MoreTool{key}Up"), reorder);
+            let _ = self.set_visible(&format!("MoreTool{key}Down"), reorder);
+            let _ = self.set_visible(&format!("MoreTool{key}Chevron"), !reorder);
+        }
+        let reorder_btn: windows::UI::Xaml::Controls::ContentControl =
+            self.find::<windows::UI::Xaml::Controls::ContentControl>("MoreToolsReorderBtn")?;
+        let _ = reorder_btn.SetContent(&windows::Foundation::PropertyValue::CreateString(
+            windows::core::HSTRING::from(if reorder { "完成" } else { "调整顺序" }),
+        )?);
+        Ok(())
+    }
+
+    /// 更多工具的上移 / 下移：交换持久化顺序里的相邻键。
+    pub(crate) fn move_more_tool(&mut self, key: &str, up: bool) -> Result<()> {
+        let mut order = self.ordered_more_tools();
+        let Some(pos) = order.iter().position(|k| k == key) else {
+            return Ok(());
+        };
+        let target = if up {
+            pos.saturating_sub(1)
+        } else {
+            (pos + 1).min(order.len() - 1)
+        };
+        if target == pos {
+            return Ok(());
+        }
+        order.swap(pos, target);
+        self.chrome.local_prefs.more_tools_order = order;
+        self.save_local_prefs()?;
+        Ok(())
+    }
+
+    /// 详情页工具条按更多工具的顺序重排（四个工具按钮 + 间隔线的列位置）。
+    pub(crate) fn sync_p1_toolbar_order(&self) -> Result<()> {
+        let order = self.ordered_more_tools();
+        let tools = ["files", "watch", "terminal", "portmap"];
+        let mut col = 0usize;
+        for key in &order {
+            if !tools.contains(&key.as_str()) {
+                continue;
+            }
+            let name = match key.as_str() {
+                "files" => "P1ToolFiles",
+                "watch" => "P1ToolWatch",
+                "terminal" => "P1ToolTerminal",
+                "portmap" => "P1ToolPortmap",
+                _ => unreachable!(),
+            };
+            if let Some(el) = self.find_opt::<windows::UI::Xaml::FrameworkElement>(name) {
+                let _ = windows::UI::Xaml::Controls::Grid::SetColumn(&el, col as i32);
+            }
+            // 工具之间的分隔线（列 1/3/5/7）：跟随左侧工具的右缘
+            if let Some(sep) = self
+                .find_opt::<windows::UI::Xaml::FrameworkElement>(&format!("P1ToolSep{}", col / 2))
+            {
+                let _ = windows::UI::Xaml::Controls::Grid::SetColumn(&sep, (col + 1) as i32);
+            }
+            col += 2;
+        }
+        Ok(())
     }
 
     /// 按 core 错误目录建议的形式显示一个结构化错误（#3 统一错误回显）。
