@@ -358,6 +358,17 @@ impl App {
                 sender.send(Event::Click(action.clone()));
                 Ok(())
             }))?;
+            // 行整行可点时，行内按钮要把指针释放事件标记为已处理，
+            // 否则点按钮也会冒泡到行上、把人带进控制页。
+            let btn_el: windows::UI::Xaml::UIElement = btn.cast()?;
+            btn_el.PointerReleased(windows::UI::Xaml::Input::PointerEventHandler::new(
+                move |_, args| {
+                    if let Some(args) = args {
+                        args.SetHandled(true)?;
+                    }
+                    Ok(())
+                },
+            ))?;
             Ok(())
         };
         bind_btn(
@@ -383,6 +394,34 @@ impl App {
             "RowConnect",
             Action::DeviceConnect(device.device_id.clone()),
         )?;
+
+        // 可进控制页的设备：整行可点（点空白处也进控制页），并接上悬停效果；
+        // 本机行纯展示，不接悬停、整行不可点。
+        if can_enter {
+            widgets::bind_row_hover(&row)?;
+            let sender = self.sender();
+            let id = device.device_id.clone();
+            let row_el: windows::UI::Xaml::UIElement = row.cast()?;
+            row_el.PointerReleased(windows::UI::Xaml::Input::PointerEventHandler::new(
+                move |_, args| {
+                    if let Some(args) = args {
+                        args.SetHandled(true)?;
+                        sender.send(Event::Click(Action::SidebarSelectDevice(id.clone())));
+                    }
+                    Ok(())
+                },
+            ))?;
+            // 「更多」没有走 bind_btn（Flyout 是 XAML 预置的），同样要阻断冒泡
+            let more_el: windows::UI::Xaml::UIElement = row.FindName("RowMore")?.cast()?;
+            more_el.PointerReleased(windows::UI::Xaml::Input::PointerEventHandler::new(
+                move |_, args| {
+                    if let Some(args) = args {
+                        args.SetHandled(true)?;
+                    }
+                    Ok(())
+                },
+            ))?;
+        }
 
         for (item_name, tab) in [
             ("RowFilesItem", 1u8),

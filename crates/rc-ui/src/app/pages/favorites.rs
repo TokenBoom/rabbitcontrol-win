@@ -62,6 +62,10 @@ impl App {
                     } else {
                         windows::UI::Xaml::Visibility::Visible
                     })?;
+                    // 本机行纯展示：不接悬停（设备页同规则）
+                    if !is_local {
+                        widgets::bind_row_hover(&row)?;
+                    }
                     let controllers = self.controllers_of(d);
                     let controlled = online && !controllers.is_empty();
                     let badge: windows::UI::Xaml::Controls::Border =

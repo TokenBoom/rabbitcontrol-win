@@ -20,38 +20,31 @@ use windows::UI::Xaml::{
 
 /// 列表行描边的平时色 / 悬停色，平时与设计令牌 `CardBorderBrush` 同一个值；悬停时描边亮一点、底色微蓝。
 macro_rules! row_hover_storyboards {
-    ($radius:literal) => {
+    () => {
         concat!(
             r###"
+  <Border.Background><SolidColorBrush x:Name="CardBg" Color="#FFFFFF"/></Border.Background>
   <Border.Resources>
     <Storyboard x:Name="RowHoverIn">
-      <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.1">
-        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
-      </DoubleAnimation>
+      <ColorAnimation Storyboard.TargetName="CardBg" Storyboard.TargetProperty="Color" To="#F5F8FF" Duration="0:0:0.1"/>
       <ColorAnimation Storyboard.TargetName="Stroke" Storyboard.TargetProperty="Color" To="#CFDDFF" Duration="0:0:0.1"/>
     </Storyboard>
     <Storyboard x:Name="RowHoverOut">
-      <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.18">
-        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
-      </DoubleAnimation>
+      <ColorAnimation Storyboard.TargetName="CardBg" Storyboard.TargetProperty="Color" To="#FFFFFF" Duration="0:0:0.18"/>
       <ColorAnimation Storyboard.TargetName="Stroke" Storyboard.TargetProperty="Color" To="#E5E6EB" Duration="0:0:0.18"/>
     </Storyboard>
   </Border.Resources>
-  <Border.BorderBrush><SolidColorBrush x:Name="Stroke" Color="#E5E6EB"/></Border.BorderBrush>
-  <Grid>
-    <Border x:Name="Hover" Background="#F5F8FF" CornerRadius=""###,
-            $radius,
-            r###"" Opacity="0" IsHitTestVisible="False"/>"###
+  <Border.BorderBrush><SolidColorBrush x:Name="Stroke" Color="#E5E6EB"/></Border.BorderBrush>"###
         )
     };
 }
 
 /// 装配一个设备行，返回行根元素；内容由调用方 `FindName` 填充。
 ///
-/// 悬停时底色微蓝、描边亮一点（带 0.1s 的渐变）——列表行的手感从这里来，所以装好就接上。
+/// 悬停效果（整卡底色变浅蓝、描边变亮）由调用方决定是否接上——比如本机行
+/// 是纯展示，不接悬停。
 pub fn load_device_row() -> Result<FrameworkElement> {
     let row: FrameworkElement = XamlReader::Load(DEVICE_ROW_XAML_STR)?.cast()?;
-    bind_row_hover(&row)?;
     Ok(row)
 }
 
@@ -62,8 +55,8 @@ pub fn load_recent_row() -> Result<FrameworkElement> {
     Ok(row)
 }
 
-/// 给列表行接上悬停动效：指针进入渐显、离开渐隐。
-fn bind_row_hover(row: &FrameworkElement) -> Result<()> {
+/// 给列表行接上悬停动效：指针进入渐变、离开渐变。
+pub(crate) fn bind_row_hover(row: &FrameworkElement) -> Result<()> {
     let pointer: UIElement = row.clone().cast()?;
     let entered = row.clone();
     pointer.PointerEntered(PointerEventHandler::new(move |_, _| {
@@ -105,7 +98,7 @@ pub const DEVICE_ROW_XAML_STR: &str = concat!(
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Background="{ThemeResource CardBackgroundBrush}" BorderThickness="1"
     CornerRadius="12" Padding="16,12">"##,
-    row_hover_storyboards!(11),
+    row_hover_storyboards!(),
     r##"
     <Grid ColumnSpacing="12">
     <Grid.ColumnDefinitions>
@@ -143,9 +136,6 @@ pub const DEVICE_ROW_XAML_STR: &str = concat!(
         <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.info}"/></Viewbox>
       </Button>
       <Button x:Name="RowConnect" Content="连接" Style="{StaticResource AccentSoftButton}"/>
-      <Button x:Name="RowEnter" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="进入设备控制页" ToolTipService.ToolTip="进入控制页" Visibility="Collapsed">
-        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.chevron-right}"/></Viewbox>
-      </Button>
       <Button x:Name="RowMore" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="更多操作" ToolTipService.ToolTip="更多">
         <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.ellipsis}"/></Viewbox>
         <Button.Flyout>
@@ -181,6 +171,9 @@ pub const DEVICE_ROW_XAML_STR: &str = concat!(
           </MenuFlyout>
         </Button.Flyout>
       </Button>
+      <Button x:Name="RowEnter" Style="{StaticResource LightGhostIconButton}" AutomationProperties.Name="进入设备控制页" ToolTipService.ToolTip="进入控制页" Visibility="Collapsed">
+        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.chevron-right}"/></Viewbox>
+      </Button>
     </StackPanel>
     </Grid>
   </Grid>
@@ -195,7 +188,7 @@ pub const RECENT_ROW_XAML_STR: &str = concat!(
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Background="{ThemeResource CardBackgroundBrush}" BorderThickness="1"
     CornerRadius="10" Padding="14,10">"##,
-    row_hover_storyboards!(9),
+    row_hover_storyboards!(),
     r##"
     <Grid ColumnSpacing="12">
     <Grid.ColumnDefinitions>
