@@ -20,21 +20,28 @@ use windows::UI::Xaml::{
 
 /// 列表行描边的平时色 / 悬停色，平时与设计令牌 `CardBorderBrush` 同一个值；悬停时描边亮一点、底色微蓝。
 macro_rules! row_hover_storyboards {
-    () => {
+    ($radius:literal) => {
         concat!(
             r###"
-  <Border.Background><SolidColorBrush x:Name="CardBg" Color="#FFFFFF"/></Border.Background>
   <Border.Resources>
     <Storyboard x:Name="RowHoverIn">
-      <ColorAnimation Storyboard.TargetName="CardBg" Storyboard.TargetProperty="Color" To="#F5F8FF" Duration="0:0:0.1"/>
+      <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.1">
+        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+      </DoubleAnimation>
       <ColorAnimation Storyboard.TargetName="Stroke" Storyboard.TargetProperty="Color" To="#CFDDFF" Duration="0:0:0.1"/>
     </Storyboard>
     <Storyboard x:Name="RowHoverOut">
-      <ColorAnimation Storyboard.TargetName="CardBg" Storyboard.TargetProperty="Color" To="#FFFFFF" Duration="0:0:0.18"/>
+      <DoubleAnimation Storyboard.TargetName="Hover" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.18">
+        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="4"/></DoubleAnimation.EasingFunction>
+      </DoubleAnimation>
       <ColorAnimation Storyboard.TargetName="Stroke" Storyboard.TargetProperty="Color" To="#E5E6EB" Duration="0:0:0.18"/>
     </Storyboard>
   </Border.Resources>
-  <Border.BorderBrush><SolidColorBrush x:Name="Stroke" Color="#E5E6EB"/></Border.BorderBrush>"###
+  <Border.BorderBrush><SolidColorBrush x:Name="Stroke" Color="#E5E6EB"/></Border.BorderBrush>
+  <Grid>
+    <Border x:Name="Hover" Background="#F5F8FF" CornerRadius=""###,
+            $radius,
+            r###"" Opacity="0" IsHitTestVisible="False"/>"###
         )
     };
 }
@@ -44,13 +51,25 @@ macro_rules! row_hover_storyboards {
 /// 悬停效果（整卡底色变浅蓝、描边变亮）由调用方决定是否接上——比如本机行
 /// 是纯展示，不接悬停。
 pub fn load_device_row() -> Result<FrameworkElement> {
-    let row: FrameworkElement = XamlReader::Load(DEVICE_ROW_XAML_STR)?.cast()?;
+    // 模板解析失败曾让整个列表静默变空（错误一路 `?` 上传没有任何痕迹），
+    // 这里必须留一条日志。
+    let row: FrameworkElement = XamlReader::Load(DEVICE_ROW_XAML_STR)
+        .map_err(|e| {
+            tracing::error!("[ui] 设备行模板解析失败：{e}");
+            e
+        })?
+        .cast()?;
     Ok(row)
 }
 
 /// 装配一个最近/收藏行（悬停与设备行同一种手感）。
 pub fn load_recent_row() -> Result<FrameworkElement> {
-    let row: FrameworkElement = XamlReader::Load(RECENT_ROW_XAML_STR)?.cast()?;
+    let row: FrameworkElement = XamlReader::Load(RECENT_ROW_XAML_STR)
+        .map_err(|e| {
+            tracing::error!("[ui] 最近/收藏行模板解析失败：{e}");
+            e
+        })?
+        .cast()?;
     bind_row_hover(&row)?;
     Ok(row)
 }
@@ -97,10 +116,10 @@ pub const DEVICE_ROW_XAML_STR: &str = concat!(
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Background="{ThemeResource CardBackgroundBrush}" BorderThickness="1"
-    CornerRadius="12" Padding="16,12">"##,
-    row_hover_storyboards!(),
+    CornerRadius="12">"##,
+    row_hover_storyboards!(11),
     r##"
-    <Grid ColumnSpacing="12">
+    <Grid ColumnSpacing="12" Padding="16,12">
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="Auto"/>
       <ColumnDefinition Width="*"/>
@@ -187,10 +206,10 @@ pub const RECENT_ROW_XAML_STR: &str = concat!(
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Background="{ThemeResource CardBackgroundBrush}" BorderThickness="1"
-    CornerRadius="10" Padding="14,10">"##,
-    row_hover_storyboards!(),
+    CornerRadius="10">"##,
+    row_hover_storyboards!(9),
     r##"
-    <Grid ColumnSpacing="12">
+    <Grid ColumnSpacing="12" Padding="14,10">
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="Auto"/>
       <ColumnDefinition Width="*"/>
