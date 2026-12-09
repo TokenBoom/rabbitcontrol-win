@@ -3274,6 +3274,8 @@ impl App {
             Action::P1TitleMenu => Ok(()),
             Action::MoreToolsReorderToggle => {
                 self.chrome.more_tools_reorder = !self.chrome.more_tools_reorder;
+                // 重建列表：分组提示条（工具行 / 电源行之间）只在排序模式插入
+                self.reorder_more_tools_list()?;
                 self.sync_more_tools_reorder_mode()?;
                 Ok(())
             }

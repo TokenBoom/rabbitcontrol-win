@@ -187,6 +187,9 @@ pub(crate) struct Chrome {
     pub more_tool_rows: Option<Vec<MoreToolRowEls>>,
     /// 打开弹层时的设备上下文。
     pub more_tools_ctx: Option<MoreToolsCtx>,
+    /// 排序模式的分组提示条（「以下入口不显示在预览台工具条」），代码构建、
+    /// 随行重排插到工具行与电源行之间；None = 尚未创建。
+    pub more_tools_hint: Option<windows::UI::Xaml::UIElement>,
     /// 设备信息弹窗的「复制信息」纯文本（打开弹窗时按当前数据组装）。
     pub device_info_copy_text: Option<String>,
 }
@@ -605,12 +608,45 @@ impl App {
         let children = crate::app::panel_children(&host)?;
         // 行元素引用已在快照里：摘除重排后名字注销也不影响（不再按名查）。
         children.Clear()?;
+        const TOOLBAR_TOOLS: [&str; 4] = ["files", "watch", "terminal", "portmap"];
+        let mut hint_done = false;
         for key in self.ordered_more_tools() {
+            // 排序模式下在工具行与电源行之间插一条分组提示：前者决定预览台
+            // 工具条的顺序，后者只影响弹层本身。
+            if self.chrome.more_tools_reorder
+                && !hint_done
+                && !TOOLBAR_TOOLS.contains(&key.as_str())
+            {
+                children.Append(&self.more_tools_hint_element()?)?;
+                hint_done = true;
+            }
             if let Some(row) = rows.iter().find(|r| r.key == key) {
                 children.Append(&row.row)?;
             }
         }
         Ok(())
+    }
+
+    /// 排序模式的分组提示条（懒构建；引用缓存在 Chrome 状态里供下次重排复用）。
+    fn more_tools_hint_element(&mut self) -> Result<windows::UI::Xaml::UIElement> {
+        if let Some(el) = self.chrome.more_tools_hint.clone() {
+            return Ok(el);
+        }
+        let text = windows::UI::Xaml::Controls::TextBlock::new()?;
+        text.SetText(windows::core::HSTRING::from("以下入口不显示在预览台工具条"))?;
+        text.SetFontSize(12.0)?;
+        text.SetForeground(&crate::ui::widgets::solid_brush("#98A2B3")?)?;
+        text.SetTextAlignment(windows::UI::Xaml::TextAlignment::Center)?;
+        let text_fe: windows::UI::Xaml::FrameworkElement = text.cast()?;
+        text_fe.SetMargin(windows::UI::Xaml::Thickness {
+            Left: 4.0,
+            Top: 2.0,
+            Right: 4.0,
+            Bottom: 2.0,
+        })?;
+        let el: windows::UI::Xaml::UIElement = text.cast()?;
+        self.chrome.more_tools_hint = Some(el.clone());
+        Ok(el)
     }
 
     /// 「调整顺序」模式的行外观：显示上移 / 下移、隐藏右箭头。
