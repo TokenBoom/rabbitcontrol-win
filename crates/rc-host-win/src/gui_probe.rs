@@ -8,12 +8,11 @@ use std::os::windows::process::CommandExt;
 use std::time::{Duration, Instant};
 
 use rc_appcore::agent_ipc::GUI_WINDOW_CLASS;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
-    ShowWindow, SW_RESTORE, SW_SHOW,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
 };
 
 use crate::diag_log;
@@ -27,10 +26,43 @@ pub const GUI_EXE: &str = "rabbitcontrol-win.exe";
 const WINDOW_GRACE: Duration = Duration::from_secs(15);
 
 /// 按类名找一个顶层窗口（本会话的桌面）。
+///
+/// 不用 `FindWindowW`：这台 Insider 预览版（build 26300）上它对部分近期创建的窗口
+/// 失灵——`EnumWindows` + `GetClassNameW` 找得到同一个窗口，`FindWindowW` /
+/// `FindWindowExW` 却返回空（实测 explorer 后开的文件夹窗口、Qt 应用、本应用主窗口
+/// 都查不到，开机早期注册的 `Shell_TrayWnd` 等正常）。托盘的「退出」「打开主界面」
+/// 因此会静默失效。枚举比对与它在语义上等价，各版本上都可靠。
 pub fn find_window(class: &str) -> Option<HWND> {
-    let class = wide(class);
-    let hwnd = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) }.ok()?;
-    (!hwnd.0.is_null()).then_some(hwnd)
+    // wide() 带结尾的 0，比对时按返回长度截断，不需要它。
+    let target = wide(class);
+    let mut state = EnumState {
+        class: &target[..target.len() - 1],
+        hwnd: None,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_class_window),
+            LPARAM(&mut state as *mut EnumState as isize),
+        );
+    }
+    state.hwnd
+}
+
+/// [`find_window`] 传给枚举回调的上下文。
+struct EnumState<'a> {
+    class: &'a [u16],
+    hwnd: Option<HWND>,
+}
+
+unsafe extern "system" fn enum_class_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let state = &mut *(lparam.0 as *mut EnumState);
+    let mut name = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut name) }.max(0) as usize;
+    if name.get(..len) == Some(state.class) {
+        state.hwnd = Some(hwnd);
+        return BOOL(0); // 找到即停
+    }
+    BOOL(1)
 }
 
 /// 找主界面的顶层窗口。
@@ -163,5 +195,13 @@ mod tests {
         // PID 0（System Idle Process）打不开同步句柄：视为「不在运行」
         let mut probe = process_probe(0);
         assert!(!probe());
+    }
+
+    #[test]
+    fn enum_find_matches_class_names_and_misses_missing_ones() {
+        // Shell_TrayWnd 由 explorer 在会话建立时创建，桌面会话里跑测试必然存在；
+        // 它是 FindWindowW 失灵的窗口之一（见 find_window 的文档），枚举实现必须找得到它。
+        assert!(find_window("Shell_TrayWnd").is_some());
+        assert!(find_window("RabbitControlNoSuchWindowClass__").is_none());
     }
 }
