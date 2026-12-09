@@ -459,7 +459,16 @@ impl App {
         let control: Control = self.find(name)?;
         control
             .SetIsEnabled(enabled)
-            .ctx(|| format!("设置 {name} {}", if enabled { "启用" } else { "禁用" }))
+            .ctx(|| format!("设置 {name} {}", if enabled { "启用" } else { "禁用" }))?;
+        // 自定义按钮模板在「加载时就已经是禁用」时不会进 Disabled 视觉态：控件停在
+        // Normal 的外观上，看着像能点，直到下一次渲染把状态推进去才变灰——用户看到
+        // 的「先可点击、约一秒后变不可点击」就是它（assist 页的连接按钮为此早就手动
+        // 推过一次，见 sync_connect_enabled）。这里对每个被改的控件显式推一遍视觉
+        // 状态：对状态没变的控件是幂等的；没有视觉状态的控件返回 false，无副作用。
+        let state = if enabled { "Normal" } else { "Disabled" };
+        let _ =
+            windows::UI::Xaml::VisualStateManager::GoToState(&control, HSTRING::from(state), false);
+        Ok(())
     }
 
     fn secret(&self, name: &str) -> String {
