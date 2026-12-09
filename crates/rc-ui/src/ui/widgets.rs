@@ -489,10 +489,10 @@ pub const SIDEBAR_DEVICE_ROW_XAML: &str = r##"<ToggleButton
       <ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
     <Ellipse x:Name="RowDot" Grid.Column="0" Width="6" Height="6" Fill="#C2CBD9" VerticalAlignment="Center" HorizontalAlignment="Center"/>
-    <Border x:Name="RowIconBox" Grid.Column="1" Width="24" Height="24" CornerRadius="6" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
-      <Viewbox x:Name="RowOsIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.laptop}" Foreground="#6E7685"/></Viewbox>
+    <Border x:Name="RowIconBox" Grid.Column="1" Width="30" Height="30" CornerRadius="7" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
+      <Viewbox x:Name="RowOsIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.laptop}" Foreground="#6E7685"/></Viewbox>
     </Border>
-    <TextBlock x:Name="RowName" Grid.Column="2" Text="" FontSize="13.5" Foreground="#1D2129" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+    <TextBlock x:Name="RowName" Grid.Column="2" Text="" FontSize="15" Foreground="#1D2129" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
     <Border x:Name="RowCtrlBadge" Grid.Column="3" Background="#E6EFFE" BorderBrush="#BFD4FF" BorderThickness="1" CornerRadius="9" Padding="6,1" Visibility="Collapsed" VerticalAlignment="Center">
       <StackPanel Orientation="Horizontal" Spacing="3">
         <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.monitor}" Foreground="#3370FF"/></Viewbox>

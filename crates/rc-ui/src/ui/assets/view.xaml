@@ -265,8 +265,8 @@
                   <ColumnDefinition Width="*"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <Viewbox Margin="0,0,8,0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="16" Height="16"><PathIcon Data="{StaticResource Geo.monitor-smartphone}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
-                <TextBlock Grid.Column="1" Text="我的设备" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                <Viewbox Margin="0,0,8,0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.monitor-smartphone}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                <TextBlock Grid.Column="1" Text="我的设备" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                 <Viewbox x:Name="SidebarDevicesChevron" Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.chevron-down}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
               </Grid>
             </Button>
@@ -295,8 +295,8 @@
                   <ColumnDefinition Width="*"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <Viewbox Margin="0,0,8,0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="16" Height="16"><PathIcon Data="{StaticResource Geo.users}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
-                <TextBlock Grid.Column="1" Text="远程协助" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                <Viewbox Margin="0,0,8,0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.users}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                <TextBlock Grid.Column="1" Text="远程协助" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                 <Viewbox x:Name="SidebarAssistChevron" Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.chevron-down}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
               </Grid>
             </Button>

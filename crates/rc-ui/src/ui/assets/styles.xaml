@@ -1769,7 +1769,7 @@
   </Style>
   <!-- 侧栏分组头：32px 紧凑小字标题，视觉焦点让位给设备行 -->
   <Style x:Key="SidebarGroupButton" TargetType="Button">
-    <Setter Property="Height" Value="38"/>
+    <Setter Property="Height" Value="44"/>
     <Setter Property="Margin" Value="10,2,10,2"/>
     <Setter Property="Padding" Value="8,0"/>
     <Setter Property="CornerRadius" Value="8"/>
