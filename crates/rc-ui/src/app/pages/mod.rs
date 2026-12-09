@@ -39,7 +39,7 @@ impl App {
         let title = match page {
             Page::DeviceDetail => "我的设备",
             Page::Devices => "全部设备",
-            Page::Assist => "开始协助",
+            Page::Assist => "远程协助",
             Page::Favorites => "收藏设备",
             Page::Settings => "设置",
         };
