@@ -365,6 +365,14 @@ impl App {
             "RowInfoBtn",
             Action::DeviceInfo(device.device_id.clone()),
         )?;
+        // 本机行纯展示（对齐 UU 远程）：「更多」菜单里全是远端设备的操作，本机没有，
+        // 只留「设备信息」。它也没有进入控制页的箭头（can_enter 已把 is_local 排除）。
+        let more: windows::UI::Xaml::UIElement = row.FindName("RowMore")?.cast()?;
+        more.SetVisibility(if is_local {
+            windows::UI::Xaml::Visibility::Collapsed
+        } else {
+            windows::UI::Xaml::Visibility::Visible
+        })?;
         bind_btn(
             &row,
             "RowEnter",

@@ -45,7 +45,8 @@ impl App {
                     let is_local = local_id.as_deref() == Some(d.device_id.as_str());
                     widgets::set_device_online(&row, online, lan, is_local)?;
                     // 收藏页保留常显的「连接」按钮（离线设备走远程唤醒 / 失败提示）；
-                    // 进入详情的箭头是设备页的语义，这里不显示。
+                    // 进入详情的箭头是设备页的语义，这里不显示。本机行纯展示：
+                    // 没有连接按钮、没有「更多」菜单（对齐 UU，设备页同规则）。
                     let disabled_desktop =
                         !is_local && !devices::is_mobile_os(&d.os) && !d.allow_remote_control;
                     widgets::set_device_row_p3_meta(
@@ -53,8 +54,14 @@ impl App {
                         devices::os_icon_for(&d.os),
                         disabled_desktop,
                         false,
-                        true,
+                        !is_local,
                     )?;
+                    let more: windows::UI::Xaml::UIElement = row.FindName("RowMore")?.cast()?;
+                    more.SetVisibility(if is_local {
+                        windows::UI::Xaml::Visibility::Collapsed
+                    } else {
+                        windows::UI::Xaml::Visibility::Visible
+                    })?;
                     let controllers = self.controllers_of(d);
                     let controlled = online && !controllers.is_empty();
                     let badge: windows::UI::Xaml::Controls::Border =
