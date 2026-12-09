@@ -481,7 +481,7 @@
         </StackPanel>
 
         <!-- 合体控制卡片：暗色预览台 + 底部 5 项工具条 -->
-        <Border Grid.Row="1" MaxWidth="780" HorizontalAlignment="Stretch" VerticalAlignment="Center" Margin="36,16,36,20" CornerRadius="14" Background="#FFFFFF" BorderBrush="#E2E5EC" BorderThickness="1" Padding="0">
+        <Border Grid.Row="1" MaxWidth="780" HorizontalAlignment="Stretch" VerticalAlignment="Top" Margin="36,16,36,20" CornerRadius="14" Background="#FFFFFF" BorderBrush="#E2E5EC" BorderThickness="1" Padding="0">
           <Grid>
             <Grid.RowDefinitions>
               <RowDefinition Height="*"/>
