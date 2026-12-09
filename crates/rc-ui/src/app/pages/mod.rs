@@ -34,16 +34,7 @@ impl App {
         self.set_visible("AssistPage", page == Page::Assist)?;
         self.set_visible("FavoritesPage", page == Page::Favorites)?;
         self.set_visible("SettingsPage", page == Page::Settings)?;
-        self.set_visible("AppTitle", !is_detail)?;
-        self.set_visible("TitleP1Context", is_detail)?;
-        let title = match page {
-            Page::DeviceDetail => "我的设备",
-            Page::Devices => "全部设备",
-            Page::Assist => "远程协助",
-            Page::Favorites => "收藏设备",
-            Page::Settings => "设置",
-        };
-        self.label("AppTitle", title)?;
+        // 页面标题在页面自己内部（详情页是设备名胶囊），顶栏不再重复小标题
         self.page = page;
         self.select_nav(page)?;
         let _ = self.render_sidebar_devices();

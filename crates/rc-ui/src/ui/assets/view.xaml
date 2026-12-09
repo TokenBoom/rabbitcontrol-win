@@ -186,24 +186,8 @@
       <TextBlock Text="RabbitControl" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
     </StackPanel>
 
-    <!-- 右栏顶部：页面标题 / P1 设备上下文 + 右侧功能按钮与窗口控制按钮 -->
+    <!-- 右栏顶部：右侧功能按钮与窗口控制按钮（页面标题在页面自己内部，顶栏不再重复） -->
     <Grid Grid.Column="1">
-      <TextBlock x:Name="AppTitle" Text="RabbitControl" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" Margin="20,0,0,0" IsHitTestVisible="False"/>
-      <StackPanel x:Name="TitleP1Context" Orientation="Horizontal" VerticalAlignment="Center" Margin="20,0,0,0" Spacing="8" Visibility="Collapsed">
-        <Border x:Name="P1TitlePill" Background="#1D2129" CornerRadius="11" Height="22" Padding="9,0" VerticalAlignment="Center" IsHitTestVisible="False">
-          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-            <Ellipse x:Name="P1TitleDot" Width="6" Height="6" Fill="#23C343" VerticalAlignment="Center"/>
-            <TextBlock x:Name="P1TitleStatus" Text="在线" FontSize="12" FontWeight="Medium" Foreground="#FFFFFF" VerticalAlignment="Center"/>
-          </StackPanel>
-        </Border>
-        <TextBlock x:Name="P1TitleName" Text="" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="280" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" IsHitTestVisible="False"/>
-        <Border x:Name="P1TitleVerPill" Background="#F2F3F5" CornerRadius="10" Padding="8,2" VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False">
-          <TextBlock x:Name="P1TitleVer" Text="" FontSize="11.5" FontFamily="Consolas" Foreground="{ThemeResource TextSecondaryBrush}"/>
-        </Border>
-        <Button x:Name="P1TitleMore" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" CornerRadius="7" AutomationProperties.Name="设备更多操作" ToolTipService.ToolTip="更多工具">
-          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.ellipsis}"/></Viewbox>
-        </Button>
-      </StackPanel>
       <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,6,0" Spacing="4">
         <!-- 新版本提醒：有新版本时才出现，点了打开更新弹窗 -->
         <Button x:Name="TitleUpdate" Style="{StaticResource CaptionIconButton}" AutomationProperties.Name="有新版本可用" ToolTipService.ToolTip="发现新版本，点击查看" Visibility="Collapsed">
@@ -357,12 +341,13 @@
       </Grid>
     </Border>
 
-    <!-- 内容区：顶部全局横幅堆叠 + 下方多页面切换 -->
+    <!-- 内容区：顶部全局横幅堆叠 + 下方多页面切换（白色圆角面板浮在灰缝底上，对齐 UU） -->
     <Grid Grid.Column="1" Background="{ThemeResource PageBackgroundBrush}">
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto"/>
         <RowDefinition Height="*"/>
       </Grid.RowDefinitions>
+      <Border Grid.RowSpan="2" Margin="8,8,0,0" Background="#FFFFFF" CornerRadius="10,10,0,0"/>
 
       <StackPanel Grid.Row="0">
         <!-- 安全锁定横幅：锁定期间每个页面顶上都有一条，设置类控件全部禁用 -->
@@ -450,8 +435,26 @@
           <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <!-- 被控状态横幅（当选中设备正在被 1 台以上控制端接入时显示） -->
-        <Border x:Name="P1BannerWrap" MaxWidth="780" HorizontalAlignment="Stretch" Margin="36,16,36,0" CornerRadius="12" Background="#EEF4FF" BorderBrush="#C7D9FF" BorderThickness="1" Padding="14,10" Visibility="Collapsed">
+        <StackPanel Grid.Row="0" Margin="36,20,36,0">
+          <!-- 设备名与状态（对齐 UU：标题在页面内，不再占用顶栏）；显隐随详情页走 -->
+          <StackPanel x:Name="TitleP1Context" Orientation="Horizontal" VerticalAlignment="Center" Spacing="10">
+            <Border x:Name="P1TitlePill" Background="#1D2129" CornerRadius="11" Height="22" Padding="9,0" VerticalAlignment="Center" IsHitTestVisible="False">
+              <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                <Ellipse x:Name="P1TitleDot" Width="6" Height="6" Fill="#23C343" VerticalAlignment="Center"/>
+                <TextBlock x:Name="P1TitleStatus" Text="在线" FontSize="12" FontWeight="Medium" Foreground="#FFFFFF" VerticalAlignment="Center"/>
+              </StackPanel>
+            </Border>
+            <TextBlock x:Name="P1TitleName" Text="" FontSize="20" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="420" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" IsHitTestVisible="False"/>
+            <Border x:Name="P1TitleVerPill" Background="#F2F3F5" CornerRadius="10" Padding="8,2" VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False">
+              <TextBlock x:Name="P1TitleVer" Text="" FontSize="11.5" FontFamily="Consolas" Foreground="{ThemeResource TextSecondaryBrush}"/>
+            </Border>
+            <Button x:Name="P1TitleMore" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" CornerRadius="7" AutomationProperties.Name="设备更多操作" ToolTipService.ToolTip="更多工具">
+              <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.ellipsis}"/></Viewbox>
+            </Button>
+          </StackPanel>
+
+          <!-- 被控状态横幅（当选中设备正在被 1 台以上控制端接入时显示） -->
+          <Border x:Name="P1BannerWrap" MaxWidth="780" HorizontalAlignment="Stretch" Margin="0,16,0,0" CornerRadius="12" Background="#EEF4FF" BorderBrush="#C7D9FF" BorderThickness="1" Padding="14,10" Visibility="Collapsed">
           <StackPanel Spacing="8">
             <Grid ColumnSpacing="10">
               <Grid.ColumnDefinitions>
@@ -475,6 +478,7 @@
             <StackPanel x:Name="P1ControllersPanel" Spacing="6" Visibility="Collapsed"/>
           </StackPanel>
         </Border>
+        </StackPanel>
 
         <!-- 合体控制卡片：暗色预览台 + 底部 5 项工具条 -->
         <Border Grid.Row="1" MaxWidth="780" HorizontalAlignment="Stretch" VerticalAlignment="Center" Margin="36,24,36,24" CornerRadius="14" Background="#FFFFFF" BorderBrush="#E2E5EC" BorderThickness="1" Padding="0">
@@ -484,12 +488,12 @@
               <RowDefinition Height="54"/>
             </Grid.RowDefinitions>
 
-            <!-- 上方暗色预览台 -->
+            <!-- 上方预览台：柔和浅色（无壁纸时不再用黑底），有壁纸时图片铺满 -->
             <Border x:Name="P1PreviewCard" Grid.Row="0" MinHeight="360" Height="386" CornerRadius="13,13,0,0">
               <Border.Background>
                 <LinearGradientBrush StartPoint="0.5,0" EndPoint="0.5,1">
-                  <GradientStop Color="#262A33" Offset="0"/>
-                  <GradientStop Color="#1E2128" Offset="1"/>
+                  <GradientStop Color="#EEF2F7" Offset="0"/>
+                  <GradientStop Color="#E2E9F1" Offset="1"/>
                 </LinearGradientBrush>
               </Border.Background>
               <Grid>
@@ -497,8 +501,8 @@
                 <Border IsHitTestVisible="False">
                   <Border.Background>
                     <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                      <GradientStop Color="#4D000000" Offset="0"/>
-                      <GradientStop Color="#80000000" Offset="1"/>
+                      <GradientStop Color="#14000000" Offset="0"/>
+                      <GradientStop Color="#29000000" Offset="1"/>
                     </LinearGradientBrush>
                   </Border.Background>
                 </Border>
@@ -506,11 +510,11 @@
                   <Border x:Name="P1SessionActiveBadge" Background="#1E23C343" BorderBrush="#4423C343" BorderThickness="1" CornerRadius="12" Padding="12,4" HorizontalAlignment="Center" Margin="0,0,0,12" Visibility="Collapsed">
                     <TextBlock Text="已建立远程连接" FontSize="12" FontWeight="SemiBold" Foreground="#86EFAC"/>
                   </Border>
-                  <Border x:Name="P1PreviewIconBadge" Width="60" Height="60" CornerRadius="16" Background="#12FFFFFF" BorderBrush="#1AFFFFFF" BorderThickness="1" HorizontalAlignment="Center">
-                    <Viewbox x:Name="P1PreviewIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="24" Height="24"><PathIcon Data="{StaticResource Geo.laptop}" Foreground="#B8FFFFFF"/></Viewbox>
+                  <Border x:Name="P1PreviewIconBadge" Width="60" Height="60" CornerRadius="16" Background="#FFFFFF" BorderBrush="#D8DFE8" BorderThickness="1" HorizontalAlignment="Center">
+                    <Viewbox x:Name="P1PreviewIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="24" Height="24"><PathIcon Data="{StaticResource Geo.laptop}" Foreground="#9AA7B8"/></Viewbox>
                   </Border>
                   <TextBlock x:Name="P1Watermark" Text="" FontSize="15" FontWeight="SemiBold" Foreground="#EBFFFFFF" HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="480" Margin="0,14,0,0"/>
-                  <TextBlock x:Name="P1PreviewHint" Text="尚未连接过该设备" FontSize="12.5" Foreground="#7AFFFFFF" HorizontalAlignment="Center" Margin="0,4,0,0"/>
+                  <TextBlock x:Name="P1PreviewHint" Text="尚未连接过该设备" FontSize="12.5" Foreground="#98A2B3" HorizontalAlignment="Center" Margin="0,4,0,0"/>
                   <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center" Margin="0,20,0,0">
                     <Button x:Name="P1EnterDesktopBtn" Style="{StaticResource StageGlassPillButton}" MinWidth="136">
                       <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">

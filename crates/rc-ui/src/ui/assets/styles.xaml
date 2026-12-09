@@ -39,7 +39,8 @@
   <SolidColorBrush x:Key="DividerBrush" Color="#ECEEF2"/>
   <SolidColorBrush x:Key="SidebarDividerBrush" Color="#E8EAEE"/>
   <SolidColorBrush x:Key="WindowBackgroundBrush" Color="#FFFFFF"/>
-  <SolidColorBrush x:Key="PageBackgroundBrush" Color="#FFFFFF"/>
+  <!-- 内容区白色圆角面板底下的灰缝（对齐 UU）：与侧栏同色系 -->
+  <SolidColorBrush x:Key="PageBackgroundBrush" Color="#F5F6F8"/>
   <SolidColorBrush x:Key="CardBackgroundBrush" Color="#FFFFFF"/>
   <SolidColorBrush x:Key="CardBorderBrush" Color="#E5E7EB"/>
   <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#F5F6F8"/>
@@ -699,14 +700,14 @@
     <Setter Property="FontSize" Value="14"/>
     <Setter Property="Template" Value="{StaticResource OutlineButtonTemplate}"/>
   </Style>
-  <!-- 暗色预览台中央毛玻璃胶囊按钮（「进入桌面 →」/「远程唤醒」） -->
+  <!-- 预览台中央胶囊按钮（「进入桌面 →」/「远程唤醒」）：浅色台上用深炭底白字 -->
   <Style x:Key="StageGlassPillButton" TargetType="Button">
     <Setter Property="Height" Value="38"/>
     <Setter Property="Padding" Value="22,0"/>
     <Setter Property="CornerRadius" Value="19"/>
-    <Setter Property="Background" Value="#21FFFFFF"/>
+    <Setter Property="Background" Value="#1D2129"/>
     <Setter Property="Foreground" Value="#FFFFFF"/>
-    <Setter Property="BorderBrush" Value="#33FFFFFF"/>
+    <Setter Property="BorderBrush" Value="#1D2129"/>
     <Setter Property="BorderThickness" Value="1"/>
     <Setter Property="FontSize" Value="13.5"/>
     <Setter Property="FontWeight" Value="SemiBold"/>

@@ -674,6 +674,8 @@ impl App {
 
         self.set_icon_styled("P1PreviewIcon", os_icon_for(&device.os))?;
         self.set_visible("P1PreviewIconBadge", !wallpaper_loaded)?;
+        // 设备名水印是白色的，只在壁纸图上显示；浅色预览台上不出现
+        self.set_visible("P1Watermark", wallpaper_loaded)?;
         self.label("P1Watermark", &name)?;
         let hint = if has_active_session {
             "远程桌面连接运行中"

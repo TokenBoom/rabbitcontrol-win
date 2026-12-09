@@ -453,7 +453,6 @@ impl App {
     pub(crate) fn set_title_bar_visible(&self, visible: bool) -> Result<()> {
         for name in [
             "TitleBrandRow",
-            "AppTitle",
             "TitleLogo",
             "TitleCopyWindow",
             "TitleBell",
@@ -464,9 +463,6 @@ impl App {
             "CloseWindow",
         ] {
             let _ = self.set_visible(name, visible);
-        }
-        if !visible {
-            let _ = self.set_visible("TitleP1Context", false);
         }
         // 新版本提醒只在登录后、且确实有新版本时出现
         let _ = self.set_visible("TitleUpdate", visible && self.has_update());
