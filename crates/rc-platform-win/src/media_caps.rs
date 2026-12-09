@@ -25,6 +25,10 @@
 
 use std::sync::OnceLock;
 
+use rc_client_core::codec_selector::{
+    default_hardware_caps_cache_path, load_hardware_caps_cache, save_hardware_caps_cache,
+    HardwareCapsCacheEntry, HardwareCapsCacheKey,
+};
 use rc_pipeline::{ChromaSubsampling, CodecCapability, LatencyTier};
 use rc_types::Resolution;
 
@@ -41,6 +45,72 @@ pub struct MediaCaps {
 }
 
 static CAPS: OnceLock<MediaCaps> = OnceLock::new();
+
+/// 从 core 的磁盘缓存（hardware-caps-cache.json）读出能力表：命中说明之前的
+/// 探测（本进程兜底或探测子进程）已经完成，直接复用——主进程不再加载媒体栈
+/// （显卡驱动用户态堆与 MFT 是待机内存的大头）。
+fn load_caps_from_core_cache() -> Option<MediaCaps> {
+    let entry: HardwareCapsCacheEntry = load_hardware_caps_cache(
+        &default_hardware_caps_cache_path(),
+        &HardwareCapsCacheKey::current_default(),
+    )?;
+    Some(MediaCaps {
+        encode: entry.encode_caps,
+        decode: entry.decode_caps,
+        notes: vec!["来自磁盘缓存（hardware-caps-cache.json）".to_string()],
+    })
+}
+
+/// 把探测结果写进 core 的磁盘缓存（供下次启动直接读、免探测）。
+pub fn save_caps_to_core_cache(caps: &MediaCaps) {
+    let entry = HardwareCapsCacheEntry::new(
+        HardwareCapsCacheKey::current_default(),
+        caps.encode.clone(),
+        caps.decode.clone(),
+        rc_pipeline::platform_refinement_capability(),
+    );
+    let _ = save_hardware_caps_cache(&default_hardware_caps_cache_path(), &entry);
+}
+
+/// 让外部探测进程（`rc-cli probe-caps`）跑一次真探测并把结果写进缓存；等待其退出。
+///
+/// rc-cli 与主程序同目录分发；找不到、超时或失败都返回 `false`，调用方回退到
+/// 本进程探测（稳定性优先，不赌外部进程一定在）。
+fn spawn_probe_child_and_wait() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let cli = dir.join("rc-cli.exe");
+    if !cli.is_file() {
+        return false;
+    }
+    let Ok(mut child) = std::process::Command::new(&cli)
+        .arg("probe-caps")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    // 真探测要 3-6 秒；超过 90 秒视为异常，终止子进程并回退本进程探测。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
 
 /// 探测顺序：压缩效率高的在前（和 core 的倾向一致），只为清单和日志好读。
 const CODECS: [rc_encode::Codec; 3] = [
@@ -117,7 +187,22 @@ pub fn probed() -> Option<&'static MediaCaps> {
 
 /// 取探测结果，没有就在当前线程探测一次。后台探测线程和诊断命令行用。
 pub fn probed_or_probe() -> &'static MediaCaps {
-    CAPS.get_or_init(probe)
+    CAPS.get_or_init(|| {
+        // 命中磁盘缓存就复用：主进程不加载媒体栈（显卡驱动与 MFT 是待机内存的
+        // 大头），真探测挪到探测子进程（rc-cli probe-caps）里跑完即退。
+        load_caps_from_core_cache().unwrap_or_else(|| {
+            if spawn_probe_child_and_wait() {
+                if let Some(caps) = load_caps_from_core_cache() {
+                    return caps;
+                }
+            }
+            // 兜底：探测子进程不可用（缺失 / 超时 / 失败）才在本进程真探测，
+            // 并把结果写回缓存供下次启动直接用。
+            let caps = probe();
+            save_caps_to_core_cache(&caps);
+            caps
+        })
+    })
 }
 
 /// 本机的 HEVC 硬件路径是不是两头都通：**编码和解码都有硬件档**才算。

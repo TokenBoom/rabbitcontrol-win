@@ -7,6 +7,7 @@ mod hw_loop;
 mod loopback;
 mod mem_probe;
 mod power_probe;
+mod probe_caps;
 mod relay_check;
 
 use std::process::ExitCode;
@@ -29,6 +30,8 @@ pub enum Command {
     Probe,
     /// 分阶段量化媒体侧（D3D 设备 + 编解码探测）的驻留内存成本。
     MemProbe,
+    /// 跑一次真编解码探测并写磁盘缓存（供主界面子进程方式调用）。
+    ProbeCaps,
     /// 单独验证 DXGI 桌面复制能否产出画面帧（不经过会话管线）。
     CaptureProbe {
         /// 运行时长（秒）。
@@ -149,6 +152,10 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         }
         Command::MemProbe => {
             let _ = mem_probe::run();
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ProbeCaps => {
+            let _ = probe_caps::run();
             Ok(ExitCode::SUCCESS)
         }
         Command::CaptureProbe {
