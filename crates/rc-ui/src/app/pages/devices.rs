@@ -725,8 +725,6 @@ impl App {
         self.set_enabled("P1EnterDesktopBtn", online)?;
         self.set_visible("P1FocusSessionBtn", has_active_session)?;
         self.set_visible("P1WolBtn", show_wol)?;
-        // 工具条的按钮顺序跟随「更多工具」里调整过的顺序
-        self.sync_p1_toolbar_order()?;
         if show_wol {
             if let Some(btn) = self.find_opt::<windows::UI::Xaml::Controls::Control>("P1WolBtn") {
                 let _ = btn.SetIsEnabled(!wol_inflight);
@@ -745,13 +743,11 @@ impl App {
             }
         }
 
-        // 底部 5 工具按钮权限联动
-        let tools_ok = online;
-        for btn_name in ["P1ToolFiles", "P1ToolTerminal", "P1ToolPortmap"] {
-            self.set_enabled(btn_name, tools_ok)?;
-        }
-        self.set_enabled("P1ToolWatch", online && !has_active_session)?;
+        // 底部工具条：4 个通用槽位填「更多工具」排序的前四名（内容与置灰都在
+        // Toolbar::sync 里，失败只记日志、不打断本页渲染）；⋯ 常可用。
+        self.chrome.more_tools_ctx = Some(self.more_tools_ctx_for(&device));
         self.set_enabled("P1ToolMore", true)?;
+        self.sync_p1_toolbar_order();
         Ok(())
     }
 

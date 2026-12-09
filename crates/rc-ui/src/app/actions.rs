@@ -201,10 +201,6 @@ pub(crate) enum Action {
     P1EnterDesktop,
     /// P1 离线唤醒按钮。
     P1WolWake,
-    /// P1 工具栏：以观看模式发起桌面会话。
-    P1WatchOnly,
-    /// P1 工具栏：按 Tab 索引打开远端工具（`0` 终端 / `1` 文件传输 / `2` 端口映射）。
-    P1Tool(u8),
     /// 打开 O1「更多工具」弹窗。
     OpenMoreTools,
     /// 执行 O1「更多工具」弹窗中的某项操作。
@@ -359,6 +355,8 @@ pub(crate) enum Action {
     P1DeviceRemoveAsk,
     /// 设备控制页标题 ⋯ 菜单由 XAML Flyout 自动弹出；Click 仅满足引用检查。
     P1TitleMenu,
+    /// 预览台工具条的通用槽位点击（i = 槽位序号；内容由排序前四名决定）。
+    P1ToolbarSlot(usize),
 }
 
 pub(crate) enum Event {

@@ -16,10 +16,12 @@ use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Text::FontWeights;
 use windows::UI::Xaml::Controls::Primitives::RangeBase;
 use windows::UI::Xaml::Controls::{
-    Border, ContentControl, Control, Image, MenuFlyoutItem, PasswordBox, ProgressBar, TextBlock,
+    Border, ContentControl, Control, Image, MenuFlyoutItem, PasswordBox, PathIcon, ProgressBar,
+    TextBlock, Viewbox,
 };
 use windows::UI::Xaml::Media::Animation::Storyboard;
 use windows::UI::Xaml::RoutedEventHandler;
+use windows::UI::Xaml::{Application, FrameworkElement, Markup::XamlReader};
 
 use rc_client_core::ui_error::{ErrorPresentation, UiError};
 use rc_client_core::updater::{UpdateProgress, UpdateStage};
@@ -117,7 +119,8 @@ fn cap(key: &str) -> String {
     }
 }
 
-/// 更多工具弹层的设备上下文（打开时快照；决定非排序模式下各行的置灰）。
+/// 「更多工具」的设备上下文：决定弹层的行与预览台工具条槽位的置灰
+/// （打开弹层、渲染设备控制页时各取一次快照，见 [`App::more_tools_ctx_for`]）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MoreToolsCtx {
     /// 目标设备当前是否在线。
@@ -126,6 +129,73 @@ pub(crate) struct MoreToolsCtx {
     pub watch_forbid: bool,
     /// 远程开机是否可尝试（被控端开启了远程唤醒）。
     pub wol_ready: bool,
+}
+
+/// 「更多工具」里的一个工具在界面上的资料：键集合必须与
+/// `MORE_TOOL_KEYS_DEFAULT` 一致（单测守着），数组顺序即弹层里固定的行序。
+pub(crate) struct MoreToolSpec {
+    /// 持久化排序里存的标识。
+    pub key: &'static str,
+    /// 显示名（弹层的行与预览台工具条的槽位共用）。
+    pub label: &'static str,
+    /// 图标：`assets/icons.xaml` 里的 `Geo.*` 资源键。
+    pub geo: &'static str,
+}
+
+pub(crate) const MORE_TOOLS: [MoreToolSpec; 7] = [
+    MoreToolSpec {
+        key: "files",
+        label: "文件传输",
+        geo: "Geo.folder-symlink",
+    },
+    MoreToolSpec {
+        key: "watch",
+        label: "观看模式",
+        geo: "Geo.eye",
+    },
+    MoreToolSpec {
+        key: "terminal",
+        label: "远程终端",
+        geo: "Geo.square-terminal",
+    },
+    MoreToolSpec {
+        key: "portmap",
+        label: "端口映射",
+        geo: "Geo.unplug",
+    },
+    MoreToolSpec {
+        key: "wol",
+        label: "远程开机",
+        geo: "Geo.power",
+    },
+    MoreToolSpec {
+        key: "reboot",
+        label: "重启",
+        geo: "Geo.rotate-cw",
+    },
+    MoreToolSpec {
+        key: "shutdown",
+        label: "关机",
+        geo: "Geo.power",
+    },
+];
+
+pub(crate) fn more_tool_spec(key: &str) -> Option<&'static MoreToolSpec> {
+    MORE_TOOLS.iter().find(|spec| spec.key == key)
+}
+
+/// 一个工具现在能不能用：弹层的行、预览台工具条的槽位、点击时的复核共用这一条规则。
+pub(crate) fn more_tool_enabled(key: &str, ctx: Option<MoreToolsCtx>) -> bool {
+    let Some(ctx) = ctx else {
+        return false;
+    };
+    match key {
+        "files" | "terminal" | "portmap" => ctx.online,
+        "watch" => ctx.online && !ctx.watch_forbid,
+        "wol" => ctx.wol_ready,
+        // 重启 / 关机：核心还没有远程电源指令（TODO，已提 core issue）
+        _ => false,
+    }
 }
 
 /// 更多工具弹层的一个工具行及其排序控件的元素引用。
@@ -185,11 +255,11 @@ pub(crate) struct Chrome {
     /// 行被 Clear/Append 重排过之后名字就从 namescope 注销了（FindName 永远
     /// 失败），此后对这些元素的一切操作必须走这份引用，不能再按名查。
     pub more_tool_rows: Option<Vec<MoreToolRowEls>>,
-    /// 打开弹层时的设备上下文。
+    /// 设备控制页上「更多工具」的上下文：弹层的行与预览台工具条共用
+    /// （见 [`App::more_tools_ctx_for`]）。
     pub more_tools_ctx: Option<MoreToolsCtx>,
-    /// 排序模式的分组提示条（「以下入口不显示在预览台工具条」），代码构建、
-    /// 随行重排插到工具行与电源行之间；None = 尚未创建。
-    pub more_tools_hint: Option<windows::UI::Xaml::UIElement>,
+    /// 预览台工具条：4 个通用槽位，内容跟随「更多工具」的排序。
+    pub toolbar: Toolbar,
     /// 设备信息弹窗的「复制信息」纯文本（打开弹窗时按当前数据组装）。
     pub device_info_copy_text: Option<String>,
 }
@@ -515,13 +585,7 @@ impl App {
             .get(device_id)
             .copied()
             .unwrap_or(device.online);
-        let is_local = self.auth.server_config().cached_device_id.as_deref() == Some(device_id);
         let name = self.device_name_of(&device);
-        let active_on_device = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.target_id == device_id && s.handle.is_running());
-        let watch_forbid = active_on_device;
         self.more_tools_target = Some(device_id.to_string());
         self.label(
             "MoreToolsDeviceLabel",
@@ -534,14 +598,7 @@ impl App {
         )?;
         // 打开时回到非排序态；置灰由 sync 按上下文统一应用
         self.chrome.more_tools_reorder = false;
-        self.chrome.more_tools_ctx = Some(MoreToolsCtx {
-            online,
-            watch_forbid,
-            wol_ready: !is_local && device.wol_capable,
-        });
-        // 远程开机的置灰条件：被控端开启了「允许远程唤醒本机」（wol_capable）。
-        // TODO(同网段判定)：控制端 / 服务端与被控端是否同网段目前没有数据
-        // 可判（被控端不下发 IP），等核心 / 服务端提供后再收紧，见 core issue。
+        self.chrome.more_tools_ctx = Some(self.more_tools_ctx_for(&device));
         self.reorder_more_tools_list()?;
         self.sync_more_tools_reorder_mode()?;
         self.open_modal(Modal::MoreTools, "更多工具")
@@ -608,45 +665,12 @@ impl App {
         let children = crate::app::panel_children(&host)?;
         // 行元素引用已在快照里：摘除重排后名字注销也不影响（不再按名查）。
         children.Clear()?;
-        const TOOLBAR_TOOLS: [&str; 4] = ["files", "watch", "terminal", "portmap"];
-        let mut hint_done = false;
         for key in self.ordered_more_tools() {
-            // 排序模式下在工具行与电源行之间插一条分组提示：前者决定预览台
-            // 工具条的顺序，后者只影响弹层本身。
-            if self.chrome.more_tools_reorder
-                && !hint_done
-                && !TOOLBAR_TOOLS.contains(&key.as_str())
-            {
-                children.Append(&self.more_tools_hint_element()?)?;
-                hint_done = true;
-            }
             if let Some(row) = rows.iter().find(|r| r.key == key) {
                 children.Append(&row.row)?;
             }
         }
         Ok(())
-    }
-
-    /// 排序模式的分组提示条（懒构建；引用缓存在 Chrome 状态里供下次重排复用）。
-    fn more_tools_hint_element(&mut self) -> Result<windows::UI::Xaml::UIElement> {
-        if let Some(el) = self.chrome.more_tools_hint.clone() {
-            return Ok(el);
-        }
-        let text = windows::UI::Xaml::Controls::TextBlock::new()?;
-        text.SetText(windows::core::HSTRING::from("以下入口不显示在预览台工具条"))?;
-        text.SetFontSize(12.0)?;
-        text.SetForeground(&crate::ui::widgets::solid_brush("#98A2B3")?)?;
-        text.SetTextAlignment(windows::UI::Xaml::TextAlignment::Center)?;
-        let text_fe: windows::UI::Xaml::FrameworkElement = text.cast()?;
-        text_fe.SetMargin(windows::UI::Xaml::Thickness {
-            Left: 4.0,
-            Top: 2.0,
-            Right: 4.0,
-            Bottom: 2.0,
-        })?;
-        let el: windows::UI::Xaml::UIElement = text.cast()?;
-        self.chrome.more_tools_hint = Some(el.clone());
-        Ok(el)
     }
 
     /// 「调整顺序」模式的行外观：显示上移 / 下移、隐藏右箭头。
@@ -658,18 +682,7 @@ impl App {
         for row in &rows {
             // 排序模式全行可用（置灰行的上移 / 下移也必须能点——父按钮禁用会
             // 连带禁用子按钮）；非排序模式按设备上下文恢复置灰。
-            let enabled = if reorder {
-                true
-            } else {
-                match (ctx, row.key) {
-                    (Some(ctx), "files" | "terminal" | "portmap") => ctx.online,
-                    (Some(ctx), "watch") => ctx.online && !ctx.watch_forbid,
-                    (Some(ctx), "wol") => ctx.wol_ready,
-                    // 重启 / 关机：核心还没有远程电源指令（TODO，已提 core issue）
-                    (_, "reboot" | "shutdown") => false,
-                    _ => true,
-                }
-            };
+            let enabled = reorder || more_tool_enabled(row.key, ctx);
             if let Ok(control) = row.row.cast::<windows::UI::Xaml::Controls::Control>() {
                 control.SetIsEnabled(enabled)?;
             }
@@ -714,34 +727,39 @@ impl App {
         Ok(())
     }
 
-    /// 详情页工具条按更多工具的顺序重排（四个工具按钮 + 间隔线的列位置）。
-    pub(crate) fn sync_p1_toolbar_order(&self) -> Result<()> {
-        let order = self.ordered_more_tools();
-        let tools = ["files", "watch", "terminal", "portmap"];
-        let mut col = 0usize;
-        for key in &order {
-            if !tools.contains(&key.as_str()) {
-                continue;
-            }
-            let name = match key.as_str() {
-                "files" => "P1ToolFiles",
-                "watch" => "P1ToolWatch",
-                "terminal" => "P1ToolTerminal",
-                "portmap" => "P1ToolPortmap",
-                _ => unreachable!(),
-            };
-            if let Some(el) = self.find_opt::<windows::UI::Xaml::FrameworkElement>(name) {
-                let _ = windows::UI::Xaml::Controls::Grid::SetColumn(&el, col as i32);
-            }
-            // 工具之间的分隔线（列 1/3/5/7）：跟随左侧工具的右缘
-            if let Some(sep) = self
-                .find_opt::<windows::UI::Xaml::FrameworkElement>(&format!("P1ToolSep{}", col / 2))
-            {
-                let _ = windows::UI::Xaml::Controls::Grid::SetColumn(&sep, (col + 1) as i32);
-            }
-            col += 2;
+    /// 设备控制页上「更多工具」的上下文：弹层的行与预览台工具条共用同一份判定，
+    /// 两处的置灰不会各说各话。
+    pub(crate) fn more_tools_ctx_for(
+        &self,
+        device: &rc_client_core::auth_client::MyDeviceInfo,
+    ) -> MoreToolsCtx {
+        let active_on_device = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.target_id == device.device_id && s.handle.is_running());
+        MoreToolsCtx {
+            online: self
+                .online_override
+                .get(&device.device_id)
+                .copied()
+                .unwrap_or(device.online),
+            watch_forbid: active_on_device,
+            // 远程开机的置灰条件：被控端开启了「允许远程唤醒本机」（wol_capable）。
+            // TODO(同网段判定)：控制端 / 服务端与被控端是否同网段目前没有数据
+            // 可判（被控端不下发 IP），等核心 / 服务端提供后再收紧，见 core issue。
+            wol_ready: device.wol_capable && !active_on_device,
         }
-        Ok(())
+    }
+
+    /// 预览台工具条跟上「更多工具」的排序：前四名填进 4 个通用槽位（见 [`Toolbar`]）。
+    ///
+    /// 工具条是设备控制页的装饰内容：同步出错只在 [`Toolbar::sync`] 里记一条日志，
+    /// 不能让整页的渲染跟着中断（以前在这里 `?` 冒泡，图标换不上时整页后半段都没渲染）。
+    pub(crate) fn sync_p1_toolbar_order(&mut self) {
+        let order = self.ordered_more_tools();
+        let ctx = self.chrome.more_tools_ctx;
+        let root = self.root.clone();
+        self.chrome.toolbar.sync(&root, &order, ctx);
     }
 
     /// 按 core 错误目录建议的形式显示一个结构化错误（#3 统一错误回显）。
@@ -1643,6 +1661,196 @@ pub(crate) fn should_run_silent_update_check(
     true
 }
 
+/// 预览台工具条的槽位数（`view.xaml` 里 P1ToolSlot0 … P1ToolSlot3）。
+pub(crate) const TOOLBAR_SLOTS: usize = 4;
+
+/// 工具条一个槽位该显示的内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ToolbarSlot {
+    /// 工具键。
+    pub key: String,
+    /// 现在能不能点。
+    pub enabled: bool,
+}
+
+/// 4 个槽位各显示什么：按「更多工具」的排序取前四名——任何工具都能上工具条。
+/// 没有设备上下文（`ctx` 为 `None`）时槽位照排，但全部置灰。
+pub(crate) fn toolbar_plan(
+    order: &[String],
+    ctx: Option<MoreToolsCtx>,
+) -> [Option<ToolbarSlot>; TOOLBAR_SLOTS] {
+    let mut plan: [Option<ToolbarSlot>; TOOLBAR_SLOTS] = std::array::from_fn(|_| None);
+    for (slot, key) in plan.iter_mut().zip(order) {
+        *slot = Some(ToolbarSlot {
+            key: key.clone(),
+            enabled: more_tool_enabled(key, ctx),
+        });
+    }
+    plan
+}
+
+/// 槽位按钮 / 图标宿主 / 文字在 `view.xaml` 里的名字（下标即槽位序号）。
+const SLOT_BUTTONS: &[&str] = &["P1ToolSlot0", "P1ToolSlot1", "P1ToolSlot2", "P1ToolSlot3"];
+const SLOT_ICON_HOSTS: &[&str] = &[
+    "P1ToolSlot0Icon",
+    "P1ToolSlot1Icon",
+    "P1ToolSlot2Icon",
+    "P1ToolSlot3Icon",
+];
+const SLOT_LABELS: &[&str] = &[
+    "P1ToolSlot0Label",
+    "P1ToolSlot1Label",
+    "P1ToolSlot2Label",
+    "P1ToolSlot3Label",
+];
+// 三张名字表必须一槽一行，否则同步时会越界
+const _: () = assert!(
+    SLOT_BUTTONS.len() == TOOLBAR_SLOTS
+        && SLOT_ICON_HOSTS.len() == TOOLBAR_SLOTS
+        && SLOT_LABELS.len() == TOOLBAR_SLOTS
+);
+
+/// 在名字范围里按名字取一个指定类型的元素；失败时说清是「找不到」还是「类型不对」。
+fn tree_element<T: Interface>(root: &FrameworkElement, name: &str) -> Result<T> {
+    let found = root.FindName(name).map_err(|e| {
+        windows::core::Error::new(e.code(), HSTRING::from(format!("查找元素 {name}：{e}")))
+    })?;
+    found.cast().map_err(|e| {
+        windows::core::Error::new(
+            e.code(),
+            HSTRING::from(format!("元素 {name} 存在，但不是代码期望的类型：{e}")),
+        )
+    })
+}
+
+/// 按资源键造一个独立的图标元素：路径数据取自应用资源里的 `Geo.*`（与 XAML 里写的
+/// `Data="{StaticResource Geo.…}"` 是同一份），颜色沿用 XAML 的 `TextSecondaryBrush`。
+fn load_icon(geo: &str) -> Result<PathIcon> {
+    let app = Application::Current().map_err(|e| {
+        windows::core::Error::new(e.code(), HSTRING::from(format!("取应用对象：{e}")))
+    })?;
+    let resources = app.Resources().map_err(|e| {
+        windows::core::Error::new(e.code(), HSTRING::from(format!("取应用资源字典：{e}")))
+    })?;
+    let key = windows::Foundation::PropertyValue::CreateString(HSTRING::from(geo))?;
+    let text = resources
+        .Lookup(key)
+        .map_err(|e| {
+            windows::core::Error::new(
+                e.code(),
+                HSTRING::from(format!("应用资源里找不到 {geo}：{e}")),
+            )
+        })?
+        .cast::<windows::Foundation::IReference<HSTRING>>()
+        .map_err(|_| {
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                HSTRING::from(format!(
+                    "资源 {geo} 不是字符串（icons.xaml 的 Geo.* 应为 x:String）"
+                )),
+            )
+        })?
+        .Value()?;
+    let fragment = format!(
+        "<PathIcon xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" \
+         Data=\"{}\" Foreground=\"{{StaticResource TextSecondaryBrush}}\"/>",
+        text.to_string_lossy()
+    );
+    XamlReader::Load(fragment)?.cast()
+}
+
+/// 预览台工具条：4 个通用槽位，内容跟随「更多工具」的排序。
+///
+/// 换图标的做法是**每次都造一个新的 `PathIcon` 元素**放进槽位（`Viewbox.Child`），
+/// 旧的随宿主释放。两条限制都是这个 XAML 框架的硬规则，违反了只会得到一句
+/// 「参数错误」（0x80070057），不说原因：
+///
+/// 1. 一个 `Geometry` 只能属于一个 `PathIcon`：把别的图标（或解析出来的图标）的几何
+///    `SetData` 给槽位里已有的图标必然失败。
+/// 2. 一个元素只能有一个父级：图标元素还挂在旧槽位上时，不能直接挂到新槽位
+///    （所以不缓存复用图标元素）。
+///
+/// 2026-12-09 在这上面卡了很久，教训记在这里：第 1 条失败的是 `SetData` 而不是解析
+/// ——`Data=""` 也能解析出一个 0×0 的几何、不报错，日志里从来没有解析失败，错误
+/// 却被一次次归到「字符串怎么变成几何」上。这条链路现在由
+/// `toolbar_syncs_on_real_xaml` 在真实的 `view.xaml` 上整段守着（第 2 条就是它抓出来的）。
+#[derive(Debug, Default)]
+pub(crate) struct Toolbar {
+    /// 各槽位当前显示的工具键；和上次一样就不再动图标与文字。
+    slots: [Option<&'static str>; TOOLBAR_SLOTS],
+    /// 上一次同步失败的说明（同一条只记一次日志）；同步全部成功后清空。
+    last_error: Option<String>,
+}
+
+impl Toolbar {
+    /// 按排序与设备上下文刷新 4 个槽位。任何一步失败都只影响那个槽位，其余槽位
+    /// 照常更新，调用方的流程不中断；失败合成一条日志（设备控制页每次渲染都会
+    /// 走到这里，相同的失败集合只记一次，避免刷屏）。
+    pub(crate) fn sync(
+        &mut self,
+        root: &FrameworkElement,
+        order: &[String],
+        ctx: Option<MoreToolsCtx>,
+    ) {
+        let mut failures = Vec::new();
+        for (index, slot) in toolbar_plan(order, ctx).into_iter().enumerate() {
+            let Some(slot) = slot else {
+                continue;
+            };
+            if let Err(err) = self.sync_slot(root, index, &slot) {
+                // 系统错误文案自带换行，压成一行
+                let err = err.to_string().replace(['\r', '\n'], " ");
+                failures.push(format!("第 {} 个槽位（{}）：{err}", index + 1, slot.key));
+            }
+        }
+        let failed = failures.join("；");
+        if failed.is_empty() {
+            self.last_error = None;
+        } else if self.last_error.as_deref() != Some(failed.as_str()) {
+            tracing::warn!("[toolbar] 工具条没同步上：{failed}");
+            self.last_error = Some(failed);
+        }
+    }
+
+    /// 最近一次同步的失败说明（所有失败槽位）；`None` = 上一次同步全部成功。
+    #[cfg(test)]
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    fn sync_slot(
+        &mut self,
+        root: &FrameworkElement,
+        index: usize,
+        slot: &ToolbarSlot,
+    ) -> Result<()> {
+        let button: Control = tree_element(root, SLOT_BUTTONS[index])?;
+        button.SetIsEnabled(slot.enabled)?;
+        // 内容没变就到此为止（设备控制页每次渲染都会走到这里，不去动图标与文字）
+        if self.slots[index] == Some(slot.key.as_str()) {
+            return Ok(());
+        }
+        let spec = more_tool_spec(&slot.key).ok_or_else(|| {
+            windows::core::Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                HSTRING::from(format!("工具 {} 没有登记在 MORE_TOOLS 里", slot.key)),
+            )
+        })?;
+        let label: TextBlock = tree_element(root, SLOT_LABELS[index])?;
+        label.SetText(HSTRING::from(spec.label))?;
+        let host: Viewbox = tree_element(root, SLOT_ICON_HOSTS[index])?;
+        // 新的图标元素直接替换进去（旧元素由宿主释放）：不跨槽位挪用已有元素
+        host.SetChild(&load_icon(spec.geo)?)?;
+        // 无障碍 / 界面自动化读到的名字跟着内容走：槽位是通用的，按钮名本身看不出是什么工具
+        windows::UI::Xaml::Automation::AutomationProperties::SetName(
+            &button,
+            HSTRING::from(spec.label),
+        )?;
+        self.slots[index] = Some(spec.key);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1650,6 +1858,110 @@ mod tests {
         SILENT_UPDATE_RETRY_BACKOFF, SILENT_UPDATE_TTL,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn more_tools_table_covers_every_persisted_tool_key() {
+        let keys: Vec<&str> = super::MORE_TOOLS.iter().map(|spec| spec.key).collect();
+        assert_eq!(
+            keys,
+            rc_appcore::local_prefs::MORE_TOOL_KEYS_DEFAULT,
+            "MORE_TOOLS 的键与顺序必须跟持久化的默认顺序一致（弹层按行号取工具）"
+        );
+        let icons = include_str!("../../ui/assets/icons.xaml");
+        for spec in super::MORE_TOOLS.iter() {
+            assert!(
+                icons.contains(&format!("x:Key=\"{}\"", spec.geo)),
+                "{} 的图标资源 {} 不在 icons.xaml 里",
+                spec.key,
+                spec.geo
+            );
+        }
+    }
+
+    #[test]
+    fn toolbar_takes_first_four_of_the_order_whatever_they_are() {
+        use super::{toolbar_plan, MoreToolsCtx, ToolbarSlot, TOOLBAR_SLOTS};
+        let online = Some(MoreToolsCtx {
+            online: true,
+            watch_forbid: false,
+            wol_ready: true,
+        });
+        let order = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        fn shown(plan: &[Option<ToolbarSlot>; TOOLBAR_SLOTS]) -> Vec<(&str, bool)> {
+            plan.iter()
+                .flatten()
+                .map(|slot| (slot.key.as_str(), slot.enabled))
+                .collect()
+        }
+
+        // 前四名上工具条，排在后面的不上
+        assert_eq!(
+            shown(&toolbar_plan(
+                &order(&["terminal", "files", "wol", "watch", "portmap", "reboot", "shutdown"]),
+                online
+            )),
+            [
+                ("terminal", true),
+                ("files", true),
+                ("wol", true),
+                ("watch", true)
+            ]
+        );
+        // 电源类排进前四也上得了工具条，只是现在用不了（核心还没有远程电源指令）
+        assert_eq!(
+            shown(&toolbar_plan(
+                &order(&["shutdown", "reboot", "portmap", "files", "watch", "terminal", "wol"]),
+                online
+            )),
+            [
+                ("shutdown", false),
+                ("reboot", false),
+                ("portmap", true),
+                ("files", true)
+            ]
+        );
+        // 排序不足 4 个（以后工具变少）时后面的槽位空着，不会越界
+        assert_eq!(
+            shown(&toolbar_plan(&order(&["files"]), online)),
+            [("files", true)]
+        );
+    }
+
+    #[test]
+    fn toolbar_greys_out_by_device_context() {
+        use super::{toolbar_plan, MoreToolsCtx};
+        let order: Vec<String> = ["files", "watch", "wol", "terminal"]
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        let enabled_of = |ctx: Option<MoreToolsCtx>| -> Vec<bool> {
+            toolbar_plan(&order, ctx)
+                .iter()
+                .flatten()
+                .map(|slot| slot.enabled)
+                .collect()
+        };
+        // 没有设备上下文：全部置灰
+        assert_eq!(enabled_of(None), [false, false, false, false]);
+        // 离线：在线才能用的全部置灰，远程开机只看被控端有没有开
+        assert_eq!(
+            enabled_of(Some(MoreToolsCtx {
+                online: false,
+                watch_forbid: false,
+                wol_ready: true
+            })),
+            [false, false, true, false]
+        );
+        // 在线但该设备已有活跃会话：观看模式不让再开，远程开机也收起
+        assert_eq!(
+            enabled_of(Some(MoreToolsCtx {
+                online: true,
+                watch_forbid: true,
+                wol_ready: false
+            })),
+            [true, false, false, true]
+        );
+    }
 
     #[test]
     fn silent_update_check_respects_inflight_ttl_and_backoff() {
@@ -1718,5 +2030,262 @@ mod tests {
             "两次输入的新密码不一致"
         );
         assert!(validate_new_password("old", "abcd1234", "abcd1234").is_ok());
+    }
+}
+
+/// 实机回归：在真实的 `view.xaml` 上跑预览台工具条的同步（需要 XAML Islands 运行时）。
+///
+/// 守着这条链路上的每一环：槽位的控件名、`Geo.*` 资源取值、片段解析、换图标元素、
+/// 文字与置灰。任何一环断了这里直接报出来，不用等界面上发现「工具条没跟着排序变」。
+#[cfg(test)]
+mod toolbar_xaml_tests {
+    use super::{
+        more_tool_spec, MoreToolsCtx, Toolbar, SLOT_BUTTONS, SLOT_ICON_HOSTS, SLOT_LABELS,
+        TOOLBAR_SLOTS,
+    };
+    use windows::core::{Interface, HSTRING};
+    use windows::UI::Xaml::Controls::{Control, PathIcon, TextBlock, Viewbox};
+    use windows::UI::Xaml::Hosting::WindowsXamlManager;
+    use windows::UI::Xaml::Markup::XamlReader;
+    use windows::UI::Xaml::{Application, FrameworkElement, ResourceDictionary};
+
+    const ALL: [&str; 7] = [
+        "files", "watch", "terminal", "portmap", "wol", "reboot", "shutdown",
+    ];
+
+    fn order(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|k| k.to_string()).collect()
+    }
+
+    /// 与 `App::install_styles` 相同：样式与图标字典并入应用资源，再装真实的 `view.xaml`。
+    fn load_real_view() -> FrameworkElement {
+        unsafe {
+            windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED,
+            )
+        }
+        .expect("RoInitialize");
+        WindowsXamlManager::InitializeForCurrentThread().expect("XAML Islands 初始化");
+        let app = Application::Current().expect("Application::Current");
+        let merged = app
+            .Resources()
+            .and_then(|r| r.MergedDictionaries())
+            .expect("应用资源字典");
+        for source in [
+            include_str!("../../ui/assets/styles.xaml"),
+            include_str!("../../ui/assets/icons.xaml"),
+        ] {
+            let dict: ResourceDictionary = XamlReader::Load(source)
+                .expect("资源字典解析")
+                .cast()
+                .expect("应为 ResourceDictionary");
+            merged.Append(&dict).expect("并入应用资源");
+        }
+        XamlReader::Load(include_str!("../../ui/assets/view.xaml"))
+            .expect("view.xaml 解析")
+            .cast()
+            .expect("view.xaml 的根应为 FrameworkElement")
+    }
+
+    /// 槽位当前显示的（文字，能不能点，图标的外接框）。
+    fn slot(root: &FrameworkElement, index: usize) -> (String, bool, (f32, f32)) {
+        let named = |name: &str| root.FindName(HSTRING::from(name)).expect("槽位控件存在");
+        let button: Control = named(SLOT_BUTTONS[index]).cast().expect("槽位按钮");
+        let label: TextBlock = named(SLOT_LABELS[index]).cast().expect("槽位文字");
+        let host: Viewbox = named(SLOT_ICON_HOSTS[index]).cast().expect("图标宿主");
+        let icon: PathIcon = host
+            .Child()
+            .expect("宿主里应有图标")
+            .cast()
+            .expect("应为 PathIcon");
+        let bounds = icon.Data().expect("几何").Bounds().expect("外接框");
+        (
+            label.Text().expect("文字").to_string_lossy(),
+            button.IsEnabled().expect("IsEnabled"),
+            (bounds.Width, bounds.Height),
+        )
+    }
+
+    /// 一个 `Geo.*` 资源直接解析成图标时的外接框（槽位里的图标应与它一致）。
+    fn reference_bounds(geo: &str) -> (f32, f32) {
+        let resources = Application::Current()
+            .expect("Application::Current")
+            .Resources()
+            .expect("应用资源字典");
+        let key =
+            windows::Foundation::PropertyValue::CreateString(HSTRING::from(geo)).expect("资源键");
+        let text = resources
+            .Lookup(key)
+            .expect("资源存在")
+            .cast::<windows::Foundation::IReference<HSTRING>>()
+            .expect("应为字符串资源")
+            .Value()
+            .expect("资源值");
+        let icon: PathIcon = XamlReader::Load(format!(
+            "<PathIcon xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Data=\"{}\"/>",
+            text.to_string_lossy()
+        ))
+        .expect("解析")
+        .cast()
+        .expect("应为 PathIcon");
+        let bounds = icon.Data().expect("几何").Bounds().expect("外接框");
+        (bounds.Width, bounds.Height)
+    }
+
+    /// 核对 4 个槽位：文字、可点状态、图标都与期望的工具一致。
+    fn assert_slots(root: &FrameworkElement, expect: &[(&str, bool)]) {
+        let expect: Vec<(&str, &str, bool)> = expect
+            .iter()
+            .map(|(key, enabled)| {
+                let spec = more_tool_spec(key).expect("已登记的工具");
+                (spec.label, spec.geo, *enabled)
+            })
+            .collect();
+        assert_eq!(expect.len(), TOOLBAR_SLOTS);
+        for (index, (label, geo, want_enabled)) in expect.into_iter().enumerate() {
+            let (text, enabled, bounds) = slot(root, index);
+            assert_eq!(text, label, "第 {} 个槽位的文字", index + 1);
+            assert_eq!(
+                enabled,
+                want_enabled,
+                "第 {} 个槽位（{}）的可点状态",
+                index + 1,
+                label
+            );
+            assert_eq!(
+                bounds,
+                reference_bounds(geo),
+                "第 {} 个槽位的图标",
+                index + 1
+            );
+            assert!(
+                bounds.0 > 1.0 && bounds.1 > 1.0,
+                "第 {} 个槽位的图标不该是空的",
+                index + 1
+            );
+        }
+    }
+
+    #[test]
+    #[ignore] // 需要 XAML Islands 运行时：cargo test -p rc-ui toolbar_syncs_on_real_xaml -- --ignored --nocapture
+    fn toolbar_syncs_on_real_xaml() {
+        let root = load_real_view();
+        let online = Some(MoreToolsCtx {
+            online: true,
+            watch_forbid: false,
+            wol_ready: true,
+        });
+        let offline = Some(MoreToolsCtx {
+            online: false,
+            watch_forbid: false,
+            wol_ready: false,
+        });
+        let mut toolbar = Toolbar::default();
+        let sync = |toolbar: &mut Toolbar, ctx: Option<MoreToolsCtx>, keys: &[&str]| {
+            toolbar.sync(&root, &order(keys), ctx);
+            assert_eq!(toolbar.last_error(), None, "排序 {keys:?} 的同步不该失败");
+        };
+        let first: [&str; 7] = [
+            "terminal", "files", "wol", "watch", "portmap", "reboot", "shutdown",
+        ];
+
+        // 前四名填满 4 个槽位：任何工具都能上工具条，图标 / 文字 / 可点状态都对得上
+        sync(&mut toolbar, online, &first);
+        assert_slots(
+            &root,
+            &[
+                ("terminal", true),
+                ("files", true),
+                ("wol", true),
+                ("watch", true),
+            ],
+        );
+        // 内容没变再同步一次：不出错，也不需要动
+        sync(&mut toolbar, online, &first);
+        assert_slots(
+            &root,
+            &[
+                ("terminal", true),
+                ("files", true),
+                ("wol", true),
+                ("watch", true),
+            ],
+        );
+        // 换排序：上一轮排在前面的工具挪到后面的槽位。图标元素不能跨槽位挪用
+        // （一个元素只能有一个父级）——缓存复用图标元素的做法就是在这一步失败的
+        sync(&mut toolbar, online, &ALL);
+        assert_slots(
+            &root,
+            &[
+                ("files", true),
+                ("watch", true),
+                ("terminal", true),
+                ("portmap", true),
+            ],
+        );
+        // 电源类排进前四：上得了工具条，但核心还没有远程电源指令，置灰
+        sync(
+            &mut toolbar,
+            online,
+            &[
+                "reboot", "shutdown", "terminal", "wol", "files", "watch", "portmap",
+            ],
+        );
+        assert_slots(
+            &root,
+            &[
+                ("reboot", false),
+                ("shutdown", false),
+                ("terminal", true),
+                ("wol", true),
+            ],
+        );
+        // 设备离线：在线才能用的置灰，内容不变
+        sync(
+            &mut toolbar,
+            offline,
+            &[
+                "terminal", "files", "watch", "portmap", "wol", "reboot", "shutdown",
+            ],
+        );
+        assert_slots(
+            &root,
+            &[
+                ("terminal", false),
+                ("files", false),
+                ("watch", false),
+                ("portmap", false),
+            ],
+        );
+    }
+
+    #[test]
+    #[ignore] // 需要 XAML Islands 运行时：cargo test -p rc-ui geometry_cannot_be_moved_between_path_icons -- --ignored --nocapture
+    fn geometry_cannot_be_moved_between_path_icons() {
+        // 工具条为什么换「整个图标元素」而不是搬几何：把属于别的 PathIcon 的几何
+        // SetData 过来，这个 XAML 框架一律报「参数错误」，目标图标保持旧图。
+        // 这条行为要是变了（系统更新），这个测试会失败，届时可以简化实现。
+        unsafe {
+            windows::Win32::System::WinRT::RoInitialize(
+                windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED,
+            )
+        }
+        .expect("RoInitialize");
+        WindowsXamlManager::InitializeForCurrentThread().expect("XAML Islands 初始化");
+        let load = |data: &str| -> PathIcon {
+            XamlReader::Load(format!(
+                "<PathIcon xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Data=\"{data}\"/>"
+            ))
+            .expect("解析")
+            .cast()
+            .expect("应为 PathIcon")
+        };
+        let src = load("M2 2L20 20");
+        let dst = load("M2 12L20 12");
+        let geometry = src.Data().expect("源几何");
+        assert!(
+            dst.SetData(&geometry).is_err(),
+            "跨 PathIcon SetData 竟然成功了：Geometry 可以共享了，工具条实现可以简化"
+        );
     }
 }

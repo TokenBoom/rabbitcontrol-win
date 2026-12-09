@@ -568,31 +568,33 @@
                   <ColumnDefinition Width="1"/>
                   <ColumnDefinition Width="56"/>
                 </Grid.ColumnDefinitions>
-                <Button x:Name="P1ToolFiles" Grid.Column="0" Style="{StaticResource P1ToolbarButton}">
+                <!-- 4 个通用槽位：内容 =「更多工具」排序的前四名（Toolbar::sync 填入），
+                     按钮名只是槽位序号；图标是整个 PathIcon 元素换进换出，不要改成搬几何 -->
+                <Button x:Name="P1ToolSlot0" Grid.Column="0" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                    <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.folder-symlink}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
-                    <TextBlock Text="文件传输" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="P1ToolSlot0Icon" VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.folder-symlink}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                    <TextBlock x:Name="P1ToolSlot0Label" Text="文件传输" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
                 <Rectangle x:Name="P1ToolSep0" Grid.Column="1" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
-                <Button x:Name="P1ToolWatch" Grid.Column="2" Style="{StaticResource P1ToolbarButton}">
+                <Button x:Name="P1ToolSlot1" Grid.Column="2" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                    <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.eye}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
-                    <TextBlock Text="观看模式" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="P1ToolSlot1Icon" VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.eye}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                    <TextBlock x:Name="P1ToolSlot1Label" Text="观看模式" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
                 <Rectangle x:Name="P1ToolSep1" Grid.Column="3" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
-                <Button x:Name="P1ToolTerminal" Grid.Column="4" Style="{StaticResource P1ToolbarButton}">
+                <Button x:Name="P1ToolSlot2" Grid.Column="4" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                    <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.square-terminal}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
-                    <TextBlock Text="终端" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="P1ToolSlot2Icon" VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.square-terminal}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                    <TextBlock x:Name="P1ToolSlot2Label" Text="远程终端" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
                 <Rectangle x:Name="P1ToolSep2" Grid.Column="5" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>
-                <Button x:Name="P1ToolPortmap" Grid.Column="6" Style="{StaticResource P1ToolbarButton}">
+                <Button x:Name="P1ToolSlot3" Grid.Column="6" Style="{StaticResource P1ToolbarButton}">
                   <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                    <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.unplug}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
-                    <TextBlock Text="端口映射" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
+                    <Viewbox x:Name="P1ToolSlot3Icon" VerticalAlignment="Center" HorizontalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.unplug}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                    <TextBlock x:Name="P1ToolSlot3Label" Text="端口映射" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                   </StackPanel>
                 </Button>
                 <Rectangle x:Name="P1ToolSep3" Grid.Column="7" Width="1" Height="18" Fill="{ThemeResource DividerBrush}" VerticalAlignment="Center"/>

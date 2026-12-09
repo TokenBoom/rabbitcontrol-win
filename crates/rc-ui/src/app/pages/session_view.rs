@@ -892,6 +892,22 @@ impl App {
         self.launch_session_with_options(code, false, Some(false), true)
     }
 
+    /// 执行一个「更多工具」：弹层的行与预览台工具条的槽位共用这一套分发
+    /// （能不能用见 [`pages::chrome::more_tool_enabled`]，调用方先核过）。
+    pub(crate) fn run_more_tool(&mut self, code: &str, key: &str) -> Result<()> {
+        match key {
+            "files" => self.start_tool_for_device(code, 1),
+            "watch" => self.start_watch_session(code),
+            "terminal" => self.start_tool_for_device(code, 0),
+            "portmap" => self.start_tool_for_device(code, 2),
+            // 远程开机：复用 WolWake（经信令转发唤醒请求；入口的置灰条件已经确认
+            // 被控端开启了远程开机）
+            "wol" => self.on_click(Action::WolWake(code.to_string())),
+            // 重启 / 关机：等待核心提供远程电源指令（入口置灰，见 TODO）
+            _ => Ok(()),
+        }
+    }
+
     /// 将正在运行的纯工具会话原地热升级为完整远程桌面会话（不断开连接与现有工具）。
     pub(crate) fn upgrade_current_session_to_desktop(
         &mut self,

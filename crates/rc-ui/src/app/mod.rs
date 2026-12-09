@@ -723,10 +723,11 @@ impl App {
         self.click("P1EnterDesktopBtn", Action::P1EnterDesktop)?;
         self.click("P1FocusSessionBtn", Action::FocusSessionWindow)?;
         self.click("P1WolBtn", Action::P1WolWake)?;
-        self.click("P1ToolFiles", Action::P1Tool(1))?;
-        self.click("P1ToolWatch", Action::P1WatchOnly)?;
-        self.click("P1ToolTerminal", Action::P1Tool(0))?;
-        self.click("P1ToolPortmap", Action::P1Tool(2))?;
+        // 槽位是通用的：内容由「更多工具」排序的前四名填充（见 Toolbar::sync）
+        self.click("P1ToolSlot0", Action::P1ToolbarSlot(0))?;
+        self.click("P1ToolSlot1", Action::P1ToolbarSlot(1))?;
+        self.click("P1ToolSlot2", Action::P1ToolbarSlot(2))?;
+        self.click("P1ToolSlot3", Action::P1ToolbarSlot(3))?;
         self.click("P1ToolMore", Action::OpenMoreTools)?;
         // P3 全部设备分组折叠
         self.click("P3DesktopToggle", Action::P3GroupToggle(false))?;
@@ -3203,20 +3204,6 @@ impl App {
                     Ok(())
                 }
             }
-            Action::P1WatchOnly => {
-                if let Some(target) = self.p1_device_id.clone() {
-                    self.start_watch_session(&target)
-                } else {
-                    Ok(())
-                }
-            }
-            Action::P1Tool(tab) => {
-                if let Some(target) = self.p1_device_id.clone() {
-                    self.start_tool_for_device(&target, tab)
-                } else {
-                    Ok(())
-                }
-            }
             Action::OpenMoreTools => {
                 if let Some(target) = self.p1_device_id.clone() {
                     self.open_more_tools(&target)
@@ -3234,20 +3221,10 @@ impl App {
                 let Some(id) = target else {
                     return Ok(());
                 };
-                match idx {
-                    0 => self.start_tool_for_device(&id, 1),
-                    1 => self.start_watch_session(&id),
-                    2 => self.start_tool_for_device(&id, 0),
-                    3 => self.start_tool_for_device(&id, 2),
-                    // 远程开机：复用 WolWake（经信令转发唤醒请求；按钮的置灰条件
-                    // 已经确认被控端开启了远程开机）
-                    4 => {
-                        self.on_click(Action::WolWake(id))?;
-                        Ok(())
-                    }
-                    // 重启 / 关机：等待核心提供远程电源指令（按钮置灰，见 TODO）
-                    5 | 6 => Ok(()),
-                    _ => Ok(()),
+                // 行号即 MORE_TOOLS 里的顺序（单测守着它与持久化的键一致）
+                match pages::chrome::MORE_TOOLS.get(idx as usize) {
+                    Some(spec) => self.run_more_tool(&id, spec.key),
+                    None => Ok(()),
                 }
             }
             Action::P1DeviceInfo => {
@@ -3272,9 +3249,23 @@ impl App {
                 }
             }
             Action::P1TitleMenu => Ok(()),
+            Action::P1ToolbarSlot(i) => {
+                // 槽位内容 = 排序前四名（与 Toolbar::sync 同一份计划）；能不能用沿用
+                // 同一条规则再核一遍——按钮置灰时即使收到了点击也不执行
+                let Some(target) = self.p1_device_id.clone() else {
+                    return Ok(());
+                };
+                let Some(key) = self.ordered_more_tools().get(i).cloned() else {
+                    return Ok(());
+                };
+                if !pages::chrome::more_tool_enabled(&key, self.chrome.more_tools_ctx) {
+                    return Ok(());
+                }
+                self.run_more_tool(&target, &key)
+            }
             Action::MoreToolsReorderToggle => {
                 self.chrome.more_tools_reorder = !self.chrome.more_tools_reorder;
-                // 重建列表：分组提示条（工具行 / 电源行之间）只在排序模式插入
+                // 进出排序模式都重排一次列表（排序键顺序可能已经变了）
                 self.reorder_more_tools_list()?;
                 self.sync_more_tools_reorder_mode()?;
                 Ok(())
@@ -3284,7 +3275,7 @@ impl App {
                 self.chrome.local_prefs.more_tools_order = self.ordered_more_tools();
                 self.save_local_prefs()?;
                 self.reorder_more_tools_list()?;
-                self.sync_p1_toolbar_order()?;
+                self.sync_p1_toolbar_order();
                 Ok(())
             }
             Action::MoreToolsClose => self.close_modal(),
