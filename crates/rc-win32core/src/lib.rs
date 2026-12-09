@@ -7,11 +7,6 @@
 //!   `CoInitializeEx`/`CoUninitialize` 配对。**已实现**。
 //! - **MF 设施** [`mf`]：`MFStartup` 守卫与视频 MFT 枚举（探测/能力上报）。
 //!   **已实现**。
-//! - **消息窗口** [`MessageWindow`]：Windows 上大量系统事件（剪贴板变更
-//!   `WM_CLIPBOARDUPDATE`、托盘回调、显示器拓扑变化 `WM_DISPLAYCHANGE`、
-//!   会话锁屏 `WTS_SESSION_LOCK`）只通过窗口消息派发。本类型提供隐藏
-//!   消息窗口与专用消息泵线程，各后端以订阅方式接入，而不是各自创建
-//!   隐藏窗口。
 //! - **线程 QoS** [`promote_current_thread_qos`] / [`promote_current_thread_audio`]：
 //!   采集/编码/渲染与音频线程经 MMCSS（`AvSetMmThreadCharacteristics`，
 //!   `"Games"` / `"Pro Audio"` 类别）注册，获得比普通优先级更稳定的调度延迟。**已实现**。
@@ -25,13 +20,16 @@
 //! - **系统光标** [`cursor`]：此刻光标可不可见、图像是什么（被控端的两种鼠标模式都用，
 //!   core v0.2.16）。**已实现**。
 //! - **主机时钟** [`host_time_us`]：单调微秒时钟，采集帧时间戳与管线时钟的统一基准。
+//! - **高精度定时器** [`timer`]：进程级 1ms 时钟分辨率与 [`precise_wait_until`]
+//!   （高分辨率可等待定时器 + 短自旋对齐），消除 15.6ms 系统节拍抖动。**已实现**。
+//! - **认证 / 隐私幕布 / 图标** [`auth_win`] / [`privacy_curtain`] / [`image`]：
+//!   凭据令牌、物理屏遮挡与品牌图标的 Win32 边界。**已实现**。
 //!
 //! # 当前状态
 //!
-//! [`ComApartment`]、[`mf`]、[`power`]、[`net`]、[`sysinfo`]、[`thread`]、[`cursor`]、[`qos`] 已实现；
-//! [`MessageWindow`] 仍是骨架占位。
-//! unsafe 策略：crate 级 `deny(unsafe_code)`，FFI 边界模块
-//! （`com`/`cursor`/`mf`/`power`/`net`/`sysinfo`）定点 `allow` 并在模块头注明安全不变量。
+//! 全部模块已实现。unsafe 策略：crate 级 `deny(unsafe_code)`，FFI 边界模块
+//! （`com`/`cursor`/`mf`/`power`/`net`/`net_monitor`/`sysinfo`/`timer`/`auth_win`/
+//! `privacy_curtain`）定点 `allow` 并在模块头注明安全不变量。
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
@@ -66,35 +64,6 @@ pub use timer::{enable_high_res_timer, precise_wait_until, HighResTimerGuard};
 pub fn wide_to_string(buffer: &[u16]) -> String {
     let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..end])
-}
-
-/// 隐藏消息窗口与专用消息泵线程。
-///
-/// 后端通过订阅消息（剪贴板/显示变更/会话锁定）接入统一消息循环，
-/// 避免每个后端各自创建隐藏窗口与线程。
-///
-/// TODO: 专用线程上 `CreateWindowExW`（`HWND_MESSAGE`）+ `GetMessageW` 泵；
-/// 订阅表按消息 ID 分发；Drop 时 `PostMessageW(WM_CLOSE)` 并入线程。
-pub struct MessageWindow;
-
-/// 系统消息订阅句柄。Drop 自动退订。
-pub struct Subscription;
-
-impl MessageWindow {
-    /// 创建消息窗口并启动消息泵线程（进程内幂等单例）。
-    pub fn shared() -> std::result::Result<&'static MessageWindow, String> {
-        // TODO: OnceLock 单例实现。
-        Err("message window not yet implemented".into())
-    }
-
-    /// 订阅一类系统消息，回调在消息泵线程执行。
-    pub fn subscribe(
-        &self,
-        _message_id: u32,
-        _handler: Box<dyn Fn() + Send>,
-    ) -> std::result::Result<Subscription, String> {
-        Err("message subscription not yet implemented".into())
-    }
 }
 
 /// 主机单调时钟（微秒），采集帧时间戳与管线时钟的统一基准。
