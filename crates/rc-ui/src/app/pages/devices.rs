@@ -663,6 +663,26 @@ impl App {
             }
         } else {
             self.p1_wallpaper_key = None;
+            // 没有壁纸截图：铺一张内置默认背景（按设备码确定性分配，同一设备每次同一张）
+            let default_key = (device.device_id.clone(), "default".into());
+            if self.p1_wallpaper_key.as_ref() != Some(&default_key) {
+                let bytes = crate::ui::default_backgrounds::default_background_for_device(
+                    &device.device_id,
+                );
+                if let Some(bmp) = crate::ui::brand::decode_image_bitmap(bytes) {
+                    if let Ok(src) = bmp.cast::<windows::UI::Xaml::Media::ImageSource>() {
+                        if let Some(img) =
+                            self.find_opt::<windows::UI::Xaml::Controls::Image>("P1WallpaperImage")
+                        {
+                            let _ = img.SetSource(&src);
+                            self.p1_wallpaper_key = Some(default_key);
+                            wallpaper_loaded = true;
+                        }
+                    }
+                }
+            } else {
+                wallpaper_loaded = true;
+            }
         }
         self.set_visible("P1WallpaperImage", wallpaper_loaded)?;
 

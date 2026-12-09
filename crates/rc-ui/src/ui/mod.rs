@@ -3,6 +3,7 @@
 pub mod brand;
 pub mod cursor;
 pub mod debug_hooks;
+pub mod default_backgrounds;
 pub mod dialogs;
 pub mod icon;
 pub mod icons;
