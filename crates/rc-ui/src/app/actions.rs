@@ -351,6 +351,14 @@ pub(crate) enum Action {
     MoreToolsClose,
     /// 设备信息弹窗：复制设备信息纯文本。
     DeviceInfoCopy,
+    /// 设备控制页标题菜单：打开当前详情设备的信息弹窗。
+    P1DeviceInfo,
+    /// 设备控制页标题菜单：修改当前详情设备的备注。
+    P1DeviceRename,
+    /// 设备控制页标题菜单：对当前详情设备发起移除确认。
+    P1DeviceRemoveAsk,
+    /// 设备控制页标题 ⋯ 菜单由 XAML Flyout 自动弹出；Click 仅满足引用检查。
+    P1TitleMenu,
 }
 
 pub(crate) enum Event {

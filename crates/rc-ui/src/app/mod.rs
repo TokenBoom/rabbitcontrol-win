@@ -714,7 +714,9 @@ impl App {
         // 主壳与标题栏
         self.click("LogoutButton", Action::Logout)?;
         self.click("RefreshDevices", Action::RefreshDevices)?;
-        self.click("P1TitleMore", Action::OpenMoreTools)?;
+        // ⋯ 的下拉菜单由 XAML Flyout 自动弹出；Click 空转（保住 names_test
+        // 的「控件必须有代码引用」）。
+        self.click("P1TitleMore", Action::P1TitleMenu)?;
         // P1 单设备控制页
         self.click("P1BannerToggle", Action::P1BannerToggle)?;
         self.click("P1BannerDisconnectAll", Action::P1DisconnectAll)?;
@@ -3237,20 +3239,39 @@ impl App {
                     1 => self.start_watch_session(&id),
                     2 => self.start_tool_for_device(&id, 0),
                     3 => self.start_tool_for_device(&id, 2),
-                    4 => self.open_device_info(&id),
-                    5 => self.on_click(Action::DeviceRename(id)),
-                    6 => self.open_remove_confirm(&id),
                     // 远程开机：复用 WolWake（经信令转发唤醒请求；按钮的置灰条件
                     // 已经确认被控端开启了远程开机）
-                    7 => {
+                    4 => {
                         self.on_click(Action::WolWake(id))?;
                         Ok(())
                     }
                     // 重启 / 关机：等待核心提供远程电源指令（按钮置灰，见 TODO）
-                    8 | 9 => Ok(()),
+                    5 | 6 => Ok(()),
                     _ => Ok(()),
                 }
             }
+            Action::P1DeviceInfo => {
+                if let Some(target) = self.p1_device_id.clone() {
+                    self.open_device_info(&target)
+                } else {
+                    Ok(())
+                }
+            }
+            Action::P1DeviceRename => {
+                if let Some(target) = self.p1_device_id.clone() {
+                    self.on_click(Action::DeviceRename(target))
+                } else {
+                    Ok(())
+                }
+            }
+            Action::P1DeviceRemoveAsk => {
+                if let Some(target) = self.p1_device_id.clone() {
+                    self.open_remove_confirm(&target)
+                } else {
+                    Ok(())
+                }
+            }
+            Action::P1TitleMenu => Ok(()),
             Action::MoreToolsReorderToggle => {
                 self.chrome.more_tools_reorder = !self.chrome.more_tools_reorder;
                 self.sync_more_tools_reorder_mode()?;

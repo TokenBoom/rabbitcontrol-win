@@ -448,8 +448,25 @@
             <Border x:Name="P1TitleVerPill" Background="#F2F3F5" CornerRadius="11" Padding="9,3" VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False">
               <TextBlock x:Name="P1TitleVer" Text="" FontSize="12.5" FontFamily="Consolas" Foreground="{ThemeResource TextSecondaryBrush}"/>
             </Border>
-            <Button x:Name="P1TitleMore" Style="{StaticResource LightGhostIconButton}" Width="32" Height="32" CornerRadius="8" AutomationProperties.Name="设备更多操作" ToolTipService.ToolTip="更多工具">
+            <Button x:Name="P1TitleMore" Style="{StaticResource LightGhostIconButton}" Width="32" Height="32" CornerRadius="8" AutomationProperties.Name="设备更多操作" ToolTipService.ToolTip="更多操作">
               <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.ellipsis}"/></Viewbox>
+              <Button.Flyout>
+                <MenuFlyout Placement="BottomEdgeAlignedRight" MenuFlyoutPresenterStyle="{StaticResource AppMenuPresenter}">
+                  <MenuFlyoutItem x:Name="FlyoutMenuRefresh" Text="刷新">
+                    <MenuFlyoutItem.Icon><PathIcon Data="{StaticResource Geo.refresh-cw}"/></MenuFlyoutItem.Icon>
+                  </MenuFlyoutItem>
+                  <MenuFlyoutSeparator/>
+                  <MenuFlyoutItem x:Name="FlyoutMenuInfo" Text="设备详情">
+                    <MenuFlyoutItem.Icon><PathIcon Data="{StaticResource Geo.info}"/></MenuFlyoutItem.Icon>
+                  </MenuFlyoutItem>
+                  <MenuFlyoutItem x:Name="FlyoutMenuRename" Text="修改备注">
+                    <MenuFlyoutItem.Icon><PathIcon Data="{StaticResource Geo.pencil}"/></MenuFlyoutItem.Icon>
+                  </MenuFlyoutItem>
+                  <MenuFlyoutItem x:Name="FlyoutMenuRemove" Text="移除设备" Foreground="{ThemeResource DangerBrush}">
+                    <MenuFlyoutItem.Icon><PathIcon Data="{StaticResource Geo.unlink}" Foreground="{ThemeResource DangerBrush}"/></MenuFlyoutItem.Icon>
+                  </MenuFlyoutItem>
+                </MenuFlyout>
+              </Button.Flyout>
             </Button>
           </StackPanel>
 
@@ -1745,41 +1762,6 @@
         </Grid>
       </Button>
               </StackPanel>
-              <Border x:Name="MoreToolsFooterDivider" Height="1" Background="{ThemeResource DividerBrush}" Margin="0,2"/>
-              <Button x:Name="MoreToolInfoBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
-                <Grid ColumnSpacing="12">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <Viewbox Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.info}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
-                  <TextBlock Grid.Column="1" Text="设备详情" FontSize="14.5" VerticalAlignment="Center"/>
-                  <Viewbox Grid.Column="2" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
-                </Grid>
-              </Button>
-              <Button x:Name="MoreToolRenameBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
-                <Grid ColumnSpacing="12">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <Viewbox Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.pencil}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
-                  <TextBlock Grid.Column="1" Text="修改备注" FontSize="14.5" VerticalAlignment="Center"/>
-                  <Viewbox Grid.Column="2" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
-                </Grid>
-              </Button>
-              <Button x:Name="MoreToolRemoveBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0" Visibility="Collapsed">
-                <Grid ColumnSpacing="12">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                  </Grid.ColumnDefinitions>
-                  <Viewbox Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.unlink}" Foreground="{ThemeResource DangerBrush}"/></Viewbox>
-                  <TextBlock Grid.Column="1" Text="移除设备" FontSize="14.5" Foreground="{ThemeResource DangerBrush}" VerticalAlignment="Center"/>
-                </Grid>
-              </Button>
               <Button x:Name="MoreToolsCloseBtn" Content="关闭" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" Height="38" Margin="0,4,0,0"/>
             </StackPanel>
 

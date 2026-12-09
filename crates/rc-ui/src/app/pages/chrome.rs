@@ -253,13 +253,16 @@ impl App {
         self.click("MoreToolWatchBtn", Action::MoreToolsPick(1))?;
         self.click("MoreToolTerminalBtn", Action::MoreToolsPick(2))?;
         self.click("MoreToolPortmapBtn", Action::MoreToolsPick(3))?;
-        self.click("MoreToolInfoBtn", Action::MoreToolsPick(4))?;
-        self.click("MoreToolRenameBtn", Action::MoreToolsPick(5))?;
-        self.click("MoreToolRemoveBtn", Action::MoreToolsPick(6))?;
-        self.click("MoreToolWolBtn", Action::MoreToolsPick(7))?;
+        self.click("MoreToolWolBtn", Action::MoreToolsPick(4))?;
         // 重启 / 关机：等待核心提供远程电源指令，按钮恒定置灰（见 open_more_tools）
-        self.click("MoreToolRebootBtn", Action::MoreToolsPick(8))?;
-        self.click("MoreToolShutdownBtn", Action::MoreToolsPick(9))?;
+        self.click("MoreToolRebootBtn", Action::MoreToolsPick(5))?;
+        self.click("MoreToolShutdownBtn", Action::MoreToolsPick(6))?;
+        // 标题 ⋯ 下拉菜单（刷新 / 设备详情 / 修改备注 / 移除设备）
+        // MenuFlyoutItem 不是 ButtonBase，必须用 menu_item 而不是 click
+        self.menu_item("FlyoutMenuRefresh", Action::RefreshDevices)?;
+        self.menu_item("FlyoutMenuInfo", Action::P1DeviceInfo)?;
+        self.menu_item("FlyoutMenuRename", Action::P1DeviceRename)?;
+        self.menu_item("FlyoutMenuRemove", Action::P1DeviceRemoveAsk)?;
         self.click("MoreToolsReorderBtn", Action::MoreToolsReorderToggle)?;
         self.click("MoreToolsCloseBtn", Action::MoreToolsClose)?;
         // 上移 / 下移按钮逐个显式绑定：names_test 靠源码字面量核对 XAML 控件被引用，
@@ -646,25 +649,6 @@ impl App {
             } else {
                 windows::UI::Xaml::Visibility::Visible
             })?;
-        }
-        // 排序模式隐藏底部不可排序区（设备详情 / 修改备注 / 移除设备），
-        // 避免误导用户以为它们参与排序。
-        for name in [
-            "MoreToolInfoBtn",
-            "MoreToolRenameBtn",
-            "MoreToolRemoveBtn",
-            "MoreToolsFooterDivider",
-        ] {
-            let is_remove = name == "MoreToolRemoveBtn";
-            let visible = if reorder {
-                false
-            } else {
-                !is_remove
-                    || self.more_tools_target.as_deref().is_some_and(|id| {
-                        self.auth.server_config().cached_device_id.as_deref() != Some(id)
-                    })
-            };
-            self.set_visible(name, visible)?;
         }
         let reorder_btn: windows::UI::Xaml::Controls::ContentControl =
             self.find::<windows::UI::Xaml::Controls::ContentControl>("MoreToolsReorderBtn")?;
