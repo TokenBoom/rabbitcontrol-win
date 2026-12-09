@@ -1643,9 +1643,9 @@
   </Style>
   <!-- 标题栏右侧的图标按钮（多窗口 / 通知 / 账号 / 菜单）：32×32，精致 ghost 按钮 -->
   <Style x:Key="CaptionIconButton" TargetType="Button" BasedOn="{StaticResource LightGhostIconButton}">
-    <Setter Property="Width" Value="32"/>
-    <Setter Property="Height" Value="32"/>
-    <Setter Property="CornerRadius" Value="7"/>
+    <Setter Property="Width" Value="36"/>
+    <Setter Property="Height" Value="36"/>
+    <Setter Property="CornerRadius" Value="8"/>
     <Setter Property="Foreground" Value="{ThemeResource TextSecondaryBrush}"/>
   </Style>
   <!-- 危险动作的文字按钮（退出登录）：红字，悬停一层很浅的红 -->
