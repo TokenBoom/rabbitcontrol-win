@@ -1691,7 +1691,7 @@
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
-          <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.power}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+          <Viewbox Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.power}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
           <TextBlock Grid.Column="1" Text="远程开机" FontSize="14.5" VerticalAlignment="Center"/>
           <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
             <Button x:Name="MoreToolWolUp" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="上移远程开机">
@@ -1711,7 +1711,7 @@
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
-          <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.rotate-cw}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+          <Viewbox Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.rotate-cw}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
           <TextBlock Grid.Column="1" Text="重启" FontSize="14.5" VerticalAlignment="Center"/>
           <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
             <Button x:Name="MoreToolRebootUp" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="上移重启">
@@ -1731,7 +1731,7 @@
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
-          <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.power}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+          <Viewbox Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.power}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
           <TextBlock Grid.Column="1" Text="关机" FontSize="14.5" VerticalAlignment="Center"/>
           <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
             <Button x:Name="MoreToolShutdownUp" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" Visibility="Collapsed" AutomationProperties.Name="上移关机">
@@ -1745,10 +1745,41 @@
         </Grid>
       </Button>
               </StackPanel>
-              <Border Height="1" Background="{ThemeResource DividerBrush}" Margin="0,2"/>
-              <Button x:Name="MoreToolInfoBtn" Content="设备详情" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
-              <Button x:Name="MoreToolRenameBtn" Content="修改备注" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="38"/>
-              <Button x:Name="MoreToolRemoveBtn" Content="移除设备" Style="{StaticResource DangerLinkButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Height="36"/>
+              <Border x:Name="MoreToolsFooterDivider" Height="1" Background="{ThemeResource DividerBrush}" Margin="0,2"/>
+              <Button x:Name="MoreToolInfoBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
+                <Grid ColumnSpacing="12">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.info}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="1" Text="设备详情" FontSize="14.5" VerticalAlignment="Center"/>
+                  <Viewbox Grid.Column="2" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
+                </Grid>
+              </Button>
+              <Button x:Name="MoreToolRenameBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0">
+                <Grid ColumnSpacing="12">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.pencil}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="1" Text="修改备注" FontSize="14.5" VerticalAlignment="Center"/>
+                  <Viewbox Grid.Column="2" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
+                </Grid>
+              </Button>
+              <Button x:Name="MoreToolRemoveBtn" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Height="48" Padding="14,0" Visibility="Collapsed">
+                <Grid ColumnSpacing="12">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.unlink}" Foreground="{ThemeResource DangerBrush}" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="1" Text="移除设备" FontSize="14.5" Foreground="{ThemeResource DangerBrush}" VerticalAlignment="Center"/>
+                </Grid>
+              </Button>
               <Button x:Name="MoreToolsCloseBtn" Content="关闭" Style="{StaticResource SecondaryButton}" HorizontalAlignment="Stretch" Height="38" Margin="0,4,0,0"/>
             </StackPanel>
 

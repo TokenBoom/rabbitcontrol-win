@@ -117,6 +117,17 @@ fn cap(key: &str) -> String {
     }
 }
 
+/// 更多工具弹层的设备上下文（打开时快照；决定非排序模式下各行的置灰）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MoreToolsCtx {
+    /// 目标设备当前是否在线。
+    pub online: bool,
+    /// 是否禁止观看模式（该设备已有活跃会话）。
+    pub watch_forbid: bool,
+    /// 远程开机是否可尝试（被控端开启了远程唤醒）。
+    pub wol_ready: bool,
+}
+
 /// 更多工具弹层的一个工具行及其排序控件的元素引用。
 #[derive(Clone)]
 pub(crate) struct MoreToolRowEls {
@@ -174,6 +185,8 @@ pub(crate) struct Chrome {
     /// 行被 Clear/Append 重排过之后名字就从 namescope 注销了（FindName 永远
     /// 失败），此后对这些元素的一切操作必须走这份引用，不能再按名查。
     pub more_tool_rows: Option<Vec<MoreToolRowEls>>,
+    /// 打开弹层时的设备上下文。
+    pub more_tools_ctx: Option<MoreToolsCtx>,
     /// 设备信息弹窗的「复制信息」纯文本（打开弹窗时按当前数据组装）。
     pub device_info_copy_text: Option<String>,
 }
@@ -513,38 +526,16 @@ impl App {
                 if online { "在线" } else { "离线" }
             ),
         )?;
-        // 行的置灰走元素引用：重排过之后按名查永远失败（namescope 注销）。
-        // 基础工具在线即可用；观看模式叠加「已在控」限制。
-        self.ensure_more_tool_rows()?;
-        let rows = self.chrome.more_tool_rows.clone().unwrap_or_default();
-        for row in &rows {
-            let enabled = online
-                && match row.key {
-                    "watch" => !watch_forbid,
-                    _ => true,
-                };
-            if let Ok(control) = row.row.cast::<windows::UI::Xaml::Controls::Control>() {
-                control.SetIsEnabled(enabled)?;
-            }
-        }
-        self.set_visible("MoreToolRemoveBtn", !is_local)?;
-        // 远程开机：被控端在设置里开启了「允许远程唤醒本机」（服务端已综合
-        // 出 wol_capable）即可尝试——唤醒请求经信令转给服务端发送。
+        // 打开时回到非排序态；置灰由 sync 按上下文统一应用
+        self.chrome.more_tools_reorder = false;
+        self.chrome.more_tools_ctx = Some(MoreToolsCtx {
+            online,
+            watch_forbid,
+            wol_ready: !is_local && device.wol_capable,
+        });
+        // 远程开机的置灰条件：被控端开启了「允许远程唤醒本机」（wol_capable）。
         // TODO(同网段判定)：控制端 / 服务端与被控端是否同网段目前没有数据
-        // 可判（被控端不下发 IP），等核心 / 服务端提供后再把条件收紧到
-        // 「同网段才可点」，见 rabbitcontrol-core 的相关 issue。
-        let wol_ready = !is_local && device.wol_capable;
-        for row in &rows {
-            let enabled = match row.key {
-                "wol" => wol_ready,
-                // 重启 / 关机：核心还没有远程电源指令（TODO，已提 core issue）
-                "reboot" | "shutdown" => false,
-                _ => continue,
-            };
-            if let Ok(control) = row.row.cast::<windows::UI::Xaml::Controls::Control>() {
-                control.SetIsEnabled(enabled)?;
-            }
-        }
+        // 可判（被控端不下发 IP），等核心 / 服务端提供后再收紧，见 core issue。
         self.reorder_more_tools_list()?;
         self.sync_more_tools_reorder_mode()?;
         self.open_modal(Modal::MoreTools, "更多工具")
@@ -623,8 +614,26 @@ impl App {
     pub(crate) fn sync_more_tools_reorder_mode(&mut self) -> Result<()> {
         self.ensure_more_tool_rows()?;
         let reorder = self.chrome.more_tools_reorder;
+        let ctx = self.chrome.more_tools_ctx;
         let rows = self.chrome.more_tool_rows.clone().unwrap_or_default();
         for row in &rows {
+            // 排序模式全行可用（置灰行的上移 / 下移也必须能点——父按钮禁用会
+            // 连带禁用子按钮）；非排序模式按设备上下文恢复置灰。
+            let enabled = if reorder {
+                true
+            } else {
+                match (ctx, row.key) {
+                    (Some(ctx), "files" | "terminal" | "portmap") => ctx.online,
+                    (Some(ctx), "watch") => ctx.online && !ctx.watch_forbid,
+                    (Some(ctx), "wol") => ctx.wol_ready,
+                    // 重启 / 关机：核心还没有远程电源指令（TODO，已提 core issue）
+                    (_, "reboot" | "shutdown") => false,
+                    _ => true,
+                }
+            };
+            if let Ok(control) = row.row.cast::<windows::UI::Xaml::Controls::Control>() {
+                control.SetIsEnabled(enabled)?;
+            }
             let mode = if reorder {
                 windows::UI::Xaml::Visibility::Visible
             } else {
@@ -637,6 +646,25 @@ impl App {
             } else {
                 windows::UI::Xaml::Visibility::Visible
             })?;
+        }
+        // 排序模式隐藏底部不可排序区（设备详情 / 修改备注 / 移除设备），
+        // 避免误导用户以为它们参与排序。
+        for name in [
+            "MoreToolInfoBtn",
+            "MoreToolRenameBtn",
+            "MoreToolRemoveBtn",
+            "MoreToolsFooterDivider",
+        ] {
+            let is_remove = name == "MoreToolRemoveBtn";
+            let visible = if reorder {
+                false
+            } else {
+                !is_remove
+                    || self.more_tools_target.as_deref().is_some_and(|id| {
+                        self.auth.server_config().cached_device_id.as_deref() != Some(id)
+                    })
+            };
+            self.set_visible(name, visible)?;
         }
         let reorder_btn: windows::UI::Xaml::Controls::ContentControl =
             self.find::<windows::UI::Xaml::Controls::ContentControl>("MoreToolsReorderBtn")?;

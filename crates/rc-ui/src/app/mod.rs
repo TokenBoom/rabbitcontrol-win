@@ -3223,6 +3223,10 @@ impl App {
                 }
             }
             Action::MoreToolsPick(idx) => {
+                // 排序模式下整行处于可点状态（为了上移 / 下移），行体点击不触发工具
+                if self.chrome.more_tools_reorder {
+                    return Ok(());
+                }
                 let target = self.more_tools_target.clone();
                 self.close_modal()?;
                 let Some(id) = target else {
