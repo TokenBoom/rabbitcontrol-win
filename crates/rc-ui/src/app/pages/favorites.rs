@@ -1,11 +1,12 @@
 //! 收藏设备页。
 
-use super::{super::actions::*, super::App};
+use super::{super::actions::*, super::App, devices};
 use windows::core::Result;
 
 use rc_client_core::server_config;
 use windows::core::{Interface, HSTRING};
 use windows::UI::Xaml::Controls::Primitives::ButtonBase;
+use windows::UI::Xaml::Controls::ToolTipService;
 use windows::UI::Xaml::{
     Controls::{StackPanel, TextBlock},
     RoutedEventHandler, Visibility,
@@ -22,19 +23,68 @@ impl App {
         let snapshot = self.history.lock().unwrap().clone();
         let favorites = snapshot.favorites().to_vec();
         self.set_visible("FavoritesEmpty", favorites.is_empty())?;
+        let local_id = self.auth.server_config().cached_device_id;
         for device_id in favorites {
-            let name = self
-                .devices
-                .iter()
-                .find(|d| d.device_id == device_id)
-                .map(|d| self.device_name_of(d))
-                .unwrap_or_else(|| "未知设备".to_string());
             let row = widgets::load_device_row()?;
-            let name_text: TextBlock = row.FindName("RowName")?.cast()?;
-            name_text.SetText(HSTRING::from(&name))?;
-            let code_text: TextBlock = row.FindName("RowCode")?.cast()?;
-            code_text.SetText(HSTRING::from(&server_config::format_device_id(&device_id)))?;
-            widgets::set_device_online(&row, false, false, false)?;
+            // 与设备页（build_p3_row）同一套状态语义，别显示写死的「离线」。
+            match self.devices.iter().find(|d| d.device_id == device_id) {
+                Some(d) => {
+                    let name = self.device_name_of(d);
+                    let name_text: TextBlock = row.FindName("RowName")?.cast()?;
+                    name_text.SetText(HSTRING::from(&name))?;
+                    let code_text: TextBlock = row.FindName("RowCode")?.cast()?;
+                    code_text.SetText(HSTRING::from(&server_config::format_device_id(
+                        &d.device_id,
+                    )))?;
+                    let online = self
+                        .online_override
+                        .get(&d.device_id)
+                        .copied()
+                        .unwrap_or(d.online);
+                    let lan = self.lan_codes.contains(&d.device_id);
+                    let is_local = local_id.as_deref() == Some(d.device_id.as_str());
+                    widgets::set_device_online(&row, online, lan, is_local)?;
+                    // 收藏页保留常显的「连接」按钮（离线设备走远程唤醒 / 失败提示）；
+                    // 进入详情的箭头是设备页的语义，这里不显示。
+                    let disabled_desktop =
+                        !is_local && !devices::is_mobile_os(&d.os) && !d.allow_remote_control;
+                    widgets::set_device_row_p3_meta(
+                        &row,
+                        devices::os_icon_for(&d.os),
+                        disabled_desktop,
+                        false,
+                        true,
+                    )?;
+                    let controllers = self.controllers_of(d);
+                    let controlled = online && !controllers.is_empty();
+                    let badge: windows::UI::Xaml::Controls::Border =
+                        row.FindName("RowControlled")?.cast()?;
+                    let badge: windows::UI::Xaml::UIElement = badge.cast()?;
+                    badge.SetVisibility(if controlled {
+                        windows::UI::Xaml::Visibility::Visible
+                    } else {
+                        windows::UI::Xaml::Visibility::Collapsed
+                    })?;
+                    if controlled {
+                        let who = crate::biz::session::controller_list_text(controllers);
+                        ToolTipService::SetToolTip(
+                            &badge,
+                            windows::Foundation::PropertyValue::CreateString(HSTRING::from(
+                                format!("正在被 {who} 控制"),
+                            ))?,
+                        )?;
+                    }
+                }
+                None => {
+                    // 设备已不在账号列表（换号 / 被移除）：未知名称 + 离线。
+                    let name_text: TextBlock = row.FindName("RowName")?.cast()?;
+                    name_text.SetText(HSTRING::from("未知设备"))?;
+                    let code_text: TextBlock = row.FindName("RowCode")?.cast()?;
+                    code_text
+                        .SetText(HSTRING::from(&server_config::format_device_id(&device_id)))?;
+                    widgets::set_device_online(&row, false, false, false)?;
+                }
+            }
             {
                 let sender = self.sender();
                 let button: ButtonBase = row.FindName("RowConnect")?.cast()?;

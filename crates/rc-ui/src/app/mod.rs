@@ -2132,6 +2132,9 @@ impl App {
             if self.page == Page::DeviceDetail {
                 self.render_p1()?;
             }
+            if self.page == Page::Favorites {
+                self.render_favorites()?;
+            }
         }
         // 同账号设备的「正在被谁控制」变了：更新标记；正要连的设备没人控制了，撤掉接管确认
         if !events.control_states.is_empty() {
@@ -2149,6 +2152,9 @@ impl App {
             self.render_devices()?;
             if self.page == Page::DeviceDetail {
                 self.render_p1()?;
+            }
+            if self.page == Page::Favorites {
+                self.render_favorites()?;
             }
         }
         // 会话更新排空（状态机 + HUD + 结束处理）。
@@ -2633,6 +2639,9 @@ impl App {
                 if self.page == Page::DeviceDetail {
                     self.render_p1()?;
                 }
+                if self.page == Page::Favorites {
+                    self.render_favorites()?;
+                }
             }
             if self.page == Page::Assist {
                 self.render_p2_lan_sub()?;
@@ -2995,6 +3004,10 @@ impl App {
                 self.history.lock().unwrap().toggle_favorite(&device_id);
                 self.persist_history()?;
                 self.render_devices()?;
+                // 从收藏页取消收藏时，该行要立刻从列表移除
+                if self.page == Page::Favorites {
+                    self.render_favorites()?;
+                }
                 self.render_history()
             }
             Action::DeviceRename(device_id) => {
