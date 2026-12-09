@@ -663,17 +663,13 @@ impl App {
             }
         } else {
             self.p1_wallpaper_key = None;
-            // 没有壁纸截图：铺一张内置默认背景（按设备码确定性分配，同一设备每次同一张；
-            // 离线设备直接给灰度版，背景传达「不在线」）。缓存键带上在线状态：
-            // 服务端滞留期间先铺了彩图、离线推送到达后要换成灰图。
-            let default_key = (
-                device.device_id.clone(),
-                format!("default-{}", if online { "color" } else { "gray" }),
-            );
+            // 没有壁纸截图：铺一张内置默认背景（按设备码确定性分配，同一设备每次
+            // 同一张）。离线态由灰罩层（P1OfflineTint）统一表达，默认图与真实
+            // 截图同一套处理，不再单独维护灰度版素材。
+            let default_key = (device.device_id.clone(), "default".into());
             if self.p1_wallpaper_key.as_ref() != Some(&default_key) {
                 let bytes = crate::ui::default_backgrounds::default_background_for_device(
                     &device.device_id,
-                    online,
                 );
                 if let Some(bmp) = crate::ui::brand::decode_image_bitmap(bytes) {
                     if let Ok(src) = bmp.cast::<windows::UI::Xaml::Media::ImageSource>() {
@@ -691,11 +687,8 @@ impl App {
             }
         }
         self.set_visible("P1WallpaperImage", wallpaper_loaded)?;
-        // 真实壁纸截图离线时的灰罩层（内置默认图自带灰度版，不需要罩）
-        self.set_visible(
-            "P1OfflineTint",
-            !online && wallpaper_loaded && wallpaper_file.is_some(),
-        )?;
+        // 离线时的灰罩层：默认图与真实截图同一套处理
+        self.set_visible("P1OfflineTint", !online && wallpaper_loaded)?;
 
         let has_active_session = self
             .session
