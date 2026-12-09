@@ -137,6 +137,8 @@ pub(crate) struct Chrome {
     pub last_silent_update_attempt: Option<Instant>,
     /// 更多工具弹层的「调整顺序」模式：行上显示上移 / 下移按钮、隐藏右箭头。
     pub more_tools_reorder: bool,
+    /// 设备信息弹窗的「复制信息」纯文本（打开弹窗时按当前数据组装）。
+    pub device_info_copy_text: Option<String>,
 }
 
 impl Chrome {
@@ -192,6 +194,7 @@ impl App {
         self.click("TakeoverConfirm", Action::TakeoverConfirm)?;
         // 设备信息、移除确认与 O1 更多工具
         self.click("DeviceInfoClose", Action::ModalClose)?;
+        self.click("DeviceInfoCopyBtn", Action::DeviceInfoCopy)?;
         self.click("DeviceInfoRenameBtn", Action::DeviceInfoRename)?;
         self.click("DeviceInfoRemoveBtn", Action::DeviceInfoRemove)?;
         self.click("RemoveDeviceCancel", Action::ModalClose)?;
@@ -390,6 +393,34 @@ impl App {
             )?;
             self.set_visible("DeviceInfoControllers", true)?;
         }
+        // 「复制信息」的纯文本（只带非空字段，空字段不占行）
+        let os_text = crate::biz::session::os_text(&device.os, &device.os_version);
+        let version_text = crate::biz::session::app_version_text(&device.app_version, &device.arch);
+        let mut copy_text = format!(
+            "{}
+设备码：{}",
+            self.device_name_of(&device),
+            rc_client_core::server_config::format_device_id(&device.device_id)
+        );
+        for (label, value) in [
+            ("系统", os_text.as_str()),
+            ("版本", version_text.as_str()),
+            ("处理器", device.cpu_model.trim()),
+            ("显卡", device.gpu_model.trim()),
+            (
+                "内存",
+                crate::biz::session::memory_text(device.total_memory_mb).as_str(),
+            ),
+            ("MAC", clean_mac.trim()),
+        ] {
+            if !value.is_empty() && value != "—" {
+                copy_text.push_str(&format!(
+                    "
+{label}：{value}"
+                ));
+            }
+        }
+        self.chrome.device_info_copy_text = Some(copy_text);
         self.open_modal(Modal::DeviceInfo, "设备信息")
     }
 

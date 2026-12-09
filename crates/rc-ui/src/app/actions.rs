@@ -349,6 +349,8 @@ pub(crate) enum Action {
     MoreToolMove(String, bool),
     /// 更多工具弹层：关闭弹层。
     MoreToolsClose,
+    /// 设备信息弹窗：复制设备信息纯文本。
+    DeviceInfoCopy,
 }
 
 pub(crate) enum Event {

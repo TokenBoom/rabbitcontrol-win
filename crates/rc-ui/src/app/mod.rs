@@ -3261,6 +3261,18 @@ impl App {
                 Ok(())
             }
             Action::MoreToolsClose => self.close_modal(),
+            Action::DeviceInfoCopy => {
+                let text = self
+                    .chrome
+                    .device_info_copy_text
+                    .clone()
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    copy_to_clipboard(&text);
+                    self.show_toast("已复制设备信息")?;
+                }
+                Ok(())
+            }
             Action::FocusSessionWindow => self.focus_session_window(),
             Action::P3GroupToggle(mobile) => self.toggle_p3_group(mobile),
             Action::DeviceOpenTool(id, tab) => self.start_tool_for_device(&id, tab),

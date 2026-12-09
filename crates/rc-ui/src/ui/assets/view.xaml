@@ -1575,6 +1575,7 @@
               <TextBlock Text="硬件信息在设备上次登录时上报；旧版客户端显示为「—」" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
               <Grid Margin="0,4,0,0">
                 <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
+                  <Button x:Name="DeviceInfoCopyBtn" Content="复制信息" Style="{StaticResource SecondaryButton}" AutomationProperties.Name="复制设备信息"/>
                   <Button x:Name="DeviceInfoRenameBtn" Content="修改备注" Style="{StaticResource SecondaryButton}"/>
                   <Button x:Name="DeviceInfoRemoveBtn" Content="移除设备" Style="{StaticResource DangerLinkButton}" Height="36" Padding="12,0"/>
                 </StackPanel>
