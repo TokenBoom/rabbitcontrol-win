@@ -1753,7 +1753,7 @@
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                   </Grid.ColumnDefinitions>
-                  <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.info}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                  <Viewbox Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.info}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                   <TextBlock Grid.Column="1" Text="设备详情" FontSize="14.5" VerticalAlignment="Center"/>
                   <Viewbox Grid.Column="2" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
                 </Grid>
@@ -1765,7 +1765,7 @@
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                   </Grid.ColumnDefinitions>
-                  <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.pencil}" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                  <Viewbox Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.pencil}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                   <TextBlock Grid.Column="1" Text="修改备注" FontSize="14.5" VerticalAlignment="Center"/>
                   <Viewbox Grid.Column="2" Width="12" Height="12" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.chevron-right}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
                 </Grid>
@@ -1776,7 +1776,7 @@
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
-                  <PathIcon Grid.Column="0" Style="{StaticResource IcMenu.unlink}" Foreground="{ThemeResource DangerBrush}" VerticalAlignment="Center"/>
+                  <Viewbox Grid.Column="0" Width="16" Height="16" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.unlink}" Foreground="{ThemeResource DangerBrush}"/></Viewbox>
                   <TextBlock Grid.Column="1" Text="移除设备" FontSize="14.5" Foreground="{ThemeResource DangerBrush}" VerticalAlignment="Center"/>
                 </Grid>
               </Button>
