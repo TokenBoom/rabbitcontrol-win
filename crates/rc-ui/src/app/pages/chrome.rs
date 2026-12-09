@@ -108,6 +108,38 @@ pub(crate) enum UpdateView {
     Failed(String),
 }
 
+/// 工具键 → 控件名段（files → Files）。
+fn cap(key: &str) -> String {
+    let mut c = key.chars();
+    match c.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// 更多工具弹层的一个工具行及其排序控件的元素引用。
+#[derive(Clone)]
+pub(crate) struct MoreToolRowEls {
+    /// 工具键（`moreToolsOrder` 里存的标识）。
+    pub key: &'static str,
+    /// 行按钮（重排 Append 与置灰都用它）。
+    pub row: windows::UI::Xaml::UIElement,
+    /// 排序模式的上移按钮。
+    pub up: windows::UI::Xaml::UIElement,
+    /// 排序模式的下移按钮。
+    pub down: windows::UI::Xaml::UIElement,
+    /// 非排序模式的右箭头。
+    pub chevron: windows::UI::Xaml::UIElement,
+}
+
+impl std::fmt::Debug for MoreToolRowEls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoreToolRowEls")
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
 /// 外壳状态。
 #[derive(Debug, Default)]
 pub(crate) struct Chrome {
@@ -137,6 +169,11 @@ pub(crate) struct Chrome {
     pub last_silent_update_attempt: Option<Instant>,
     /// 更多工具弹层的「调整顺序」模式：行上显示上移 / 下移按钮、隐藏右箭头。
     pub more_tools_reorder: bool,
+    /// 更多工具弹层的 7 个工具行元素引用（首次打开时从 namescope 快照）。
+    ///
+    /// 行被 Clear/Append 重排过之后名字就从 namescope 注销了（FindName 永远
+    /// 失败），此后对这些元素的一切操作必须走这份引用，不能再按名查。
+    pub more_tool_rows: Option<Vec<MoreToolRowEls>>,
     /// 设备信息弹窗的「复制信息」纯文本（打开弹窗时按当前数据组装）。
     pub device_info_copy_text: Option<String>,
 }
@@ -476,10 +513,20 @@ impl App {
                 if online { "在线" } else { "离线" }
             ),
         )?;
-        self.set_enabled("MoreToolFilesBtn", online)?;
-        self.set_enabled("MoreToolWatchBtn", online && !watch_forbid)?;
-        self.set_enabled("MoreToolTerminalBtn", online)?;
-        self.set_enabled("MoreToolPortmapBtn", online)?;
+        // 行的置灰走元素引用：重排过之后按名查永远失败（namescope 注销）。
+        // 基础工具在线即可用；观看模式叠加「已在控」限制。
+        self.ensure_more_tool_rows()?;
+        let rows = self.chrome.more_tool_rows.clone().unwrap_or_default();
+        for row in &rows {
+            let enabled = online
+                && match row.key {
+                    "watch" => !watch_forbid,
+                    _ => true,
+                };
+            if let Ok(control) = row.row.cast::<windows::UI::Xaml::Controls::Control>() {
+                control.SetIsEnabled(enabled)?;
+            }
+        }
         self.set_visible("MoreToolRemoveBtn", !is_local)?;
         // 远程开机：被控端在设置里开启了「允许远程唤醒本机」（服务端已综合
         // 出 wol_capable）即可尝试——唤醒请求经信令转给服务端发送。
@@ -487,13 +534,55 @@ impl App {
         // 可判（被控端不下发 IP），等核心 / 服务端提供后再把条件收紧到
         // 「同网段才可点」，见 rabbitcontrol-core 的相关 issue。
         let wol_ready = !is_local && device.wol_capable;
-        self.set_enabled("MoreToolWolBtn", wol_ready)?;
-        // 重启 / 关机：核心还没有远程电源指令（TODO，已提 core issue），恒定置灰
-        self.set_enabled("MoreToolRebootBtn", false)?;
-        self.set_enabled("MoreToolShutdownBtn", false)?;
+        for row in &rows {
+            let enabled = match row.key {
+                "wol" => wol_ready,
+                // 重启 / 关机：核心还没有远程电源指令（TODO，已提 core issue）
+                "reboot" | "shutdown" => false,
+                _ => continue,
+            };
+            if let Ok(control) = row.row.cast::<windows::UI::Xaml::Controls::Control>() {
+                control.SetIsEnabled(enabled)?;
+            }
+        }
         self.reorder_more_tools_list()?;
         self.sync_more_tools_reorder_mode()?;
         self.open_modal(Modal::MoreTools, "更多工具")
+    }
+
+    /// 首次调用时从 namescope 快照 7 个工具行的元素引用（此刻它们还挂在
+    /// 可视树上、名字可查；重排后名字注销，必须走引用）。幂等。
+    fn ensure_more_tool_rows(&mut self) -> Result<()> {
+        if self.chrome.more_tool_rows.is_some() {
+            return Ok(());
+        }
+        const ROWS: [(&str, &str); 7] = [
+            ("files", "MoreToolFilesBtn"),
+            ("watch", "MoreToolWatchBtn"),
+            ("terminal", "MoreToolTerminalBtn"),
+            ("portmap", "MoreToolPortmapBtn"),
+            ("wol", "MoreToolWolBtn"),
+            ("reboot", "MoreToolRebootBtn"),
+            ("shutdown", "MoreToolShutdownBtn"),
+        ];
+        let mut rows = Vec::with_capacity(ROWS.len());
+        for (key, btn) in ROWS {
+            let row: windows::UI::Xaml::UIElement = self.find(btn)?;
+            let up: windows::UI::Xaml::UIElement = self.find(&format!("MoreTool{}Up", cap(key)))?;
+            let down: windows::UI::Xaml::UIElement =
+                self.find(&format!("MoreTool{}Down", cap(key)))?;
+            let chevron: windows::UI::Xaml::UIElement =
+                self.find(&format!("MoreTool{}Chevron", cap(key)))?;
+            rows.push(MoreToolRowEls {
+                key,
+                row,
+                up,
+                down,
+                chevron,
+            });
+        }
+        self.chrome.more_tool_rows = Some(rows);
+        Ok(())
     }
 
     /// 更多工具的显示顺序（弹层行序 = 预览台工具条的相对顺序）。
@@ -515,39 +604,39 @@ impl App {
     }
 
     /// 按 [`Self::ordered_more_tools`] 重排弹层的工具行（事件绑定在元素上，不丢）。
-    pub(crate) fn reorder_more_tools_list(&self) -> Result<()> {
+    pub(crate) fn reorder_more_tools_list(&mut self) -> Result<()> {
+        self.ensure_more_tool_rows()?;
+        let rows = self.chrome.more_tool_rows.clone().unwrap_or_default();
         let host: windows::UI::Xaml::Controls::StackPanel = self.find("MoreToolsListHost")?;
         let children = crate::app::panel_children(&host)?;
-        // 先把行全部摘下来，再按顺序放回去（摘除时事件绑定仍在元素上）。
+        // 行元素引用已在快照里：摘除重排后名字注销也不影响（不再按名查）。
         children.Clear()?;
-        let keys = self.ordered_more_tools();
-        for key in &keys {
-            let row_name = match key.as_str() {
-                "files" => "MoreToolFilesBtn",
-                "watch" => "MoreToolWatchBtn",
-                "terminal" => "MoreToolTerminalBtn",
-                "portmap" => "MoreToolPortmapBtn",
-                "wol" => "MoreToolWolBtn",
-                "reboot" => "MoreToolRebootBtn",
-                "shutdown" => "MoreToolShutdownBtn",
-                _ => continue,
-            };
-            if let Some(row_el) = self.find_opt::<windows::UI::Xaml::UIElement>(row_name) {
-                children.Append(&row_el)?;
+        for key in self.ordered_more_tools() {
+            if let Some(row) = rows.iter().find(|r| r.key == key) {
+                children.Append(&row.row)?;
             }
         }
         Ok(())
     }
 
     /// 「调整顺序」模式的行外观：显示上移 / 下移、隐藏右箭头。
-    pub(crate) fn sync_more_tools_reorder_mode(&self) -> Result<()> {
+    pub(crate) fn sync_more_tools_reorder_mode(&mut self) -> Result<()> {
+        self.ensure_more_tool_rows()?;
         let reorder = self.chrome.more_tools_reorder;
-        for key in [
-            "Files", "Watch", "Terminal", "Portmap", "Wol", "Reboot", "Shutdown",
-        ] {
-            let _ = self.set_visible(&format!("MoreTool{key}Up"), reorder);
-            let _ = self.set_visible(&format!("MoreTool{key}Down"), reorder);
-            let _ = self.set_visible(&format!("MoreTool{key}Chevron"), !reorder);
+        let rows = self.chrome.more_tool_rows.clone().unwrap_or_default();
+        for row in &rows {
+            let mode = if reorder {
+                windows::UI::Xaml::Visibility::Visible
+            } else {
+                windows::UI::Xaml::Visibility::Collapsed
+            };
+            row.up.SetVisibility(mode)?;
+            row.down.SetVisibility(mode)?;
+            row.chevron.SetVisibility(if reorder {
+                windows::UI::Xaml::Visibility::Collapsed
+            } else {
+                windows::UI::Xaml::Visibility::Visible
+            })?;
         }
         let reorder_btn: windows::UI::Xaml::Controls::ContentControl =
             self.find::<windows::UI::Xaml::Controls::ContentControl>("MoreToolsReorderBtn")?;

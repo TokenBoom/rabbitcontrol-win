@@ -356,7 +356,7 @@
       </Grid.RenderTransform>
       <Border x:Name="Bg" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}"/>
       <Border x:Name="Hover" Background="{TemplateBinding BorderBrush}" CornerRadius="{TemplateBinding CornerRadius}" Opacity="0"/>
-      <ContentPresenter x:Name="Label" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+      <ContentPresenter x:Name="Label" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
     </Grid>
   </ControlTemplate>
 
@@ -661,6 +661,7 @@
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="FontSize" Value="14"/>
     <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
     <Setter Property="Template" Value="{StaticResource SolidButtonTemplate}"/>
   </Style>
   <!-- 次按钮：中性填充、无描边（「取消」「应用」），悬停加深一档 -->
@@ -673,6 +674,7 @@
     <Setter Property="BorderBrush" Value="{ThemeResource NeutralFillHoverBrush}"/>
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="FontSize" Value="14"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
     <Setter Property="Template" Value="{StaticResource SolidButtonTemplate}"/>
   </Style>
   <!-- 软主按钮：浅蓝底 + 品牌蓝字（设备行的「连接」），悬停略深 -->
@@ -686,6 +688,7 @@
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="FontSize" Value="13"/>
     <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
     <Setter Property="Template" Value="{StaticResource SolidButtonTemplate}"/>
   </Style>
   <!-- 描边按钮（「复制并分享」「立即解锁」「接管确认框的取消」）：白底 + 一圈细线 -->
@@ -1603,6 +1606,7 @@
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="FontSize" Value="13"/>
     <Setter Property="FontWeight" Value="SemiBold"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
     <Setter Property="Template" Value="{StaticResource SolidButtonTemplate}"/>
   </Style>
   <!-- 会话窗口状态条右端的窗口按钮：和主窗口标题栏同一种模板，换成深色的悬停底 -->
@@ -1628,6 +1632,7 @@
     <Setter Property="BorderBrush" Value="{ThemeResource DarkHoverBrush}"/>
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="FontSize" Value="13"/>
+    <Setter Property="HorizontalContentAlignment" Value="Center"/>
     <Setter Property="Template" Value="{StaticResource SolidButtonTemplate}"/>
   </Style>
   <!-- 小一号的幽灵图标（面板头部的上下文操作） -->
