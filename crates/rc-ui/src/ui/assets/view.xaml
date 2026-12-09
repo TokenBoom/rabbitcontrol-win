@@ -265,8 +265,8 @@
                   <ColumnDefinition Width="*"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <Viewbox Margin="0,0,8,0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.monitor-smartphone}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
-                <TextBlock Grid.Column="1" Text="我的设备" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                <Viewbox Margin="0,0,8,0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="16" Height="16"><PathIcon Data="{StaticResource Geo.monitor-smartphone}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                <TextBlock Grid.Column="1" Text="我的设备" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                 <Viewbox x:Name="SidebarDevicesChevron" Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.chevron-down}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
               </Grid>
             </Button>
@@ -279,8 +279,8 @@
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
-                  <Border x:Name="NavDevicesIconBox" Grid.Column="1" Width="24" Height="24" CornerRadius="6" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
-                    <Viewbox x:Name="NavDevicesIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.layout-grid}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                  <Border x:Name="NavDevicesIconBox" Grid.Column="1" Width="30" Height="30" CornerRadius="7" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
+                    <Viewbox x:Name="NavDevicesIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.layout-grid}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                   </Border>
                   <TextBlock x:Name="NavDevicesLabel" Grid.Column="2" Text="全部设备" VerticalAlignment="Center" Foreground="{ThemeResource TextPrimaryBrush}"/>
                 </Grid>
@@ -295,8 +295,8 @@
                   <ColumnDefinition Width="*"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <Viewbox Margin="0,0,8,0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.users}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
-                <TextBlock Grid.Column="1" Text="远程协助" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
+                <Viewbox Margin="0,0,8,0" VerticalAlignment="Center" HorizontalAlignment="Center" Width="16" Height="16"><PathIcon Data="{StaticResource Geo.users}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                <TextBlock Grid.Column="1" Text="远程协助" FontSize="13.5" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                 <Viewbox x:Name="SidebarAssistChevron" Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.chevron-down}" Foreground="{ThemeResource TextTertiaryBrush}"/></Viewbox>
               </Grid>
             </Button>
@@ -308,8 +308,8 @@
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
-                  <Border x:Name="NavAssistIconBox" Grid.Column="1" Width="24" Height="24" CornerRadius="6" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
-                    <Viewbox x:Name="NavAssistIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.handshake}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                  <Border x:Name="NavAssistIconBox" Grid.Column="1" Width="30" Height="30" CornerRadius="7" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
+                    <Viewbox x:Name="NavAssistIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.handshake}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                   </Border>
                   <TextBlock x:Name="NavAssistLabel" Grid.Column="2" Text="开始协助" VerticalAlignment="Center" Foreground="{ThemeResource TextPrimaryBrush}"/>
                 </Grid>
@@ -321,8 +321,8 @@
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="*"/>
                   </Grid.ColumnDefinitions>
-                  <Border x:Name="NavFavoritesIconBox" Grid.Column="1" Width="24" Height="24" CornerRadius="6" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
-                    <Viewbox x:Name="NavFavoritesIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.bookmark}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
+                  <Border x:Name="NavFavoritesIconBox" Grid.Column="1" Width="30" Height="30" CornerRadius="7" Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" VerticalAlignment="Center">
+                    <Viewbox x:Name="NavFavoritesIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.bookmark}" Foreground="{ThemeResource TextSecondaryBrush}"/></Viewbox>
                   </Border>
                   <TextBlock x:Name="NavFavoritesLabel" Grid.Column="2" Text="收藏设备" VerticalAlignment="Center" Foreground="{ThemeResource TextPrimaryBrush}"/>
                 </Grid>
@@ -435,21 +435,21 @@
           <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <StackPanel Grid.Row="0" Margin="36,20,36,0">
+        <StackPanel Grid.Row="0" Margin="36,16,36,0">
           <!-- 设备名与状态（对齐 UU：标题在页面内，不再占用顶栏）；显隐随详情页走 -->
-          <StackPanel x:Name="TitleP1Context" Orientation="Horizontal" VerticalAlignment="Center" Spacing="10">
-            <Border x:Name="P1TitlePill" Background="#1D2129" CornerRadius="11" Height="22" Padding="9,0" VerticalAlignment="Center" IsHitTestVisible="False">
-              <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
-                <Ellipse x:Name="P1TitleDot" Width="6" Height="6" Fill="#23C343" VerticalAlignment="Center"/>
-                <TextBlock x:Name="P1TitleStatus" Text="在线" FontSize="12" FontWeight="Medium" Foreground="#FFFFFF" VerticalAlignment="Center"/>
+          <StackPanel x:Name="TitleP1Context" Orientation="Horizontal" VerticalAlignment="Center" Spacing="12">
+            <Border x:Name="P1TitlePill" Background="#1D2129" CornerRadius="14" Height="28" Padding="11,0" VerticalAlignment="Center" IsHitTestVisible="False">
+              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Ellipse x:Name="P1TitleDot" Width="8" Height="8" Fill="#23C343" VerticalAlignment="Center"/>
+                <TextBlock x:Name="P1TitleStatus" Text="在线" FontSize="14" FontWeight="SemiBold" Foreground="#FFFFFF" VerticalAlignment="Center"/>
               </StackPanel>
             </Border>
-            <TextBlock x:Name="P1TitleName" Text="" FontSize="20" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="420" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" IsHitTestVisible="False"/>
-            <Border x:Name="P1TitleVerPill" Background="#F2F3F5" CornerRadius="10" Padding="8,2" VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False">
-              <TextBlock x:Name="P1TitleVer" Text="" FontSize="11.5" FontFamily="Consolas" Foreground="{ThemeResource TextSecondaryBrush}"/>
+            <TextBlock x:Name="P1TitleName" Text="" FontSize="26" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" MaxWidth="520" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" IsHitTestVisible="False"/>
+            <Border x:Name="P1TitleVerPill" Background="#F2F3F5" CornerRadius="11" Padding="9,3" VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False">
+              <TextBlock x:Name="P1TitleVer" Text="" FontSize="12.5" FontFamily="Consolas" Foreground="{ThemeResource TextSecondaryBrush}"/>
             </Border>
-            <Button x:Name="P1TitleMore" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" CornerRadius="7" AutomationProperties.Name="设备更多操作" ToolTipService.ToolTip="更多工具">
-              <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.ellipsis}"/></Viewbox>
+            <Button x:Name="P1TitleMore" Style="{StaticResource LightGhostIconButton}" Width="32" Height="32" CornerRadius="8" AutomationProperties.Name="设备更多操作" ToolTipService.ToolTip="更多工具">
+              <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.ellipsis}"/></Viewbox>
             </Button>
           </StackPanel>
 
@@ -481,7 +481,7 @@
         </StackPanel>
 
         <!-- 合体控制卡片：暗色预览台 + 底部 5 项工具条 -->
-        <Border Grid.Row="1" MaxWidth="780" HorizontalAlignment="Stretch" VerticalAlignment="Center" Margin="36,24,36,24" CornerRadius="14" Background="#FFFFFF" BorderBrush="#E2E5EC" BorderThickness="1" Padding="0">
+        <Border Grid.Row="1" MaxWidth="780" HorizontalAlignment="Stretch" VerticalAlignment="Center" Margin="36,16,36,20" CornerRadius="14" Background="#FFFFFF" BorderBrush="#E2E5EC" BorderThickness="1" Padding="0">
           <Grid>
             <Grid.RowDefinitions>
               <RowDefinition Height="*"/>
@@ -498,6 +498,8 @@
               </Border.Background>
               <Grid>
                 <Image x:Name="P1WallpaperImage" Stretch="UniformToFill" Visibility="Collapsed"/>
+                <!-- 真实壁纸截图的设备离线时的灰色罩层（内置默认图本身已带灰度版） -->
+                <Border x:Name="P1OfflineTint" Background="#B4C9CDD3" IsHitTestVisible="False" Visibility="Collapsed"/>
                 <Border IsHitTestVisible="False">
                   <Border.Background>
                     <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
@@ -509,6 +511,12 @@
                 <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="0" Padding="28,20">
                   <Border x:Name="P1SessionActiveBadge" Background="#1E23C343" BorderBrush="#4423C343" BorderThickness="1" CornerRadius="12" Padding="12,4" HorizontalAlignment="Center" Margin="0,0,0,12" Visibility="Collapsed">
                     <TextBlock Text="已建立远程连接" FontSize="12" FontWeight="SemiBold" Foreground="#86EFAC"/>
+                  </Border>
+                  <Border x:Name="P1OfflineBadge" Background="#661D2129" BorderBrush="#991D2129" BorderThickness="1" CornerRadius="14" Padding="16,6" HorizontalAlignment="Center" Margin="0,0,0,12" Visibility="Collapsed">
+                    <StackPanel Orientation="Horizontal" Spacing="7">
+                      <Ellipse Width="8" Height="8" Fill="#B4B9C4" VerticalAlignment="Center"/>
+                      <TextBlock Text="设备已离线" FontSize="14" FontWeight="SemiBold" Foreground="#FFFFFF" VerticalAlignment="Center"/>
+                    </StackPanel>
                   </Border>
                   <Border x:Name="P1PreviewIconBadge" Width="60" Height="60" CornerRadius="16" Background="#FFFFFF" BorderBrush="#D8DFE8" BorderThickness="1" HorizontalAlignment="Center">
                     <Viewbox x:Name="P1PreviewIcon" HorizontalAlignment="Center" VerticalAlignment="Center" Width="24" Height="24"><PathIcon Data="{StaticResource Geo.laptop}" Foreground="#9AA7B8"/></Viewbox>

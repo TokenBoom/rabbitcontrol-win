@@ -663,11 +663,17 @@ impl App {
             }
         } else {
             self.p1_wallpaper_key = None;
-            // 没有壁纸截图：铺一张内置默认背景（按设备码确定性分配，同一设备每次同一张）
-            let default_key = (device.device_id.clone(), "default".into());
+            // 没有壁纸截图：铺一张内置默认背景（按设备码确定性分配，同一设备每次同一张；
+            // 离线设备直接给灰度版，背景传达「不在线」）。缓存键带上在线状态：
+            // 服务端滞留期间先铺了彩图、离线推送到达后要换成灰图。
+            let default_key = (
+                device.device_id.clone(),
+                format!("default-{}", if online { "color" } else { "gray" }),
+            );
             if self.p1_wallpaper_key.as_ref() != Some(&default_key) {
                 let bytes = crate::ui::default_backgrounds::default_background_for_device(
                     &device.device_id,
+                    online,
                 );
                 if let Some(bmp) = crate::ui::brand::decode_image_bitmap(bytes) {
                     if let Ok(src) = bmp.cast::<windows::UI::Xaml::Media::ImageSource>() {
@@ -685,6 +691,11 @@ impl App {
             }
         }
         self.set_visible("P1WallpaperImage", wallpaper_loaded)?;
+        // 真实壁纸截图离线时的灰罩层（内置默认图自带灰度版，不需要罩）
+        self.set_visible(
+            "P1OfflineTint",
+            !online && wallpaper_loaded && wallpaper_file.is_some(),
+        )?;
 
         let has_active_session = self
             .session
@@ -694,8 +705,12 @@ impl App {
 
         self.set_icon_styled("P1PreviewIcon", os_icon_for(&device.os))?;
         self.set_visible("P1PreviewIconBadge", !wallpaper_loaded)?;
+        // 离线的设备：预览台中央只给一枚「已离线」标签——不显示名字水印、
+        // 连接提示与「进入桌面」（点了也连不上）；能远程唤醒的设备保留唤醒按钮。
+        self.set_visible("P1OfflineBadge", !online)?;
+        let show_stage_text = online || has_active_session;
         // 设备名水印是白色的，只在壁纸图上显示；浅色预览台上不出现
-        self.set_visible("P1Watermark", wallpaper_loaded)?;
+        self.set_visible("P1Watermark", wallpaper_loaded && show_stage_text)?;
         self.label("P1Watermark", &name)?;
         let hint = if has_active_session {
             "远程桌面连接运行中"
@@ -707,9 +722,13 @@ impl App {
             "最近已连接"
         };
         self.label("P1PreviewHint", hint)?;
+        self.set_visible("P1PreviewHint", show_stage_text)?;
         self.set_visible("P1SessionActiveBadge", has_active_session)?;
         let show_wol = !online && !has_active_session && device.wol_capable;
-        self.set_visible("P1EnterDesktopBtn", !has_active_session && !show_wol)?;
+        self.set_visible(
+            "P1EnterDesktopBtn",
+            online && !has_active_session && !show_wol,
+        )?;
         self.set_enabled("P1EnterDesktopBtn", online)?;
         self.set_visible("P1FocusSessionBtn", has_active_session)?;
         self.set_visible("P1WolBtn", show_wol)?;

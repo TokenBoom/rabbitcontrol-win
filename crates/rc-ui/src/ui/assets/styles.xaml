@@ -1753,26 +1753,26 @@
 
   <!-- 导航项（对齐 macOS）：悬停浅灰，选中 = 浅蓝圆角背景，图标方块与文字联动着色 -->
   <Style x:Key="NavItem" TargetType="ToggleButton">
-    <Setter Property="Height" Value="36"/>
-    <Setter Property="Margin" Value="10,1,10,1"/>
-    <Setter Property="Padding" Value="8,0"/>
-    <Setter Property="CornerRadius" Value="8"/>
+    <Setter Property="Height" Value="44"/>
+    <Setter Property="Margin" Value="10,2,10,2"/>
+    <Setter Property="Padding" Value="10,0"/>
+    <Setter Property="CornerRadius" Value="9"/>
     <Setter Property="Background" Value="{ThemeResource NavHoverBrush}"/>
     <Setter Property="BorderBrush" Value="{ThemeResource NavActiveBrush}"/>
     <Setter Property="BorderThickness" Value="0"/>
     <Setter Property="HorizontalAlignment" Value="Stretch"/>
     <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-    <Setter Property="FontSize" Value="13.5"/>
+    <Setter Property="FontSize" Value="15"/>
     <Setter Property="Foreground" Value="{ThemeResource TextPrimaryBrush}"/>
     <Setter Property="UseSystemFocusVisuals" Value="False"/>
     <Setter Property="Template" Value="{StaticResource NavTemplate}"/>
   </Style>
   <!-- 侧栏分组头：32px 紧凑小字标题，视觉焦点让位给设备行 -->
   <Style x:Key="SidebarGroupButton" TargetType="Button">
-    <Setter Property="Height" Value="32"/>
+    <Setter Property="Height" Value="38"/>
     <Setter Property="Margin" Value="10,2,10,2"/>
     <Setter Property="Padding" Value="8,0"/>
-    <Setter Property="CornerRadius" Value="7"/>
+    <Setter Property="CornerRadius" Value="8"/>
     <Setter Property="Background" Value="{ThemeResource NavHoverBrush}"/>
     <Setter Property="Foreground" Value="{ThemeResource TextSecondaryBrush}"/>
     <Setter Property="BorderThickness" Value="0"/>
