@@ -5,6 +5,7 @@ mod capture_probe;
 mod conv_bench;
 mod hw_loop;
 mod loopback;
+mod mem_probe;
 mod power_probe;
 mod relay_check;
 
@@ -26,6 +27,8 @@ pub struct Cli {
 pub enum Command {
     /// 探测硬件能力（采集/编解码/渲染/音频）。
     Probe,
+    /// 分阶段量化媒体侧（D3D 设备 + 编解码探测）的驻留内存成本。
+    MemProbe,
     /// 单独验证 DXGI 桌面复制能否产出画面帧（不经过会话管线）。
     CaptureProbe {
         /// 运行时长（秒）。
@@ -142,6 +145,10 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     match cli.command {
         Command::Probe => {
             run_probe();
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::MemProbe => {
+            let _ = mem_probe::run();
             Ok(ExitCode::SUCCESS)
         }
         Command::CaptureProbe {
