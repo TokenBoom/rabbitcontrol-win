@@ -172,14 +172,13 @@ pub fn run(
     let summary = merged.summary();
     let seconds = duration.as_secs_f64();
     println!(
-        "采集 {} 帧 · 编码 {} 帧 · 丢弃（重复 {} / 过期 {} / 预算 {} / 被取代 {}）· 关键帧请求 {}",
+        "采集 {} 帧 · 编码 {} 帧 · 丢弃（重复 {} / 过期 {} / 预算 {} / 被取代 {}）",
         stats.captured,
         stats.encoded,
         stats.dropped_repeat,
         stats.dropped_stale,
         stats.dropped_budget,
-        stats.dropped_superseded,
-        stats.keyframe_requests
+        stats.dropped_superseded
     );
     println!(
         "呈现 {displayed} 帧（{:.1} fps）· 未完成 {} · 端到端延迟 p50 {} ms · p95 {} ms · p99 {} ms · 丢包 {} · 编解码错误 {}",

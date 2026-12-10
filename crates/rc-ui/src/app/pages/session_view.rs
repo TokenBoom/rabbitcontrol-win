@@ -1167,7 +1167,10 @@ impl App {
                 Err("已取消连接".to_string())
             } else {
                 match result {
-                    Ok(cfg) => Ok(SessionHandle::spawn_with_surface(cfg, surface)),
+                    // 线程创建失败返回错误而不是 panic（core v0.2.74：panic = "abort" 下
+                    // spawn 会直接中止进程，对齐 macOS / android 的零 panic 消费）
+                    Ok(cfg) => SessionHandle::try_spawn_with_surface(cfg, surface)
+                        .map_err(|err| format!("会话线程启动失败：{err}")),
                     Err(err) => Err(err),
                 }
             };
