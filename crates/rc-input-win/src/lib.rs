@@ -19,14 +19,15 @@
 
 use std::time::Duration;
 
-use rc_input::{InputCapture, InputEvent, InputInjector, MouseButton};
+use rc_input::{InputCapture, InputEvent, InputInjector, KeyboardLockState, MouseButton};
 use rc_types::{Error, Result};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+    GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, VK_CAPITAL, VK_NUMLOCK, VK_SCROLL,
 };
 pub mod proxy;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -107,6 +108,39 @@ pub fn build_unicode_inputs(text: &str) -> Vec<INPUT> {
         });
     }
     inputs
+}
+
+/// 构造锁定键的 down + up 翻转脉冲（与真实按键同一形态）。
+///
+/// `wVk` 与 `wScan` 都给（部分应用只认扫描码、部分只认虚拟键）；NumLock
+/// 是扩展键，要带 `KEYEVENTF_EXTENDEDKEY`（否则数字小键盘态可能不翻转）。
+fn lock_flip_inputs(vk: u16, scancode: u16, extended: bool) -> Vec<INPUT> {
+    let make = |pressed: bool| {
+        let mut flags = 0u32;
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY.0;
+        }
+        if !pressed {
+            flags |= KEYEVENTF_KEYUP.0;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk),
+                    wScan: scancode,
+                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(flags),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    };
+    vec![make(true), make(false)]
+}
+
+fn lock_toggle_state(vk: u16) -> bool {
+    unsafe { (GetKeyState(vk as i32) & 1) != 0 }
 }
 
 /// 构造鼠标 INPUT。
@@ -198,6 +232,9 @@ impl InputInjector for InputBridge {
                     }
                     inputs
                 }
+                // CapsLock（0x3A）按 core v0.2.76 的边沿脉冲协议：pressed == true
+                // 时本条 down 让被控端翻转一次，pressed == false 的 up 是幂等抬起、
+                // 绝不二次翻转（桥是无状态的，没有「按住」概念，也就没有 Drop 误放）。
                 InputEvent::Key {
                     scancode,
                     pressed,
@@ -233,6 +270,53 @@ impl InputInjector for InputBridge {
         self.origin_y = origin_y;
         self.screen_w = w;
         self.screen_h = h;
+    }
+
+    /// 把被控端键盘锁定键对齐到请求状态（core v0.2.76 的 `SetLockState`）。
+    ///
+    /// 只翻「请求了且与当前硬件态不同」的键；返回对齐后的实际状态快照
+    /// （`host_bridge` 据此自动回发 `HostLockState`，并向单窗模式透传
+    /// `apply_hardware = false` 防止双写）。
+    fn sync_lock_state(
+        &mut self,
+        caps_lock: Option<bool>,
+        num_lock: Option<bool>,
+        scroll_lock: Option<bool>,
+    ) -> Result<Option<KeyboardLockState>> {
+        // (vk, scancode, extended)：NumLock 的扫描码是扩展键 0xE045，按桥内
+        // key_input 的约定拆成 (0xE045, extended=true)
+        let keys = [
+            (VK_CAPITAL.0, 0x3A, false),
+            (VK_NUMLOCK.0, 0x45, true),
+            (VK_SCROLL.0, 0x46, false),
+        ];
+        let desired = [caps_lock, num_lock, scroll_lock];
+        let mut flips = Vec::new();
+        for ((vk, scan, extended), want) in keys.iter().zip(desired.iter()) {
+            let Some(want) = want else {
+                continue;
+            };
+            if *want != lock_toggle_state(*vk) {
+                flips.push((*vk, *scan, *extended));
+            }
+        }
+        for (vk, scan, extended) in flips {
+            let inputs = lock_flip_inputs(vk, scan, extended);
+            let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+            if sent as usize != inputs.len() {
+                return Err(Error::InvalidConfig(format!(
+                    "锁定键翻转只注入 {sent}/{} 条（目标上下文拒注入）",
+                    inputs.len()
+                )));
+            }
+        }
+        // 翻转后重读实际硬件态回传（不是回显请求值：UIPI 拦截等失败场景
+        // 如实上报，控制端下一轮时机再对齐）
+        Ok(Some(KeyboardLockState {
+            caps_lock: lock_toggle_state(VK_CAPITAL.0),
+            num_lock: lock_toggle_state(VK_NUMLOCK.0),
+            scroll_lock: lock_toggle_state(VK_SCROLL.0),
+        }))
     }
 
     fn inject_unicode_text(&mut self, text: &str) -> Result<()> {
@@ -310,6 +394,37 @@ mod tests {
             MOUSEEVENTF_WHEEL.0
         };
         vec![mouse_input(flag, data, 0, 0)]
+    }
+
+    #[test]
+    fn lock_flip_inputs_encodes_vk_scan_and_extended_flags() {
+        let caps = lock_flip_inputs(VK_CAPITAL.0, 0x3A, false);
+        assert_eq!(caps.len(), 2);
+        let (down, up) = (unsafe { &caps[0].Anonymous.ki }, unsafe {
+            &caps[1].Anonymous.ki
+        });
+        assert_eq!(down.wVk.0, VK_CAPITAL.0);
+        assert_eq!(down.wScan, 0x3A);
+        assert_eq!(down.dwFlags.0, 0);
+        assert_eq!(up.dwFlags.0, KEYEVENTF_KEYUP.0);
+
+        let num = lock_flip_inputs(VK_NUMLOCK.0, 0x45, true);
+        let down = unsafe { &num[0].Anonymous.ki };
+        assert_eq!(down.dwFlags.0, KEYEVENTF_EXTENDEDKEY.0);
+    }
+
+    #[test]
+    fn sync_lock_state_without_requests_only_reports_state() {
+        // 全 None = 三键都保持：不发任何输入，只读回当前硬件态
+        let mut bridge = InputBridge::for_main_display().expect("注入桥");
+        let state = bridge
+            .sync_lock_state(None, None, None)
+            .expect("只读同步不应失败")
+            .expect("应返回状态快照");
+        let snap = rc_win32core::keyboard::keyboard_lock_state();
+        assert_eq!(state.caps_lock, snap.caps_lock);
+        assert_eq!(state.num_lock, snap.num_lock);
+        assert_eq!(state.scroll_lock, snap.scroll_lock);
     }
 
     #[test]

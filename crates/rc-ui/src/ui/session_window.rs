@@ -84,6 +84,15 @@ pub fn take_host_lock_request() -> bool {
     HOST_LOCK_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
+/// 会话窗口获得键盘焦点（`WM_SETFOCUS`）：App 取走后把本机键盘锁定态对齐给被控端
+/// （core v0.2.76：被控端可能在自己的物理键盘上翻过 CapsLock）。
+static FOCUS_GAINED_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 取出并清除「会话窗口获得焦点」标记（App dispatch 每轮调用）。
+pub fn take_session_focus_gained() -> bool {
+    FOCUS_GAINED_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
 /// 唤醒主窗口的 UI 线程（`reason` 只是给日志看的）。
 fn wake_main(reason: usize) {
     if let Some(main) = MAIN_HWND.get() {
@@ -541,8 +550,15 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             }
             LRESULT(0)
         }
-        WM_SETFOCUS | WM_ACTIVATE => {
-            // 窗口回到前台、指针没动：把舞台上该显示的光标再设一遍（见 `ui::cursor::refresh`）
+        WM_SETFOCUS => {
+            // 窗口回到前台、指针没动：把舞台上该显示的光标再设一遍（见 `ui::cursor::refresh`）；
+            // 键盘焦点回来时对齐锁定态（被控端可能在自己的键盘上翻过 CapsLock）
+            super::cursor::refresh();
+            FOCUS_GAINED_REQUESTED.store(true, Ordering::SeqCst);
+            wake_main(4);
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        WM_ACTIVATE => {
             super::cursor::refresh();
             DefWindowProcW(hwnd, msg, w, l)
         }

@@ -1167,6 +1167,14 @@ impl App {
             stage.KeyDown(KeyEventHandler::new(move |_, args| {
                 if let Some(args) = args {
                     let key = args.Key()?;
+                    // CapsLock 是跨平台「边沿翻转脉冲」协议（core v0.2.76）：按住时
+                    // 系统连发的 KeyDown（WasKeyDown）全部丢弃，被控端按边沿只翻
+                    // 一次；其余键的自动重复是想要的（长按出字符），不过滤。
+                    let repeat = args.KeyStatus().map(|s| s.WasKeyDown).unwrap_or(false);
+                    if repeat && key == VirtualKey::CapitalLock {
+                        args.SetHandled(true)?;
+                        return Ok(());
+                    }
                     args.SetHandled(true)?;
                     let sender = sender_down.clone();
                     sender.send(Event::SessionKey(SessionKeyEvent { key, pressed: true }));
@@ -2061,6 +2069,10 @@ impl App {
             tracing::info!("[session] 本机锁屏：释放按住的键鼠");
             self.release_pressed_input();
         }
+        // 会话窗口获得键盘焦点 → 键盘锁定态对齐（core v0.2.76）
+        if crate::ui::session_window::take_session_focus_gained() {
+            self.sync_lock_state_to_session();
+        }
         #[cfg(debug_assertions)]
         {
             self.pump_terminal_demo()?;
@@ -2237,6 +2249,8 @@ impl App {
                 if !self.session.as_ref().is_some_and(|s| s.tools_only) {
                     self.focus_stage_keyboard();
                 }
+                // 会话就绪：把本机键盘锁定态对齐给被控端（core v0.2.76 SetLockState）
+                self.sync_lock_state_to_session();
                 self.render_p2_session_bar()?;
                 if self.page == Page::DeviceDetail {
                     self.render_p1()?;
@@ -2410,6 +2424,8 @@ impl App {
                 }
                 // 纯工具会话原地热升级出画面：渲染器是这一刻新建的，舞台尺寸要补发
                 self.sync_stage_rect();
+                // 画面恢复：键盘锁定态再对齐一次（core v0.2.76）
+                self.sync_lock_state_to_session();
                 if self.chrome.local_prefs.audio_muted {
                     let _ = self.set_audio_muted(true);
                 }

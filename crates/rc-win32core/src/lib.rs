@@ -38,6 +38,7 @@ pub mod auth_win;
 mod com;
 pub mod cursor;
 pub mod image;
+pub mod keyboard;
 pub mod mf;
 pub mod net;
 pub mod net_monitor;

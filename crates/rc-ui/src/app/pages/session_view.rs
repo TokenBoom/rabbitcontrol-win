@@ -268,8 +268,11 @@ impl App {
         let Some(scancode) = rc_client_core::input_bridge::scancode_for(&code) else {
             return Ok(());
         };
+        // CapsLock 是翻转脉冲（core v0.2.76）：不进「按住键」集合——失焦自动
+        // 释放是给「按住」的键用的，给它发 pressed=false 属于无意义流量
+        let caps_pulse = scancode == rc_input::KEY_SCANCODE_CAPS_LOCK;
         if event.pressed {
-            if !self.pressed_keys.contains(&scancode) {
+            if !caps_pulse && !self.pressed_keys.contains(&scancode) {
                 self.pressed_keys.push(scancode);
             }
         } else {
@@ -283,6 +286,26 @@ impl App {
             });
         }
         Ok(())
+    }
+
+    /// 把本机键盘锁定键状态对齐给被控端（core v0.2.76 的 `SetLockState`
+    /// 控制面，会话侧单槽合并、无锁下发）。
+    ///
+    /// 时机：会话协商完成 / 画面恢复 / 会话窗口获得焦点 / 退出只读观看。
+    /// 门控对齐 macOS：客户端安全锁定、只读观看、纯工具（无画面）会话不发。
+    pub(crate) fn sync_lock_state_to_session(&mut self) {
+        let Some(active) = self.session.as_ref() else {
+            return;
+        };
+        if active.watch_only || active.tools_only || self.client_lock.locked {
+            return;
+        }
+        let snap = rc_win32core::keyboard::keyboard_lock_state();
+        active.handle.sync_lock_state(
+            Some(snap.caps_lock),
+            Some(snap.num_lock),
+            Some(snap.scroll_lock),
+        );
     }
 
     pub(crate) fn release_pressed_buttons(&mut self) {
@@ -344,6 +367,9 @@ impl App {
         };
         let modifiers = self.pressed_modifiers;
         for scancode in self.pressed_keys.drain(..) {
+            if scancode == rc_input::KEY_SCANCODE_CAPS_LOCK {
+                continue; // 防御：翻转脉冲没有「按住」态，本就不入集合
+            }
             active.handle.send_input(InputEvent::Key {
                 scancode,
                 pressed: false,
@@ -933,6 +959,18 @@ impl App {
                 active.handle.set_still_refinement_enabled(false);
             }
             active.handle.upgrade_to_desktop(Some(surface));
+        }
+        // 退出只读观看 / 纯工具：锁定态此刻就对齐一次（MediaResumed 到达后还会再对齐；
+        // 这里的 tools_only 仍为 true，走的是核心会话侧自查过的直接下发）
+        if !self.client_lock.locked {
+            let snap = rc_win32core::keyboard::keyboard_lock_state();
+            if let Some(active) = self.session.as_ref() {
+                active.handle.sync_lock_state(
+                    Some(snap.caps_lock),
+                    Some(snap.num_lock),
+                    Some(snap.scroll_lock),
+                );
+            }
         }
         self.last_connect_tools_only = false;
         self.session_view = SessionView::Connecting("正在开启远程桌面画面…".to_string());
