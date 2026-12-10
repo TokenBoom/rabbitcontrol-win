@@ -6,8 +6,6 @@
 use rc_client_core::auth_client::AuthHttpClient;
 use rc_client_core::server_config::{self, ServerConfig};
 
-use std::net::IpAddr;
-
 /// 执行完整回归链路，逐段打印结果。
 pub fn run(origin: &str, email: &str, password: &str) -> Result<(), String> {
     let cfg = server_config_from(origin)?;
@@ -149,20 +147,15 @@ fn server_config_from(origin: &str) -> Result<ServerConfig, String> {
     let (use_https, default_port, remainder) = if let Some(rest) = trimmed.strip_prefix("https://")
     {
         (true, 443, rest)
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        (false, 80, rest)
+    } else if trimmed.strip_prefix("http://").is_some() {
+        // HTTPS 已全生态强制（core v0.2.75），明文 http:// 不再放行本机回环调试
+        return Err("已强制启用 HTTPS (TLS 1.3)：请使用 https:// origin".into());
     } else {
         (true, server_config::DEFAULT_API_PORT, trimmed)
     };
     let (host, api_port) =
         server_config::parse_server_input(remainder.trim_end_matches('/'), default_port)?;
-    if !use_https {
-        let loopback = host.eq_ignore_ascii_case("localhost")
-            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-        if !loopback {
-            return Err("远程服务器需使用 HTTPS（本机调试可用 http://loopback）".into());
-        }
-    }
+    let _ = use_https;
     Ok(ServerConfig {
         enabled: true,
         server_host: host,

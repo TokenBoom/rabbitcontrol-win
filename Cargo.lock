@@ -844,8 +844,8 @@ dependencies = [
 
 [[package]]
 name = "rc-audio"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-types",
 ]
@@ -864,8 +864,8 @@ dependencies = [
 
 [[package]]
 name = "rc-capture"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-types",
 ]
@@ -906,8 +906,8 @@ dependencies = [
 
 [[package]]
 name = "rc-client-core"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "base64",
  "libc",
@@ -969,8 +969,8 @@ dependencies = [
 
 [[package]]
 name = "rc-decode"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-capture",
  "rc-types",
@@ -992,16 +992,16 @@ dependencies = [
 
 [[package]]
 name = "rc-diff"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-encode"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-capture",
  "rc-types",
@@ -1026,8 +1026,8 @@ dependencies = [
 
 [[package]]
 name = "rc-fec"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-types",
 ]
@@ -1050,8 +1050,8 @@ dependencies = [
 
 [[package]]
 name = "rc-input"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-net",
  "rc-types",
@@ -1070,8 +1070,8 @@ dependencies = [
 
 [[package]]
 name = "rc-net"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "bytes",
  "quinn",
@@ -1088,8 +1088,8 @@ dependencies = [
 
 [[package]]
 name = "rc-pipeline"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-capture",
  "rc-decode",
@@ -1134,8 +1134,8 @@ dependencies = [
 
 [[package]]
 name = "rc-proto"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-encode",
  "rc-types",
@@ -1143,8 +1143,8 @@ dependencies = [
 
 [[package]]
 name = "rc-render"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-capture",
  "rc-decode",
@@ -1168,8 +1168,8 @@ dependencies = [
 
 [[package]]
 name = "rc-sched"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-types",
  "thiserror 1.0.69",
@@ -1177,8 +1177,8 @@ dependencies = [
 
 [[package]]
 name = "rc-session"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rand 0.8.8",
  "rc-capture",
@@ -1191,12 +1191,13 @@ dependencies = [
  "rc-render",
  "rc-trace",
  "rc-types",
+ "zeroize",
 ]
 
 [[package]]
 name = "rc-tools"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "base64",
  "libc",
@@ -1207,16 +1208,16 @@ dependencies = [
 
 [[package]]
 name = "rc-trace"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-types"
-version = "0.2.74"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.74#3b8aa67f4b50718bf7d1f062c1080d26cfa7d1c9"
+version = "0.2.75"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.75#56b3b841644e6b69283309065b6a9cc2918b7d7b"
 dependencies = [
  "thiserror 1.0.69",
 ]

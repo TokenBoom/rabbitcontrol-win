@@ -43,7 +43,6 @@ const BUSY_CONTROLS: &[&str] = &[
     "GateApiPort",
     "SignalPort",
     "RelayPort",
-    "GateUseHttps",
     "GateProbeBtn",
     "GateTabLogin",
     "GateTabRegister",
@@ -710,7 +709,6 @@ impl App {
                 },
             ))?;
         }
-        self.click("GateUseHttps", Action::GateInputChanged)?;
         // 主壳与标题栏
         self.click("LogoutButton", Action::Logout)?;
         self.click("RefreshDevices", Action::RefreshDevices)?;

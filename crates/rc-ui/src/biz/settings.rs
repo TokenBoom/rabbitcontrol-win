@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::path::Path;
 
 use rc_client_core::auth_client::AuthHttpClient;
@@ -32,14 +31,16 @@ pub struct ProbePreview {
 /// 解析用户输入的服务器地址，规范化协议、主机名与端口。
 #[cfg(test)]
 pub fn parse_origin(input: &str) -> Result<ServerOrigin, String> {
-    parse_origin_with_options(input, None, None)
+    parse_origin_with_options(input, None)
 }
 
-/// 解析用户输入的服务器地址，支持显式覆盖 API 端口与 HTTPS 开关。
-pub fn parse_origin_with_options(
+/// 解析用户输入的服务器地址，支持显式覆盖 API 端口。
+///
+/// HTTPS 已全生态强制（core v0.2.75 起 `ServerConfig` 归一化 + 客户端 fail-closed）：
+/// 明文 `http://` 在解析这一层就直接拒绝，不再放行本机回环调试地址。
+pub(crate) fn parse_origin_with_options(
     input: &str,
     api_port: Option<u16>,
-    use_https: Option<bool>,
 ) -> Result<ServerOrigin, String> {
     if api_port == Some(0) {
         return Err("API 端口必须是 1-65535 之间的整数。".to_string());
@@ -52,15 +53,15 @@ pub fn parse_origin_with_options(
         return Err("服务器地址不能包含空白或控制字符。".to_string());
     }
 
-    let (scheme_https, default_port, remainder) =
+    let (_, default_port, remainder) =
         if let Some(rest) = strip_prefix_ignore_case(trimmed, "https://") {
-            (Some(true), 443, rest)
-        } else if let Some(rest) = strip_prefix_ignore_case(trimmed, "http://") {
-            (Some(false), 80, rest)
+            (true, 443, rest)
+        } else if strip_prefix_ignore_case(trimmed, "http://").is_some() {
+            return Err("已强制启用 HTTPS (TLS 1.3)：请使用 https:// 服务器地址。".to_string());
         } else if trimmed.contains("://") {
-            return Err("仅支持 HTTPS 或本机 HTTP 调试地址。".to_string());
+            return Err("仅支持 HTTPS 服务器地址。".to_string());
         } else {
-            (None, server_config::DEFAULT_API_PORT, trimmed)
+            (false, server_config::DEFAULT_API_PORT, trimmed)
         };
 
     let host_port = remainder.trim_end_matches('/');
@@ -72,11 +73,6 @@ pub fn parse_origin_with_options(
     }
 
     let (host, parsed_port) = server_config::parse_server_input(host_port, default_port)?;
-    let resolved_https = match (scheme_https, use_https) {
-        (Some(explicit), _) => explicit,
-        (None, Some(checked)) => checked,
-        (None, None) => true,
-    };
     // 裸主机名或未显式指定端口时，允许外部表单覆盖 API 端口
     let has_explicit_port = if host_port.starts_with('[') {
         host_port.contains("]:")
@@ -85,26 +81,14 @@ pub fn parse_origin_with_options(
     };
     let effective_port = if has_explicit_port {
         parsed_port
-    } else if let Some(override_port) = api_port {
-        override_port
-    } else if scheme_https.is_some() {
-        parsed_port
     } else {
-        default_port
+        api_port.unwrap_or(parsed_port)
     };
-
-    if !resolved_https {
-        let is_loopback = host.eq_ignore_ascii_case("localhost")
-            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-        if !is_loopback {
-            return Err("远程服务器需使用 HTTPS。本机调试可使用 HTTP。".to_string());
-        }
-    }
 
     Ok(ServerOrigin {
         host,
         api_port: effective_port,
-        use_https: resolved_https,
+        use_https: true,
     })
 }
 
@@ -177,12 +161,8 @@ pub fn load_config_from(path: &Path) -> ServerConfig {
 }
 
 /// 仅探测目标服务器健康状态、CA 指纹与注册策略，不写入配置文件。
-pub fn probe_server_only(
-    input: &str,
-    api_port: Option<u16>,
-    use_https: Option<bool>,
-) -> Result<ProbePreview, String> {
-    let origin = parse_origin_with_options(input, api_port, use_https)?;
+pub fn probe_server_only(input: &str, api_port: Option<u16>) -> Result<ProbePreview, String> {
+    let origin = parse_origin_with_options(input, api_port)?;
     let client = AuthHttpClient::new(origin.host.clone(), origin.api_port, origin.use_https, None)
         .map_err(auth::format_auth_error)?;
     let probe = client.probe_server(None).map_err(auth::format_auth_error)?;
@@ -202,16 +182,14 @@ pub fn probe_server_only(
     })
 }
 
-/// 探测目标服务器（支持显式 API 端口、HTTPS 与期望 CA 指纹校验）并写入配置；
-/// 返回 `(新配置, 端点是否变更, 是否允许注册)`。
-#[allow(clippy::too_many_arguments)]
+/// 探测目标服务器（支持显式端口与期望 CA 指纹校验）并写入配置；
+/// 返回 `(新配置, 端点是否变更, 是否允许注册)`。HTTPS 已强制，无需开关。
 pub fn probe_and_save_server_with_options(
     current: &ServerConfig,
     input: &str,
     api_port: Option<u16>,
     signal_port: Option<u16>,
     relay_port: Option<u16>,
-    use_https: Option<bool>,
     expected_ca_fingerprint_sha256: Option<&str>,
     path: &Path,
 ) -> Result<(ServerConfig, bool, bool), String> {
@@ -225,7 +203,7 @@ pub fn probe_and_save_server_with_options(
         }
     }
 
-    let origin = parse_origin_with_options(input, api_port, use_https)?;
+    let origin = parse_origin_with_options(input, api_port)?;
     let client = AuthHttpClient::new(origin.host.clone(), origin.api_port, origin.use_https, None)
         .map_err(auth::format_auth_error)?;
     let probe = client
@@ -318,22 +296,18 @@ mod tests {
                 use_https: true,
             }
         );
-        assert_eq!(
-            parse_origin("http://[::1]:32100").unwrap(),
-            ServerOrigin {
-                host: "::1".to_string(),
-                api_port: 32100,
-                use_https: false,
-            }
-        );
-        assert_eq!(
-            parse_origin("http://localhost").unwrap(),
-            ServerOrigin {
-                host: "localhost".to_string(),
-                api_port: 80,
-                use_https: false,
-            }
-        );
+        // HTTPS 已强制：明文 http://（含本机回环）在解析层一律拒绝
+        for http_input in [
+            "http://[::1]:32100",
+            "http://localhost",
+            "http://127.0.0.1:21118",
+            "http://one.test",
+        ] {
+            assert!(
+                parse_origin(http_input).is_err(),
+                "{http_input} 应被强制 HTTPS 拒绝"
+            );
+        }
         for invalid in [
             "",
             "   ",
@@ -362,7 +336,8 @@ mod tests {
         assert_eq!(format_origin(&default_cfg), "未配置服务器");
         assert_eq!(editable_origin(&default_cfg), DEFAULT_ORIGIN_INPUT);
 
-        let saved = ServerConfig {
+        // 写入 use_https = false 也会被归一化成 true（core v0.2.75 fail-closed）
+        let mut saved = ServerConfig {
             enabled: true,
             server_host: "127.0.0.1".to_string(),
             signal_port: 21116,
@@ -370,20 +345,27 @@ mod tests {
             api_port: 21118,
             use_https: false,
             ca_fingerprint_sha256: None,
-            ca_cert_pem: None,
+            // is_configured（core v0.2.75）要求 Root CA 已锚定
+            ca_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----
+test-ca
+-----END CERTIFICATE-----"
+                    .to_string(),
+            ),
             server_auth_pubkey_hex: None,
             device_key: default_cfg.device_key.clone(),
             cached_device_id: Some("604928235".to_string()),
         };
         server_config::save_to_path(&path, &saved).unwrap();
+        saved.use_https = true;
 
         let loaded = load_config_from(&path);
         assert_eq!(loaded, saved);
-        assert_eq!(format_origin(&loaded), "http://127.0.0.1:21118");
-        assert_eq!(editable_origin(&loaded), "http://127.0.0.1:21118");
+        assert_eq!(format_origin(&loaded), "https://127.0.0.1:21118");
+        assert_eq!(editable_origin(&loaded), "https://127.0.0.1:21118");
         assert_eq!(
             format_server_summary(&loaded),
-            "http://127.0.0.1:21118（信令 21116 / 中继 21117）"
+            "https://127.0.0.1:21118（信令 21116 / 中继 21117）"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -402,9 +384,9 @@ mod tests {
     }
 
     #[test]
-    fn parse_origin_with_options_respects_https_and_custom_api_port() {
+    fn parse_origin_with_options_respects_custom_api_port_and_forces_https() {
         assert_eq!(
-            parse_origin_with_options("rc.example.com", Some(28443), Some(true)).unwrap(),
+            parse_origin_with_options("rc.example.com", Some(28443)).unwrap(),
             ServerOrigin {
                 host: "rc.example.com".to_string(),
                 api_port: 28443,
@@ -412,14 +394,14 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_origin_with_options("127.0.0.1", Some(21188), Some(false)).unwrap(),
+            parse_origin_with_options("127.0.0.1", Some(21188)).unwrap(),
             ServerOrigin {
                 host: "127.0.0.1".to_string(),
                 api_port: 21188,
-                use_https: false,
+                use_https: true,
             }
         );
-        assert!(parse_origin_with_options("rc.example.com", Some(21118), Some(false)).is_err());
-        assert!(parse_origin_with_options("rc.example.com", Some(0), Some(true)).is_err());
+        assert!(parse_origin_with_options("http://rc.example.com", Some(21118)).is_err());
+        assert!(parse_origin_with_options("rc.example.com", Some(0)).is_err());
     }
 }

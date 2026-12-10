@@ -129,13 +129,11 @@ pub fn probe_and_save_server(
         signal_port,
         relay_port,
         None,
-        None,
     )?;
     Ok(next)
 }
 
-/// 探测并保存服务器配置（支持显式端口、HTTPS 与期望 Root CA 指纹校验），返回新配置与允许注册标志。
-#[allow(clippy::too_many_arguments)]
+/// 探测并保存服务器配置（支持显式端口与期望 Root CA 指纹校验），返回新配置与允许注册标志。
 pub fn probe_and_save_server_with_options(
     manager: &AuthSessionManager,
     server_path: &Path,
@@ -143,7 +141,6 @@ pub fn probe_and_save_server_with_options(
     api_port: Option<u16>,
     signal_port: Option<u16>,
     relay_port: Option<u16>,
-    use_https: Option<bool>,
     expected_ca_fingerprint_sha256: Option<&str>,
 ) -> Result<(ServerConfig, bool), String> {
     let current = manager.server_config();
@@ -154,7 +151,6 @@ pub fn probe_and_save_server_with_options(
             api_port,
             signal_port,
             relay_port,
-            use_https,
             expected_ca_fingerprint_sha256,
             server_path,
         )?;

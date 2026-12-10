@@ -10,7 +10,7 @@ use crate::ui::widgets;
 use rc_client_core::server_config;
 use rc_client_core::server_config::ServerStatusSnapshot;
 use windows::UI::Xaml::Controls::Primitives::ToggleButton;
-use windows::UI::Xaml::Controls::{CheckBox, PasswordBox, TextBox};
+use windows::UI::Xaml::Controls::{PasswordBox, TextBox};
 use windows::UI::Xaml::Shapes::{Ellipse, Shape};
 
 /// 给界面操作的错误补上「是哪一步」（见 [`WithContext`]）。
@@ -413,14 +413,6 @@ impl App {
         let _ = self
             .find::<TextBox>("RelayPort")?
             .SetText(windows::core::HSTRING::from(relay_port.to_string()));
-        if let Some(cb) = self.find_opt::<CheckBox>("GateUseHttps") {
-            let https = if cfg.is_configured() {
-                cfg.use_https
-            } else {
-                true
-            };
-            set_checked(&cb.cast::<ToggleButton>()?, https)?;
-        }
         self.set_visible("BackToLogin", allow_back)?;
         self.set_visible("GateProbeResult", false)?;
         self.set_visible("GateAdvPanel", self.gate_adv_open)?;
@@ -438,20 +430,14 @@ impl App {
         self.label("SettingsError", "")
     }
 
-    /// 读取门禁 1 的服务器地址、端口与 HTTPS 勾选状态。
+    /// 读取门禁 1 的服务器地址与端口（HTTPS 已强制，不再有开关）。
     fn read_gate_server_inputs(
         &self,
-    ) -> std::result::Result<(String, Option<u16>, u16, u16, bool), String> {
+    ) -> std::result::Result<(String, Option<u16>, u16, u16), String> {
         let origin_input = self.text_of("Origin");
         let api_input = self.text_of("GateApiPort");
         let signal_input = self.text_of("SignalPort");
         let relay_input = self.text_of("RelayPort");
-        let use_https = self
-            .find_opt::<CheckBox>("GateUseHttps")
-            .and_then(|c| c.cast::<ToggleButton>().ok())
-            .and_then(|t| t.IsChecked().ok())
-            .and_then(|v| v.Value().ok())
-            .unwrap_or(true);
         let api_port =
             settings::parse_port(&api_input, server_config::DEFAULT_API_PORT, "API 端口")?;
         let signal_port = settings::parse_port(
@@ -461,18 +447,12 @@ impl App {
         )?;
         let relay_port =
             settings::parse_port(&relay_input, server_config::DEFAULT_RELAY_PORT, "中继端口")?;
-        Ok((
-            origin_input,
-            Some(api_port),
-            signal_port,
-            relay_port,
-            use_https,
-        ))
+        Ok((origin_input, Some(api_port), signal_port, relay_port))
     }
 
     /// 门禁 1：点击「检测连接」，预检服务器连通性与 CA 指纹。
     pub(crate) fn start_gate_probe(&mut self) -> Result<()> {
-        let (origin_input, api_port, _, _, use_https) = match self.read_gate_server_inputs() {
+        let (origin_input, api_port, _, _) = match self.read_gate_server_inputs() {
             Ok(v) => v,
             Err(err) => return self.label("SettingsError", &err),
         };
@@ -486,7 +466,6 @@ impl App {
             events.send(Event::GateProbeFinished(settings::probe_server_only(
                 &origin_input,
                 api_port,
-                Some(use_https),
             )));
         });
         Ok(())
@@ -573,7 +552,6 @@ impl App {
                     Some(signal_port),
                     Some(relay_port),
                     None,
-                    None,
                 )
                 .map(|(_, allow_reg)| allow_reg);
                 events.send(Event::SaveServerFinished(result));
@@ -581,11 +559,11 @@ impl App {
             return Ok(());
         }
 
-        let (origin_input, api_port, signal_port, relay_port, use_https) =
-            match self.read_gate_server_inputs() {
-                Ok(v) => v,
-                Err(err) => return self.label("SettingsError", &err),
-            };
+        let (origin_input, api_port, signal_port, relay_port) = match self.read_gate_server_inputs()
+        {
+            Ok(v) => v,
+            Err(err) => return self.label("SettingsError", &err),
+        };
         if origin_input.trim().is_empty() {
             return self.label("SettingsError", "请输入服务器域名或 IP 地址。");
         }
@@ -607,7 +585,6 @@ impl App {
                 api_port,
                 Some(signal_port),
                 Some(relay_port),
-                Some(use_https),
                 expected_ca.as_deref(),
             )
             .map(|(_, allow_reg)| allow_reg);

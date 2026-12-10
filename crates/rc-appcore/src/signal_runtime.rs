@@ -516,7 +516,7 @@ mod tests {
             signal_port: 21116,
             relay_port: 21117,
             api_port: 21118,
-            use_https: false,
+            use_https: true,
             ca_fingerprint_sha256: None,
             ca_cert_pem: None,
             server_auth_pubkey_hex: None,
