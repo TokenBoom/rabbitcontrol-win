@@ -11,9 +11,14 @@
 #![deny(missing_docs)]
 #![allow(unsafe_code)] // 本 crate 整体为 FFI 边界：unsafe 仅限 windows-rs 投影调用点
 
+mod planar;
 pub mod probe;
 mod texture_ring;
 
+pub use planar::{
+    create_planar_pair, planar_uv_of, register_planar_uv, unregister_planar_uv, PlanarPair,
+    PlanarRebuildHook, PlanarTextureRing, PLANAR_RING_LEN,
+};
 pub use texture_ring::{RebuildHook, TextureRing, TEXTURE_RING_LEN};
 
 /// 进程级解码器世代计数：每个解码器销毁（其纹理环随之释放）时自增，

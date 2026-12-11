@@ -9,14 +9,11 @@
 //! （例：1080p 的 coded_height 是 1088，UV 起点在 `pitch * 1088` 而不是 `pitch * 1080`）。
 //! 可见区域（`display_area`）只是在这块完整表面里的子矩形，由 `crop_left/top` 偏移得到。
 //!
-//! # 目的地形状（**D2b 真机高风险点**）
-//! D3D11 NV12 纹理经 `cuGraphicsSubResourceGetMappedArray(arr, res, 0, 0)` 得到的 `CUarray`
-//! 形状没有可确认的文档保证，实现里**首次拷贝前用 `cuArrayGetDescriptor_v2` 运行时查询**并分类：
-//!
-//! * [`ArrayShape::SingleTall`]：单个 1 通道 8 位数组，宽 `W`、高 `H*3/2`（Y 在上、UV 在下）；
-//! * [`ArrayShape::Planar`]：数组 0 是 Y（1 通道、`W × H`），UV 在 `arrayIndex = 1` 的数组里
-//!   （2 通道 8 位、`W/2 × H/2`）；
-//! * 其它形状一律报错（错误文本带完整描述符，便于真机定位），**不猜测**。
+//! # 目的地形状
+//! 环纹理是 Y/UV 分平面纹理对（见 `rc_d3d11::PlanarTextureRing`）：Y = `R8_UNORM`（W×H），
+//! UV = `R8G8_UNORM`（W/2×H/2）。各自注册后，`cuGraphicsSubResourceGetMappedArray(arr, res, 0, 0)`
+//! 得到的数组应分别是 (W,H,1 通道,8 位) 与 (W/2,H/2,2 通道,8 位)；首次使用时用
+//! `cuArrayGetDescriptor_v2` 校验（[`check_plane_desc`]），不符直接报错，**不猜测**。
 
 /// 描述符（`CUDA_ARRAY_DESCRIPTOR` 的平台无关镜像）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,54 +31,41 @@ pub struct ArrayDesc {
 /// `CU_AD_FORMAT_UNSIGNED_INT8`。
 const FORMAT_U8: u32 = 0x01;
 
-/// 目的 CUarray 的形状。
+/// 目的平面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArrayShape {
-    /// 单个 `W × H*3/2` 的 1 通道数组。
-    SingleTall,
-    /// Y / UV 分平面（UV 在 `arrayIndex = 1`）。
-    Planar,
+pub enum Plane {
+    /// Y 平面（`R8_UNORM` 纹理）。
+    Y,
+    /// 交错 UV 平面（`R8G8_UNORM` 纹理）。
+    Uv,
 }
 
-/// 第一步分类结果：数组 0 的描述符能否单独判定。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FirstArray {
-    /// 已判定为单个高数组。
-    Tall,
-    /// 数组 0 只是 Y 平面，还需要查询 `arrayIndex = 1` 的描述符确认 UV。
-    NeedChroma,
-}
-
-/// 用数组 0 的描述符做第一步分类。`w`/`h` 是可见画面（即环纹理）的尺寸。
-pub fn classify_first(d0: &ArrayDesc, w: u32, h: u32) -> Result<FirstArray, String> {
-    let (w, h) = (w as usize, h as usize);
-    if d0.format != FORMAT_U8 || d0.channels != 1 || d0.width != w {
-        return Err(format!(
-            "D3D11 NV12 纹理映射出的 CUarray 无法识别：{d0:?}（期望 8 位 1 通道、宽 {w}）"
-        ));
-    }
-    if d0.height == h * 3 / 2 {
-        Ok(FirstArray::Tall)
-    } else if d0.height == h {
-        Ok(FirstArray::NeedChroma)
-    } else {
-        Err(format!(
-            "D3D11 NV12 纹理映射出的 CUarray 高度异常：{d0:?}（期望 {h} 或 {}）",
-            h * 3 / 2
-        ))
+/// 目的平面纹理映射出的 `CUarray` 应有的描述符；`w`/`h` 是可见画面（Y 纹理）尺寸。
+pub fn expected_desc(plane: Plane, w: u32, h: u32) -> ArrayDesc {
+    match plane {
+        Plane::Y => ArrayDesc {
+            width: w as usize,
+            height: h as usize,
+            format: FORMAT_U8,
+            channels: 1,
+        },
+        Plane::Uv => ArrayDesc {
+            width: (w / 2) as usize,
+            height: (h / 2) as usize,
+            format: FORMAT_U8,
+            channels: 2,
+        },
     }
 }
 
-/// 第二步：校验 `arrayIndex = 1` 的 UV 数组（`W/2 × H/2`、8 位 2 通道）。
-pub fn classify_chroma(d1: &ArrayDesc, w: u32, h: u32) -> Result<ArrayShape, String> {
-    let (w, h) = (w as usize, h as usize);
-    if d1.format == FORMAT_U8 && d1.channels == 2 && d1.width == w / 2 && d1.height == h / 2 {
-        Ok(ArrayShape::Planar)
+/// 校验目的数组描述符；不符返回带完整描述符的错误文本。
+pub fn check_plane_desc(plane: Plane, actual: &ArrayDesc, w: u32, h: u32) -> Result<(), String> {
+    let want = expected_desc(plane, w, h);
+    if *actual == want {
+        Ok(())
     } else {
         Err(format!(
-            "D3D11 NV12 纹理的 UV 平面数组无法识别：{d1:?}（期望 8 位 2 通道 {}×{}）",
-            w / 2,
-            h / 2
+            "NVDEC 不支持：D3D11 {plane:?} 平面纹理映射出的 CUarray 描述符为 {actual:?}，期望 {want:?}"
         ))
     }
 }
@@ -103,24 +87,13 @@ pub struct SourceLayout {
     pub height: u32,
 }
 
-/// 目的数组选择。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DstArray {
-    /// `arrayIndex = 0` 的数组。
-    Index0,
-    /// `arrayIndex = 1` 的数组（仅 [`ArrayShape::Planar`] 的 UV）。
-    Index1,
-}
-
-/// 一次 `cuMemcpy2DAsync`（设备线性内存 → CUarray）。
+/// 一次 `cuMemcpy2DAsync`（设备线性内存 → CUarray，目的起始行恒为 0）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopyOp {
+    /// 目的平面。
+    pub plane: Plane,
     /// 源字节偏移（相对 `cuvidMapVideoFrame64` 返回的设备指针）。
     pub src_offset: u64,
-    /// 目的数组。
-    pub dst: DstArray,
-    /// 目的起始行。
-    pub dst_y: usize,
     /// 每行拷贝字节数。
     pub width_bytes: usize,
     /// 行数。
@@ -132,8 +105,8 @@ pub const fn ceil_even(v: u32) -> u32 {
     (v + 1) & !1
 }
 
-/// 生成拷贝计划。参数非法（奇数尺寸/裁剪、可见区域越界、行距不足）返回错误。
-pub fn plan_copies(shape: ArrayShape, src: &SourceLayout) -> Result<Vec<CopyOp>, String> {
+/// 生成拷贝计划：Y 一次 + UV 一次。参数非法（奇数尺寸/裁剪、可见区域越界、行距不足）返回错误。
+pub fn plan_copies(src: &SourceLayout) -> Result<[CopyOp; 2], String> {
     let SourceLayout {
         pitch,
         surface_height,
@@ -164,41 +137,21 @@ pub fn plan_copies(shape: ArrayShape, src: &SourceLayout) -> Result<Vec<CopyOp>,
     let chroma_offset =
         surface_height as u64 * pitch64 + (crop_top as u64 / 2) * pitch64 + crop_left as u64;
 
-    // 可见区域恰好铺满表面且目的是单个高数组：Y 后紧跟 UV，一次拷贝 H*3/2 行。
-    let contiguous = crop_left == 0 && crop_top == 0 && height == surface_height;
-    if shape == ArrayShape::SingleTall && contiguous {
-        return Ok(vec![CopyOp {
-            src_offset: 0,
-            dst: DstArray::Index0,
-            dst_y: 0,
+    // Y：可见高行；UV：可见高/2 行，字节宽 = 可见宽（W/2 个 UV 对 × 2 字节）。
+    Ok([
+        CopyOp {
+            plane: Plane::Y,
+            src_offset: luma_offset,
             width_bytes: w,
-            rows: h * 3 / 2,
-        }]);
-    }
-    let luma = CopyOp {
-        src_offset: luma_offset,
-        dst: DstArray::Index0,
-        dst_y: 0,
-        width_bytes: w,
-        rows: h,
-    };
-    let chroma = match shape {
-        ArrayShape::SingleTall => CopyOp {
+            rows: h,
+        },
+        CopyOp {
+            plane: Plane::Uv,
             src_offset: chroma_offset,
-            dst: DstArray::Index0,
-            dst_y: h,
             width_bytes: w,
             rows: h / 2,
         },
-        ArrayShape::Planar => CopyOp {
-            src_offset: chroma_offset,
-            dst: DstArray::Index1,
-            dst_y: 0,
-            width_bytes: w,
-            rows: h / 2,
-        },
-    };
-    Ok(vec![luma, chroma])
+    ])
 }
 
 /// 把 `display_area` 换算成偶数对齐的可见区域 `(left, top, width, height)`。

@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Resource, ID3D11Texture2D};
 
 use crate::abi::*;
 use crate::error::{check, is_device_fatal, NvdecError};
-use crate::interop::{classify_chroma, classify_first, ArrayDesc, ArrayShape, CopyOp, FirstArray};
+use crate::interop::{check_plane_desc, ArrayDesc, CopyOp, Plane};
 use crate::loader::NvdecLib;
 use crate::output_queue::KeyedHandles;
 
@@ -24,14 +24,14 @@ pub(crate) enum CbError {
     Fatal(NvdecError),
 }
 
-/// 已注册的环纹理。
+/// 已注册的环纹理（Y 或 UV 平面纹理各一个）。
 pub(crate) struct Reg {
     pub(crate) res: CUgraphicsResource,
-    /// 首次拷贝时查询得到的目的数组形状。
-    pub(crate) shape: Option<ArrayShape>,
+    /// 目的数组描述符是否已校验通过（首次拷贝时校验一次）。
+    pub(crate) verified: bool,
 }
 
-/// 注册表：环纹理指针 → `CUgraphicsResource`。
+/// 注册表：平面纹理指针（Y、UV 各自的指针）→ `CUgraphicsResource`。
 pub(crate) struct Regs {
     pub(crate) lib: &'static NvdecLib,
     pub(crate) handles: KeyedHandles<Reg>,
@@ -100,38 +100,24 @@ pub(crate) fn register_texture(
             CU_GRAPHICS_REGISTER_FLAGS_NONE,
         )
     })?;
-    Ok(Reg { res, shape: None })
+    Ok(Reg {
+        res,
+        verified: false,
+    })
 }
 
-/// 查询并分类 D3D11 NV12 纹理映射出的 `CUarray` 形状；描述符以 info 日志输出（真机高风险点）。
-pub(crate) fn query_array_shape(
+/// 校验已映射平面数组的描述符（Y：W×H×1 通道；UV：W/2×H/2×2 通道；均 8 位）。
+/// 描述符以 info 日志输出，不符返回 [`NvdecError::Unsupported`]。
+pub(crate) fn verify_plane_array(
     lib: &NvdecLib,
-    res: CUgraphicsResource,
-    arr0: CUarray,
+    arr: CUarray,
+    plane: Plane,
     w: u32,
     h: u32,
-) -> std::result::Result<ArrayShape, String> {
-    let d0 = describe(lib, arr0).map_err(|e| e.to_string())?;
-    tracing::info!("NVDEC：D3D11 NV12 纹理 {w}x{h} 映射的 CUarray[0] 描述符 = {d0:?}");
-    match classify_first(&d0, w, h)? {
-        FirstArray::Tall => {
-            tracing::info!("NVDEC：目的数组形状 = 单个 H*3/2 高数组（SingleTall）");
-            Ok(ArrayShape::SingleTall)
-        }
-        FirstArray::NeedChroma => {
-            let mut a1: CUarray = ptr::null_mut();
-            // SAFETY: 调用方已映射 `res`；`a1` 为有效输出槽。
-            check("cuGraphicsSubResourceGetMappedArray(UV)", unsafe {
-                (lib.cuda.cu_graphics_sub_resource_get_mapped_array)(&mut a1, res, 1, 0)
-            })
-            .map_err(|e| format!("数组 0 为纯 Y 平面，但取 UV 平面数组失败：{e}"))?;
-            let d1 = describe(lib, a1).map_err(|e| e.to_string())?;
-            tracing::info!("NVDEC：D3D11 NV12 纹理映射的 CUarray[1] 描述符 = {d1:?}");
-            let shape = classify_chroma(&d1, w, h)?;
-            tracing::info!("NVDEC：目的数组形状 = Y/UV 分平面（Planar）");
-            Ok(shape)
-        }
-    }
+) -> std::result::Result<(), NvdecError> {
+    let d = describe(lib, arr)?;
+    tracing::info!("NVDEC：{plane:?} 平面纹理 ({w}x{h} 画面) 映射的 CUarray 描述符 = {d:?}");
+    check_plane_desc(plane, &d, w, h).map_err(NvdecError::Unsupported)
 }
 
 pub(crate) fn describe(
@@ -165,7 +151,7 @@ pub(crate) fn memcpy_to_array(
         srcPitch: pitch,
         dstMemoryType: CU_MEMORYTYPE_ARRAY,
         dstArray: array,
-        dstY: op.dst_y,
+        dstY: 0,
         WidthInBytes: op.width_bytes,
         Height: op.rows,
         ..Default::default()

@@ -27,7 +27,9 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Resource, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
+};
 
 use super::decode_selftest_logic::{
     match_window, max_resolution_for, mean, nvdec_failure_is_fatal, percentiles, pick_best, psnr,
@@ -585,10 +587,13 @@ fn finish_report(report: &mut BackendReport, opts: &SelftestOpts) {
     }
 }
 
-/// NV12 纹理读回：经暂存纹理拷回 CPU，裁出画面区域，返回紧凑的 Y 与交错 UV。
+/// 解码纹理读回：经暂存纹理拷回 CPU，裁出画面区域，返回紧凑的 Y 与交错 UV。
+///
+/// 两种来源：普通 NV12 纹理（MF / oneVPL），或 NVDEC 的 Y/UV 分平面纹理对
+/// （`rc_d3d11::planar_uv_of(Y 指针)` 有值时，Y=R8、UV=R8G8 分别读取）。
 #[derive(Default)]
 struct Readback {
-    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    staging: Vec<(DXGI_FORMAT, u32, u32, ID3D11Texture2D)>,
 }
 
 impl Readback {
@@ -599,44 +604,83 @@ impl Readback {
         width: u32,
         height: u32,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let (w, h) = (width as usize, height as usize);
+        if let Some(uv_texture) = rc_d3d11::planar_uv_of(texture.as_raw() as usize) {
+            let y = self.read_plane(shared, texture, DXGI_FORMAT_R8_UNORM, w, h, 1)?;
+            let uv =
+                self.read_plane(shared, &uv_texture, DXGI_FORMAT_R8G8_UNORM, w / 2, h / 2, 2)?;
+            return Ok((y, uv));
+        }
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let th = desc.Height as usize;
+        // NV12：UV 平面紧随 Y 平面（行距相同，高度按纹理高度算）。
+        let planes = self.read_planes(shared, texture, DXGI_FORMAT_NV12, w, h, th)?;
+        Ok(planes)
+    }
+
+    /// 取（或创建）指定格式与尺寸的 CPU 可读暂存纹理。
+    fn staging_for(
+        &mut self,
+        shared: &rc_d3d11::SharedDevice,
+        format: DXGI_FORMAT,
+        tw: u32,
+        th: u32,
+    ) -> Result<ID3D11Texture2D, String> {
+        if let Some((_, _, _, t)) = self
+            .staging
+            .iter()
+            .find(|(f, w, h, _)| (*f, *w, *h) == (format, tw, th))
+        {
+            return Ok(t.clone());
+        }
+        let mut staging = None;
+        // SAFETY: 描述在栈上有效，`staging` 为有效输出槽，无初始数据。
+        unsafe {
+            shared.device().CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: tw,
+                    Height: th,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                },
+                None,
+                Some(&mut staging),
+            )
+        }
+        .map_err(|err| format!("创建读回暂存纹理失败：{err}"))?;
+        let staging = staging.ok_or("读回暂存纹理未返回")?;
+        self.staging.push((format, tw, th, staging.clone()));
+        Ok(staging)
+    }
+
+    /// 读回单平面纹理（`cols` 像素宽、`rows` 行、每像素 `bpp` 字节），返回紧凑字节。
+    fn read_plane(
+        &mut self,
+        shared: &rc_d3d11::SharedDevice,
+        texture: &ID3D11Texture2D,
+        format: DXGI_FORMAT,
+        cols: usize,
+        rows: usize,
+        bpp: usize,
+    ) -> Result<Vec<u8>, String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         let (tw, th) = (desc.Width, desc.Height);
-        if tw < width || th < height {
-            return Err(format!("解码纹理 {tw}x{th} 小于画面 {width}x{height}"));
+        if (tw as usize) < cols || (th as usize) < rows {
+            return Err(format!("解码平面纹理 {tw}x{th} 小于所需 {cols}x{rows}"));
         }
+        let staging = self.staging_for(shared, format, tw, th)?;
         let context = shared.context();
-        let staging = match &self.staging {
-            Some((staging, w, h)) if (*w, *h) == (tw, th) => staging.clone(),
-            _ => {
-                let mut staging = None;
-                unsafe {
-                    shared.device().CreateTexture2D(
-                        &D3D11_TEXTURE2D_DESC {
-                            Width: tw,
-                            Height: th,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: DXGI_FORMAT_NV12,
-                            SampleDesc: DXGI_SAMPLE_DESC {
-                                Count: 1,
-                                Quality: 0,
-                            },
-                            Usage: D3D11_USAGE_STAGING,
-                            BindFlags: 0,
-                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                            MiscFlags: 0,
-                        },
-                        None,
-                        Some(&mut staging),
-                    )
-                }
-                .map_err(|err| format!("创建读回暂存纹理失败：{err}"))?;
-                let staging = staging.ok_or("读回暂存纹理未返回")?;
-                self.staging = Some((staging.clone(), tw, th));
-                staging
-            }
-        };
         let source: ID3D11Resource = texture
             .cast()
             .map_err(|err| format!("源纹理转资源失败：{err}"))?;
@@ -644,7 +688,60 @@ impl Readback {
             .cast()
             .map_err(|err| format!("暂存纹理转资源失败：{err}"))?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        let (w, h) = (width as usize, height as usize);
+        let row_bytes = cols * bpp;
+        // SAFETY: `target` 是 CPU 可读暂存纹理；映射成功后 `pData` 指向 `RowPitch × th` 字节，
+        // 下面逐行只读 `row_bytes ≤ RowPitch` 且行号 < `rows ≤ th`；读完立即 Unmap。
+        unsafe {
+            context.CopyResource(&target, &source);
+            context
+                .Map(&target, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|err| format!("读回映射失败：{err}"))?;
+            let pitch = mapped.RowPitch as usize;
+            if mapped.pData.is_null() || pitch < row_bytes {
+                context.Unmap(&target, 0);
+                return Err(format!(
+                    "读回映射无效：指针空 {} · 行距 {pitch}（行字节 {row_bytes}）",
+                    mapped.pData.is_null()
+                ));
+            }
+            let base = mapped.pData as *const u8;
+            let mut out = Vec::with_capacity(row_bytes * rows);
+            for row in 0..rows {
+                out.extend_from_slice(std::slice::from_raw_parts(base.add(row * pitch), row_bytes));
+            }
+            context.Unmap(&target, 0);
+            Ok(out)
+        }
+    }
+
+    /// 读回 NV12 纹理：返回紧凑的 Y 与 UV（`th` 为纹理高度，决定 UV 平面起点）。
+    fn read_planes(
+        &mut self,
+        shared: &rc_d3d11::SharedDevice,
+        texture: &ID3D11Texture2D,
+        format: DXGI_FORMAT,
+        w: usize,
+        h: usize,
+        th: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        let tw = desc.Width;
+        if (tw as usize) < w || th < h {
+            return Err(format!("解码纹理 {tw}x{th} 小于画面 {w}x{h}"));
+        }
+        let staging = self.staging_for(shared, format, tw, desc.Height)?;
+        let context = shared.context();
+        let source: ID3D11Resource = texture
+            .cast()
+            .map_err(|err| format!("源纹理转资源失败：{err}"))?;
+        let target: ID3D11Resource = staging
+            .cast()
+            .map_err(|err| format!("暂存纹理转资源失败：{err}"))?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: 暂存纹理映射成功后 `pData` 指向 NV12 的 Y 平面（`th` 行）与紧随其后的 UV 平面
+        // （`th/2` 行），行距均为 `RowPitch`；读取的行号 < `h ≤ th`、`h/2 ≤ th/2`，每行读 `w ≤ RowPitch` 字节；
+        // 读完立即 Unmap。
         unsafe {
             context.CopyResource(&target, &source);
             context
@@ -663,8 +760,7 @@ impl Readback {
             for row in 0..h {
                 y.extend_from_slice(std::slice::from_raw_parts(base.add(row * pitch), w));
             }
-            // UV 平面紧随 Y 平面（行距相同，高度按纹理高度算）。
-            let uv_base = base.add(pitch * th as usize);
+            let uv_base = base.add(pitch * th);
             let mut uv = Vec::with_capacity(w * h / 2);
             for row in 0..h / 2 {
                 uv.extend_from_slice(std::slice::from_raw_parts(uv_base.add(row * pitch), w));

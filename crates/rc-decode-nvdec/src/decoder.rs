@@ -1,4 +1,4 @@
-//! NVDEC 同步解码后端：cuvid parser（回调同线程同步触发）→ CUDA 显存 → D3D11 NV12 纹理环。
+//! NVDEC 同步解码后端：cuvid parser（回调同线程同步触发）→ CUDA 显存 → D3D11 Y/UV 分平面纹理环。
 //!
 //! # 契约（方案文档 §3.2“同步后端契约”）
 //! - `supports_pipelined_decode() == false`，只经 [`Decoder::decode`] 工作；
@@ -22,7 +22,7 @@
 //! 2. `cuvidDestroyVideoParser`；
 //! 3. `cuvidDestroyDecoder`；
 //! 4. 全部 `cuGraphicsUnregisterResource`；
-//! 5. 释放 `TextureRing`（环纹理）与输出队列里的纹理引用；
+//! 5. 释放 `PlanarTextureRing`（环纹理对）与输出队列里的纹理引用；
 //! 6. `cuStreamDestroy_v2`；
 //! 7. `cuCtxPopCurrent`，`cuCtxDestroy_v2`（上下文由本解码器独占创建）；
 //! 8. 释放回调状态；最后 `rc_d3d11::bump_decoder_epoch()`（渲染器据此清 SRV 缓存）。
@@ -39,7 +39,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 
-use rc_d3d11::{SharedDevice, TextureRing};
+use rc_d3d11::{PlanarTextureRing, SharedDevice};
 use rc_decode::{DecodeOutput, DecodedFrame, Decoder};
 use rc_types::{Error, FrameKind, Result, Timestamp};
 use windows::core::Interface;
@@ -50,7 +50,7 @@ use crate::abi::*;
 use crate::codec::codec_to_cuvid;
 use crate::cuda_util::{fatal_or_stream, lock, CbError, CtxGuard, MappedFrame, Regs};
 use crate::error::{check, classify_device_error, is_device_fatal, NvdecError};
-use crate::frame_copy::copy_into_texture;
+use crate::frame_copy::copy_into_pair;
 use crate::interop::{ceil_even, visible_rect, SourceLayout};
 use crate::loader::{self, NvdecLib};
 use crate::output_queue::{Admit, KeyedHandles, OutputQueue, SyncGate, Verdict};
@@ -98,7 +98,7 @@ struct CbState {
     caps: NvdecCaps,
     decoder: CUvideodecoder,
     seq: Option<SeqKey>,
-    ring: Option<TextureRing>,
+    ring: Option<PlanarTextureRing>,
     regs: Arc<Mutex<Regs>>,
     out: OutputQueue<Produced>,
     err: Option<CbError>,
@@ -348,9 +348,10 @@ impl CbState {
             width,
             height,
         };
-        copy_into_texture(self.lib, self.stream, &self.regs, &target, dptr, &src)?;
+        copy_into_pair(self.lib, self.stream, &self.regs, &target, dptr, &src)?;
         Ok(Produced {
-            texture: target,
+            // 对外的帧纹理是 Y 纹理；UV 同伴由 `rc_d3d11::planar_uv_of` 查询。
+            texture: target.y,
             width,
             height,
         })
@@ -480,7 +481,7 @@ impl NvdecDecoder {
             lib,
             handles: KeyedHandles::new(),
         }));
-        let mut ring = TextureRing::new(Arc::clone(&shared));
+        let mut ring = PlanarTextureRing::new(Arc::clone(&shared));
         {
             let regs = Arc::clone(&regs);
             // 重建前钩子：旧纹理被丢弃之前先注销其 CUDA 注册（首次建环不触发，故新纹理另走惰性注册）。
