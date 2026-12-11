@@ -126,6 +126,9 @@ pub enum Command {
         /// Y 平面 PSNR 门槛（dB）。
         #[arg(long, default_value_t = 30.0)]
         min_psnr: f64,
+        /// UV 平面 PSNR 门槛（dB）。
+        #[arg(long, default_value_t = 25.0)]
+        min_psnr_uv: f64,
         /// 中途换分辨率（默认 1280x720，重新送 IDR），覆盖序列回调重建路径。
         #[arg(
             long,
@@ -279,6 +282,7 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             backend,
             json,
             min_psnr,
+            min_psnr_uv,
             resize,
             encoder,
             strict_latency,
@@ -289,6 +293,7 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             backend,
             json,
             min_psnr,
+            min_psnr_uv,
             resize,
             encoder,
             strict_latency,

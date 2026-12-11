@@ -30,8 +30,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
 use super::decode_selftest_logic::{
-    match_window, percentiles, pick_best, psnr, synth_nv12, synth_uv, synth_y, BackendReport,
-    FullReport,
+    match_window, max_resolution_for, mean, nvdec_failure_is_fatal, percentiles, pick_best, psnr,
+    synth_nv12, synth_uv, synth_y, BackendReport, FullReport,
 };
 use super::hw_loop::{select_benchmark_device, texture_of, CodecArg};
 use super::EncoderArg;
@@ -61,6 +61,8 @@ pub struct SelftestOpts {
     pub json: Option<PathBuf>,
     /// Y 平面 PSNR 门槛（dB）。
     pub min_psnr: f64,
+    /// UV 平面 PSNR 门槛（dB）。
+    pub min_psnr_uv: f64,
     /// 中途换成的分辨率（重新送 IDR）。
     pub resize: Option<(u32, u32)>,
     /// 编码后端覆盖。
@@ -77,6 +79,8 @@ const RING_CAP: usize = 8;
 const FRAME_DEADLINE_US: u32 = 2_000_000;
 /// resize 后第二档的最少帧数。
 const MIN_RESIZE_FRAMES: u32 = 30;
+/// 排空时最多额外取几次。
+const DRAIN_MAX: usize = 4;
 
 /// 一个已编码的码流包及其画面信息。
 struct Packet {
@@ -116,7 +120,7 @@ pub fn run(opts: SelftestOpts) -> Result<ExitCode, String> {
         rc_d3d11::SharedDevice::get().map_err(|err| format!("共享 D3D11 设备不可用：{err}"))?;
     let info = decode_dev.adapter_info();
     println!(
-        "== 解码自检 ==\n{:?} {}x{} · {} 帧{} · 解码 GPU {} (0x{:04x}:0x{:04x}) · PSNR 门槛 {:.1} dB",
+        "== 解码自检 ==\n{:?} {}x{} · {} 帧{} · 解码 GPU {} (0x{:04x}:0x{:04x}) · PSNR 门槛 Y {:.1} / UV {:.1} dB",
         opts.codec.codec(),
         opts.size.0,
         opts.size.1,
@@ -126,7 +130,8 @@ pub fn run(opts: SelftestOpts) -> Result<ExitCode, String> {
         info.description,
         info.vendor_id,
         info.device_id,
-        opts.min_psnr
+        opts.min_psnr,
+        opts.min_psnr_uv
     );
 
     let (packets, encoder_label) = encode_all(&opts, &encode_dev)?;
@@ -138,6 +143,7 @@ pub fn run(opts: SelftestOpts) -> Result<ExitCode, String> {
         frames: opts.frames,
         resize: opts.resize,
         min_psnr: opts.min_psnr,
+        min_psnr_uv: opts.min_psnr_uv,
         encoder: encoder_label.to_string(),
         backends: Vec::new(),
     };
@@ -282,7 +288,10 @@ fn make_decoder(
             let dec = rc_decode_nvdec::NvdecDecoder::new(rc_decode_nvdec::NvdecConfig {
                 codec,
                 frame_size,
-                max_resolution: Resolution::new(4096, 4096),
+                max_resolution: {
+                    let (w, h) = max_resolution_for(size);
+                    Resolution::new(w, h)
+                },
             })
             .map_err(|err| format!("NvdecDecoder::new 失败：{err}"))?;
             Ok((Box::new(dec), "NVDEC".to_string()))
@@ -324,7 +333,13 @@ fn run_backend(
     let (mut decoder, detail) = match make_decoder(name, opts.codec.codec(), opts.size) {
         Ok(v) => v,
         Err(reason) => {
-            report.skipped = Some(reason);
+            // 有 NVIDIA 适配器且 NVDEC 可用却创建失败 = 真故障，不能当“跳过”。
+            let vendor = dev.adapter_info().vendor_id;
+            if name == "nvdec" && nvdec_failure_is_fatal(vendor, rc_decode_nvdec::is_available()) {
+                report.failures.push(reason);
+            } else {
+                report.skipped = Some(reason);
+            }
             return report;
         }
     };
@@ -341,51 +356,29 @@ fn run_backend(
     report
 }
 
-fn feed_all(
-    decoder: &mut dyn Decoder,
-    packets: &[Packet],
-    resize_start: usize,
-    dev: &Arc<rc_d3d11::SharedDevice>,
-    report: &mut BackendReport,
-) -> Result<(), String> {
-    let mut ring: VecDeque<RefFrame> = VecDeque::with_capacity(RING_CAP + 1);
-    let mut readback = Readback::default();
-    let mut times_us: Vec<u64> = Vec::with_capacity(packets.len());
-    let mut psnr_sum = 0.0f64;
-    let mut psnr_n = 0u32;
-    for (i, packet) in packets.iter().enumerate() {
-        ring.push_back(RefFrame {
-            index: packet.index,
-            width: packet.width,
-            height: packet.height,
-            y: synth_y(packet.width, packet.height, packet.index),
-            uv: synth_uv(packet.width, packet.height, packet.index),
-        });
-        if ring.len() > RING_CAP {
-            ring.pop_front();
-        }
-        let deadline =
-            Timestamp((rc_win32core::host_time_us() as u32).wrapping_add(FRAME_DEADLINE_US));
-        let started = Instant::now();
-        let output = decoder
-            .decode(&packet.data, packet.kind, deadline)
-            .map_err(|err| format!("第 {} 个包解码出错：{err}", i + 1))?;
-        times_us.push(started.elapsed().as_micros() as u64);
-        report.inputs += 1;
-        let frame = match output {
-            DecodeOutput::Frame(frame) => frame,
-            DecodeOutput::Nothing => {
-                report.nothing += 1;
-                continue;
-            }
-            DecodeOutput::NeedKeyframe => {
-                report.need_keyframe += 1;
-                continue;
-            }
-        };
-        if i == 0 {
-            report.first_immediate = true;
-        }
+/// 一次运行中逐帧累积的状态（参考帧环、读回缓冲、PSNR 累加）。
+#[derive(Default)]
+struct Sink {
+    ring: VecDeque<RefFrame>,
+    readback: Readback,
+    psnr_sum: f64,
+    psnr_n: u32,
+    uv_sum: f64,
+    uv_n: u32,
+}
+
+impl Sink {
+    /// 处理一个解码输出：按输出序号找期望输入，核对尺寸 / 顺序并累计 PSNR。
+    /// `fed` 为此刻已送入的输入数。
+    fn on_frame(
+        &mut self,
+        frame: &rc_decode::DecodedFrame,
+        fed: usize,
+        packets: &[Packet],
+        resize_start: usize,
+        dev: &Arc<rc_d3d11::SharedDevice>,
+        report: &mut BackendReport,
+    ) -> Result<(), String> {
         let expected = report.outputs as usize;
         report.outputs += 1;
         if expected >= resize_start {
@@ -393,7 +386,7 @@ fn feed_all(
         }
         let Some(expected_packet) = packets.get(expected) else {
             report.order_errors += 1;
-            continue;
+            return Ok(());
         };
         if (frame.width, frame.height) != (expected_packet.width, expected_packet.height) {
             report.size_errors += 1;
@@ -407,12 +400,15 @@ fn feed_all(
                     expected_packet.height
                 );
             }
-            continue;
+            return Ok(());
         }
-        let texture = texture_of(&frame)?;
-        let (y, uv) = readback.read_nv12(dev, &texture, frame.width, frame.height)?;
-        let window = match_window(expected, i + 1, MATCH_RADIUS);
-        let candidates: Vec<(usize, f64)> = ring
+        let texture = texture_of(frame)?;
+        let (y, uv) = self
+            .readback
+            .read_nv12(dev, &texture, frame.width, frame.height)?;
+        let window = match_window(expected, fed, MATCH_RADIUS);
+        let candidates: Vec<(usize, f64)> = self
+            .ring
             .iter()
             .filter(|r| window.contains(&(r.index as usize)))
             .filter(|r| (r.width, r.height) == (frame.width, frame.height))
@@ -431,19 +427,78 @@ fn feed_all(
         }
         if let Some(&(_, p)) = candidates.iter().find(|c| c.0 == expected) {
             report.psnr_min = report.psnr_min.min(p);
-            psnr_sum += p;
-            psnr_n += 1;
+            self.psnr_sum += p;
+            self.psnr_n += 1;
         }
-        if let Some(r) = ring.iter().find(|r| r.index as usize == expected) {
-            report.uv_psnr_min = report.uv_psnr_min.min(psnr(&uv, &r.uv));
+        if let Some(r) = self.ring.iter().find(|r| r.index as usize == expected) {
+            let p = psnr(&uv, &r.uv);
+            report.uv_psnr_min = report.uv_psnr_min.min(p);
+            self.uv_sum += p;
+            self.uv_n += 1;
+        }
+        Ok(())
+    }
+}
+
+fn feed_all(
+    decoder: &mut dyn Decoder,
+    packets: &[Packet],
+    resize_start: usize,
+    dev: &Arc<rc_d3d11::SharedDevice>,
+    report: &mut BackendReport,
+) -> Result<(), String> {
+    let mut sink = Sink::default();
+    let mut times_us: Vec<u64> = Vec::with_capacity(packets.len());
+    for (i, packet) in packets.iter().enumerate() {
+        sink.ring.push_back(RefFrame {
+            index: packet.index,
+            width: packet.width,
+            height: packet.height,
+            y: synth_y(packet.width, packet.height, packet.index),
+            uv: synth_uv(packet.width, packet.height, packet.index),
+        });
+        if sink.ring.len() > RING_CAP {
+            sink.ring.pop_front();
+        }
+        let deadline =
+            Timestamp((rc_win32core::host_time_us() as u32).wrapping_add(FRAME_DEADLINE_US));
+        let started = Instant::now();
+        let output = decoder
+            .decode(&packet.data, packet.kind, deadline)
+            .map_err(|err| format!("第 {} 个包解码出错：{err}", i + 1))?;
+        times_us.push(started.elapsed().as_micros() as u64);
+        report.inputs += 1;
+        match output {
+            DecodeOutput::Frame(frame) => {
+                if i == 0 {
+                    report.first_immediate = true;
+                }
+                sink.on_frame(&frame, i + 1, packets, resize_start, dev, report)?;
+            }
+            DecodeOutput::Nothing => report.nothing += 1,
+            DecodeOutput::NeedKeyframe => report.need_keyframe += 1,
         }
     }
+    // 排空：同步后端不应有尾部积压；若有输出落后于输入，用空包最多再取几次，
+    // 把尾部延迟与真丢帧区分开（排空取得的帧计入 `drained`，不影响首帧零延迟判断）。
+    let backlog = (report.inputs - report.outputs.min(report.inputs)) as usize;
+    for _ in 0..backlog.min(DRAIN_MAX) {
+        let deadline =
+            Timestamp((rc_win32core::host_time_us() as u32).wrapping_add(FRAME_DEADLINE_US));
+        match decoder.decode(&[], FrameKind::P, deadline) {
+            Ok(DecodeOutput::Frame(frame)) => {
+                report.drained += 1;
+                sink.on_frame(&frame, packets.len(), packets, resize_start, dev, report)?;
+            }
+            Ok(_) | Err(_) => break,
+        }
+    }
+    decoder
+        .flush()
+        .map_err(|err| format!("flush 失败：{err}"))?;
     report.decode_us = percentiles(&mut times_us);
-    report.psnr_avg = if psnr_n > 0 {
-        psnr_sum / f64::from(psnr_n)
-    } else {
-        0.0
-    };
+    report.psnr_avg = mean(sink.psnr_sum, sink.psnr_n);
+    report.uv_psnr_avg = mean(sink.uv_sum, sink.uv_n);
     Ok(())
 }
 
@@ -452,11 +507,24 @@ fn finish_report(report: &mut BackendReport, opts: &SelftestOpts) {
     if report.outputs == 0 {
         report.failures.push("没有任何画面输出".to_string());
     }
-    if report.outputs > 0 && report.psnr_min < opts.min_psnr {
-        report.failures.push(format!(
-            "PSNR-Y 最小 {:.2} dB 低于门槛 {:.1} dB",
-            report.psnr_min, opts.min_psnr
-        ));
+    if report.outputs > 0 {
+        // 无有效样本时 psnr_min 保持 +inf（JSON 里输出 null），按失败处理。
+        if !report.psnr_min.is_finite() {
+            report.failures.push("没有有效的 PSNR-Y 样本".to_string());
+        } else if report.psnr_min < opts.min_psnr {
+            report.failures.push(format!(
+                "PSNR-Y 最小 {:.2} dB 低于门槛 {:.1} dB",
+                report.psnr_min, opts.min_psnr
+            ));
+        }
+        if !report.uv_psnr_min.is_finite() {
+            report.failures.push("没有有效的 PSNR-UV 样本".to_string());
+        } else if report.uv_psnr_min < opts.min_psnr_uv {
+            report.failures.push(format!(
+                "PSNR-UV 最小 {:.2} dB 低于门槛 {:.1} dB",
+                report.uv_psnr_min, opts.min_psnr_uv
+            ));
+        }
     }
     if report.order_errors > 0 {
         report

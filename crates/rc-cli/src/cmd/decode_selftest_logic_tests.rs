@@ -90,6 +90,7 @@ fn sample_report() -> FullReport {
         frames: 300,
         resize: Some((1280, 720)),
         min_psnr: 30.0,
+        min_psnr_uv: 25.0,
         encoder: "nvenc \"x\"".into(),
         backends: vec![
             BackendReport {
@@ -132,4 +133,66 @@ fn table_and_pass_logic() {
     b.failures.push("x".into());
     assert!(!b.passed());
     assert_eq!(b.dropped(), 0);
+}
+
+#[test]
+fn nvdec_failure_fatal_only_with_nvidia_and_available() {
+    assert!(nvdec_failure_is_fatal(0x10DE, true));
+    assert!(!nvdec_failure_is_fatal(0x10DE, false));
+    assert!(!nvdec_failure_is_fatal(0x8086, true));
+    assert!(!nvdec_failure_is_fatal(0, false));
+}
+
+#[test]
+fn max_resolution_covers_request_and_4096() {
+    assert_eq!(max_resolution_for((1920, 1080)), (4096, 4096));
+    assert_eq!(max_resolution_for((8192, 2160)), (8192, 4096));
+    let (w, h) = parse_size("8192x8192").unwrap();
+    assert_eq!(max_resolution_for((w, h)), (8192, 8192));
+}
+
+#[test]
+fn mean_and_fmt_db() {
+    assert_eq!(mean(10.0, 4), 2.5);
+    assert_eq!(mean(10.0, 0), 0.0);
+    assert_eq!(fmt_db(41.234), "41.23");
+    assert_eq!(fmt_db(f64::INFINITY), "—");
+    assert_eq!(fmt_db(f64::NAN), "—");
+}
+
+#[test]
+fn no_sample_psnr_serializes_null_not_inf() {
+    let b = BackendReport {
+        name: "x".into(),
+        psnr_min: f64::INFINITY,
+        uv_psnr_min: f64::INFINITY,
+        ..Default::default()
+    };
+    let r = FullReport {
+        backends: vec![b],
+        min_psnr_uv: 25.0,
+        ..Default::default()
+    };
+    let j = r.to_json();
+    assert!(j.contains("\"psnr_y_min\":null"));
+    assert!(j.contains("\"psnr_uv_min\":null"));
+    assert!(j.contains("\"psnr_uv_avg\":0.000"));
+    assert!(j.contains("\"min_psnr_uv\":25.000"));
+    assert!(!j.to_lowercase().contains("inf"));
+    assert!(r.to_table().contains('—'));
+}
+
+#[test]
+fn json_has_uv_and_drained_and_table_marks_skip() {
+    let mut r = sample_report();
+    r.backends[0].uv_psnr_min = 33.0;
+    r.backends[0].uv_psnr_avg = 35.5;
+    r.backends[0].drained = 2;
+    let j = r.to_json();
+    assert!(j.contains("\"psnr_uv_min\":33.000"));
+    assert!(j.contains("\"psnr_uv_avg\":35.500"));
+    assert!(j.contains("\"drained\":2"));
+    let t = r.to_table();
+    assert!(t.contains("PSNR-UV 平均") && t.contains("跳过"));
+    assert!(t.contains("跳过：不可用"));
 }

@@ -101,6 +101,27 @@ pub fn match_window(expected: usize, fed: usize, radius: usize) -> Range<usize> 
     }
 }
 
+/// 平均值；样本数为 0 返回 0。
+pub fn mean(sum: f64, n: u32) -> f64 {
+    if n == 0 {
+        0.0
+    } else {
+        sum / f64::from(n)
+    }
+}
+
+/// 传给解码器的 `max_resolution`：各维取 `max(请求尺寸, 4096)`，
+/// 因此不会小于 `parse_size` 允许的最大请求（8192）所需；实际能力上限由 NVDEC 自身探测裁决。
+pub fn max_resolution_for(size: (u32, u32)) -> (u32, u32) {
+    (size.0.max(4096), size.1.max(4096))
+}
+
+/// NVDEC 创建失败是否应按真故障处理：适配器是 NVIDIA 且 NVDEC 库可用。
+/// 只有“确实没有 NVIDIA / 驱动不可用”才算跳过。
+pub fn nvdec_failure_is_fatal(adapter_vendor_id: u32, nvdec_available: bool) -> bool {
+    adapter_vendor_id == 0x10DE && nvdec_available
+}
+
 /// 在候选 `(输入序号, PSNR)` 里挑最接近的输入序号。
 /// 期望序号的 PSNR 只要不比最高者低 0.01 dB 就视为最佳（平局偏向期望）。
 pub fn pick_best(expected: usize, candidates: &[(usize, f64)]) -> Option<usize> {
@@ -165,12 +186,16 @@ pub struct BackendReport {
     pub first_immediate: bool,
     /// 每帧 `decode()` 调用耗时（µs）。
     pub decode_us: Percentiles,
-    /// Y 平面 PSNR 最小值 / 平均值（dB）。
+    /// Y 平面 PSNR 最小值（dB）。无有效样本时保持 `+inf`，JSON 序列化为 `null`，表格显示 `—`。
     pub psnr_min: f64,
     /// Y 平面 PSNR 平均值（dB）。
     pub psnr_avg: f64,
-    /// UV 平面 PSNR 最小值（dB，仅供参考，不参与判定）。
+    /// UV 平面 PSNR 最小值（dB）。无有效样本时同 `psnr_min`（`+inf` → JSON `null`）。
     pub uv_psnr_min: f64,
+    /// UV 平面 PSNR 平均值（dB）。
+    pub uv_psnr_avg: f64,
+    /// 排空阶段额外取得的画面数。
+    pub drained: u32,
     /// 输出序号与输入序号不一致的帧数。
     pub order_errors: u32,
     /// 输出尺寸与期望不符的帧数。
@@ -206,6 +231,8 @@ pub struct FullReport {
     pub resize: Option<(u32, u32)>,
     /// PSNR 门槛。
     pub min_psnr: f64,
+    /// UV 平面 PSNR 门槛。
+    pub min_psnr_uv: f64,
     /// 编码后端标签。
     pub encoder: String,
     /// 各后端结果。
@@ -232,6 +259,15 @@ fn json_str(text: &str) -> String {
     out
 }
 
+/// 表格里的 dB 数值；非有限值（无样本）显示 `—`。
+pub fn fmt_db(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:.2}")
+    } else {
+        "—".to_string()
+    }
+}
+
 fn json_f64(v: f64) -> String {
     if v.is_finite() {
         format!("{v:.3}")
@@ -253,7 +289,7 @@ impl BackendReport {
             "{{\"name\":{},\"detail\":{},\"skipped\":{},\"passed\":{},\"inputs\":{},\"outputs\":{},\
              \"dropped\":{},\"nothing\":{},\"need_keyframe\":{},\"first_immediate\":{},\
              \"decode_us\":{{\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}},\
-             \"psnr_y_min\":{},\"psnr_y_avg\":{},\"psnr_uv_min\":{},\"order_errors\":{},\
+             \"psnr_y_min\":{},\"psnr_y_avg\":{},\"psnr_uv_min\":{},\"psnr_uv_avg\":{},\"drained\":{},\"order_errors\":{},\
              \"size_errors\":{},\"outputs_after_resize\":{},\"failures\":[{}]}}",
             json_str(&self.name),
             json_str(&self.detail),
@@ -272,6 +308,8 @@ impl BackendReport {
             json_f64(self.psnr_min),
             json_f64(self.psnr_avg),
             json_f64(self.uv_psnr_min),
+            json_f64(self.uv_psnr_avg),
+            self.drained,
             self.order_errors,
             self.size_errors,
             self.outputs_after_resize,
@@ -293,7 +331,7 @@ impl FullReport {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"codec\":{},\"size\":[{},{}],\"frames\":{},\"resize\":{},\"min_psnr\":{},\
+            "{{\"codec\":{},\"size\":[{},{}],\"frames\":{},\"resize\":{},\"min_psnr\":{},\"min_psnr_uv\":{},\
              \"encoder\":{},\"backends\":[{}]}}",
             json_str(&self.codec),
             self.size.0,
@@ -301,6 +339,7 @@ impl FullReport {
             self.frames,
             resize,
             json_f64(self.min_psnr),
+            json_f64(self.min_psnr_uv),
             json_str(&self.encoder),
             backends,
         )
@@ -318,7 +357,7 @@ impl FullReport {
             let _ = write!(out, "{label:<26}");
             for b in &self.backends {
                 let cell = if b.skipped.is_some() {
-                    "—".to_string()
+                    if label == "结果" { "跳过" } else { "—" }.to_string()
                 } else {
                     f(b)
                 };
@@ -336,15 +375,11 @@ impl FullReport {
         row(&mut out, "decode µs p95", &|b| b.decode_us.p95.to_string());
         row(&mut out, "decode µs p99", &|b| b.decode_us.p99.to_string());
         row(&mut out, "decode µs max", &|b| b.decode_us.max.to_string());
-        row(&mut out, "PSNR-Y 最小 dB", &|b| {
-            format!("{:.2}", b.psnr_min)
-        });
-        row(&mut out, "PSNR-Y 平均 dB", &|b| {
-            format!("{:.2}", b.psnr_avg)
-        });
-        row(&mut out, "PSNR-UV 最小 dB", &|b| {
-            format!("{:.2}", b.uv_psnr_min)
-        });
+        row(&mut out, "PSNR-Y 最小 dB", &|b| fmt_db(b.psnr_min));
+        row(&mut out, "PSNR-Y 平均 dB", &|b| fmt_db(b.psnr_avg));
+        row(&mut out, "PSNR-UV 最小 dB", &|b| fmt_db(b.uv_psnr_min));
+        row(&mut out, "PSNR-UV 平均 dB", &|b| fmt_db(b.uv_psnr_avg));
+        row(&mut out, "排空取得画面", &|b| b.drained.to_string());
         row(&mut out, "顺序错 / 尺寸错", &|b| {
             format!("{}/{}", b.order_errors, b.size_errors)
         });
