@@ -108,8 +108,7 @@ pub(super) fn select_benchmark_device(
         rc_encode_win::EncoderBackendChoice::Nvenc => Some(rc_d3d11::VENDOR_NVIDIA),
         rc_encode_win::EncoderBackendChoice::Vpl => Some(rc_d3d11::VENDOR_INTEL),
         rc_encode_win::EncoderBackendChoice::Amf => Some(rc_d3d11::VENDOR_AMD),
-        rc_encode_win::EncoderBackendChoice::Auto
-        | rc_encode_win::EncoderBackendChoice::MediaFoundation => None,
+        rc_encode_win::EncoderBackendChoice::Auto | rc_encode_win::EncoderBackendChoice::Mf => None,
     };
     if let Some(vendor) = target_vendor {
         if primary.adapter_info().vendor_id != vendor {
@@ -142,8 +141,7 @@ pub fn run(opts: HwLoopOpts) -> Result<(), String> {
     let active_choice = rc_platform_win::active_encoder_backend_choice();
     if matches!(
         active_choice,
-        rc_encode_win::EncoderBackendChoice::Auto
-            | rc_encode_win::EncoderBackendChoice::MediaFoundation
+        rc_encode_win::EncoderBackendChoice::Auto | rc_encode_win::EncoderBackendChoice::Mf
     ) {
         let _ = rc_platform_win::media_caps::probed_or_probe();
     }
