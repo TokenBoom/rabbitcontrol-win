@@ -153,10 +153,32 @@ pub fn run(opts: SelftestOpts) -> Result<ExitCode, String> {
         BackendArg::Mf => &["mf"],
         BackendArg::Both => &["nvdec", "mf"],
     };
+    // 主屏接核显、独显为副卡时：NVDEC 在共享设备（核显）上必然因“该适配器无 CUDA 设备”被拒绝，
+    // 这是生产路由的正确行为，但无法测到 NVDEC 本身。诊断时改在 NVIDIA 适配器上单独建设备压测，
+    // 并在输出里明示，避免与生产路由混淆。
+    let mut nvdec_dev: Option<Arc<rc_d3d11::SharedDevice>> = None;
+    if names.contains(&"nvdec") && decode_dev.adapter_info().vendor_id != 0x10DE {
+        match rc_d3d11::SharedDevice::create_for_vendor(0x10DE) {
+            Ok(dev) => {
+                let a = dev.adapter_info();
+                println!(
+                    "注意：共享设备不在 NVIDIA 适配器上；NVDEC 改用诊断设备 {} (0x{:04x}:0x{:04x}) 压测（生产路由在此机器上不会选 NVDEC）",
+                    a.description, a.vendor_id, a.device_id
+                );
+                nvdec_dev = Some(dev);
+            }
+            Err(err) => println!("无法创建 NVIDIA 诊断设备：{err}"),
+        }
+    }
     for name in names {
+        let dev = if *name == "nvdec" {
+            nvdec_dev.as_ref().unwrap_or(&decode_dev)
+        } else {
+            &decode_dev
+        };
         report
             .backends
-            .push(run_backend(name, &packets, &opts, &decode_dev));
+            .push(run_backend(name, &packets, &opts, dev));
     }
 
     println!("\n{}", report.to_table());
@@ -278,6 +300,7 @@ fn make_decoder(
     name: &str,
     codec: rc_encode::Codec,
     size: (u32, u32),
+    dev: &Arc<rc_d3d11::SharedDevice>,
 ) -> Result<(Box<dyn Decoder>, String), String> {
     let frame_size = Resolution::new(size.0, size.1);
     match name {
@@ -285,15 +308,18 @@ fn make_decoder(
             if !rc_decode_nvdec::is_available() {
                 return Err("NVDEC 不可用（nvcuda/nvcuvid 加载失败或无 NVIDIA 驱动）".into());
             }
-            let dec = rc_decode_nvdec::NvdecDecoder::new(rc_decode_nvdec::NvdecConfig {
-                codec,
-                frame_size,
-                max_resolution: {
-                    let (w, h) = max_resolution_for(size);
-                    Resolution::new(w, h)
+            let dec = rc_decode_nvdec::NvdecDecoder::new_on(
+                rc_decode_nvdec::NvdecConfig {
+                    codec,
+                    frame_size,
+                    max_resolution: {
+                        let (w, h) = max_resolution_for(size);
+                        Resolution::new(w, h)
+                    },
                 },
-            })
-            .map_err(|err| format!("NvdecDecoder::new 失败：{err}"))?;
+                Arc::clone(dev),
+            )
+            .map_err(|err| format!("NvdecDecoder::new_on 失败：{err}"))?;
             Ok((Box::new(dec), "NVDEC".to_string()))
         }
         _ => {
@@ -330,7 +356,7 @@ fn run_backend(
         uv_psnr_min: f64::INFINITY,
         ..BackendReport::default()
     };
-    let (mut decoder, detail) = match make_decoder(name, opts.codec.codec(), opts.size) {
+    let (mut decoder, detail) = match make_decoder(name, opts.codec.codec(), opts.size, dev) {
         Ok(v) => v,
         Err(reason) => {
             // 有 NVIDIA 适配器且 NVDEC 可用却创建失败 = 真故障，不能当“跳过”。

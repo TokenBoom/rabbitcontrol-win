@@ -432,8 +432,17 @@ unsafe impl Send for NvdecDecoder {}
 impl NvdecDecoder {
     /// 创建解码器：校验适配器 LUID 与 NVDEC 能力，建独占 CUDA 上下文/流/parser（解码器本体在首个序列头到来时创建）。
     pub fn new(cfg: NvdecConfig) -> Result<Self> {
-        let lib = loader::ready().map_err(Error::from)?;
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        Self::new_on(cfg, shared)
+    }
+
+    /// 在**指定**的 D3D11 设备上创建解码器（设备所在适配器必须有 CUDA 设备且 LUID 一致）。
+    ///
+    /// 生产路径始终经 [`NvdecDecoder::new`]（进程共享设备）；本入口仅供诊断工具在
+    /// 主屏接核显、独显为副卡的机器上，用 `SharedDevice::create_for_vendor` 创建的 NVIDIA 设备
+    /// 单独压测 NVDEC。
+    pub fn new_on(cfg: NvdecConfig, shared: Arc<SharedDevice>) -> Result<Self> {
+        let lib = loader::ready().map_err(Error::from)?;
         let luid = shared.adapter_info().luid;
         // 复用 D2a 探测：LUID 一致性校验 + 能力（含 NV12/8bit/4:2:0）。
         let caps = probe_nvdec(cfg.codec, luid).map_err(Error::from)?;
