@@ -40,6 +40,12 @@ pub(crate) fn classify<T>(format: DXGI_FORMAT, lookup: impl FnOnce() -> Option<T
     }
 }
 
+/// 本帧取视图之前是否要清 SRV 缓存：世代变化（旧环纹理已释放）或画面尺寸变化（旧指针可能复用）。
+/// 清缓存只丢缓存，不提交 `video_size` / still 状态；这些状态必须在视图解析成功之后才提交。
+pub(crate) fn needs_cache_clear(epoch_changed: bool, size_changed: bool) -> bool {
+    epoch_changed || size_changed
+}
+
 /// 解码器世代变化判定（每个渲染器实例各持一份）。
 pub(crate) struct EpochTracker {
     seen: u64,
@@ -118,52 +124,5 @@ pub(crate) fn planar_srvs(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-
-    #[test]
-    fn nv12_does_not_touch_registry() {
-        let plan = classify::<u8>(DXGI_FORMAT_NV12, || panic!("NV12 不应查登记表"));
-        assert!(matches!(plan, SrvPlan::Nv12));
-    }
-
-    #[test]
-    fn r8_with_companion_is_planar() {
-        let plan = classify(DXGI_FORMAT_R8_UNORM, || Some(7u8));
-        assert!(matches!(plan, SrvPlan::Planar(7)));
-    }
-
-    #[test]
-    fn r8_without_companion_is_stale() {
-        let plan = classify::<u8>(DXGI_FORMAT_R8_UNORM, || None);
-        assert!(matches!(plan, SrvPlan::Stale));
-    }
-
-    #[test]
-    fn other_formats_unsupported_without_lookup() {
-        let plan = classify::<u8>(DXGI_FORMAT_B8G8R8A8_UNORM, || panic!("不应查表"));
-        assert!(matches!(plan, SrvPlan::Unsupported));
-    }
-
-    #[test]
-    fn epoch_tracker_detects_change_once() {
-        let mut t = EpochTracker::new(3);
-        assert!(!t.changed(3));
-        assert!(t.changed(4));
-        assert!(!t.changed(4));
-        assert!(t.changed(6));
-    }
-
-    #[test]
-    fn warn_limiter_one_per_window() {
-        let t0 = Instant::now();
-        let mut l = WarnLimiter::new(Duration::from_secs(1));
-        assert!(l.allow(t0));
-        assert!(!l.allow(t0 + Duration::from_millis(999)));
-        assert!(l.allow(t0 + Duration::from_secs(1)));
-        assert!(!l.allow(t0 + Duration::from_millis(1500)));
-        // 时钟回拨不放行
-        assert!(!l.allow(t0));
-    }
-}
+#[path = "planar_srv_tests.rs"]
+mod tests;

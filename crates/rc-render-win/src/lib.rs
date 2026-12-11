@@ -480,6 +480,9 @@ pub struct RendererWin {
     blank: ID3D11ShaderResourceView,
     /// 渲染层无锁诊断计数器（core v0.2.26：1 秒帧级对账调试日志）。
     diag: Arc<RenderDiagCounters>,
+    /// 过期分平面帧（UV 同伴已作废而被丢弃）累计数。`RenderDiagCounters` 在 core 里、本卡不改 core，
+    /// 故单独持有，经 [`RendererWin::stale_frames`] 读取。
+    stale_frames: std::sync::atomic::AtomicU64,
     control: Arc<RenderControl>,
     hud_overlay: HudOverlay,
     /// 单抽头的像素着色器（不带足迹滤波），供实测用例与它对照。
@@ -574,6 +577,7 @@ impl RendererWin {
             still: None,
             blank,
             diag: Arc::new(RenderDiagCounters::default()),
+            stale_frames: std::sync::atomic::AtomicU64::new(0),
             control: active_render_control(),
             hud_overlay: HudOverlay::new(),
             #[cfg(test)]
@@ -721,7 +725,7 @@ impl RendererWin {
     }
 
     /// 取（或建）帧纹理的 `[Y, UV]` 视图。`Ok(None)` = 过期的分平面帧（同伴已作废），调用方丢弃该帧。
-    fn get_or_create_nv12_srvs(
+    fn get_or_create_srvs(
         &mut self,
         raw: usize,
         texture: &ID3D11Texture2D,
@@ -754,6 +758,11 @@ impl RendererWin {
         }
         self.srv_cache.push((raw, srvs.clone()));
         Ok(Some(srvs))
+    }
+
+    /// 因分平面 UV 同伴已作废而被丢弃的过期帧累计数（`Relaxed`）。
+    pub fn stale_frames(&self) -> u64 {
+        self.stale_frames.load(Ordering::Relaxed)
     }
 
     fn active_still(&self) -> Option<&StillLayer> {
@@ -1362,12 +1371,20 @@ impl Renderer for RendererWin {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         let new_size = (desc.Width, desc.Height);
-        // 解码器世代变了：旧环纹理已释放，清缓存解除强引用（last_frame 自持引用，重绘不受影响）
-        if self.epoch.changed(rc_d3d11::decoder_epoch()) {
+        // 先清缓存、再取视图：世代变化或尺寸变化时旧指针可能复用，必须保证拿到的是新缓存。
+        // 清缓存只是丢缓存，本帧若因此 Stale 也不影响状态，所以可以在提交状态之前做。
+        let epoch_changed = self.epoch.changed(rc_d3d11::decoder_epoch());
+        let size_changed = self.video_size != new_size;
+        if planar_srv::needs_cache_clear(epoch_changed, size_changed) {
             self.srv_cache.clear();
         }
-        if self.video_size != new_size {
-            self.srv_cache.clear();
+        // 先解析视图（可能 Stale / Unsupported），成功后才提交 video_size / still 状态
+        let Some(srvs) = self.get_or_create_srvs(raw as usize, texture, desc.Format)? else {
+            // 过期帧：不画、不动 video_size / still / last_frame，屏幕沿用上一帧
+            self.stale_frames.fetch_add(1, Ordering::Relaxed);
+            return Ok(Timestamp(rc_win32core::host_time_us() as u32));
+        };
+        if size_changed {
             self.still = None;
             self.video_size = new_size;
         } else if let Some(layer) = self.still.as_mut() {
@@ -1377,11 +1394,6 @@ impl Renderer for RendererWin {
                 layer.needs_clear = true;
             }
         }
-
-        let Some(srvs) = self.get_or_create_nv12_srvs(raw as usize, texture, desc.Format)? else {
-            // 过期帧：不画、不动 last_frame，屏幕沿用上一帧
-            return Ok(Timestamp(rc_win32core::host_time_us() as u32));
-        };
         let blank = self.blank.clone();
         let composite = self.composite(
             &[srvs[0].clone(), srvs[1].clone(), blank],
