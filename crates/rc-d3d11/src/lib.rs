@@ -200,6 +200,30 @@ impl SharedDevice {
         }
     }
 
+    /// 在指定厂商（`VENDOR_NVIDIA` / `VENDOR_INTEL` / `VENDOR_AMD`）的首个硬件适配器上创建独立 D3D11 设备。
+    ///
+    /// 仅供诊断 CLI 在双显卡笔记本（Optimus 等）上显式压测副卡编码器（如主屏接 Intel 核显、
+    /// 副卡为 RTX 独显时的 `--encoder nvenc` 实机基准）使用；不影响生产主屏零拷贝共享设备单例。
+    pub fn create_for_vendor(vendor_id: u32) -> std::result::Result<Arc<SharedDevice>, String> {
+        let factory: IDXGIFactory1 =
+            unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1 失败：{e}"))?;
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+            idx += 1;
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                continue;
+            }
+            if desc.VendorId == vendor_id {
+                let (device, context) = Self::try_create_on_adapter(&adapter)?;
+                return Self::finalize_device(DeviceKind::Hardware, device, context).map(Arc::new);
+            }
+        }
+        Err(format!("未找到厂商 0x{vendor_id:04x} 的硬件 D3D11 适配器"))
+    }
+
     fn create() -> std::result::Result<SharedDevice, String> {
         let mut last_err = String::from("未执行任何创建尝试");
         // 优先绑定承载主显示输出的硬件适配器，确保双显卡笔记本采集/色转/编码落在同一 GPU LUID。

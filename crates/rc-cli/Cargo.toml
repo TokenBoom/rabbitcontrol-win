@@ -27,3 +27,8 @@ rc-trace.workspace = true
 rc-decode-mf = { path = "../rc-decode-mf" }
 windows.workspace = true
 clap = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "env-filter",
+    "fmt",
+    "std",
+] }

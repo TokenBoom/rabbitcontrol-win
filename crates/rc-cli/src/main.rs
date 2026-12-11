@@ -15,6 +15,12 @@ use clap::Parser;
 use cmd::Cli;
 
 fn main() -> ExitCode {
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
     rc_platform_win::register_all();
 
     let cli = Cli::parse();

@@ -89,10 +89,18 @@ pub fn create_encoder_for_config(
     enc_cfg: EncoderConfig,
     priority: SessionPriority,
 ) -> Result<(Box<dyn Encoder>, &'static str)> {
+    create_encoder_for_config_on_device(rc_d3d11::SharedDevice::get().ok(), enc_cfg, priority)
+}
+
+/// 在指定 `SharedDevice` 上按统一厂商路由创建编码器（供 CLI 双显卡显式指定后端压测复用）。
+pub fn create_encoder_for_config_on_device(
+    shared: Option<Arc<rc_d3d11::SharedDevice>>,
+    enc_cfg: EncoderConfig,
+    priority: SessionPriority,
+) -> Result<(Box<dyn Encoder>, &'static str)> {
     enc_cfg.validate()?;
 
     let choice = active_encoder_backend_choice();
-    let shared = rc_d3d11::SharedDevice::get().ok();
     let hw_shared = shared
         .as_ref()
         .filter(|d| d.kind() == rc_d3d11::DeviceKind::Hardware)
@@ -125,14 +133,14 @@ pub fn create_encoder_for_config(
     for backend in candidates {
         match backend {
             BackendKind::Nvenc => {
-                if hw_shared.is_none() {
+                let Some(dev) = hw_shared.as_ref() else {
                     last_err = Some(Error::Encoder("无硬件 D3D11 设备，无法启用 NVENC".into()));
                     continue;
-                }
+                };
                 if permit.is_none() && priority == SessionPriority::PrimaryDesktop {
                     permit = budget.try_acquire(SessionPriority::PrimaryDesktop);
                 }
-                match NvencEncoder::try_new(enc_cfg) {
+                match NvencEncoder::try_new_with_device(Arc::clone(dev), enc_cfg) {
                     Ok(enc) => {
                         let guarded = GuardedEncoder::new(enc, permit.take());
                         return Ok((Box::new(guarded), backend.as_str()));

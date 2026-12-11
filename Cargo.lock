@@ -902,6 +902,7 @@ dependencies = [
  "rc-trace",
  "rc-types",
  "rc-win32core",
+ "tracing-subscriber",
  "windows 0.58.0",
 ]
 

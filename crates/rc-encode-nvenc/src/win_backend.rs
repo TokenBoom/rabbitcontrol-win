@@ -346,6 +346,13 @@ unsafe impl Send for WinNvencOps {}
 impl WinNvencOps {
     fn create(cfg: EncoderConfig) -> std::result::Result<Self, NvencErr> {
         let shared = SharedDevice::get().map_err(NvencErr::Unsupported)?;
+        Self::create_with_device(shared, cfg)
+    }
+
+    fn create_with_device(
+        shared: Arc<SharedDevice>,
+        cfg: EncoderConfig,
+    ) -> std::result::Result<Self, NvencErr> {
         if shared.adapter_info().vendor_id != rc_d3d11::VENDOR_NVIDIA {
             return Err(NvencErr::Unsupported("当前共享设备非 NVIDIA 显卡".into()));
         }
@@ -916,6 +923,16 @@ impl NvencEncoder {
     pub fn try_new(cfg: EncoderConfig) -> std::result::Result<Self, NvencErr> {
         cfg.validate().map_err(|e| NvencErr::Fatal(e.to_string()))?;
         let ops = WinNvencOps::create(cfg)?;
+        Ok(Self(NvencEngine::new(ops, cfg)))
+    }
+
+    /// 在指定的 NVIDIA D3D11 设备上创建 NVENC 原生编码器（供显式副卡基准诊断与路由层使用）。
+    pub fn try_new_with_device(
+        shared: Arc<SharedDevice>,
+        cfg: EncoderConfig,
+    ) -> std::result::Result<Self, NvencErr> {
+        cfg.validate().map_err(|e| NvencErr::Fatal(e.to_string()))?;
+        let ops = WinNvencOps::create_with_device(shared, cfg)?;
         Ok(Self(NvencEngine::new(ops, cfg)))
     }
 

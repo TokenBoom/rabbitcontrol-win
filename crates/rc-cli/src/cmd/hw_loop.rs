@@ -98,6 +98,29 @@ pub struct HwLoopOpts {
     pub texture: bool,
 }
 
+/// 按命令行显式指定的后端选择匹配厂商的硬件 D3D11 设备（供双显卡笔记本实机基准复用）。
+pub(super) fn select_benchmark_device(
+    choice: rc_encode_win::EncoderBackendChoice,
+) -> Result<std::sync::Arc<rc_d3d11::SharedDevice>, String> {
+    let primary =
+        rc_d3d11::SharedDevice::get().map_err(|err| format!("共享 D3D11 设备不可用：{err}"))?;
+    let target_vendor = match choice {
+        rc_encode_win::EncoderBackendChoice::Nvenc => Some(rc_d3d11::VENDOR_NVIDIA),
+        rc_encode_win::EncoderBackendChoice::Vpl => Some(rc_d3d11::VENDOR_INTEL),
+        rc_encode_win::EncoderBackendChoice::Amf => Some(rc_d3d11::VENDOR_AMD),
+        rc_encode_win::EncoderBackendChoice::Auto
+        | rc_encode_win::EncoderBackendChoice::MediaFoundation => None,
+    };
+    if let Some(vendor) = target_vendor {
+        if primary.adapter_info().vendor_id != vendor {
+            if let Ok(vendor_dev) = rc_d3d11::SharedDevice::create_for_vendor(vendor) {
+                return Ok(vendor_dev);
+            }
+        }
+    }
+    Ok(primary)
+}
+
 /// 运行编解码回环。全部帧解码成功、亮度色度都对得上、中途要的关键帧真的来了，才算通过。
 pub fn run(opts: HwLoopOpts) -> Result<(), String> {
     let HwLoopOpts {
@@ -115,15 +138,26 @@ pub fn run(opts: HwLoopOpts) -> Result<(), String> {
         rc_platform_win::set_encoder_backend_override(choice.choice());
     }
     rc_platform_win::register_all();
-    // 先把能力探测跑一遍：会话里的编码器按探测出来的突发上限方案建，回环也要用同一套
-    let _ = rc_platform_win::media_caps::probed_or_probe();
-    let shared =
+    // 仅在 Auto / MF 路径下预先探测能力（供 MF 突发上限方案使用）；显式原厂后端压测免跑 15s 全量探测。
+    let active_choice = rc_platform_win::active_encoder_backend_choice();
+    if matches!(
+        active_choice,
+        rc_encode_win::EncoderBackendChoice::Auto
+            | rc_encode_win::EncoderBackendChoice::MediaFoundation
+    ) {
+        let _ = rc_platform_win::media_caps::probed_or_probe();
+    }
+    let decode_shared =
         rc_d3d11::SharedDevice::get().map_err(|err| format!("共享 D3D11 设备不可用：{err}"))?;
+    let shared = select_benchmark_device(active_choice)?;
     let frames = (fps * seconds as u32).clamp(2, 600);
     println!(
-        "== 编解码回环 ==\n{width}x{height} @ {fps} fps · {frames} 帧 · {:?} 8 Mbps · 编码档 {tier:?} · 后端偏好 {:?} · {}",
+        "== 编解码回环 ==\n{width}x{height} @ {fps} fps · {frames} 帧 · {:?} 8 Mbps · 编码档 {tier:?} · 后端偏好 {:?} · GPU {} (0x{:04x}:0x{:04x}) · {}",
         codec.codec(),
-        rc_platform_win::active_encoder_backend_choice(),
+        active_choice,
+        shared.adapter_info().description,
+        shared.adapter_info().vendor_id,
+        shared.adapter_info().device_id,
         if texture {
             "合成棋盘纹理帧（每帧换相，编解码都有活干）"
         } else {
@@ -148,7 +182,8 @@ pub fn run(opts: HwLoopOpts) -> Result<(), String> {
             )
         }
         TierArg::Auto | TierArg::Hardware => {
-            let (enc, label) = rc_platform_win::create_encoder_for_config(
+            let (enc, label) = rc_platform_win::create_encoder_for_config_on_device(
+                Some(std::sync::Arc::clone(&shared)),
                 enc_cfg,
                 rc_encode_win::SessionPriority::PrimaryDesktop,
             )
@@ -287,7 +322,7 @@ pub fn run(opts: HwLoopOpts) -> Result<(), String> {
                 ));
             }
         }
-        let (actual_luma, actual_chroma) = pixels.sample(&shared, &decoded_texture)?;
+        let (actual_luma, actual_chroma) = pixels.sample(&decode_shared, &decoded_texture)?;
         let luma_ok = (actual_luma as i32 - luma as i32).abs() <= LUMA_TOLERANCE;
         let chroma_ok = (actual_chroma as i32 - 128).abs() <= CHROMA_TOLERANCE;
         if index < 3 || index == idr_at {

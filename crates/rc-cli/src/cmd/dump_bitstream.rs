@@ -88,8 +88,8 @@ pub fn run(
 
     let codec = codec_arg.codec();
     let (width, height, fps, total_frames, desc) = scenario.spec();
-    let shared =
-        rc_d3d11::SharedDevice::get().map_err(|err| format!("共享 D3D11 设备不可用：{err}"))?;
+    let active_choice = rc_platform_win::active_encoder_backend_choice();
+    let shared = super::hw_loop::select_benchmark_device(active_choice)?;
 
     let enc_cfg = EncoderConfig {
         codec,
@@ -98,12 +98,18 @@ pub fn run(
         bitrate_bps: 12_000_000,
         ..EncoderConfig::default()
     };
-    let (mut encoder, label) =
-        rc_platform_win::create_encoder_for_config(enc_cfg, SessionPriority::PrimaryDesktop)
-            .map_err(|err| format!("创建编码器失败：{err}"))?;
+    let (mut encoder, label) = rc_platform_win::create_encoder_for_config_on_device(
+        Some(std::sync::Arc::clone(&shared)),
+        enc_cfg,
+        SessionPriority::PrimaryDesktop,
+    )
+    .map_err(|err| format!("创建编码器失败：{err}"))?;
 
     println!(
-        "== dump-bitstream ==\n场景：{desc} · {codec:?} · 后端 {label} · {width}×{height}@{fps} ({total_frames} 帧)"
+        "== dump-bitstream ==\n场景：{desc} · {codec:?} · 后端 {label} · GPU {} (0x{:04x}:0x{:04x}) · {width}×{height}@{fps} ({total_frames} 帧)",
+        shared.adapter_info().description,
+        shared.adapter_info().vendor_id,
+        shared.adapter_info().device_id,
     );
 
     let mut writer = match &out_path {

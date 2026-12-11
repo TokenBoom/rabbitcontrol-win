@@ -637,8 +637,12 @@ impl VplParamPack {
             init_kb,
         };
 
+        // Intel `vpl-gpu-rt`（`hevcehw_base_task.cpp:36` / H.264 `AsyncRoutineEmulator`）在
+        // `EncodedOrder == 0 && AsyncDepth > 1` 时会强制设置 `m_bufferSize >= 1`，不仅增加整整
+        // 1 帧（16.7ms@60fps）缓冲延迟，还会令首帧返回 `MFX_ERR_MORE_DATA (-10)` 并锁住输入表面。
+        // 固定 `AsyncDepth = 1` 使 `m_bufferSize == 0`，实现真正的 0 帧额外延迟与首帧即出 syncp。
         let mut video = mfxVideoParam {
-            AsyncDepth: MAX_IN_FLIGHT as u16,
+            AsyncDepth: 1,
             IOPattern: MFX_IOPATTERN_IN_VIDEO_MEMORY,
             ..Default::default()
         };
@@ -999,13 +1003,19 @@ impl WinVplOps {
                 } else {
                     brc_env
                 };
-                chosen = Some((low_power, pack.video.mfx.FrameInfo, effective_brc, queried));
+                chosen = Some((
+                    low_power,
+                    st_init,
+                    pack.video.mfx.FrameInfo,
+                    effective_brc,
+                    queried,
+                ));
                 break;
             }
             last_err = map_vpl_status("MFXVideoENCODE_Init", st_init);
         }
 
-        let Some((chosen_low_power, frame_info, init_brc, queried)) = chosen else {
+        let Some((chosen_low_power, init_status, frame_info, init_brc, queried)) = chosen else {
             cleanup_session(&lib, loader, session);
             return Err(last_err);
         };
@@ -1026,9 +1036,14 @@ impl WinVplOps {
             fps = config.fps,
             bitrate_bps = config.bitrate_bps,
             low_power = chosen_low_power,
+            init_status,
+            queried_async_depth = queried.AsyncDepth,
+            queried_gop_ref_dist = queried.mfx.GopRefDist,
+            queried_gop_pic_size = queried.mfx.GopPicSize,
+            queried_target_kbps = queried.mfx.TargetKbps,
             brc_mult = init_brc.brc_mult,
             bs_cap_kb = bs_cap / 1024,
-            "Intel oneVPL 2-deep D3D11 zero-copy encoder initialized"
+            "Intel oneVPL 0-delay D3D11 zero-copy encoder initialized"
         );
 
         Ok(Self {
@@ -1050,6 +1065,10 @@ impl WinVplOps {
 
 impl VplOps for WinVplOps {
     type InFlightGuard = WinVplInFlightGuard;
+
+    fn max_concurrent_tasks(&self) -> usize {
+        1
+    }
 
     fn max_resolution(&self) -> Resolution {
         self.max_res

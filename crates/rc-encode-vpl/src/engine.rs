@@ -79,6 +79,15 @@ pub trait VplOps: Send {
         true
     }
 
+    /// 底层硬件会话允许的最大并发在途帧数（`1..=MAX_IN_FLIGHT`）。
+    ///
+    /// Intel `vpl-gpu-rt` 在 `AsyncDepth > 1 && EncodedOrder == 0` 时会强制开启 1 帧内部缓冲
+    /// （`hevcehw_base_task.cpp:36`），增加 16.7ms 端到端延迟并使首帧返回 `MFX_ERR_MORE_DATA`；
+    /// 因此 Windows 真实会话固定 `AsyncDepth = 1`，此处同步收敛为 `1`，避免上层管线超发触发 `DEVICE_BUSY` 掉帧。
+    fn max_concurrent_tasks(&self) -> usize {
+        MAX_IN_FLIGHT
+    }
+
     /// 本编码器声明的最大分辨率。
     fn max_resolution(&self) -> Resolution;
 
@@ -453,6 +462,12 @@ impl<O: VplOps> Encoder for VplEngine<O> {
         if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
             self.apply_pending_reconfig()?;
         }
+        let max_tasks = self.ops.max_concurrent_tasks().clamp(1, MAX_IN_FLIGHT);
+        if self.in_flight.len() >= max_tasks {
+            return Err(Error::EncoderDroppedFrame {
+                msg: format!("vpl {max_tasks}-deep in-flight queue full"),
+            });
+        }
         let Some(slot_idx) = self.alloc_free_slot() else {
             return Err(Error::EncoderDroppedFrame {
                 msg: "vpl 2-deep in-flight queue full".into(),
@@ -570,7 +585,12 @@ impl<O: VplOps> Encoder for VplEngine<O> {
     }
 
     fn wants_idle_drain_for_pending_update(&self) -> bool {
-        !self.session_poisoned && self.dynamic_bitrate_enabled && self.pending_reconfig.is_some()
+        if self.session_poisoned {
+            return false;
+        }
+        let max_tasks = self.ops.max_concurrent_tasks().clamp(1, MAX_IN_FLIGHT);
+        (self.dynamic_bitrate_enabled && self.pending_reconfig.is_some())
+            || self.in_flight.len() >= max_tasks
     }
 }
 
@@ -605,6 +625,7 @@ mod tests {
         fail_sync_err: Option<VplErr>,
         sync_timeout: bool,
         discard_calls: usize,
+        max_tasks: usize,
     }
 
     impl Drop for MockVplOps {
@@ -626,12 +647,17 @@ mod tests {
                 fail_sync_err: None,
                 sync_timeout: false,
                 discard_calls: 0,
+                max_tasks: MAX_IN_FLIGHT,
             }
         }
     }
 
     impl VplOps for MockVplOps {
         type InFlightGuard = GuardToken;
+
+        fn max_concurrent_tasks(&self) -> usize {
+            self.max_tasks
+        }
 
         fn max_resolution(&self) -> Resolution {
             Resolution::new(3840, 2160)
@@ -850,5 +876,29 @@ mod tests {
         assert_eq!(remaining_budget_us(deadline, now), 1_500);
         let past = Timestamp(deadline.0.wrapping_add(10));
         assert!(remaining_budget_us(deadline, past) < 0);
+    }
+
+    #[test]
+    fn single_task_async_depth_gates_second_submit_via_idle_drain() {
+        let guards = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut ops = MockVplOps::new(Arc::clone(&guards), log);
+        ops.max_tasks = 1;
+        let mut eng = VplEngine::new(ops, EncoderConfig::default());
+
+        assert!(!eng.wants_idle_drain_for_pending_update());
+        eng.submit_encode(1, &fake_frame(0x100, 100), true, Timestamp(50_000))
+            .unwrap();
+        assert!(eng.wants_idle_drain_for_pending_update());
+        assert!(matches!(
+            eng.submit_encode(2, &fake_frame(0x200, 200), false, Timestamp(50_000)),
+            Err(Error::EncoderDroppedFrame { .. })
+        ));
+        let (tok, res) = eng.recv_encoded(Duration::from_millis(5)).unwrap().unwrap();
+        assert_eq!(tok, 1);
+        assert!(res.is_ok());
+        assert!(!eng.wants_idle_drain_for_pending_update());
+        eng.submit_encode(2, &fake_frame(0x200, 200), false, Timestamp(50_000))
+            .unwrap();
     }
 }
