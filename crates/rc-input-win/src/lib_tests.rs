@@ -26,7 +26,7 @@ fn key_input_encodes_extended_and_up_flags() {
 #[test]
 fn wheel_multiplies_wheel_delta() {
     let flag = MOUSEEVENTF_WHEEL.0;
-    let inputs = vec![mouse_input(flag, 2 * WHEEL_DELTA, 0, 0)];
+    let inputs = [mouse_input(flag, 2 * WHEEL_DELTA, 0, 0)];
     let mi = unsafe { &inputs[0].Anonymous.mi };
     assert_eq!(mi.mouseData, 2 * WHEEL_DELTA as u32);
     assert_eq!(mi.dwFlags.0, MOUSEEVENTF_WHEEL.0);
