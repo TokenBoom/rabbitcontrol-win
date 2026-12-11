@@ -122,6 +122,7 @@ fn write_frame_atomic_report_distinguishes_success_and_zero_bytes_delivered() {
         ConcurrentPipeServer::create(&pipe_name, None, 4, 65_536).expect("create server");
 
     let stop_srv = Arc::clone(&stop);
+    let (read_done_tx, read_done_rx) = std::sync::mpsc::channel::<()>();
     let srv_thread = std::thread::spawn(move || {
         let conn = server
             .accept(&stop_srv)
@@ -145,11 +146,14 @@ fn write_frame_atomic_report_distinguishes_success_and_zero_bytes_delivered() {
             conn.write_frame_atomic_report(b"", 2_000, &[]),
             Err(AtomicWriteError::ZeroBytesDelivered(PipeError::Io(_)))
         ));
+        // 必须等客户端读完首帧再释放服务端句柄：NPFS 在服务端句柄先关闭时会丢弃未读数据（BrokenPipe）
+        let _ = read_done_rx.recv_timeout(Duration::from_secs(5));
     });
 
     let client = PersistentPipeClient::connect(&pipe_name, 2_000).expect("connect");
     let got = client.read_frame(2_000).expect("read surface-ready");
     assert_eq!(got, b"surface-ready");
+    let _ = read_done_tx.send(());
     srv_thread.join().expect("server thread join");
 }
 
