@@ -20,7 +20,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,9 @@ use windows::Win32::System::Threading::{
     POWER_REQUEST_CONTEXT_SIMPLE_STRING, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     PROCESS_POWER_THROTTLING_STATE, REASON_CONTEXT, REASON_CONTEXT_0,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, TranslateMessage, DEVICE_NOTIFY_CALLBACK, PBT_POWERSETTINGCHANGE,
@@ -87,12 +90,63 @@ const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6FE69556_704A_47A0_8F
 const MAX_WAKE_WAIT: Duration = Duration::from_secs(5);
 /// 唤醒后每 50 ms 轮询一次是否已亮屏。
 const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// 唤醒后若超过 150 ms 仍处于熄屏态，则补发一次零净位移鼠标微移打破 Modern Standby / 驱动抑制。
+const WAKE_NUDGE_DELAY: Duration = Duration::from_millis(150);
+/// `is_secure_desktop_or_locked()` 进程内无锁微缓存窗口（毫秒）。
+const SECURE_DESKTOP_CACHE_MS: u64 = 50;
 
 static DISPLAY_STATE: AtomicU8 = AtomicU8::new(0);
 static STATE_KNOWN: AtomicBool = AtomicBool::new(false);
 static STATE_WAITED: AtomicBool = AtomicBool::new(false);
 static KNOWN: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static START: OnceLock<()> = OnceLock::new();
+/// 无锁打包缓存：`(ts_ms << 2) | (valid_bit << 1) | locked_bit`。
+static SECURE_DESKTOP_CACHE: AtomicU64 = AtomicU64::new(0);
+/// 可选的跨进程唤醒微移钩子（由平台层注册，委托 Session N `desktop-helper` 在锁屏桌面唤醒屏幕）。
+static WAKE_DISPLAY_NUDGE: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// 注册熄屏唤醒微移回调（幂等；仅首次注册生效）。
+pub fn register_wake_display_nudge(callback: fn() -> bool) -> bool {
+    WAKE_DISPLAY_NUDGE.set(callback).is_ok()
+}
+
+/// 发送一次零净位移相对鼠标移动（`+1, 0` 紧跟 `-1, 0`）唤醒休眠显示器。
+///
+/// 在 Win11 部分显卡驱动 / Modern Standby 下，`(0, 0)` 移动会被 `win32k` 优化丢弃，
+/// 采用 `(+1, 0) + (-1, 0)` 可稳定触发点亮且指针净位移为 0。
+pub fn send_local_wake_mouse_nudge() {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 1,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: -1,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
 
 /// 发布最新显示器电源状态并唤醒等待首个状态的调用方。
 fn publish(state: DisplayPower) {
@@ -230,8 +284,17 @@ pub fn wake_display_if_asleep(
     }
     let bounded_wait = max_wait.min(MAX_WAKE_WAIT);
     let start = Instant::now();
+    let mut nudged = false;
     while display_is_asleep() {
-        let remaining = bounded_wait.saturating_sub(start.elapsed());
+        let elapsed = start.elapsed();
+        if !nudged && elapsed >= WAKE_NUDGE_DELAY {
+            nudged = true;
+            let handled_by_hook = WAKE_DISPLAY_NUDGE.get().is_some_and(|cb| cb());
+            if !handled_by_hook {
+                send_local_wake_mouse_nudge();
+            }
+        }
+        let remaining = bounded_wait.saturating_sub(elapsed);
         if remaining.is_zero() {
             return Err(format!("显示器唤醒超时（{} ms）", bounded_wait.as_millis()));
         }
@@ -240,8 +303,8 @@ pub fn wake_display_if_asleep(
     Ok(Some(guard))
 }
 
-/// 当前会话是否处于锁屏（UAC 安全桌面同样算锁屏）。
-pub fn screen_is_locked() -> bool {
+/// 仅查询 WTS 会话锁屏标志（兼容部分 Win11 锁屏仍允许打开 `Default` 桌面的场景）。
+fn wts_session_locked() -> bool {
     unsafe {
         let mut buffer = PWSTR::null();
         let mut bytes = 0u32;
@@ -264,6 +327,49 @@ pub fn screen_is_locked() -> bool {
         WTSFreeMemory(buffer.0.cast());
         locked
     }
+}
+
+/// 权威判定当前会话是否处于锁屏或 UAC 安全桌面（`Winlogon` / 屏保）。
+///
+/// 结合 `WTSSessionInfoEx(WTS_SESSIONSTATE_LOCK)` 与 [`crate::desktop::input_desktop_is_not_default`]，
+/// 同时覆盖 Win11 26300 WTS 锁屏与 UAC 安全桌面（普通用户态与 `LocalSystem` 均可用，绝不调
+/// `WTSQueryUserToken`），并内置 50 ms 无锁原子微缓存降低多模块轮询 RPC 开销。
+pub fn is_secure_desktop_or_locked() -> bool {
+    let now_ms = crate::host_time_us() / 1_000;
+    let packed = SECURE_DESKTOP_CACHE.load(Ordering::Acquire);
+    let valid = (packed & 0b10) != 0;
+    if valid {
+        let ts_ms = packed >> 2;
+        if now_ms.saturating_sub(ts_ms) < SECURE_DESKTOP_CACHE_MS {
+            return (packed & 0b01) != 0;
+        }
+    }
+    let locked = wts_session_locked() || crate::desktop::input_desktop_is_not_default();
+    let next = (now_ms << 2) | 0b10 | u64::from(locked);
+    // CAS 仅在缓存无效或当前采样时间戳不早于已写入缓存时更新，避免乱序旧值覆盖新状态。
+    let mut prev = packed;
+    loop {
+        let prev_valid = (prev & 0b10) != 0;
+        let prev_ts_ms = prev >> 2;
+        if prev_valid && now_ms < prev_ts_ms {
+            break;
+        }
+        match SECURE_DESKTOP_CACHE.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
+    locked
+}
+
+/// 当前会话是否处于锁屏或 UAC 安全桌面（统一委托至 [`is_secure_desktop_or_locked`]）。
+pub fn screen_is_locked() -> bool {
+    is_secure_desktop_or_locked()
 }
 
 /// 锁定当前会话的桌面（控制端「锁定远端屏幕」）。

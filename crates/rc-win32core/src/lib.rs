@@ -37,6 +37,7 @@
 pub mod auth_win;
 mod com;
 pub mod cursor;
+pub mod desktop;
 pub mod image;
 pub mod keyboard;
 pub mod mf;
@@ -45,15 +46,17 @@ pub mod net_monitor;
 pub mod power;
 pub mod privacy_curtain;
 mod qos;
+pub mod sas;
 pub mod sysinfo;
 pub mod thread;
 pub mod timer;
+pub mod token;
 
 pub use com::ApartmentModel;
 pub use com::ComApartment;
 pub use power::{
-    display_is_asleep, lock_workstation, screen_is_locked, wake_display_if_asleep, PowerRequest,
-    PowerThrottlingGuard,
+    display_is_asleep, is_secure_desktop_or_locked, lock_workstation, register_wake_display_nudge,
+    screen_is_locked, wake_display_if_asleep, PowerRequest, PowerThrottlingGuard,
 };
 pub use qos::{promote_current_thread_audio, promote_current_thread_qos};
 pub use thread::{per_call_ms, thread_cpu_time, ThreadWork};

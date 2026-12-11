@@ -24,11 +24,12 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, IsWindow, PostMessageW, RegisterClassW, SetWindowDisplayAffinity,
-    SetWindowPos, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, MSG, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetSystemMetrics, IsWindow, PostMessageW, RegisterClassW, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowPos, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    LWA_ALPHA, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const CURTAIN_CLASS: &str = "RabbitControlPrivacyCurtainWindow";
@@ -112,6 +113,9 @@ pub fn set_privacy_curtain(
         clear_privacy_curtain();
         return Ok(());
     }
+    if crate::power::is_secure_desktop_or_locked() {
+        return Err("当前处于锁屏或 UAC 安全桌面，防窥隐私幕布暂不可开启".to_string());
+    }
     let decoded = if normalized == "privacy" && preset == "custom" {
         custom_image_bytes.and_then(crate::image::decode_image_to_pbgra)
     } else {
@@ -138,8 +142,14 @@ pub fn set_privacy_curtain(
     Ok(())
 }
 
+fn lifecycle_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// 关闭并销毁被控端全部物理防窥隐私幕布（幂等）。
 pub fn clear_privacy_curtain() {
+    let _lifecycle = lifecycle_lock().lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut visual = visual_store().lock().unwrap_or_else(|e| e.into_inner());
         *visual = CurtainVisual::default();
@@ -163,14 +173,19 @@ pub fn clear_privacy_curtain() {
 }
 
 fn ensure_curtain_window() -> Result<isize, String> {
-    let mut slot = controller_store().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ctrl) = slot.as_ref() {
-        let hwnd = HWND(ctrl.hwnd_raw as *mut core::ffi::c_void);
-        if unsafe { IsWindow(hwnd).as_bool() } {
-            return Ok(ctrl.hwnd_raw);
+    // 锁顺序严格单向：lifecycle_lock -> controller_store；WM_DESTROY 仅触碰 controller_store，
+    // 创建线程等待 ready 期间不持有 controller_store，彻底杜绝初始化失败 DestroyWindow 的 AB-BA 死锁。
+    let _lifecycle = lifecycle_lock().lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut slot = controller_store().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ctrl) = slot.as_ref() {
+            let hwnd = HWND(ctrl.hwnd_raw as *mut core::ffi::c_void);
+            if unsafe { IsWindow(hwnd).as_bool() } {
+                return Ok(ctrl.hwnd_raw);
+            }
+            // 既有窗口已意外销毁时清空陈旧句柄并重建，避免后续配置投递失效
+            *slot = None;
         }
-        // 既有窗口已意外销毁时清空陈旧句柄并重建，避免后续配置投递失效
-        *slot = None;
     }
     let (tx, rx) = mpsc::channel::<Result<isize, String>>();
     std::thread::Builder::new()
@@ -181,6 +196,7 @@ fn ensure_curtain_window() -> Result<isize, String> {
     let hwnd_raw = rx
         .recv()
         .map_err(|_| "隐私幕布窗口初始化意外中断".to_string())??;
+    let mut slot = controller_store().lock().unwrap_or_else(|e| e.into_inner());
     *slot = Some(CurtainController { hwnd_raw });
     Ok(hwnd_raw)
 }
@@ -209,7 +225,7 @@ fn run_curtain_thread(ready: mpsc::Sender<Result<isize, String>>) {
         .collect();
     let hwnd = match unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
             PCWSTR(class_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_POPUP,
@@ -233,6 +249,15 @@ fn run_curtain_thread(ready: mpsc::Sender<Result<isize, String>>) {
             return;
         }
     };
+
+    // WS_EX_LAYERED 窗口初始 alpha 为 0（完全透明），必须立即设定为不透明 255 遮挡物理屏
+    if unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) }.is_err() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        let _ = ready.send(Err("设置防窥隐私幕布不透明度失败".to_string()));
+        return;
+    }
 
     // 关键门控：仅当 DWM 确认从抓屏中剔除该遮罩窗时才允许展示，绝不遮黑远程画面
     if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
