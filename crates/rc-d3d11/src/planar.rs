@@ -197,12 +197,17 @@ impl PlanarTextureRing {
     /// 取下一个目标纹理对，尺寸变化时重建整套（含 UV 同伴登记）。
     pub fn next_target(&mut self, width: u32, height: u32) -> Result<PlanarPair, String> {
         if self.ring.is_empty() || self.size != (width, height) {
-            if !self.ring.is_empty() {
+            let had_old = !self.ring.is_empty();
+            if had_old {
                 if let Some(hook) = self.before_rebuild.as_mut() {
                     hook(&self.ring);
                 }
             }
             self.drop_ring();
+            if had_old {
+                // 旧环纹理对仍可能被渲染器的 SRV 缓存钉住：通知渲染器按世代清缓存。
+                crate::bump_decoder_epoch();
+            }
             let fresh = (0..PLANAR_RING_LEN)
                 .map(|_| create_planar_pair(&self.shared, width, height))
                 .collect::<Result<Vec<_>, String>>()?;
