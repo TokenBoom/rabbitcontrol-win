@@ -62,7 +62,7 @@ Filename: "{app}\rabbitcontrol.exe"; Flags: nowait postinstall; Check: IsAutoUpd
 [UninstallRun]
 Filename: "{sys}\net.exe"; Parameters: "stop RabbitControlDaemon"; Flags: runhidden waituntilterminated; RunOnceId: "StopDaemon"
 Filename: "{app}\rc-daemon.exe"; Parameters: "teardown"; Flags: runhidden waituntilterminated; RunOnceId: "TeardownDaemon"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM rabbitcontrol-win.exe /IM rc-host-agent.exe /IM rabbitcontrol.exe /IM rc-daemon.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillRunningProcesses"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM rabbitcontrol-win.exe /IM rc-host-agent.exe /IM rabbitcontrol.exe /IM rc-daemon.exe /IM rc-cli.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillRunningProcesses"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\Update"
