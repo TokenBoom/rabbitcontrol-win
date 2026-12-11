@@ -489,7 +489,7 @@ fn frame_kind(frame: &EncodedFrame) -> &'static str {
 }
 
 /// 取解码帧的纹理（借用，不接管引用计数）。
-fn texture_of(frame: &rc_decode::DecodedFrame) -> Result<ID3D11Texture2D, String> {
+pub(super) fn texture_of(frame: &rc_decode::DecodedFrame) -> Result<ID3D11Texture2D, String> {
     let rc_capture::FrameTexture::D3D11(raw) = frame.texture else {
         return Err("解码帧不是 D3D11 纹理".to_string());
     };

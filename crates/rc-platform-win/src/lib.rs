@@ -319,8 +319,8 @@ impl PlatformMediaProvider for WinMediaProvider {
     }
 
     fn create_decoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>, &'static str)> {
-        // TODO(D5): 偏好接设置项；目前恒为 Auto。
-        decoder_factory::create_decoder_via_factory(cfg, decoder_factory::DecoderPreference::Auto)
+        // 偏好来自环境变量 RC_DECODER（缺省 Auto = 只选 MF）；TODO(D5): 接设置项。
+        decoder_factory::create_decoder_via_factory(cfg, decoder_factory::preference_from_env())
     }
 
     /// 建连热路径会调：只读探测好的结果，探测没做完就当不支持（不在这里等探测）。

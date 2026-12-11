@@ -3,6 +3,8 @@
 mod auth_probe;
 mod capture_probe;
 mod conv_bench;
+mod decode_selftest;
+mod decode_selftest_logic;
 mod dump_bitstream;
 mod hw_loop;
 mod loopback;
@@ -103,6 +105,41 @@ pub enum Command {
         /// 用每帧换相的棋盘纹理（编解码都有活干，能量出这一档是真走显卡还是走 CPU）。
         #[arg(long, default_value_t = false)]
         texture: bool,
+    },
+    /// 解码自检：合成运动画面 → 硬编 → NVDEC / MF 解码 → 读回算 PSNR，并输出 A/B 对照。
+    DecodeSelftest {
+        /// 码流类型。
+        #[arg(long, value_enum, default_value_t = hw_loop::CodecArg::Hevc)]
+        codec: hw_loop::CodecArg,
+        /// 起始分辨率（宽x高）。
+        #[arg(long, default_value = "1920x1080", value_parser = decode_selftest_logic::parse_size)]
+        size: (u32, u32),
+        /// 起始档帧数。
+        #[arg(long, default_value_t = 300)]
+        frames: u32,
+        /// 待测解码后端。
+        #[arg(long, value_enum, default_value_t = decode_selftest::BackendArg::Both)]
+        backend: decode_selftest::BackendArg,
+        /// 把结果以 JSON 写到该路径。
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// Y 平面 PSNR 门槛（dB）。
+        #[arg(long, default_value_t = 30.0)]
+        min_psnr: f64,
+        /// 中途换分辨率（默认 1280x720，重新送 IDR），覆盖序列回调重建路径。
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "1280x720",
+            value_parser = decode_selftest_logic::parse_size
+        )]
+        resize: Option<(u32, u32)>,
+        /// 编码后端覆盖（省略时遵循 RC_ENCODER 环境变量或自动路由）。
+        #[arg(long, value_enum)]
+        encoder: Option<EncoderArg>,
+        /// 第 1 个输入未立即产出输出时按失败处理（默认只报告）。
+        #[arg(long, default_value_t = false)]
+        strict_latency: bool,
     },
     /// 导出编码码流并执行全量跨端（macOS VideoToolbox M1–M7）兼容性审查。
     DumpBitstream {
@@ -235,6 +272,27 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             texture,
         })
         .map(|()| ExitCode::SUCCESS),
+        Command::DecodeSelftest {
+            codec,
+            size,
+            frames,
+            backend,
+            json,
+            min_psnr,
+            resize,
+            encoder,
+            strict_latency,
+        } => decode_selftest::run(decode_selftest::SelftestOpts {
+            codec,
+            size,
+            frames,
+            backend,
+            json,
+            min_psnr,
+            resize,
+            encoder,
+            strict_latency,
+        }),
         Command::DumpBitstream {
             codec,
             encoder,

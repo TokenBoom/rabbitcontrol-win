@@ -13,19 +13,83 @@ fn assert_mf_last_once(v: &[DecoderBackendKind]) {
 }
 
 #[test]
-fn vendor_routing_auto_and_native() {
+fn vendor_routing_native() {
+    let pref = DecoderPreference::Native;
     for codec in CODECS {
-        for pref in [DecoderPreference::Auto, DecoderPreference::Native] {
+        assert_eq!(
+            route_candidates(0x10DE, codec, pref),
+            vec![Nvdec, MfHardware]
+        );
+        assert_eq!(route_candidates(0x8086, codec, pref), vec![Vpl, MfHardware]);
+        assert_eq!(route_candidates(0x1002, codec, pref), vec![Amf, MfHardware]);
+        assert_eq!(route_candidates(0x1414, codec, pref), vec![MfHardware]);
+        assert_eq!(route_candidates(0, codec, pref), vec![MfHardware]);
+    }
+}
+
+/// D5 之前 Auto 保持只选 MF（默认行为不变）。
+#[test]
+fn auto_stays_mf_only_until_d5() {
+    for codec in CODECS {
+        for v in [0x10DE, 0x8086, 0x1002, 0, 0x1234] {
             assert_eq!(
-                route_candidates(0x10DE, codec, pref),
-                vec![Nvdec, MfHardware]
+                route_candidates(v, codec, DecoderPreference::Auto),
+                vec![MfHardware]
             );
-            assert_eq!(route_candidates(0x8086, codec, pref), vec![Vpl, MfHardware]);
-            assert_eq!(route_candidates(0x1002, codec, pref), vec![Amf, MfHardware]);
-            assert_eq!(route_candidates(0x1414, codec, pref), vec![MfHardware]);
-            assert_eq!(route_candidates(0, codec, pref), vec![MfHardware]);
         }
     }
+}
+
+#[test]
+fn parse_preference_values() {
+    use DecoderPreference::*;
+    assert_eq!(parse_preference(None), (Auto, false));
+    assert_eq!(parse_preference(Some("auto")), (Auto, false));
+    assert_eq!(parse_preference(Some("native")), (Native, false));
+    assert_eq!(parse_preference(Some(" NATIVE ")), (Native, false));
+    assert_eq!(parse_preference(Some("Mf")), (Mf, false));
+    assert_eq!(parse_preference(Some("nvdec")), (Auto, true));
+    assert_eq!(parse_preference(Some("")), (Auto, true));
+}
+
+fn dec_err(msg: &str) -> Error {
+    Error::Decoder(msg.into())
+}
+
+#[test]
+fn try_candidates_falls_back_to_next_on_failure() {
+    let mut tried = Vec::new();
+    let out = try_candidates(&[Nvdec, MfHardware], |k| {
+        tried.push(k);
+        match k {
+            Nvdec => Err(dec_err("unsupported")),
+            _ => Ok(7u32),
+        }
+    });
+    assert_eq!(out.unwrap(), (7, "mediafoundation"));
+    assert_eq!(tried, vec![Nvdec, MfHardware]);
+}
+
+#[test]
+fn try_candidates_first_success_wins_and_stops() {
+    let mut tried = Vec::new();
+    let out = try_candidates(&[Nvdec, MfHardware], |k| {
+        tried.push(k);
+        Ok(1u32)
+    });
+    assert_eq!(out.unwrap().1, "nvdec");
+    assert_eq!(tried, vec![Nvdec]);
+}
+
+#[test]
+fn try_candidates_all_fail_returns_last_error() {
+    let out: Result<(u32, &str)> = try_candidates(&[Nvdec, MfHardware], |k| match k {
+        Nvdec => Err(dec_err("a")),
+        _ => Err(dec_err("b")),
+    });
+    assert!(format!("{:?}", out.unwrap_err()).contains('b'));
+    let empty: Result<(u32, &str)> = try_candidates(&[], |_| Ok(0));
+    assert!(empty.is_err());
 }
 
 #[test]
@@ -75,9 +139,10 @@ fn reentrant_no_shared_state() {
 
 #[test]
 fn unimplemented_backends_skipped() {
-    let routed = route_candidates(0x10DE, rc_encode::Codec::H264, DecoderPreference::Auto);
+    // Vpl / Amf 未实装；Nvdec 取决于本机是否装有 NVIDIA 驱动，不在此断言。
+    let routed = route_candidates(0x8086, rc_encode::Codec::H264, DecoderPreference::Native);
     assert_eq!(select_available(&routed, implemented), vec![MfHardware]);
-    assert!(!implemented(Nvdec) && !implemented(Vpl) && !implemented(Amf));
+    assert!(!implemented(Vpl) && !implemented(Amf));
     assert!(implemented(MfHardware));
 }
 

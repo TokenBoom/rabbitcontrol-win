@@ -1,0 +1,371 @@
+//! `decode-selftest` 的纯逻辑部分：只依赖 std，不碰 Windows API，
+//! 因此可以在任意平台上单独编译并跑单测（见 `decode_selftest_logic_tests.rs`）。
+//!
+//! 包含：合成运动画面、PSNR、序号匹配、百分位统计、尺寸参数解析、JSON 报告。
+
+use std::fmt::Write as _;
+use std::ops::Range;
+
+/// 解析 `1920x1080`（也接受大写 `X`）。宽高必须为正偶数。
+pub fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    let (w, h) = text
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("尺寸应为 宽x高（如 1920x1080），收到 {text:?}"))?;
+    let w: u32 = w.trim().parse().map_err(|_| format!("宽不是整数：{w:?}"))?;
+    let h: u32 = h.trim().parse().map_err(|_| format!("高不是整数：{h:?}"))?;
+    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) || w > 8192 || h > 8192 {
+        return Err(format!("宽高必须是 2..=8192 的偶数，收到 {w}x{h}"));
+    }
+    Ok((w, h))
+}
+
+/// 合成帧亮度平面（`width*height` 字节，值域 16..=235）：
+/// 随帧号滚动的斜向渐变 + 一个沿对角线移动、带竖条纹的色块。
+/// 相邻帧差异明显，便于用 PSNR 判定输出对应哪个输入。
+pub fn synth_y(width: u32, height: u32, index: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let side = (w.min(h) / 6).max(16);
+    let (rw, rh) = (w.saturating_sub(side).max(1), h.saturating_sub(side).max(1));
+    let bx = (index as usize * 9) % rw;
+    let by = (index as usize * 5) % rh;
+    let mut y = vec![0u8; w * h];
+    for row in 0..h {
+        for col in 0..w {
+            let grad = (col * 219 / w + row * 219 / h) / 2;
+            let mut v = 16 + (grad + index as usize * 2) % 220;
+            if col >= bx && col < bx + side && row >= by && row < by + side {
+                v = if ((col - bx) / 8).is_multiple_of(2) {
+                    235
+                } else {
+                    60
+                };
+            }
+            y[row * w + col] = v as u8;
+        }
+    }
+    y
+}
+
+/// 合成帧色度平面（NV12 交错 UV，`width*height/2` 字节，行距 = `width`）。
+pub fn synth_uv(width: u32, height: u32, index: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let mut uv = vec![0u8; w * ch];
+    for row in 0..ch {
+        for col in 0..cw {
+            uv[row * w + col * 2] = (96 + (col * 64 / cw + index as usize) % 64) as u8;
+            uv[row * w + col * 2 + 1] = (96 + (row * 64 / ch + index as usize * 2) % 64) as u8;
+        }
+    }
+    uv
+}
+
+/// 完整 NV12 帧（Y 平面后紧接交错 UV 平面，行距 = `width`）。
+pub fn synth_nv12(width: u32, height: u32, index: u32) -> Vec<u8> {
+    let mut frame = synth_y(width, height, index);
+    frame.extend_from_slice(&synth_uv(width, height, index));
+    frame
+}
+
+/// PSNR 上限（两平面完全一致时返回）。
+pub const PSNR_MAX: f64 = 99.0;
+
+/// 两块 8bit 数据的 PSNR（dB）。长度不等或为空返回 0；完全一致返回 [`PSNR_MAX`]。
+pub fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let sse: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| {
+            let d = i64::from(x) - i64::from(y);
+            (d * d) as u64
+        })
+        .sum();
+    if sse == 0 {
+        return PSNR_MAX;
+    }
+    let mse = sse as f64 / a.len() as f64;
+    (10.0 * (255.0f64 * 255.0 / mse).log10()).min(PSNR_MAX)
+}
+
+/// 第 `expected` 个输出应与哪些已送入的输入比对：`expected ± radius`，且不超过已送入数 `fed`。
+pub fn match_window(expected: usize, fed: usize, radius: usize) -> Range<usize> {
+    let lo = expected.saturating_sub(radius);
+    let hi = (expected + radius + 1).min(fed);
+    if lo >= hi {
+        0..0
+    } else {
+        lo..hi
+    }
+}
+
+/// 在候选 `(输入序号, PSNR)` 里挑最接近的输入序号。
+/// 期望序号的 PSNR 只要不比最高者低 0.01 dB 就视为最佳（平局偏向期望）。
+pub fn pick_best(expected: usize, candidates: &[(usize, f64)]) -> Option<usize> {
+    let best = candidates
+        .iter()
+        .copied()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+    let expected_psnr = candidates.iter().find(|c| c.0 == expected).map(|c| c.1);
+    match expected_psnr {
+        Some(p) if p >= best.1 - 0.01 => Some(expected),
+        _ => Some(best.0),
+    }
+}
+
+/// 一组耗时样本（µs）的分位统计。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Percentiles {
+    /// 中位数。
+    pub p50: u64,
+    /// 95 分位。
+    pub p95: u64,
+    /// 99 分位。
+    pub p99: u64,
+    /// 最大值。
+    pub max: u64,
+}
+
+/// 最近秩法分位数；空样本全 0。会就地排序。
+pub fn percentiles(samples: &mut [u64]) -> Percentiles {
+    if samples.is_empty() {
+        return Percentiles::default();
+    }
+    samples.sort_unstable();
+    let n = samples.len();
+    let at = |p: usize| samples[(n * p).div_ceil(100).max(1) - 1];
+    Percentiles {
+        p50: at(50),
+        p95: at(95),
+        p99: at(99),
+        max: samples[n - 1],
+    }
+}
+
+/// 单个解码后端的自检结果。
+#[derive(Debug, Clone, Default)]
+pub struct BackendReport {
+    /// 后端名（`nvdec` / `mf`）。
+    pub name: String,
+    /// 解码器自述（MF 的 MFT 名等）。
+    pub detail: String,
+    /// 未能创建时的原因（此时其余统计无意义）。
+    pub skipped: Option<String>,
+    /// 送入的码流包数。
+    pub inputs: u32,
+    /// 产出的画面数。
+    pub outputs: u32,
+    /// 返回 `Nothing` 的次数。
+    pub nothing: u32,
+    /// 返回 `NeedKeyframe` 的次数。
+    pub need_keyframe: u32,
+    /// 第 1 个输入是否立即产出输出（零显示延迟）。
+    pub first_immediate: bool,
+    /// 每帧 `decode()` 调用耗时（µs）。
+    pub decode_us: Percentiles,
+    /// Y 平面 PSNR 最小值 / 平均值（dB）。
+    pub psnr_min: f64,
+    /// Y 平面 PSNR 平均值（dB）。
+    pub psnr_avg: f64,
+    /// UV 平面 PSNR 最小值（dB，仅供参考，不参与判定）。
+    pub uv_psnr_min: f64,
+    /// 输出序号与输入序号不一致的帧数。
+    pub order_errors: u32,
+    /// 输出尺寸与期望不符的帧数。
+    pub size_errors: u32,
+    /// `--resize` 后（第二档分辨率）产出的画面数。
+    pub outputs_after_resize: u32,
+    /// 失败原因（空 = 通过）。
+    pub failures: Vec<String>,
+}
+
+impl BackendReport {
+    /// 是否通过（被跳过不算通过也不算失败，由调用方单独处理）。
+    pub fn passed(&self) -> bool {
+        self.skipped.is_none() && self.failures.is_empty()
+    }
+
+    /// 丢弃数 = 输入 − 输出。
+    pub fn dropped(&self) -> u32 {
+        self.inputs.saturating_sub(self.outputs)
+    }
+}
+
+/// 整次自检的汇总（用于 JSON 输出）。
+#[derive(Debug, Clone, Default)]
+pub struct FullReport {
+    /// 码流类型名。
+    pub codec: String,
+    /// 起始尺寸。
+    pub size: (u32, u32),
+    /// 每档帧数（起始档）。
+    pub frames: u32,
+    /// `--resize` 目标尺寸。
+    pub resize: Option<(u32, u32)>,
+    /// PSNR 门槛。
+    pub min_psnr: f64,
+    /// 编码后端标签。
+    pub encoder: String,
+    /// 各后端结果。
+    pub backends: Vec<BackendReport>,
+}
+
+fn json_str(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_f64(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:.3}")
+    } else {
+        "null".to_string()
+    }
+}
+
+impl BackendReport {
+    fn to_json(&self) -> String {
+        let skipped = self.skipped.as_deref().map_or("null".to_string(), json_str);
+        let failures = self
+            .failures
+            .iter()
+            .map(|f| json_str(f))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"name\":{},\"detail\":{},\"skipped\":{},\"passed\":{},\"inputs\":{},\"outputs\":{},\
+             \"dropped\":{},\"nothing\":{},\"need_keyframe\":{},\"first_immediate\":{},\
+             \"decode_us\":{{\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}},\
+             \"psnr_y_min\":{},\"psnr_y_avg\":{},\"psnr_uv_min\":{},\"order_errors\":{},\
+             \"size_errors\":{},\"outputs_after_resize\":{},\"failures\":[{}]}}",
+            json_str(&self.name),
+            json_str(&self.detail),
+            skipped,
+            self.passed(),
+            self.inputs,
+            self.outputs,
+            self.dropped(),
+            self.nothing,
+            self.need_keyframe,
+            self.first_immediate,
+            self.decode_us.p50,
+            self.decode_us.p95,
+            self.decode_us.p99,
+            self.decode_us.max,
+            json_f64(self.psnr_min),
+            json_f64(self.psnr_avg),
+            json_f64(self.uv_psnr_min),
+            self.order_errors,
+            self.size_errors,
+            self.outputs_after_resize,
+            failures,
+        )
+    }
+}
+
+impl FullReport {
+    /// 序列化为 JSON 文本。
+    pub fn to_json(&self) -> String {
+        let resize = self
+            .resize
+            .map_or("null".to_string(), |(w, h)| format!("[{w},{h}]"));
+        let backends = self
+            .backends
+            .iter()
+            .map(BackendReport::to_json)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"codec\":{},\"size\":[{},{}],\"frames\":{},\"resize\":{},\"min_psnr\":{},\
+             \"encoder\":{},\"backends\":[{}]}}",
+            json_str(&self.codec),
+            self.size.0,
+            self.size.1,
+            self.frames,
+            resize,
+            json_f64(self.min_psnr),
+            json_str(&self.encoder),
+            backends,
+        )
+    }
+
+    /// 人类可读的对照表（每个后端一列）。
+    pub fn to_table(&self) -> String {
+        let mut out = String::new();
+        let _ = write!(out, "{:<26}", "指标");
+        for b in &self.backends {
+            let _ = write!(out, "{:>22}", b.name);
+        }
+        out.push('\n');
+        let row = |out: &mut String, label: &str, f: &dyn Fn(&BackendReport) -> String| {
+            let _ = write!(out, "{label:<26}");
+            for b in &self.backends {
+                let cell = if b.skipped.is_some() {
+                    "—".to_string()
+                } else {
+                    f(b)
+                };
+                let _ = write!(out, "{cell:>22}");
+            }
+            out.push('\n');
+        };
+        row(&mut out, "输入 / 输出 / 丢弃", &|b| {
+            format!("{}/{}/{}", b.inputs, b.outputs, b.dropped())
+        });
+        row(&mut out, "首帧立即产出", &|b| {
+            if b.first_immediate { "是" } else { "否" }.to_string()
+        });
+        row(&mut out, "decode µs p50", &|b| b.decode_us.p50.to_string());
+        row(&mut out, "decode µs p95", &|b| b.decode_us.p95.to_string());
+        row(&mut out, "decode µs p99", &|b| b.decode_us.p99.to_string());
+        row(&mut out, "decode µs max", &|b| b.decode_us.max.to_string());
+        row(&mut out, "PSNR-Y 最小 dB", &|b| {
+            format!("{:.2}", b.psnr_min)
+        });
+        row(&mut out, "PSNR-Y 平均 dB", &|b| {
+            format!("{:.2}", b.psnr_avg)
+        });
+        row(&mut out, "PSNR-UV 最小 dB", &|b| {
+            format!("{:.2}", b.uv_psnr_min)
+        });
+        row(&mut out, "顺序错 / 尺寸错", &|b| {
+            format!("{}/{}", b.order_errors, b.size_errors)
+        });
+        row(&mut out, "resize 后产出", &|b| {
+            b.outputs_after_resize.to_string()
+        });
+        row(&mut out, "结果", &|b| {
+            if b.passed() { "通过" } else { "失败" }.to_string()
+        });
+        for b in &self.backends {
+            if let Some(reason) = &b.skipped {
+                let _ = writeln!(out, "[{}] 跳过：{reason}", b.name);
+            }
+            for f in &b.failures {
+                let _ = writeln!(out, "[{}] 失败：{f}", b.name);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+#[path = "decode_selftest_logic_tests.rs"]
+mod tests;

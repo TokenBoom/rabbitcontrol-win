@@ -25,6 +25,7 @@ rc-encode-mf = { path = "../rc-encode-mf" }
 rc-pipeline.workspace = true
 rc-trace.workspace = true
 rc-decode-mf = { path = "../rc-decode-mf" }
+rc-decode-nvdec = { path = "../rc-decode-nvdec" }
 windows.workspace = true
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = [

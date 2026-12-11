@@ -1,7 +1,14 @@
 //! 解码器工厂：按渲染适配器 VendorId 与用户偏好路由解码后端（方案 §3.1）。
 //!
-//! 当前阶段只有 Media Foundation 后端；原厂后端（NVDEC / VPL / AMF）由后续任务卡实装，
-//! 工厂遇到未实现后端直接跳过，因此行为与改造前完全等价。
+//! 已实装：Media Foundation（兜底）与 NVIDIA NVDEC（`rc-decode-nvdec`，需 `Native` 偏好才启用）；
+//! VPL / AMF 由后续任务卡实装，工厂遇到未实现后端直接跳过。
+//!
+//! **默认策略**：在 A/B 数据证明 NVDEC 更优之前，`DecoderPreference::Auto` 只选 MF（行为不变），
+//! `Native` 才启用原厂后端。偏好来自环境变量 `RC_DECODER=auto|native|mf`（见 [`preference_from_env`]）。
+//!
+//! **能力探测一致性（方案 §3.1）**：`media_caps` 目前以 MF 为准上报解码能力，Auto 默认 MF 时一致。
+//! 启用 Auto→原厂之前必须把原厂能力并入 `probe_decode`，并保证所选后端能力上限 ≥ 上报 caps。
+//! TODO(D5): 原厂能力并入 `probe_decode` 后才可让 Auto 路由到原厂。
 //!
 //! 约束：工厂可重入，**无 static / 会话级缓存、不持锁**。core 会在会话中途
 //! （`codec_swap`）重新调用 `create_decoder`，每次都必须重新取适配器信息并重新路由。
@@ -17,8 +24,7 @@ const VENDOR_AMD: u32 = 0x1002;
 /// 解码后端种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DecoderBackendKind {
-    /// NVIDIA NVDEC（后续任务卡实装）。
-    #[allow(dead_code)]
+    /// NVIDIA NVDEC。
     Nvdec,
     /// Intel VPL（后续任务卡实装）。
     #[allow(dead_code)]
@@ -42,11 +48,9 @@ impl DecoderBackendKind {
 }
 
 /// 用户解码后端偏好。
-// TODO(D5): Native / Mf 由设置项接线后才会在非测试构建里被构造。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum DecoderPreference {
-    /// 自动：原厂在前，MF 兜底。
+    /// 自动。当前（A/B 数据证明前）等价于只选 MF，见 [`route_candidates`]。
     #[default]
     Auto,
     /// 优先原厂，MF 兜底。
@@ -55,14 +59,44 @@ pub(crate) enum DecoderPreference {
     Mf,
 }
 
+/// 环境变量名。
+const ENV_DECODER: &str = "RC_DECODER";
+
+/// 解析偏好字符串（大小写不敏感，忽略首尾空白）。返回 `(偏好, 是否非法)`：
+/// 未设置（`None`）= Auto；非法值 = Auto 且标记非法，由调用方 warn。
+pub(crate) fn parse_preference(raw: Option<&str>) -> (DecoderPreference, bool) {
+    let Some(raw) = raw else {
+        return (DecoderPreference::Auto, false);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => (DecoderPreference::Auto, false),
+        "native" => (DecoderPreference::Native, false),
+        "mf" => (DecoderPreference::Mf, false),
+        _ => (DecoderPreference::Auto, true),
+    }
+}
+
+/// 读取 `RC_DECODER`（每次调用都读，不缓存）。
+pub(crate) fn preference_from_env() -> DecoderPreference {
+    let raw = std::env::var(ENV_DECODER).ok();
+    let (pref, invalid) = parse_preference(raw.as_deref());
+    if invalid {
+        tracing::warn!(value = ?raw, "RC_DECODER 取值非法（应为 auto|native|mf），按 auto 处理");
+    }
+    pref
+}
+
 /// 纯路由函数：给出按优先级排序的候选后端，`MfHardware` 恒在最后且仅出现一次。
+///
+/// 仅 `Native` 启用原厂后端；`Auto` 在 D5 能力并入前与 `Mf` 同样只返回 MF。
 pub(crate) fn route_candidates(
     vendor_id: u32,
     _codec: rc_encode::Codec,
     pref: DecoderPreference,
 ) -> Vec<DecoderBackendKind> {
     let mut out = Vec::with_capacity(2);
-    if pref != DecoderPreference::Mf {
+    // TODO(D5): 原厂能力并入 probe_decode 后，Auto 才可改为 `pref != Mf`。
+    if pref == DecoderPreference::Native {
         match vendor_id {
             VENDOR_NVIDIA => out.push(DecoderBackendKind::Nvdec),
             VENDOR_INTEL => out.push(DecoderBackendKind::Vpl),
@@ -74,9 +108,13 @@ pub(crate) fn route_candidates(
     out
 }
 
-/// 该后端当前是否已实装。原厂后端尚未实现，一律 false。
+/// 该后端当前是否已实装且本机可用。VPL / AMF 尚未实现。
 fn implemented(kind: DecoderBackendKind) -> bool {
-    matches!(kind, DecoderBackendKind::MfHardware)
+    match kind {
+        DecoderBackendKind::MfHardware => true,
+        DecoderBackendKind::Nvdec => rc_decode_nvdec::is_available(),
+        DecoderBackendKind::Vpl | DecoderBackendKind::Amf => false,
+    }
 }
 
 /// 从候选里滤出已实装的后端（保持顺序）；纯函数，便于测试。
@@ -113,9 +151,41 @@ fn create_mf(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
     Ok(Box::new(dec))
 }
 
+fn create_nvdec(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
+    // probe 判定 unsupported（codec 不支持 / LUID 不匹配 / 声明尺寸超限）也经 `Error` 返回，
+    // 由调用方降级到 MF。
+    let dec = rc_decode_nvdec::NvdecDecoder::new(rc_decode_nvdec::NvdecConfig {
+        codec: cfg.codec,
+        frame_size: cfg.resolution.to_even(),
+        max_resolution: Resolution::new(
+            cfg.resolution.width.max(4096),
+            cfg.resolution.height.max(4096),
+        ),
+    })?;
+    Ok(Box::new(dec))
+}
+
+/// 按候选顺序依次尝试 `create`，首个成功者胜出；失败 warn 后降级到下一个。纯逻辑，便于测试。
+pub(crate) fn try_candidates<T>(
+    candidates: &[DecoderBackendKind],
+    mut create: impl FnMut(DecoderBackendKind) -> Result<T>,
+) -> Result<(T, &'static str)> {
+    let mut last_err: Option<Error> = None;
+    for &kind in candidates {
+        match create(kind) {
+            Ok(dec) => return Ok((dec, kind.name())),
+            Err(e) => {
+                tracing::warn!(backend = kind.name(), error = ?e, "解码器创建失败，尝试后续候选");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| Error::Decoder("无可用解码后端".into())))
+}
+
 /// 经工厂创建解码器。每次调用都重新取适配器信息并路由，不缓存、不持锁。
 ///
-/// TODO(D5): 偏好目前由调用方传入（`PlatformMediaProvider` 传 `Auto`），设置项接线后续做。
+/// 偏好由调用方传入；`PlatformMediaProvider` 传 [`preference_from_env`]。
 pub(crate) fn create_decoder_via_factory(
     cfg: &PipelineConfig,
     pref: DecoderPreference,
@@ -125,25 +195,14 @@ pub(crate) fn create_decoder_via_factory(
         .unwrap_or(0);
     let routed = route_candidates(vendor_id, cfg.codec, pref);
     let candidates = select_available(&routed, implemented);
-
-    let mut last_err: Option<Error> = None;
-    for kind in candidates {
-        let res = match kind {
-            DecoderBackendKind::MfHardware => create_mf(cfg),
-            // implemented() 为 false，不会走到；保持穷尽匹配。
-            DecoderBackendKind::Nvdec | DecoderBackendKind::Vpl | DecoderBackendKind::Amf => {
-                continue;
-            }
-        };
-        match res {
-            Ok(dec) => return Ok((dec, kind.name())),
-            Err(e) => {
-                tracing::warn!(backend = kind.name(), error = ?e, "解码器创建失败，尝试后续候选");
-                last_err = Some(e);
-            }
+    try_candidates(&candidates, |kind| match kind {
+        DecoderBackendKind::MfHardware => create_mf(cfg),
+        DecoderBackendKind::Nvdec => create_nvdec(cfg),
+        // implemented() 为 false，不会走到；保持穷尽匹配。
+        DecoderBackendKind::Vpl | DecoderBackendKind::Amf => {
+            Err(Error::Decoder("后端未实装".into()))
         }
-    }
-    Err(last_err.unwrap_or_else(|| Error::Decoder("无可用解码后端".into())))
+    })
 }
 
 #[cfg(test)]

@@ -1,0 +1,135 @@
+use super::*;
+
+#[test]
+fn parse_size_ok_and_errors() {
+    assert_eq!(parse_size("1920x1080"), Ok((1920, 1080)));
+    assert_eq!(parse_size("1280X720"), Ok((1280, 720)));
+    assert!(parse_size("1920").is_err());
+    assert!(parse_size("axb").is_err());
+    assert!(parse_size("0x720").is_err());
+    assert!(parse_size("1281x720").is_err());
+    assert!(parse_size("9000x720").is_err());
+}
+
+#[test]
+fn synth_shapes_and_ranges() {
+    let f = synth_nv12(64, 48, 3);
+    assert_eq!(f.len(), 64 * 48 * 3 / 2);
+    let y = synth_y(64, 48, 3);
+    assert!(y.iter().all(|&v| (16..=235).contains(&v)));
+    assert_eq!(&f[..64 * 48], &y[..]);
+    assert_eq!(synth_uv(64, 48, 3).len(), 64 * 24);
+}
+
+#[test]
+fn synth_deterministic_and_frames_differ() {
+    assert_eq!(synth_y(128, 96, 5), synth_y(128, 96, 5));
+    assert_ne!(synth_y(128, 96, 5), synth_y(128, 96, 6));
+    // 相邻帧的 PSNR 要明显低于「同帧」，否则序号匹配没有区分度。
+    let p = psnr(&synth_y(256, 144, 10), &synth_y(256, 144, 11));
+    assert!(p < 30.0, "相邻帧过于相似：{p}");
+}
+
+#[test]
+fn psnr_identical_and_known_value() {
+    assert_eq!(psnr(&[1, 2, 3], &[1, 2, 3]), PSNR_MAX);
+    // 全部差 1：mse = 1 → 10*log10(65025) ≈ 48.13
+    let a = vec![100u8; 100];
+    let b = vec![101u8; 100];
+    assert!((psnr(&a, &b) - 48.1308).abs() < 1e-3);
+    assert_eq!(psnr(&[1], &[1, 2]), 0.0);
+    assert_eq!(psnr(&[], &[]), 0.0);
+}
+
+#[test]
+fn window_bounds() {
+    assert_eq!(match_window(5, 100, 2), 3..8);
+    assert_eq!(match_window(0, 100, 2), 0..3);
+    // 只送入 6 个输入：上界被 fed 截断
+    assert_eq!(match_window(5, 6, 2), 3..6);
+    // 输出先于输入：窗口为空
+    assert_eq!(match_window(9, 4, 2), 0..0);
+}
+
+#[test]
+fn pick_best_prefers_expected_on_tie() {
+    let c = [(4, 40.0), (5, 40.005), (6, 30.0)];
+    assert_eq!(pick_best(5, &c), Some(5));
+    assert_eq!(pick_best(4, &c), Some(4));
+    let c = [(4, 45.0), (5, 31.0), (6, 30.0)];
+    assert_eq!(pick_best(5, &c), Some(4));
+    assert_eq!(pick_best(5, &[]), None);
+    // 期望序号不在候选里
+    assert_eq!(pick_best(9, &[(4, 45.0)]), Some(4));
+}
+
+#[test]
+fn percentiles_nearest_rank() {
+    let mut v: Vec<u64> = (1..=100).collect();
+    let p = percentiles(&mut v);
+    assert_eq!((p.p50, p.p95, p.p99, p.max), (50, 95, 99, 100));
+    let mut one = [7u64];
+    assert_eq!(
+        percentiles(&mut one),
+        Percentiles {
+            p50: 7,
+            p95: 7,
+            p99: 7,
+            max: 7
+        }
+    );
+    assert_eq!(percentiles(&mut []), Percentiles::default());
+    let mut unsorted = [9u64, 1, 5];
+    assert_eq!(percentiles(&mut unsorted).p50, 5);
+}
+
+fn sample_report() -> FullReport {
+    FullReport {
+        codec: "hevc".into(),
+        size: (1920, 1080),
+        frames: 300,
+        resize: Some((1280, 720)),
+        min_psnr: 30.0,
+        encoder: "nvenc \"x\"".into(),
+        backends: vec![
+            BackendReport {
+                name: "nvdec".into(),
+                inputs: 10,
+                outputs: 10,
+                first_immediate: true,
+                psnr_min: 40.0,
+                psnr_avg: 42.5,
+                ..Default::default()
+            },
+            BackendReport {
+                name: "mf".into(),
+                skipped: Some("不可用".into()),
+                ..Default::default()
+            },
+        ],
+    }
+}
+
+#[test]
+fn json_is_escaped_and_complete() {
+    let j = sample_report().to_json();
+    assert!(j.starts_with('{') && j.ends_with('}'));
+    assert!(j.contains("\"encoder\":\"nvenc \\\"x\\\"\""));
+    assert!(j.contains("\"resize\":[1280,720]"));
+    assert!(j.contains("\"skipped\":\"不可用\""));
+    assert!(j.contains("\"passed\":true"));
+    assert_eq!(j.matches('{').count(), j.matches('}').count());
+}
+
+#[test]
+fn table_and_pass_logic() {
+    let r = sample_report();
+    let t = r.to_table();
+    assert!(t.contains("nvdec") && t.contains("跳过"));
+    assert!(r.backends[0].passed());
+    assert!(!r.backends[1].passed());
+    let mut b = r.backends[0].clone();
+    b.failures.push("x".into());
+    assert!(!b.passed());
+    assert_eq!(b.dropped(), 0);
+}
