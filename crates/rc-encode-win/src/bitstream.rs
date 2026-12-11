@@ -945,15 +945,114 @@ impl GopSummary {
 #[derive(Debug, Clone, Copy)]
 struct HevcPpsInfo {
     id: u32,
+    sps_id: u32,
     dependent_slice_segments: bool,
     extra_slice_header_bits: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HevcSpsInfo {
+    id: u32,
+    display_width: u32,
+    display_height: u32,
+    zero_reorder: bool,
+}
+
+/// 解析 HEVC SPS NAL（不含起始码，首 2 字节为 NAL header）提取 `sps_id`、conformance window 裁边显示尺寸与零重排标志。
+///
+/// 依据 ISO/IEC 23008-2 §7.3.2.2.1：当所有子层 `sps_max_num_reorder_pics[i] == 0` 时，
+/// Intel Gen12+ HEVC VDENC 产出的 `slice_type == 0` 属于零重排低延迟 GPB（L0/L1 仅参考过去帧），
+/// 可经 Apple VideoToolbox 0 缓冲直解。
+fn parse_hevc_sps_info(nal: &[u8]) -> Option<HevcSpsInfo> {
+    if nal.len() < 16 {
+        return None;
+    }
+    let rbsp = remove_epb(&nal[2..]);
+    let mut br = BitReader::new(&rbsp);
+    let _vps_id = br.bits(4)?;
+    let max_sub_layers_minus1 = br.bits(3)? as usize;
+    if max_sub_layers_minus1 > 6 {
+        return None;
+    }
+    let _temporal_id_nesting = br.bit()?;
+
+    // profile_tier_level(1, max_sub_layers_minus1)
+    br.skip(96)?;
+    let mut sub_profile = [false; 6];
+    let mut sub_level = [false; 6];
+    for i in 0..max_sub_layers_minus1 {
+        sub_profile[i] = br.bit()? != 0;
+        sub_level[i] = br.bit()? != 0;
+    }
+    if max_sub_layers_minus1 > 0 {
+        br.skip((8 - max_sub_layers_minus1) * 2)?;
+    }
+    for i in 0..max_sub_layers_minus1 {
+        if sub_profile[i] {
+            br.skip(88)?;
+        }
+        if sub_level[i] {
+            br.skip(8)?;
+        }
+    }
+
+    let id = br.ue()?;
+    let chroma_format_idc = br.ue()?;
+    if chroma_format_idc == 3 {
+        let _separate_colour_plane = br.bit()?;
+    }
+    let pic_w = br.ue()?;
+    let pic_h = br.ue()?;
+    let (crop_l, crop_r, crop_t, crop_b) = if br.bit()? != 0 {
+        (br.ue()?, br.ue()?, br.ue()?, br.ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let sub_w = if chroma_format_idc == 1 || chroma_format_idc == 2 {
+        2
+    } else {
+        1
+    };
+    let sub_h = if chroma_format_idc == 1 { 2 } else { 1 };
+    let display_width = pic_w.checked_sub(sub_w * crop_l.checked_add(crop_r)?)?;
+    let display_height = pic_h.checked_sub(sub_h * crop_t.checked_add(crop_b)?)?;
+    if display_width == 0 || display_height == 0 {
+        return None;
+    }
+
+    let _bit_depth_luma_minus8 = br.ue()?;
+    let _bit_depth_chroma_minus8 = br.ue()?;
+    let _log2_max_poc_lsb_minus4 = br.ue()?;
+    let sub_layer_ordering_present = br.bit()? != 0;
+    let start_layer = if sub_layer_ordering_present {
+        0
+    } else {
+        max_sub_layers_minus1
+    };
+    let mut zero_reorder = true;
+    for _ in start_layer..=max_sub_layers_minus1 {
+        let _max_dec_pic_buffering_minus1 = br.ue()?;
+        let max_num_reorder_pics = br.ue()?;
+        let _max_latency_increase_plus1 = br.ue()?;
+        if max_num_reorder_pics != 0 {
+            zero_reorder = false;
+        }
+    }
+
+    Some(HevcSpsInfo {
+        id,
+        display_width,
+        display_height,
+        zero_reorder,
+    })
 }
 
 /// 从完整编码访问单元（Annex-B 或 AV1 OBU）中提取参数集声明的裁边显示尺寸 `(width, height)`。
 ///
 /// - H.264：定位 SPS（NAL type 7）并按 `frame_cropping_flag` 精确解析显示宽高（检出 1088 vs 1080 绿边）；
+/// - HEVC：定位 SPS（NAL type 33）并按 `conformance_window_flag` 精确解析显示宽高；
 /// - AV1：定位 `OBU_SEQUENCE_HEADER (1)` 并解析 `max_frame_width / max_frame_height`；
-/// - HEVC 或不含参数集的 P 帧返回 `None`。
+/// - 不含参数集的 P 帧返回 `None`。
 pub fn extract_access_unit_dimensions(codec: Codec, data: &[u8]) -> Option<(u32, u32)> {
     match codec {
         Codec::H264 => {
@@ -962,6 +1061,17 @@ pub fn extract_access_unit_dimensions(codec: Codec, data: &[u8]) -> Option<(u32,
             for (nal_type, range) in nals {
                 if nal_type == 7 {
                     return parse_h264_sps_dimensions(&data[range]);
+                }
+            }
+            None
+        }
+        Codec::Hevc => {
+            let mut nals = Vec::with_capacity(8);
+            split_annexb_nals(Codec::Hevc, data, &mut nals).ok()?;
+            for (nal_type, range) in nals {
+                if nal_type == 33 {
+                    let info = parse_hevc_sps_info(&data[range])?;
+                    return Some((info.display_width, info.display_height));
                 }
             }
             None
@@ -976,7 +1086,6 @@ pub fn extract_access_unit_dimensions(codec: Codec, data: &[u8]) -> Option<(u32,
             }
             None
         }
-        Codec::Hevc => None,
     }
 }
 
@@ -984,6 +1093,7 @@ pub fn extract_access_unit_dimensions(codec: Codec, data: &[u8]) -> Option<(u32,
 #[derive(Debug, Clone)]
 pub struct GopInspector {
     codec: Codec,
+    hevc_sps: Vec<HevcSpsInfo>,
     hevc_pps: Vec<HevcPpsInfo>,
     summary: GopSummary,
 }
@@ -993,6 +1103,7 @@ impl GopInspector {
     pub fn new(codec: Codec) -> Self {
         Self {
             codec,
+            hevc_sps: Vec::new(),
             hevc_pps: Vec::new(),
             summary: GopSummary::default(),
         }
@@ -1034,19 +1145,27 @@ impl GopInspector {
         let mut nals = Vec::with_capacity(8);
         split_annexb_nals(Codec::Hevc, data, &mut nals).ok()?;
         for (t, r) in &nals {
+            if *t == 33 {
+                if let Some(info) = parse_hevc_sps_info(&data[r.clone()]) {
+                    self.hevc_sps.retain(|s| s.id != info.id);
+                    self.hevc_sps.push(info);
+                }
+                continue;
+            }
             if *t != 34 {
                 continue;
             }
             let rbsp = remove_epb(&data[r.start + 2..r.end]);
             let mut br = BitReader::new(&rbsp);
             let id = br.ue()?;
-            let _sps_id = br.ue()?;
+            let sps_id = br.ue()?;
             let dependent_slice_segments = br.bit()? != 0;
             let _output_flag_present = br.bit()?;
             let extra_slice_header_bits = br.bits(3)?;
             self.hevc_pps.retain(|p| p.id != id);
             self.hevc_pps.push(HevcPpsInfo {
                 id,
+                sps_id,
                 dependent_slice_segments,
                 extra_slice_header_bits,
             });
@@ -1087,7 +1206,20 @@ impl GopInspector {
                     }
                     let slice_type = br.ue()?;
                     match slice_type {
-                        0 => slices.bi += 1,
+                        0 => {
+                            // 仅当引用 SPS 显式声明 `sps_max_num_reorder_pics == 0` 且非前导片时，
+                            // 视作零重排低延迟 GPB 帧间片（如 Intel Gen12+ HEVC VDENC）；否则按重排 B 片拦截。
+                            let zero_reorder = self
+                                .hevc_sps
+                                .iter()
+                                .find(|s| s.id == pps.sps_id)
+                                .is_some_and(|s| s.zero_reorder);
+                            if zero_reorder && !(6..=9).contains(&t) {
+                                slices.inter += 1;
+                            } else {
+                                slices.bi += 1;
+                            }
+                        }
                         1 => slices.inter += 1,
                         2 => slices.intra += 1,
                         _ => return None,
@@ -1447,5 +1579,74 @@ mod tests {
             classify_frame_kind(Codec::H264, &trailing),
             Err(BitstreamError::MalformedAnnexB(_))
         ));
+    }
+
+    #[test]
+    fn hevc_sps_parses_real_intel_and_nvenc_dimensions_and_zero_reorder_gpb() {
+        // 实机 RTX 3080 Ti NVENC HEVC 1920x1088 裁边至 1920x1080（sps_max_num_reorder_pics=0）
+        let nvenc_sps: [u8; 47] = [
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x7b, 0xa0, 0x03, 0xc0, 0x80, 0x11, 0x07, 0xcb, 0x96, 0xb4, 0xa4,
+            0x21, 0x19, 0x2e, 0x30, 0x16, 0xa0, 0x20, 0x20, 0x20, 0x80, 0x00, 0x00, 0x03, 0x00,
+            0x80, 0x00, 0x00, 0x1e, 0x04,
+        ];
+        let info_nv = parse_hevc_sps_info(&nvenc_sps).expect("nvenc hevc sps");
+        assert_eq!(
+            (info_nv.display_width, info_nv.display_height),
+            (1920, 1080)
+        );
+        assert!(info_nv.zero_reorder);
+
+        // 实机 Intel UHD Graphics oneVPL HEVC 1920x1080（sps_max_num_reorder_pics=0）
+        let intel_sps: [u8; 32] = [
+            0x42, 0x01, 0x01, 0x01, 0x40, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x7b, 0xa0, 0x03, 0xc0, 0x80, 0x10, 0xe5, 0xcb, 0x92, 0x46, 0xf8,
+            0x43, 0xff, 0xfc, 0x21,
+        ];
+        let info_vpl = parse_hevc_sps_info(&intel_sps).expect("intel hevc sps");
+        assert_eq!(
+            (info_vpl.display_width, info_vpl.display_height),
+            (1920, 1080)
+        );
+        assert!(info_vpl.zero_reorder);
+
+        // 零重排 GPB 帧（slice_type=0，sps_max_num_reorder_pics=0）归入 inter，闭合 GOP 通过
+        let pps: [u8; 7] = [0x44, 0x01, 0xc0, 0x76, 0x4c, 0x0e, 0xd9];
+        let idr: [u8; 5] = [0x26, 0x01, 0xaf, 0xb0, 0xf6];
+        let gpb: [u8; 5] = [0x02, 0x01, 0xe3, 0xf3, 0xb0];
+        let mut au0 = Vec::new();
+        au0.extend_from_slice(&[0, 0, 0, 1]);
+        au0.extend_from_slice(&intel_sps);
+        au0.extend_from_slice(&[0, 0, 0, 1]);
+        au0.extend_from_slice(&pps);
+        au0.extend_from_slice(&[0, 0, 0, 1]);
+        au0.extend_from_slice(&idr);
+        assert_eq!(
+            extract_access_unit_dimensions(Codec::Hevc, &au0),
+            Some((1920, 1080))
+        );
+        let mut au1 = Vec::new();
+        au1.extend_from_slice(&[0, 0, 0, 1]);
+        au1.extend_from_slice(&gpb);
+
+        let mut gop = GopInspector::new(Codec::Hevc);
+        gop.feed(&au0);
+        gop.feed(&au1);
+        let s = gop.summary();
+        assert!(s.is_closed());
+        assert_eq!(s.slices.intra, 1);
+        assert_eq!(s.slices.inter, 1);
+        assert_eq!(s.slices.bi, 0);
+
+        // 若未见过零重排 SPS，slice_type=0 仍按 B 片 fail-closed 拦截
+        let mut au_no_sps = Vec::new();
+        au_no_sps.extend_from_slice(&[0, 0, 0, 1]);
+        au_no_sps.extend_from_slice(&pps);
+        au_no_sps.extend_from_slice(&[0, 0, 0, 1]);
+        au_no_sps.extend_from_slice(&gpb);
+        let mut gop_strict = GopInspector::new(Codec::Hevc);
+        gop_strict.feed(&au_no_sps);
+        assert_eq!(gop_strict.summary().slices.bi, 1);
+        assert!(!gop_strict.summary().is_closed());
     }
 }

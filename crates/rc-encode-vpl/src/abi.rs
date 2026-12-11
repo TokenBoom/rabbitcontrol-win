@@ -686,6 +686,14 @@ impl mfxExtCodingOption3 {
     pub fn set_low_delay_brc(&mut self, val: u16) {
         self.write_u16(166, val);
     }
+    /// `AdaptiveCQM`（offset 186）：关闭自适应量化矩阵，杜绝 Intel H.264 输出多 PPS（pps_id=0..4）触发 macOS VT `-12909`。
+    pub fn set_adaptive_cqm(&mut self, val: u16) {
+        self.write_u16(186, val);
+    }
+    /// `AdaptiveRef`（offset 188）：关闭自适应参考帧重选，避免隐藏帧延迟。
+    pub fn set_adaptive_ref(&mut self, val: u16) {
+        self.write_u16(188, val);
+    }
 }
 
 /// `mfxExtVideoSignalInfo`（sizeof=20, align=4）。

@@ -723,6 +723,8 @@ impl VplParamPack {
         let mut co3 = mfxExtCodingOption3::default();
         co3.set_low_delay_brc(MFX_CODINGOPTION_ON);
         co3.set_scenario_info(MFX_SCENARIO_REMOTE_GAMING);
+        co3.set_adaptive_cqm(MFX_CODINGOPTION_OFF);
+        co3.set_adaptive_ref(MFX_CODINGOPTION_OFF);
         if matches!(config.codec, Codec::H264 | Codec::Hevc) {
             co3.set_p_ref_type(MFX_P_REF_SIMPLE); // 1（非 0x20）
             co3.set_gpb(MFX_CODINGOPTION_OFF);

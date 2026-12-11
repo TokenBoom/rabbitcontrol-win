@@ -241,7 +241,7 @@ pub fn run(
         w.flush().map_err(|e| format!("刷盘失败：{e}"))?;
     }
 
-    if !dim_checked && matches!(codec, Codec::H264 | Codec::Av1) {
+    if !dim_checked {
         return Err(format!(
             "M6 校验失败：整段 {codec:?} 码流中未能提取到 SPS / Sequence Header 裁边尺寸"
         ));
@@ -276,11 +276,13 @@ pub fn run(
     encode_times_us.sort_unstable();
     let p50 = encode_times_us[encode_times_us.len() / 2] as f64 / 1000.0;
     let p99 = encode_times_us[(encode_times_us.len() * 99) / 100] as f64 / 1000.0;
-    let secs = started.elapsed().as_secs_f64().max(0.001);
-    let kbps = (total_bytes as f64 * 8.0) / 1000.0 / secs;
+    let stream_secs = (total_frames as f64 / fps.max(1) as f64).max(0.001);
+    let wall_secs = started.elapsed().as_secs_f64().max(0.001);
+    let kbps = (total_bytes as f64 * 8.0) / 1000.0 / stream_secs;
+    let throughput_fps = total_frames as f64 / wall_secs;
 
     println!(
-        "PASS · 后端={label} · IDR={idr_count} · P={p_count} · 码率={kbps:.0} kbps · P50={p50:.2} ms · P99={p99:.2} ms · 闭合 GOP=OK · 尺寸校验={dim_checked}"
+        "PASS · 后端={label} · IDR={idr_count} · P={p_count} · 码率={kbps:.0} kbps · 吞吐={throughput_fps:.1} fps · P50={p50:.2} ms · P99={p99:.2} ms · 闭合 GOP=OK · 尺寸校验={dim_checked}"
     );
     if let Some(path) = out_path {
         println!("码流已落盘：{}（{} 字节）", path.display(), total_bytes);
