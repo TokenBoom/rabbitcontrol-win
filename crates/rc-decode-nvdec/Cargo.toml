@@ -1,0 +1,16 @@
+[package]
+name = "rc-decode-nvdec"
+description = "RabbitControl Windows native NVIDIA NVDEC (CUDA + nvcuvid) decoder: ABI, dynamic loader and capability probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# `Codec` 枚举定义在 rc-encode（core 的跨平台编解码共用类型）。
+rc-encode.workspace = true
+rc-types.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tracing.workspace = true
+windows.workspace = true
