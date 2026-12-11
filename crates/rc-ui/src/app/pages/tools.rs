@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex};
 
 use super::super::actions::*;
 use super::super::App;
-use rc_tools::file_transfer::TransferDirection;
+use rc_client_core::session_bridge::ToolClientError;
 use rc_tools::file_transfer::TransferStatus;
+use rc_tools::file_transfer::{ConflictPolicy, TransferDirection};
 use rc_tools::portmap::PortMapStatus;
-use windows::core::{Result, HSTRING};
+use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Core::{CoreCursor, CoreCursorType, CoreWindow};
 use windows::UI::Xaml::Controls::StackPanel;
 use windows::UI::Xaml::Controls::TextBox;
@@ -425,17 +426,31 @@ impl App {
         let _ = self.notify_terminal_resize();
     }
 
-    /// 文件事件排空（on_tick 调用）。
-    pub(crate) fn drain_file_events(&mut self) {
+    /// 文件事件排空（on_tick 调用）：同 tick 同任务的冗余 `Active` 进度合并成
+    /// 最新一条（终态与目录事件严格保序，见 `biz::file_transfer::coalesce_file_events`），
+    /// 失败终态里的同名冲突按锚定前缀识别并入队弹确认框。
+    pub(crate) fn drain_file_events(&mut self) -> Result<()> {
         let mut events = Vec::new();
         if let Some(active) = self.session.as_ref() {
             while let Some(ev) = active.handle.try_recv_file_event() {
                 events.push(ev);
             }
         }
-        for ev in events {
-            use rc_tools::file_transfer::FileEvent;
-            if let FileEvent::TransferUpdated(item) = ev {
+        if !events.is_empty() {
+            for ev in crate::biz::file_transfer::coalesce_file_events(events) {
+                use rc_tools::file_transfer::FileEvent;
+                let FileEvent::TransferUpdated(item) = ev else {
+                    continue;
+                };
+                // 失败终态：冲突入队（乱序时寄存，等启动调用返回补齐）
+                if item.status == TransferStatus::Failed {
+                    // 乱序寄存 / 耗尽（普通失败呈现）/ 非冲突：只更新队列槽位
+                    if let Some(crate::biz::file_transfer::FailedOutcome::Ready(conflict)) =
+                        self.conflict_intake.on_failed(&item)
+                    {
+                        self.enqueue_file_conflict(conflict);
+                    }
+                }
                 if let Some(slot) = self.transfers.iter_mut().find(|t| t.id == item.id) {
                     *slot = item;
                 } else {
@@ -444,9 +459,170 @@ impl App {
                 self.transfers_dirty = true;
             }
         }
+        self.show_next_file_conflict()
+    }
+
+    /// 冲突入队（去重：同一传输记录只入队一次；已处理过的占位不再弹）。
+    fn enqueue_file_conflict(&mut self, conflict: crate::biz::file_transfer::FileConflict) {
+        if let Some(tid) = conflict.transfer_id {
+            if self
+                .conflict_queue
+                .iter()
+                .any(|c| c.transfer_id == Some(tid))
+                || self.transfer_suppressed.contains(&tid)
+            {
+                return;
+            }
+        }
+        self.conflict_queue.push(conflict);
+    }
+
+    /// 队列头填进冲突弹窗；队列空了就关掉（当前弹的就是它时）。
+    pub(crate) fn show_next_file_conflict(&mut self) -> Result<()> {
+        use windows::UI::Xaml::Controls::CheckBox;
+        use windows::UI::Xaml::Controls::Primitives::ToggleButton;
+        use windows::UI::Xaml::Visibility;
+        let Some(conflict) = self.conflict_queue.first().cloned() else {
+            if self.chrome.modal == Some(super::super::pages::chrome::Modal::TransferConflict) {
+                self.close_modal()?;
+            }
+            return Ok(());
+        };
+        self.label("TransferConflictFile", &conflict.name)?;
+        let detail = if conflict.detail.is_empty() {
+            "目标位置已存在同名文件".to_string()
+        } else {
+            conflict.detail.clone()
+        };
+        let direction = if conflict.args.upload {
+            "上传"
+        } else {
+            "下载"
+        };
+        self.label(
+            "TransferConflictDetail",
+            &format!("{direction}时目标位置已存在同名文件：{detail}"),
+        )?;
+        // 「对其余应用相同操作」只在还有排队冲突时才有意义
+        if let Some(cb) = self.find_opt::<CheckBox>("TransferConflictApplyAll") {
+            let unchecked: windows::Foundation::IReference<bool> =
+                windows::Foundation::PropertyValue::CreateBoolean(false)?.cast()?;
+            cb.cast::<ToggleButton>()?.SetIsChecked(&unchecked)?;
+            cb.cast::<UIElement>()?
+                .SetVisibility(if self.conflict_queue.len() > 1 {
+                    Visibility::Visible
+                } else {
+                    Visibility::Collapsed
+                })?;
+        }
+        if self.chrome.modal != Some(super::super::pages::chrome::Modal::TransferConflict) {
+            self.open_modal(
+                super::super::pages::chrome::Modal::TransferConflict,
+                "文件传输冲突",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 冲突弹窗的决策（`0` 跳过 / `1` 自动重命名 / `2` 覆盖）。
+    ///
+    /// 勾选「对其余冲突文件应用相同操作」时整批应用；覆盖 / 自动重命名重试前
+    /// 校验会话仍就绪、隐藏原失败占位记录，再携带对应 `ConflictPolicy` 重发。
+    pub(crate) fn on_transfer_conflict_decide(&mut self, kind: u8) -> Result<()> {
+        use windows::UI::Xaml::Controls::CheckBox;
+        use windows::UI::Xaml::Controls::Primitives::ToggleButton;
+        let apply_all = self
+            .find_opt::<CheckBox>("TransferConflictApplyAll")
+            .and_then(|c| c.cast::<ToggleButton>().ok())
+            .and_then(|t| t.IsChecked().ok())
+            .and_then(|v| v.Value().ok())
+            .unwrap_or(false);
+        let batch: Vec<crate::biz::file_transfer::FileConflict> = if apply_all {
+            std::mem::take(&mut self.conflict_queue)
+        } else {
+            std::mem::take(&mut self.conflict_queue)
+                .into_iter()
+                .take(1)
+                .collect()
+        };
+        for conflict in batch {
+            match kind {
+                // 跳过：失败记录保留（队列里看得到原因），不重发
+                0 => {}
+                policy_kind @ (1 | 2) => {
+                    self.retry_file_conflict(&conflict, policy_kind == 1)?;
+                }
+                _ => {}
+            }
+        }
+        self.show_next_file_conflict()
+    }
+
+    /// 携带指定策略重发一次传输；原失败占位记录从队列显示里移除。
+    fn retry_file_conflict(
+        &mut self,
+        conflict: &crate::biz::file_transfer::FileConflict,
+        auto_rename: bool,
+    ) -> Result<()> {
+        let Some(active) = self.session.as_ref() else {
+            self.show_toast("会话已断开，无法重试传输")?;
+            return Ok(());
+        };
+        if let Some(tid) = conflict.transfer_id {
+            // 清理原失败占位记录（UI 层隐藏；新的任务用新 ID）
+            self.transfer_suppressed.insert(tid);
+        }
+        let policy = if auto_rename {
+            ConflictPolicy::AutoRename
+        } else {
+            ConflictPolicy::Overwrite
+        };
+        let args = &conflict.args;
+        let result = if args.upload {
+            active
+                .handle
+                .tools()
+                .file_upload_with_policy_typed(&args.src, &args.dst_dir, policy)
+        } else {
+            active
+                .handle
+                .tools()
+                .file_download_with_policy_typed(&args.src, &args.dst_dir, policy)
+        };
+        match result {
+            Ok(id) => {
+                let resolved = self.conflict_intake.on_started(id, args.clone());
+                for c in resolved {
+                    self.enqueue_file_conflict(c);
+                }
+                let how = if auto_rename {
+                    "自动重命名"
+                } else {
+                    "覆盖"
+                };
+                self.label("FileHint", &format!("已按「{how}」重新开始传输"))?;
+            }
+            Err(err) => {
+                let file_name = args.src.rsplit(['/', '\\']).next().unwrap_or("file");
+                self.on_file_start_err(err, args.clone(), file_name, "重试");
+            }
+        }
+        self.transfers_dirty = true;
+        Ok(())
+    }
+
+    /// 会话切换 / 断开：冲突队列、乱序对账与占位隐藏全部作废（#38）。
+    pub(crate) fn reset_transfer_conflict_state(&mut self) {
+        self.conflict_intake.reset();
+        self.conflict_queue.clear();
+        self.transfer_suppressed.clear();
+        self.transfer_row_cache.clear();
     }
 
     /// 上传：文件选择对话框 → 远端 home。
+    ///
+    /// 默认冲突策略 `Fail`（严禁静默覆盖）：同名冲突弹确认框（同步拒收或
+    /// 传输中的异步终态都会走到，见 `drain_file_events` 的乱序对账）。
     pub(crate) fn on_file_upload_pick(&mut self) -> Result<()> {
         let Some(path) = crate::ui::dialogs::pick_file() else {
             return Ok(());
@@ -459,15 +635,73 @@ impl App {
             .next()
             .unwrap_or("file")
             .to_string();
-        match active.handle.tools().file_upload(&path, "~") {
-            Ok(_id) => {
-                self.label("FileHint", &format!("已开始上传：{file_name}"))?;
-            }
-            Err(err) => {
-                self.label("FileHint", &format!("上传失败：{err}"))?;
-            }
+        let args = crate::biz::file_transfer::FileRequestArgs {
+            upload: true,
+            src: path.clone(),
+            dst_dir: "~".to_string(),
+        };
+        match active
+            .handle
+            .tools()
+            .file_upload_with_policy_typed(&path, "~", ConflictPolicy::Fail)
+        {
+            Ok(id) => self.on_file_start_ok(id, args, &file_name, "已开始上传"),
+            Err(err) => self.on_file_start_err(err, args, &file_name, "上传"),
         }
         Ok(())
+    }
+
+    /// 启动成功：登记请求参数（冲突重试要用），乱序到达的冲突终态此时补齐入队。
+    fn on_file_start_ok(
+        &mut self,
+        id: u64,
+        args: crate::biz::file_transfer::FileRequestArgs,
+        file_name: &str,
+        started_text: &str,
+    ) {
+        let resolved = self.conflict_intake.on_started(id, args);
+        let conflicted = !resolved.is_empty();
+        for conflict in resolved {
+            self.enqueue_file_conflict(conflict);
+        }
+        // 乱序对账：终态早于启动返回时这里已经入队，不再报「已开始」
+        if conflicted {
+            let _ = self.label(
+                "FileHint",
+                &format!("{started_text}遇到同名文件冲突，请确认处理方式"),
+            );
+        } else {
+            let _ = self.label("FileHint", &format!("{started_text}：{file_name}"));
+        }
+        self.transfers_dirty = true;
+    }
+
+    /// 启动失败：权限拒绝严格优先，冲突入队弹确认框，其余按普通失败呈现。
+    fn on_file_start_err(
+        &mut self,
+        err: ToolClientError,
+        args: crate::biz::file_transfer::FileRequestArgs,
+        file_name: &str,
+        direction: &str,
+    ) {
+        match crate::biz::file_transfer::classify_start_error(&err, self.allow_file_transfer) {
+            Ok(crate::biz::file_transfer::FileConflictKind::Conflict { detail }) => {
+                let conflict = self
+                    .conflict_intake
+                    .build_sync_reject(args, file_name, detail);
+                self.enqueue_file_conflict(conflict);
+                let _ = self.show_next_file_conflict();
+            }
+            Ok(crate::biz::file_transfer::FileConflictKind::Exhausted) => {
+                let _ = self.label(
+                    "FileHint",
+                    &format!("{direction}失败：自动重命名尝试次数已达上限（目标位置同名文件过多）"),
+                );
+            }
+            Err(msg) => {
+                let _ = self.label("FileHint", &format!("{direction}失败：{msg}"));
+            }
+        }
     }
 
     /// 下载第一步：弹出输入浮层（远端路径）。
@@ -511,13 +745,24 @@ impl App {
         } else {
             configured_dir
         };
-        match active.handle.tools().file_download(&remote, &local_dir) {
-            Ok(_id) => {
-                self.label("FileHint", &format!("已开始下载，保存到：{local_dir}"))?;
-            }
-            Err(err) => {
-                self.label("FileHint", &format!("下载失败：{err}"))?;
-            }
+        let args = crate::biz::file_transfer::FileRequestArgs {
+            upload: false,
+            src: remote,
+            dst_dir: local_dir.clone(),
+        };
+        let file_name = args
+            .src
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("file")
+            .to_string();
+        match active.handle.tools().file_download_with_policy_typed(
+            &args.src,
+            &local_dir,
+            ConflictPolicy::Fail,
+        ) {
+            Ok(id) => self.on_file_start_ok(id, args, &file_name, "已开始下载，保存到指定目录"),
+            Err(err) => self.on_file_start_err(err, args, &file_name, "下载"),
         }
         Ok(())
     }
@@ -613,75 +858,73 @@ impl App {
     }
 
     /// 传输队列：每条一张卡片（方向 / 文件名 / 进度 / 状态），传输中的可以取消。
+    ///
+    /// 行元素按任务 ID 缓存：id 序列没变时只原地更新进度 / 状态 / 终态文件名
+    /// （`AutoRename` 完成后 core 会把 `name` 回写成实际落盘名），不整表重建
+    /// ——高频进度下重建会让取消按钮的点击丢失。
     pub(crate) fn render_transfers(&mut self) -> Result<()> {
         let Some(panel) = self.find_opt::<StackPanel>("TransferList") else {
             return Ok(());
         };
         let children = panel_children(&panel)?;
-        children.Clear()?;
-        let items = if let Some(active) = self.session.as_ref() {
-            active.handle.tools().file_list_transfers()
-        } else {
-            self.transfers.clone()
-        };
-        if items.is_empty() {
-            children.Append(&as_ui_element(&widgets::empty_hint(
-                "还没有传输任务",
-                "用面板右上角的 ↑ 上传文件、↓ 下载远端文件",
-            )?)?)?;
+        let mut items: Vec<rc_tools::file_transfer::TransferItem> =
+            if let Some(active) = self.session.as_ref() {
+                active.handle.tools().file_list_transfers()
+            } else {
+                self.transfers.clone()
+            };
+        items.retain(|i| !self.transfer_suppressed.contains(&i.id));
+        items.reverse();
+        items.truncate(30);
+
+        let same_rows = items.len() == self.transfer_row_cache.len()
+            && items
+                .iter()
+                .zip(&self.transfer_row_cache)
+                .all(|(item, (id, _))| item.id == *id);
+        if !same_rows {
+            children.Clear()?;
+            self.transfer_row_cache.clear();
+            if items.is_empty() {
+                children.Append(&as_ui_element(&widgets::empty_hint(
+                    "还没有传输任务",
+                    "用面板右上角的 ↑ 上传文件、↓ 下载远端文件",
+                )?)?)?;
+                return Ok(());
+            }
+            for item in &items {
+                let (row, cancel) = Self::build_transfer_row(item)?;
+                if let Some(cancel) = cancel {
+                    let sender = self.sender();
+                    let id = item.id;
+                    cancel.Click(RoutedEventHandler::new(move |_, _| {
+                        sender.send(Event::Click(Action::TransferCancel(id)));
+                        Ok(())
+                    }))?;
+                }
+                children.Append(&as_ui_element(&row)?)?;
+                self.transfer_row_cache
+                    .push((item.id, row.clone().cast::<FrameworkElement>()?));
+            }
             return Ok(());
         }
-        for item in items.iter().rev().take(30) {
-            let upload = matches!(item.direction, TransferDirection::Upload);
-            let percent = if item.total_bytes > 0 {
-                (item.done_bytes as f64 / item.total_bytes as f64 * 100.0)
-                    .round()
-                    .clamp(0.0, 100.0)
-            } else if item.status == TransferStatus::Done {
-                100.0
-            } else {
-                0.0
-            };
-            let (state, status) = match item.status {
-                TransferStatus::Active => (
-                    widgets::TransferRowState::Active,
-                    format!(
-                        "传输中 · {} / {}",
-                        fmt_bytes(item.done_bytes),
-                        fmt_bytes(item.total_bytes)
-                    ),
-                ),
-                TransferStatus::Done => (
-                    widgets::TransferRowState::Done,
-                    format!(
-                        "已完成 · {}",
-                        fmt_bytes(item.done_bytes.max(item.total_bytes))
-                    ),
-                ),
-                TransferStatus::Failed => (
-                    widgets::TransferRowState::Failed,
-                    format!(
-                        "失败 · {}",
-                        item.error.clone().unwrap_or_else(|| "未知原因".to_string())
-                    ),
-                ),
-                TransferStatus::Cancelled => (
-                    widgets::TransferRowState::Cancelled,
-                    format!("已取消 · {}", fmt_bytes(item.done_bytes)),
-                ),
-            };
-            let (row, cancel) = widgets::transfer_row(upload, &item.name, &status, percent, state)?;
-            if let Some(cancel) = cancel {
-                let sender = self.sender();
-                let id = item.id;
-                cancel.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::TransferCancel(id)));
-                    Ok(())
-                }))?;
-            }
-            children.Append(&as_ui_element(&row)?)?;
+        for (item, (_, row)) in items.iter().zip(&self.transfer_row_cache) {
+            let (state, status, percent) = transfer_row_visual(item);
+            widgets::fill_transfer_row(row, &item.name, &status, percent, state)?;
         }
         Ok(())
+    }
+
+    /// 装配一条传输行（增量渲染的重建路径；取消按钮由调用方接线）。
+    fn build_transfer_row(
+        item: &rc_tools::file_transfer::TransferItem,
+    ) -> Result<(
+        FrameworkElement,
+        Option<windows::UI::Xaml::Controls::Primitives::ButtonBase>,
+    )> {
+        let upload = matches!(item.direction, TransferDirection::Upload);
+        let (state, status, percent) = transfer_row_visual(item);
+        widgets::transfer_row(upload, &item.name, &status, percent, state)
     }
 
     /// 端口映射列表：每条一张卡片（名称 / 目标 / 收发量 / 状态），可暂停 / 启用、删除。
@@ -780,6 +1023,7 @@ impl App {
         self.terminal_dirty = true;
         self.transfers.clear();
         self.transfers_dirty = true;
+        self.reset_transfer_conflict_state();
         if self.session_host.is_some() {
             let _ = self.sync_terminal_lock();
             let _ = self.set_terminal_hint("");
@@ -788,6 +1032,50 @@ impl App {
 }
 
 /// 字节数人类可读。
+/// 一条传输行的状态徽章、说明文字与进度百分比。
+fn transfer_row_visual(
+    item: &rc_tools::file_transfer::TransferItem,
+) -> (widgets::TransferRowState, String, f64) {
+    let percent = if item.total_bytes > 0 {
+        (item.done_bytes as f64 / item.total_bytes as f64 * 100.0)
+            .round()
+            .clamp(0.0, 100.0)
+    } else if item.status == TransferStatus::Done {
+        100.0
+    } else {
+        0.0
+    };
+    let (state, status) = match item.status {
+        TransferStatus::Active => (
+            widgets::TransferRowState::Active,
+            format!(
+                "传输中 · {} / {}",
+                fmt_bytes(item.done_bytes),
+                fmt_bytes(item.total_bytes)
+            ),
+        ),
+        TransferStatus::Done => (
+            widgets::TransferRowState::Done,
+            format!(
+                "已完成 · {}",
+                fmt_bytes(item.done_bytes.max(item.total_bytes))
+            ),
+        ),
+        TransferStatus::Failed => (
+            widgets::TransferRowState::Failed,
+            format!(
+                "失败 · {}",
+                item.error.clone().unwrap_or_else(|| "未知原因".to_string())
+            ),
+        ),
+        TransferStatus::Cancelled => (
+            widgets::TransferRowState::Cancelled,
+            format!("已取消 · {}", fmt_bytes(item.done_bytes)),
+        ),
+    };
+    (state, status, percent)
+}
+
 fn fmt_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut v = bytes as f64;

@@ -70,10 +70,12 @@ pub(crate) enum Modal {
     RemoveConfirm,
     /// O1 更多工具弹窗（单设备控制快捷菜单）。
     MoreTools,
+    /// 文件传输同名冲突确认（跳过 / 自动重命名 / 覆盖）。
+    TransferConflict,
 }
 
 /// 模态框的面板与它的名字（XAML 里同名的 `StackPanel`）。
-const MODAL_PANELS: [(&str, Modal); 11] = [
+const MODAL_PANELS: [(&str, Modal); 12] = [
     ("ModalAccount", Modal::Account),
     ("ModalChangePassword", Modal::ChangePassword),
     ("ModalUpdate", Modal::Update),
@@ -85,6 +87,7 @@ const MODAL_PANELS: [(&str, Modal); 11] = [
     ("ModalDeviceInfo", Modal::DeviceInfo),
     ("ModalRemoveConfirm", Modal::RemoveConfirm),
     ("ModalMoreTools", Modal::MoreTools),
+    ("ModalTransferConflict", Modal::TransferConflict),
 ];
 
 /// 关模态框时顺手清空的密码框（不清的话下次打开还留着上次输到一半的）。
@@ -290,6 +293,12 @@ impl App {
         self.click("TitleCopyWindow", Action::PlaceholderToast("功能开发中"))?;
         self.click("TitleBell", Action::PlaceholderToast("功能开发中"))?;
         self.click("ModalClose", Action::ModalClose)?;
+        self.click("TransferConflictSkip", Action::TransferConflictDecide(0))?;
+        self.click("TransferConflictRename", Action::TransferConflictDecide(1))?;
+        self.click(
+            "TransferConflictOverwrite",
+            Action::TransferConflictDecide(2),
+        )?;
         self.menu_item("MenuSecurityLock", Action::OpenSecurityLock)?;
         self.menu_item("MenuSettings", Action::Nav(Page::Settings))?;
         self.menu_item("MenuFeedback", Action::OpenFeedback)?;

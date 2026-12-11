@@ -389,34 +389,49 @@ pub fn transfer_row(
     state: TransferRowState,
 ) -> Result<(FrameworkElement, Option<ButtonBase>)> {
     let root: FrameworkElement = XamlReader::Load(TRANSFER_ROW_XAML)?.cast()?;
-    named::<TextBlock>(&root, "RowName")?.SetText(HSTRING::from(name))?;
-    let status_text: TextBlock = named(&root, "RowStatus")?;
-    status_text.SetText(HSTRING::from(status))?;
     crate::ui::icon::set_icon(
         &root,
         "RowIcon",
         if upload { "arrow-up" } else { "arrow-down" },
     )?;
-    let bar: ProgressBar = named(&root, "RowBar")?;
-    bar.cast::<RangeBase>()?.SetValue(percent)?;
-    show(&root, "RowBar", state == TransferRowState::Active)?;
-    match state {
-        TransferRowState::Failed => {
-            paint_background(&root, "RowBadge", "#2EFF5D5D")?;
-            paint_foreground(&root, "RowIcon", "#FF6B6B")?;
-            status_text.SetForeground(&solid_brush("#FF6B6B")?)?;
-        }
-        TransferRowState::Done => status_text.SetForeground(&solid_brush("#3FB950")?)?,
-        TransferRowState::Active | TransferRowState::Cancelled => {}
-    }
-    let active = state == TransferRowState::Active;
-    show(&root, "RowCancel", active)?;
-    let cancel = if active {
+    fill_transfer_row(&root, name, status, percent, state)?;
+    let cancel = if state == TransferRowState::Active {
         Some(named::<ButtonBase>(&root, "RowCancel")?)
     } else {
         None
     };
     Ok((root, cancel))
+}
+
+/// 就地更新一条传输行：文件名（含 `AutoRename` 改名后的最终名）、状态与进度。
+///
+/// 增量渲染专用——同名任务的高频进度更新不重建行元素，取消按钮的事件接线保持有效。
+/// 行元素必须仍是首次装配时的那棵树（摘除过名字会注销，见根 AGENTS.md 的 namescope 规则）。
+pub fn fill_transfer_row(
+    root: &FrameworkElement,
+    name: &str,
+    status: &str,
+    percent: f64,
+    state: TransferRowState,
+) -> Result<()> {
+    named::<TextBlock>(root, "RowName")?.SetText(HSTRING::from(name))?;
+    let status_text: TextBlock = named(root, "RowStatus")?;
+    status_text.SetText(HSTRING::from(status))?;
+    // 状态是单调的（Active → 终态）：只按当前态上色，与首次装配路径保持一致
+    match state {
+        TransferRowState::Failed => {
+            paint_background(root, "RowBadge", "#2EFF5D5D")?;
+            paint_foreground(root, "RowIcon", "#FF6B6B")?;
+            status_text.SetForeground(&solid_brush("#FF6B6B")?)?;
+        }
+        TransferRowState::Done => status_text.SetForeground(&solid_brush("#3FB950")?)?,
+        TransferRowState::Active | TransferRowState::Cancelled => {}
+    }
+    let bar: ProgressBar = named(root, "RowBar")?;
+    bar.cast::<RangeBase>()?.SetValue(percent)?;
+    show(root, "RowBar", state == TransferRowState::Active)?;
+    show(root, "RowCancel", state == TransferRowState::Active)?;
+    Ok(())
 }
 
 /// 端口映射规则的状态。

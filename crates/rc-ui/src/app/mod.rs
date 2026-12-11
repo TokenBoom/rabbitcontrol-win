@@ -244,6 +244,14 @@ pub struct App {
     terminal_demo: Option<crate::biz::terminal_demo::Demo>,
     transfers: Vec<rc_tools::file_transfer::TransferItem>,
     transfers_dirty: bool,
+    /// 文件冲突与启动调用的乱序对账状态机（纯逻辑在 `biz::file_transfer`）。
+    conflict_intake: crate::biz::file_transfer::ConflictIntake,
+    /// 待确认的同名冲突队列（弹窗逐个处理；「对其余应用」整批出队）。
+    conflict_queue: Vec<crate::biz::file_transfer::FileConflict>,
+    /// 已跳过 / 已重试的原失败占位记录：传输队列不再显示。
+    transfer_suppressed: std::collections::HashSet<u64>,
+    /// 传输队列的行元素缓存（id → 根）：进度高频更新走原地增量，不整表重建。
+    transfer_row_cache: Vec<(u64, FrameworkElement)>,
     portmaps: Vec<rc_tools::portmap::PortMapRuleSnapshot>,
     /// 提示浮层待办（0 无 / 1 下载路径）。
     prompt_pending: u8,
@@ -530,6 +538,10 @@ impl App {
             terminal_demo: None,
             transfers: Vec::new(),
             transfers_dirty: false,
+            conflict_intake: crate::biz::file_transfer::ConflictIntake::default(),
+            conflict_queue: Vec::new(),
+            transfer_suppressed: std::collections::HashSet::new(),
+            transfer_row_cache: Vec::new(),
             portmaps: Vec::new(),
             prompt_pending: 0,
             host_rt: rc_appcore::host::HostRuntime::new(),
@@ -2626,7 +2638,7 @@ impl App {
             }
             // M4：工具通道事件排空（终端输出/传输进度）
             self.drain_terminal_events();
-            self.drain_file_events();
+            self.drain_file_events()?;
             self.finish_tools_render()?;
             if !session_running {
                 self.pending_tool_tab = None;
@@ -3102,8 +3114,14 @@ impl App {
             Action::ModalClose => match self.chrome.modal {
                 Some(pages::chrome::Modal::LockUnlock) => self.on_lock_dialog_dismissed(),
                 Some(pages::chrome::Modal::Update) if self.chrome.is_update_busy() => Ok(()),
+                // 冲突弹窗被 × / 遮罩关掉 = 全部跳过（失败记录保留，可从队列看到原因）
+                Some(pages::chrome::Modal::TransferConflict) => {
+                    self.conflict_queue.clear();
+                    self.close_modal()
+                }
                 _ => self.close_modal(),
             },
+            Action::TransferConflictDecide(kind) => self.on_transfer_conflict_decide(kind),
             // ===== 客户端安全锁定（流程在 pages/client_lock.rs） =====
             Action::OpenSecurityLock => self.on_open_security_lock(),
             Action::OpenLockSettings => self.on_open_lock_settings(),

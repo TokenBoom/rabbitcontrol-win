@@ -1097,6 +1097,8 @@ impl App {
         if let Some(prev) = self.session.take() {
             sess::disconnect(&prev.handle);
         }
+        // 换目标重连：上一个会话的冲突队列与占位记录一并作废（#38）
+        self.reset_transfer_conflict_state();
         self.window_mode.reset();
         self.pending_reconnect_tick = None;
         self.manual_disconnect = false;
@@ -1240,6 +1242,8 @@ impl App {
         if let Some(active) = self.session.take() {
             sess::disconnect(&active.handle);
         }
+        // 取消连接：上个会话的冲突队列与占位记录一并作废（#38）
+        self.reset_transfer_conflict_state();
         self.session_ended_busy_controlled = false;
         self.session_view = SessionView::Ended("已取消连接".to_string());
         self.apply_session_view();

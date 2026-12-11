@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod autostart;
+pub mod file_transfer;
 pub mod history;
 pub mod local_prefs;
 pub mod proxy_cfg;

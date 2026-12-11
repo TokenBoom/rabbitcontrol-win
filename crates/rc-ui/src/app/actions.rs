@@ -357,6 +357,8 @@ pub(crate) enum Action {
     P1TitleMenu,
     /// 预览台工具条的通用槽位点击（i = 槽位序号；内容由排序前四名决定）。
     P1ToolbarSlot(usize),
+    /// 文件传输冲突弹窗的决策（`0` 跳过 / `1` 自动重命名 / `2` 覆盖）。
+    TransferConflictDecide(u8),
 }
 
 pub(crate) enum Event {
