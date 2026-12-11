@@ -28,6 +28,7 @@ pub mod app_log;
 pub mod auth_text;
 pub mod client_lock;
 pub mod daemon_ipc;
+pub mod desktop_ipc;
 pub mod host;
 pub mod local_prefs;
 pub mod log_export;

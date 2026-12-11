@@ -15,16 +15,18 @@ pub mod probe;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
-    ID3D11Texture2D, ID3D11VideoDevice, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_DECODER_CONFIG,
+    D3D11CreateDevice, ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11Multithread,
+    ID3D11Query, ID3D11Resource, ID3D11Texture2D, ID3D11VideoDevice, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_DECODER_CONFIG,
     D3D11_VIDEO_DECODER_DESC,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
@@ -449,6 +451,24 @@ impl SharedDevice {
         texture.ok_or_else(|| "OpenSharedResource 未返回纹理".to_string())
     }
 
+    /// 在共享设备上通过现代 NT 共享句柄打开跨进程纹理（对方以 `SHARED | SHARED_NTHANDLE` 创建）。
+    ///
+    /// 调用方在拿到返回的 `ID3D11Texture2D`（或出错）后应立即 `CloseHandle(handle)`，避免内核句柄泄漏。
+    pub fn open_shared_nt_texture(
+        &self,
+        handle: windows::Win32::Foundation::HANDLE,
+    ) -> std::result::Result<ID3D11Texture2D, String> {
+        if handle.is_invalid() {
+            return Err("无效的共享 NT 纹理句柄".to_string());
+        }
+        let device1: ID3D11Device1 = self
+            .device()
+            .cast()
+            .map_err(|e| format!("查询 ID3D11Device1 失败：{e}"))?;
+        unsafe { device1.OpenSharedResource1(handle) }
+            .map_err(|e| format!("OpenSharedResource1 打开共享 NT 纹理失败：{e}"))
+    }
+
     /// 在共享设备上创建一张 NV12 纹理（解码输出落地 / 采集色彩转换输出 / 编码输入载体）。
     pub fn create_nv12_texture(
         &self,
@@ -571,6 +591,114 @@ impl SharedDevice {
     }
 }
 
+/// 按给定适配器 `LUID`（打包为 `(HighPart << 32) | LowPart`）创建独立的 D3D11 设备与上下文。
+///
+/// 主要供跨进程桌面辅助器（`desktop-helper`）在与客户端相同的 GPU 适配器上建立零拷贝共享纹理；
+/// 自动启用 `ID3D11Multithread::SetMultithreadProtected(true)`。
+pub fn open_isolated_device_by_luid(
+    luid: u64,
+) -> std::result::Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    if luid == 0 {
+        return Err("适配器 LUID 为 0，无法匹配设备".to_string());
+    }
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1 失败：{e}"))?;
+    let mut idx = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+        idx += 1;
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        let adapter_luid =
+            ((desc.AdapterLuid.HighPart as u32 as u64) << 32) | (desc.AdapterLuid.LowPart as u64);
+        if adapter_luid != luid {
+            continue;
+        }
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[
+                    windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
+                    windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_10_0,
+                ]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .map_err(|e| format!("按 LUID 0x{luid:016x} 创建独立 D3D11 设备失败：{e}"))?;
+        let device = device.ok_or_else(|| "D3D11CreateDevice 未返回设备".to_string())?;
+        let context = context.ok_or_else(|| "D3D11CreateDevice 未返回上下文".to_string())?;
+        if let Ok(multithread) = device.cast::<ID3D11Multithread>() {
+            unsafe {
+                let _ = multithread.SetMultithreadProtected(true);
+            }
+        }
+        return Ok((device, context));
+    }
+    Err(format!("未找到 LUID 为 0x{luid:016x} 的 DXGI 适配器"))
+}
+
+/// 在指定 D3D11 设备上创建 `D3D11_QUERY_EVENT` 同步查询对象。
+pub fn create_event_query(device: &ID3D11Device) -> std::result::Result<ID3D11Query, String> {
+    let desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    let mut query = None;
+    unsafe { device.CreateQuery(&desc, Some(&mut query)) }
+        .map_err(|e| format!("创建 D3D11_QUERY_EVENT 失败：{e}"))?;
+    query.ok_or_else(|| "CreateQuery 未返回查询对象".to_string())
+}
+
+/// 阻塞等待 `D3D11_QUERY_EVENT` 完成（显式传入 4 字节 `BOOL` 缓冲区避开 `windows 0.58` `S_FALSE` 陷阱）。
+///
+/// - `Ok(())` 且 `done != 0`：`S_OK`，GPU 命令队列已执行到 `End(query)` 点；
+/// - `Ok(())` 且 `done == 0`：`S_FALSE`，尚未完成，继续短自旋/让出直至超过 `timeout`；
+/// - `Err(e)`（例如 TDR `DXGI_ERROR_DEVICE_REMOVED`）：立即返回错误，绝不死循环。
+pub fn wait_gpu_query(
+    context: &ID3D11DeviceContext,
+    query: &ID3D11Query,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let start = Instant::now();
+    let mut spins = 0u32;
+    loop {
+        let mut done: u32 = 0;
+        let res = unsafe {
+            context.GetData(
+                query,
+                Some((&mut done as *mut u32).cast::<std::ffi::c_void>()),
+                std::mem::size_of::<u32>() as u32,
+                0,
+            )
+        };
+        match res {
+            Ok(()) if done != 0 => return Ok(()),
+            Ok(()) => {}
+            Err(err) => return Err(format!("等待 D3D11 GPU Query 失败：{err}")),
+        }
+        if start.elapsed() >= timeout {
+            return Err(format!(
+                "等待 D3D11 GPU Query 超时（{} ms）",
+                timeout.as_millis()
+            ));
+        }
+        if spins < 32 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+}
+
 /// 诊断：设备移除原因（占位枚举，M3 完善）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceRemovedReason {
@@ -583,6 +711,10 @@ pub enum DeviceRemovedReason {
     /// 未知原因。
     Unknown,
 }
+
+#[cfg(test)]
+#[path = "interop_tests.rs"]
+mod interop_tests;
 
 #[cfg(test)]
 mod tests {

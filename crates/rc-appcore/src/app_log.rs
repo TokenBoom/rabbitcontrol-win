@@ -330,15 +330,22 @@ impl FormatTime for LocalTimer {
 ///
 /// 一个进程只能初始化一次（`tracing` 的全局订阅器只能设一次）；之后改设置用 [`reconfigure`]。
 pub fn init(kind: &str, cfg: &LogConfig) -> Result<(), String> {
+    init_in_dir(&logs_dir(), kind, cfg)
+}
+
+/// 在显式指定的日志目录 `log_dir` 中初始化 `<kind>.log` 与全局 `tracing` 订阅器。
+///
+/// 供 `rc-daemon`（写 `daemon.log`）与 Session N `desktop-helper`（写 `helper-s{S}.log`）
+/// 直接落盘到 `C:\ProgramData\RabbitControl\logs\`，不修改进程全局环境变量 `RC_CONFIG_DIR`。
+pub fn init_in_dir(log_dir: &Path, kind: &str, cfg: &LogConfig) -> Result<(), String> {
     let state = state();
     state.enabled.store(cfg.enabled, Ordering::Relaxed);
     state.min_level.store(cfg.level.rank(), Ordering::Relaxed);
 
-    let dir = logs_dir();
-    std::fs::create_dir_all(&dir).map_err(|err| format!("创建日志目录失败：{err}"))?;
+    std::fs::create_dir_all(log_dir).map_err(|err| format!("创建日志目录失败：{err}"))?;
     // 清过期文件是附带的事：清不掉不影响记日志
-    let _ = cleanup_in(&dir, today_days(), cfg.retention_days);
-    let active = Active::open(kind, &dir)?;
+    let _ = cleanup_in(log_dir, today_days(), cfg.retention_days);
+    let active = Active::open(kind, log_dir)?;
     let filter = DynamicFilter {
         enabled: Arc::clone(&state.enabled),
         min_level: Arc::clone(&state.min_level),
@@ -418,8 +425,14 @@ pub fn cleanup_in(dir: &Path, today: i64, retention_days: u32) -> io::Result<usi
             }
         });
     }
-    // 再按份数删：同一个程序只留最新的几个
-    for kind in KINDS {
+    // 再按份数删：同一个程序（含 helper-s<N>）只留最新的几个
+    let mut kinds: Vec<String> = Vec::new();
+    for (k, ..) in &rotated {
+        if !kinds.iter().any(|existing| existing == k) {
+            kinds.push(k.clone());
+        }
+    }
+    for kind in &kinds {
         let mut mine: Vec<(i64, u32, PathBuf)> = rotated
             .iter()
             .filter(|(k, ..)| k == kind)
@@ -449,7 +462,7 @@ pub fn clear_all() -> Result<usize, String> {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        let is_active = KINDS.iter().any(|kind| name == format!("{kind}.log"))
+        let is_active = name.strip_suffix(".log").is_some_and(is_known_kind)
             || name == rc_client_core::debug_log::HOST_DEBUG_LOG_FILE
             || name == rc_client_core::debug_log::CLIENT_DEBUG_LOG_FILE;
         if is_active {
@@ -499,14 +512,28 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// 判定日志程序前缀是否合法（内置 `KINDS` 或 `helper-s<数字>`）。
+fn is_known_kind(kind: &str) -> bool {
+    KINDS.contains(&kind)
+        || kind
+            .strip_prefix("helper-s")
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// 轮转文件名 `<程序>-YYYYMMDD-HHMMSS[-序号].log` → `(程序, 自 1970 的秒数, 序号)`。
 fn parse_rotated(name: &str) -> Option<(&str, i64, u32)> {
     let stem = name.strip_suffix(".log")?;
-    let mut parts = stem.split('-');
-    let kind = parts.next()?;
-    if !KINDS.contains(&kind) {
+    let (kind, rest) = if let Some(after_prefix) = stem.strip_prefix("helper-s") {
+        let dash = after_prefix.find('-')?;
+        let split_at = "helper-s".len() + dash;
+        (&stem[..split_at], &stem[split_at + 1..])
+    } else {
+        stem.split_once('-')?
+    };
+    if !is_known_kind(kind) {
         return None;
     }
+    let mut parts = rest.split('-');
     let date = parts.next()?;
     let time = parts.next()?;
     if date.len() != 8
@@ -538,6 +565,10 @@ fn parse_rotated(name: &str) -> Option<(&str, i64, u32)> {
         series,
     ))
 }
+
+#[cfg(test)]
+#[path = "app_log_tests.rs"]
+mod extra_tests;
 
 #[cfg(test)]
 mod tests {

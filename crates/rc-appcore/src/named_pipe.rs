@@ -1,24 +1,35 @@
-//! 命名管道（本机进程间通信）：服务端骨架 + 带超时的客户端。
+//! 命名管道（本机进程间通信）：零 UB Overlapped 骨架、并发长度前缀流与带超时的客户端。
 //!
-//! `rc-daemon`（守护服务）与 `rc-host-agent`（后台被控进程）共用，避免各写一份。
-//! 行分隔 JSON 帧（UTF-8），MESSAGE 模式下一次读就是一帧。
-//!
-//! 服务端是单线程循环：等客户端 → 读一帧 → 调用方处理并回写 → 断开 → 继续等。
-//! 等待期间以固定间隔检查停止标志，不会被阻塞住退不出来。
-//! 客户端每次调用「打开 → 写 → 读 → 关闭」，读写都带超时：对端卡住时调用方
-//! 不会被挂住。
+//! - [`PipeServer`] 与 [`round_trip`]：行分隔 JSON MESSAGE 模式管道（供 `rc-daemon` 控制面与
+//!   `rc-host-agent` 状态面使用），全部 Overlapped I/O 均保证超时/停机前完成
+//!   `CancelIoEx` + `GetOverlappedResult(..., true)`，消除 Stack UAF 与 `FILE_FLAG_OVERLAPPED` 同步调用 UB；
+//! - [`ConcurrentPipeServer`]、[`LengthPrefixedPipe`] 与 [`PersistentPipeClient`]（见子模块）：
+//!   BYTE 模式 + 4 字节小端长度前缀（上限 4 MiB）持久化双工流，供 `desktop-helper` 零粘包、
+//!   零半包、可按每连接独立 [`OwnedEvent`] 即时撤单的高频采集与输入通道使用。
 
 #![allow(unsafe_code)] // Win32 管道 FFI 边界
+
+#[path = "named_pipe_stream.rs"]
+mod stream;
+
+pub use stream::{
+    ConcurrentPipeServer, LengthPrefixedPipe, PersistentPipeClient, MAX_LENGTH_PREFIXED_FRAME_BYTES,
+};
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, LocalFree, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    ERROR_PIPE_NOT_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
-use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
     FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
@@ -30,16 +41,21 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, ResetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// 等待客户端连入时检查停止标志的间隔（毫秒）。
 const WAIT_POLL_MS: u32 = 200;
+/// 服务端单帧读写超时（毫秒，避免恶意或卡死客户端永久占住 MESSAGE 模式服务端）。
+const SERVER_IO_TIMEOUT_MS: u32 = 5_000;
 /// 客户端遇到「管道忙」时的最多重试次数。
 const BUSY_RETRIES: u32 = 4;
 /// 写完应答后等客户端关闭连接的最长时间（毫秒）。
 const CLIENT_CLOSE_WAIT_MS: u32 = 3_000;
+/// `wait_overlapped` 支持的最大额外取消事件数（`io_event` + 最多 7 个取消事件）。
+const MAX_CANCEL_EVENTS: usize = 7;
 
 /// 管道调用失败的种类。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +64,10 @@ pub enum PipeError {
     NotFound,
     /// 对端在限定时间内没有完成这一步。
     TimedOut(&'static str),
+    /// 被调用方传入的停止/取消事件中断（零字节残留，安全撤单）。
+    Cancelled,
+    /// 对端已断开连接（`ERROR_BROKEN_PIPE` / `ERROR_NO_DATA` / `ERROR_PIPE_NOT_CONNECTED`）。
+    BrokenPipe,
     /// 打开或读写出错。
     Io(String),
 }
@@ -57,16 +77,312 @@ impl fmt::Display for PipeError {
         match self {
             PipeError::NotFound => write!(f, "对端进程未运行"),
             PipeError::TimedOut(what) => write!(f, "{what}超时"),
+            PipeError::Cancelled => write!(f, "管道操作已取消"),
+            PipeError::BrokenPipe => write!(f, "管道对端已断开"),
             PipeError::Io(message) => write!(f, "{message}"),
         }
     }
 }
 
-/// 服务端管道实例。
-pub struct PipeServer {
+/// 原子写帧结果细分（供跨进程句柄移交 `RemoteHandleGuard` 精确判定是否允许回滚远端句柄）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomicWriteError {
+    /// 确定 0 字节写入管道（立即错误，或 `CancelIoEx` + `GetOverlappedResult` 确认为 `ERROR_OPERATION_ABORTED`）：
+    /// 调用方可 100% 安全地通过 `DUPLICATE_CLOSE_SOURCE` 回收远端孤儿句柄。
+    ZeroBytesDelivered(PipeError),
+    /// 已有部分字节写入管道（或出现非 `ERROR_OPERATION_ABORTED` 的竞态错误）：
+    /// 禁止盲目远程关闭对端句柄。
+    PartiallyDelivered(PipeError),
+}
+
+impl AtomicWriteError {
+    /// 取出底层 [`PipeError`]。
+    pub fn into_pipe_error(self) -> PipeError {
+        match self {
+            AtomicWriteError::ZeroBytesDelivered(e) | AtomicWriteError::PartiallyDelivered(e) => e,
+        }
+    }
+}
+
+impl fmt::Display for AtomicWriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AtomicWriteError::ZeroBytesDelivered(e) | AtomicWriteError::PartiallyDelivered(e) => {
+                write!(f, "{e}")
+            }
+        }
+    }
+}
+
+/// RAII Win32 手动重置事件对象守卫（线程安全，供跨线程即时唤醒与安全撤单使用）。
+pub struct OwnedEvent(HANDLE);
+
+// SAFETY: Win32 Event 内核对象支持在任意线程调用 SetEvent / ResetEvent / WaitForMultipleObjects。
+unsafe impl Send for OwnedEvent {}
+unsafe impl Sync for OwnedEvent {}
+
+impl OwnedEvent {
+    /// 创建一个匿名手动重置事件（初始无信号）。
+    pub fn new_manual_reset() -> windows::core::Result<Self> {
+        let handle = unsafe { CreateEventW(None, true, false, None)? };
+        Ok(Self(handle))
+    }
+
+    /// 接管一个已创建的 Win32 Event 句柄（无效句柄返回 `None`）。
+    pub fn from_raw(handle: HANDLE) -> Option<Self> {
+        (!handle.is_invalid()).then_some(Self(handle))
+    }
+
+    /// 置为有信号态，立即唤醒所有等待该事件的线程。
+    pub fn set(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+
+    /// 重置为无信号态。
+    pub fn reset(&self) {
+        unsafe {
+            let _ = ResetEvent(self.0);
+        }
+    }
+
+    /// 非阻塞查询当前是否处于有信号态。
+    pub fn is_signaled(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+
+    /// 底层原始句柄（仅用于 `WaitForMultipleObjects` 等只读等待，严禁外部 `CloseHandle`）。
+    pub fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 由 SDDL 字符串构造的 RAII 安全描述符（供 [`ConcurrentPipeServer`] 跨多实例复用 DACL）。
+pub struct PipeSecurity {
+    sd: PSECURITY_DESCRIPTOR,
+}
+
+// SAFETY: `sd` 由 Win32 `LocalAlloc` 分配且只读使用，Drop 时由 `LocalFree` 唯一释放。
+unsafe impl Send for PipeSecurity {}
+unsafe impl Sync for PipeSecurity {}
+
+impl PipeSecurity {
+    /// 从 SDDL 字符串解析安全描述符（例如 `"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"`）。
+    pub fn from_sddl(sddl: &str) -> windows::core::Result<Self> {
+        let wide = encode_wide(sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )?;
+        }
+        Ok(Self { sd })
+    }
+
+    /// 构造指向本描述符的 `SECURITY_ATTRIBUTES`（返回值生命周期不得超过 `&self`）。
+    pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.sd.0,
+            bInheritHandle: false.into(),
+        }
+    }
+}
+
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        if !self.sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.sd.0));
+            }
+        }
+    }
+}
+
+/// RAII 关闭内核句柄。
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
+
+// SAFETY: Win32 管道/文件句柄归单一所有者持有，允许在线程间移交所有权。
+unsafe impl Send for OwnedHandle {}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Overlapped 异步操作等待结果（完整保留已传输字节数与是否曾进入 pending 态，防止竞态误判）。
+pub(crate) enum OverlappedWait {
+    /// 操作已完成，并已传输 `transferred` 字节。
+    Completed(u32),
+    /// 超过 `timeout_ms` 且经 `CancelIoEx` + `GetOverlappedResult(..., true)` 确认以 `ERROR_OPERATION_ABORTED` 撤单；
+    /// `transferred` 为撤单前实际落入/读出的字节数。
+    TimedOut { transferred: u32 },
+    /// 命中任一取消事件且确认以 `ERROR_OPERATION_ABORTED` 撤单（或发 I/O 前已取消）；
+    /// `transferred` 为撤单前实际传输字节数。
+    Cancelled { transferred: u32 },
+    /// 底层 Win32 I/O 失败（携带已传输字节数以及错误是否发生在 `ERROR_IO_PENDING` 之后的异步阶段）。
+    Failed {
+        err: windows::core::Error,
+        transferred: u32,
+        started_pending: bool,
+    },
+}
+
+/// 判定是否为对端断连类 Win32 错误码。
+pub(crate) fn is_broken_pipe_error(err: &windows::core::Error) -> bool {
+    let code = err.code();
+    code == ERROR_BROKEN_PIPE.to_hresult()
+        || code == ERROR_NO_DATA.to_hresult()
+        || code == ERROR_PIPE_NOT_CONNECTED.to_hresult()
+}
+
+/// 将 Win32 错误码分类为 [`PipeError`]。
+pub(crate) fn classify_io_error(what: &'static str, err: windows::core::Error) -> PipeError {
+    if is_broken_pipe_error(&err) {
+        PipeError::BrokenPipe
+    } else {
+        PipeError::Io(format!("{what}失败：{err}"))
+    }
+}
+
+/// 检查取消事件列表中是否已有任一事件处于有信号态。
+pub(crate) fn any_event_signaled(cancel_events: &[HANDLE]) -> bool {
+    cancel_events
+        .iter()
+        .any(|&ev| !ev.is_invalid() && unsafe { WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 })
+}
+
+/// 等待已返回 `ERROR_IO_PENDING` 的 Overlapped I/O 完成；若超时或命中取消事件，
+/// 必须执行 `CancelIoEx(handle, Some(overlapped))` + `GetOverlappedResult(..., true)` 彻底收回内核引用，
+/// 杜绝调用方栈上 `OVERLAPPED` 与缓冲区 UAF。
+pub(crate) fn wait_pending_overlapped(
     handle: HANDLE,
-    connect_event: HANDLE,
-    buffer: Vec<u8>,
+    io_event: HANDLE,
+    overlapped: &mut OVERLAPPED,
+    cancel_events: &[HANDLE],
+    timeout_ms: u32,
+) -> OverlappedWait {
+    let mut handles = [HANDLE::default(); 1 + MAX_CANCEL_EVENTS];
+    handles[0] = io_event;
+    let mut count = 1usize;
+    for &ev in cancel_events.iter().take(MAX_CANCEL_EVENTS) {
+        if !ev.is_invalid() {
+            handles[count] = ev;
+            count += 1;
+        }
+    }
+    let wait = unsafe { WaitForMultipleObjects(&handles[..count], false, timeout_ms) };
+    if wait == WAIT_OBJECT_0 {
+        let mut transferred = 0u32;
+        return match unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, false) } {
+            Ok(()) => OverlappedWait::Completed(transferred),
+            Err(err) => OverlappedWait::Failed {
+                err,
+                transferred,
+                started_pending: true,
+            },
+        };
+    }
+
+    // WAIT_FAILED 需先捕获 GetLastError()，避免后续 CancelIoEx / GetOverlappedResult 覆盖并误判为 Cancelled。
+    let wait_failed_err = (wait == WAIT_FAILED).then(windows::core::Error::from_win32);
+
+    // 超时、命中取消事件或 WaitForMultipleObjects 异常：必须撤单并同步等内核释放 OVERLAPPED 与数据缓冲。
+    let mut transferred = 0u32;
+    let final_res = unsafe {
+        let _ = CancelIoEx(handle, Some(overlapped));
+        GetOverlappedResult(handle, overlapped, &mut transferred, true)
+    };
+    match final_res {
+        // 竞态完成：I/O 在撤单前已经真正落地，如实汇报 Completed，绝不误判为未送达！
+        Ok(()) => OverlappedWait::Completed(transferred),
+        Err(err) if err.code() == ERROR_OPERATION_ABORTED.to_hresult() => {
+            if let Some(wait_err) = wait_failed_err {
+                OverlappedWait::Failed {
+                    err: wait_err,
+                    transferred,
+                    started_pending: true,
+                }
+            } else if wait == WAIT_TIMEOUT {
+                OverlappedWait::TimedOut { transferred }
+            } else {
+                OverlappedWait::Cancelled { transferred }
+            }
+        }
+        Err(err) => OverlappedWait::Failed {
+            err,
+            transferred,
+            started_pending: true,
+        },
+    }
+}
+
+/// 在 `FILE_FLAG_OVERLAPPED` 句柄上执行一次完整的异步 I/O（带事件重置、同步/异步双路径、安全撤单）。
+pub(crate) fn run_overlapped_io(
+    handle: HANDLE,
+    io_event: HANDLE,
+    cancel_events: &[HANDLE],
+    timeout_ms: u32,
+    io: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
+) -> OverlappedWait {
+    if any_event_signaled(cancel_events) {
+        return OverlappedWait::Cancelled { transferred: 0 };
+    }
+    unsafe {
+        let _ = ResetEvent(io_event);
+    }
+    let mut overlapped = OVERLAPPED {
+        hEvent: io_event,
+        ..Default::default()
+    };
+    match io(&mut overlapped) {
+        Ok(()) => {
+            let mut transferred = 0u32;
+            match unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, false) } {
+                Ok(()) => OverlappedWait::Completed(transferred),
+                Err(err) => OverlappedWait::Failed {
+                    err,
+                    transferred,
+                    started_pending: false,
+                },
+            }
+        }
+        Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+            wait_pending_overlapped(handle, io_event, &mut overlapped, cancel_events, timeout_ms)
+        }
+        Err(err) => OverlappedWait::Failed {
+            err,
+            transferred: 0,
+            started_pending: false,
+        },
+    }
+}
+
+/// 服务端管道实例（MESSAGE 模式，单线程顺序处理行分隔 JSON 请求；独占所有权，`Send` 且 `!Sync`）。
+pub struct PipeServer {
+    handle: OwnedHandle,
+    connect_event: OwnedEvent,
+    io_event: OwnedEvent,
+    max_frame_bytes: usize,
 }
 
 impl PipeServer {
@@ -80,7 +396,8 @@ impl PipeServer {
         security: Option<*const SECURITY_ATTRIBUTES>,
     ) -> windows::core::Result<Self> {
         let name = encode_wide(name);
-        let connect_event = unsafe { CreateEventW(None, true, false, None)? };
+        let connect_event = OwnedEvent::new_manual_reset()?;
+        let io_event = OwnedEvent::new_manual_reset()?;
         let handle = unsafe {
             CreateNamedPipeW(
                 PCWSTR(name.as_ptr()),
@@ -94,34 +411,32 @@ impl PipeServer {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            let err = windows::core::Error::from_win32();
-            unsafe {
-                let _ = CloseHandle(connect_event);
-            }
-            return Err(err);
+            return Err(windows::core::Error::from_win32());
         }
         Ok(Self {
-            handle,
+            handle: OwnedHandle(handle),
             connect_event,
-            buffer: vec![0u8; max_frame_bytes],
+            io_event,
+            max_frame_bytes,
         })
     }
 
     /// 底层句柄（供调用方校验对端进程身份）。
     pub fn raw_handle(&self) -> HANDLE {
-        self.handle
+        self.handle.0
     }
 
-    /// 等一个客户端连入；停止标志置位或管道出错时返回 `false`。
+    /// 等一个客户端连入；停止标志置位或管道出错时返回 `false`（严格取消未决 Overlapped I/O）。
     pub fn wait_client(&self, stop: &AtomicBool) -> bool {
         if stop.load(Ordering::SeqCst) {
             return false;
         }
+        self.connect_event.reset();
         let mut overlapped = OVERLAPPED {
-            hEvent: self.connect_event,
+            hEvent: self.connect_event.raw(),
             ..Default::default()
         };
-        let connected = unsafe { ConnectNamedPipe(self.handle, Some(&mut overlapped)) };
+        let connected = unsafe { ConnectNamedPipe(self.handle.0, Some(&mut overlapped)) };
         let pending = match connected {
             Ok(()) => false,
             // ERROR_IO_PENDING(997) = 连入中；ERROR_PIPE_CONNECTED(536) = 先于调用已连入
@@ -132,16 +447,38 @@ impl PipeServer {
         if pending {
             loop {
                 if stop.load(Ordering::SeqCst) {
+                    let mut transferred = 0u32;
+                    let completed = unsafe {
+                        let _ = CancelIoEx(self.handle.0, Some(&overlapped));
+                        GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, true)
+                    };
+                    if completed.is_ok() {
+                        unsafe {
+                            let _ = DisconnectNamedPipe(self.handle.0);
+                        }
+                    }
                     return false;
                 }
-                match unsafe { WaitForSingleObject(self.connect_event, WAIT_POLL_MS) } {
+                match unsafe { WaitForSingleObject(self.connect_event.raw(), WAIT_POLL_MS) } {
                     WAIT_OBJECT_0 => break,
                     WAIT_TIMEOUT => continue,
-                    _ => return false,
+                    _ => {
+                        let mut transferred = 0u32;
+                        unsafe {
+                            let _ = CancelIoEx(self.handle.0, Some(&overlapped));
+                            let _ = GetOverlappedResult(
+                                self.handle.0,
+                                &overlapped,
+                                &mut transferred,
+                                true,
+                            );
+                        }
+                        return false;
+                    }
                 }
             }
             let mut transferred = 0u32;
-            if unsafe { GetOverlappedResult(self.handle, &overlapped, &mut transferred, false) }
+            if unsafe { GetOverlappedResult(self.handle.0, &overlapped, &mut transferred, false) }
                 .is_err()
             {
                 return false;
@@ -150,28 +487,46 @@ impl PipeServer {
         true
     }
 
-    /// 单帧上限（字节）。
-    fn max_frame_bytes(&self) -> usize {
-        self.buffer.len()
-    }
-
-    /// 读一帧请求（MESSAGE 模式单次读齐）。
+    /// 读一帧请求（Overlapped MESSAGE 模式单次读齐，带超时且绝不传 `lpOverlapped = None`）。
     pub fn read_frame(&self) -> windows::core::Result<String> {
-        let mut buffer = vec![0u8; self.max_frame_bytes()];
-        let mut read = 0u32;
-        unsafe {
-            ReadFile(self.handle, Some(&mut buffer), Some(&mut read), None)?;
+        let mut buffer = vec![0u8; self.max_frame_bytes];
+        match run_overlapped_io(
+            self.handle.0,
+            self.io_event.raw(),
+            &[],
+            SERVER_IO_TIMEOUT_MS,
+            |overlapped| unsafe {
+                ReadFile(self.handle.0, Some(&mut buffer), None, Some(overlapped))
+            },
+        ) {
+            OverlappedWait::Completed(read) => {
+                buffer.truncate((read as usize).min(buffer.len()));
+                Ok(String::from_utf8_lossy(&buffer).into_owned())
+            }
+            OverlappedWait::TimedOut { .. } | OverlappedWait::Cancelled { .. } => Err(
+                windows::core::Error::from_hresult(ERROR_OPERATION_ABORTED.to_hresult()),
+            ),
+            OverlappedWait::Failed { err, .. } => Err(err),
         }
-        buffer.truncate(read as usize);
-        Ok(String::from_utf8_lossy(&buffer).into_owned())
     }
 
-    /// 写一帧响应（追加 `\n` 结尾）。
+    /// 写一帧响应（追加 `\n` 结尾，Overlapped 模式带超时）。
     pub fn write_frame(&self, frame: &str) -> windows::core::Result<()> {
         let mut data = frame.as_bytes().to_vec();
         data.push(b'\n');
-        let mut written = 0u32;
-        unsafe { WriteFile(self.handle, Some(&data), Some(&mut written), None).map(|_| ()) }
+        match run_overlapped_io(
+            self.handle.0,
+            self.io_event.raw(),
+            &[],
+            SERVER_IO_TIMEOUT_MS,
+            |overlapped| unsafe { WriteFile(self.handle.0, Some(&data), None, Some(overlapped)) },
+        ) {
+            OverlappedWait::Completed(_) => Ok(()),
+            OverlappedWait::TimedOut { .. } | OverlappedWait::Cancelled { .. } => Err(
+                windows::core::Error::from_hresult(ERROR_OPERATION_ABORTED.to_hresult()),
+            ),
+            OverlappedWait::Failed { err, .. } => Err(err),
+        }
     }
 
     /// 结束本轮会话，准备接受下一个客户端。
@@ -182,69 +537,22 @@ impl PipeServer {
     pub fn finish_session(&self) {
         self.wait_client_closed();
         unsafe {
-            let _ = DisconnectNamedPipe(self.handle);
+            let _ = DisconnectNamedPipe(self.handle.0);
         }
     }
 
     /// 等客户端关闭连接（或超时）。对端关闭后，挂在管道上的读会以失败结束。
     fn wait_client_closed(&self) {
-        let Ok(event) = (unsafe { CreateEventW(None, true, false, None) }) else {
-            return;
-        };
         let mut scratch = [0u8; 256];
-        let mut overlapped = OVERLAPPED {
-            hEvent: event,
-            ..Default::default()
-        };
-        let mut read = 0u32;
-        let pending = match unsafe {
-            ReadFile(
-                self.handle,
-                Some(&mut scratch),
-                Some(&mut read),
-                Some(&mut overlapped),
-            )
-        } {
-            // 客户端发来了多余数据：按本轮已结束处理
-            Ok(()) => false,
-            Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => true,
-            // 对端已关闭（ERROR_BROKEN_PIPE / ERROR_NO_DATA 等）
-            Err(_) => false,
-        };
-        if pending {
-            let done = unsafe { WaitForSingleObject(event, CLIENT_CLOSE_WAIT_MS) } == WAIT_OBJECT_0;
-            if !done {
-                // 超时：取消挂起的读，并等它真正结束（缓冲区还在栈上）
-                unsafe {
-                    let _ = CancelIoEx(self.handle, None);
-                    let mut leftover = 0u32;
-                    let _ = GetOverlappedResult(self.handle, &overlapped, &mut leftover, true);
-                }
-            }
-        }
-        unsafe {
-            let _ = CloseHandle(event);
-        }
-    }
-}
-
-impl Drop for PipeServer {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.handle);
-            let _ = CloseHandle(self.connect_event);
-        }
-    }
-}
-
-/// RAII 关闭内核句柄。
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
+        let _ = run_overlapped_io(
+            self.handle.0,
+            self.io_event.raw(),
+            &[],
+            CLIENT_CLOSE_WAIT_MS,
+            |overlapped| unsafe {
+                ReadFile(self.handle.0, Some(&mut scratch), None, Some(overlapped))
+            },
+        );
     }
 }
 
@@ -302,40 +610,37 @@ pub fn round_trip(
         }
     };
     let handle = OwnedHandle(handle);
-    let event = OwnedHandle(
-        unsafe { CreateEventW(None, true, false, None) }
-            .map_err(|err| PipeError::Io(format!("创建事件失败：{err}")))?,
-    );
+    let event = OwnedEvent::new_manual_reset()
+        .map_err(|err| PipeError::Io(format!("创建事件失败：{err}")))?;
 
     let mut data = frame.as_bytes().to_vec();
     data.push(b'\n');
-    run_io(
-        &handle,
-        &event,
+    match run_overlapped_io(
+        handle.0,
+        event.raw(),
+        &[],
         timeout_ms,
-        "发送请求",
-        |overlapped| unsafe {
-            let mut written = 0u32;
-            WriteFile(handle.0, Some(&data), Some(&mut written), Some(overlapped))
-        },
-    )?;
+        |overlapped| unsafe { WriteFile(handle.0, Some(&data), None, Some(overlapped)) },
+    ) {
+        OverlappedWait::Completed(_) => {}
+        OverlappedWait::TimedOut { .. } => return Err(PipeError::TimedOut("发送请求")),
+        OverlappedWait::Cancelled { .. } => return Err(PipeError::Cancelled),
+        OverlappedWait::Failed { err, .. } => return Err(classify_io_error("发送请求", err)),
+    }
 
     let mut buffer = vec![0u8; max_frame_bytes];
-    let read = run_io(
-        &handle,
-        &event,
+    let read = match run_overlapped_io(
+        handle.0,
+        event.raw(),
+        &[],
         timeout_ms,
-        "读取响应",
-        |overlapped| unsafe {
-            let mut got = 0u32;
-            ReadFile(
-                handle.0,
-                Some(&mut buffer),
-                Some(&mut got),
-                Some(overlapped),
-            )
-        },
-    )?;
+        |overlapped| unsafe { ReadFile(handle.0, Some(&mut buffer), None, Some(overlapped)) },
+    ) {
+        OverlappedWait::Completed(n) => n,
+        OverlappedWait::TimedOut { .. } => return Err(PipeError::TimedOut("读取响应")),
+        OverlappedWait::Cancelled { .. } => return Err(PipeError::Cancelled),
+        OverlappedWait::Failed { err, .. } => return Err(classify_io_error("读取响应", err)),
+    };
     if read as usize > max_frame_bytes {
         return Err(PipeError::Io("对端响应过长".to_string()));
     }
@@ -343,46 +648,9 @@ pub fn round_trip(
     Ok(text.trim_end_matches(['\n', '\r']).to_string())
 }
 
-/// 一次 overlapped I/O：立即完成则直接返回，否则等到事件触发；超时则取消。
-fn run_io(
-    handle: &OwnedHandle,
-    event: &OwnedHandle,
-    timeout_ms: u32,
-    what: &'static str,
-    io: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
-) -> Result<u32, PipeError> {
-    unsafe {
-        let _ = ResetEvent(event.0);
-    }
-    let mut overlapped = OVERLAPPED {
-        hEvent: event.0,
-        ..Default::default()
-    };
-    let pending = match io(&mut overlapped) {
-        Ok(()) => false,
-        // ERROR_IO_PENDING(997)：已提交，等待事件
-        Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => true,
-        Err(err) => return Err(PipeError::Io(format!("{what}失败：{err}"))),
-    };
-    if pending {
-        let wait = unsafe { WaitForSingleObject(event.0, timeout_ms) };
-        if wait != WAIT_OBJECT_0 {
-            // 取消后必须等到操作真正结束，缓冲区才能释放
-            unsafe {
-                let _ = CancelIoEx(handle.0, None);
-                let mut leftover = 0u32;
-                let _ = GetOverlappedResult(handle.0, &overlapped, &mut leftover, true);
-            }
-            return Err(PipeError::TimedOut(what));
-        }
-    }
-    let mut transferred = 0u32;
-    unsafe {
-        GetOverlappedResult(handle.0, &overlapped, &mut transferred, false)
-            .map_err(|err| PipeError::Io(format!("{what}失败：{err}")))?;
-    }
-    Ok(transferred)
-}
+#[cfg(test)]
+#[path = "named_pipe_tests.rs"]
+mod extra_tests;
 
 #[cfg(test)]
 mod tests {
