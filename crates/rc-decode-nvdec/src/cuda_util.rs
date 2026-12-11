@@ -67,7 +67,7 @@ impl Regs {
 ///
 /// 为何保留 `Mutex`：`TextureRing::set_before_rebuild` 要求钩子 `Send + 'static`，注册表必须同时被
 /// 钩子（环重建时）与解码路径持有，只能走 `Arc` 共享；改成 `UnsafeCell` 需要对 `Arc<..>` 做
-/// `unsafe impl Sync`，收益只是省掉一次**无竞争**的 futex-free 互斥（约数十 ns/帧），不值得引入新的 unsafe。
+/// `unsafe impl Sync`，收益只是省掉一次**无竞争**的互斥（约数十 ns/帧），不值得引入新的 unsafe。
 /// 不变量：锁只在持有 CUDA 上下文的解码线程上取；**不嵌套**（钩子在 `next_target` 内触发，
 /// 而 `copy_into_texture` 在 `next_target` 返回之后才取锁）；**不跨 FFI 持有之外的阻塞调用**
 /// （持锁期间只有 CUDA 同步调用，没有等待其它线程的操作），故不会死锁、不会竞争。

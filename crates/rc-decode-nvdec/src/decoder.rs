@@ -703,18 +703,21 @@ impl Drop for NvdecDecoder {
             );
         }
         self.state().shutting_down = true;
-        if pushed {
-            // 2. parser
-            if !self.parser.is_null() {
-                // SAFETY: `parser` 由 `cuvidCreateVideoParser` 创建且仅在此销毁一次；上下文已 push。
-                let code = unsafe { (lib.cuvid.destroy_video_parser)(self.parser) };
-                if code != CUDA_SUCCESS {
-                    tracing::warn!(
-                        "NVDEC：cuvidDestroyVideoParser 返回 {}",
-                        crate::error::cuda_result_name(code)
-                    );
-                }
+        // 2. parser：宿主侧对象，销毁不依赖当前 CUDA 上下文，故 push 失败时也尽力销毁
+        // （`shutting_down` 已置位，销毁期间若再触发回调也是空操作）。失败只记日志，
+        // 最坏泄漏这一个宿主侧 parser 对象，不会产生悬垂回调（回调状态在其后才释放，
+        // 且 parser 不会再被喂数据）。
+        if !self.parser.is_null() {
+            // SAFETY: `parser` 由 `cuvidCreateVideoParser` 创建且仅在此销毁一次。
+            let code = unsafe { (lib.cuvid.destroy_video_parser)(self.parser) };
+            if code != CUDA_SUCCESS {
+                tracing::warn!(
+                    "NVDEC：cuvidDestroyVideoParser 返回 {}（pushed={pushed}），可能泄漏一个 parser",
+                    crate::error::cuda_result_name(code)
+                );
             }
+        }
+        if pushed {
             let st = self.state();
             // 3. decoder
             st.destroy_decoder();
@@ -740,23 +743,33 @@ impl Drop for NvdecDecoder {
         // 句柄已失效/已销毁：置空，之后只剩 Rust 侧释放。
         self.parser = ptr::null_mut();
         self.stream = ptr::null_mut();
+        let destroy_ctx = |ctx| {
+            // SAFETY: 上下文不再是当前，且其下资源已按上面分支销毁或将随之回收；只销毁这一次。
+            let code = unsafe { (lib.cuda.cu_ctx_destroy)(ctx) };
+            if code != CUDA_SUCCESS {
+                tracing::warn!(
+                    "NVDEC：cuCtxDestroy_v2 返回 {}",
+                    crate::error::cuda_result_name(code)
+                );
+            }
+        };
+        if !pushed {
+            // push 失败路径：先销毁上下文（连带回收其下 CUDA 资源与注册），再释放 D3D 环纹理，
+            // 避免在“注册仍存活”的状态下先释放 D3D 资源。
+            destroy_ctx(self.ctx);
+        }
         {
             let st = self.state();
             if !pushed {
                 st.decoder = ptr::null_mut();
                 lock(&st.regs).forget_all();
             }
-            // 5. 输出队列与环纹理（此刻 CUDA 侧注册已注销，或将随上下文销毁一并回收）
+            // 5. 输出队列与环纹理（成功路径：CUDA 侧注册已注销；失败路径：上下文已销毁）
             st.out.clear();
             st.ring = None;
         }
-        // SAFETY: 上下文不再是当前，且其下资源已按上面分支销毁或将随之回收；只销毁这一次。
-        let code = unsafe { (lib.cuda.cu_ctx_destroy)(self.ctx) };
-        if code != CUDA_SUCCESS {
-            tracing::warn!(
-                "NVDEC：cuCtxDestroy_v2 返回 {}",
-                crate::error::cuda_result_name(code)
-            );
+        if pushed {
+            destroy_ctx(self.ctx);
         }
         // 8. 回调状态与世代号
         // SAFETY: `state` 来自 `Box::leak`，此处唯一一次收回；parser 已销毁（或随上下文失效），不会再有回调。
