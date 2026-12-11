@@ -17,6 +17,7 @@ mod net_iface_win;
 mod window_mode;
 
 use std::any::Any;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,14 +27,252 @@ use rc_client_core::platform::{
     HostCursorSnapshot, PlatformDisplayInfo, PlatformDisplayMode, PreallocatedRenderSurface,
 };
 use rc_decode::Decoder;
-use rc_encode::Encoder;
+use rc_encode::{Encoder, EncoderConfig};
+use rc_encode_amf::{AmfEncoder, AmfErr};
+use rc_encode_nvenc::{NvencEncoder, NvencErr};
+use rc_encode_vpl::{VplEncoder, VplErr};
+use rc_encode_win::{
+    select_backend_order, BackendKind, EncoderBackendChoice, GuardedEncoder, SessionBudget,
+    SessionPermit, SessionPriority,
+};
 use rc_input::InputInjector;
 use rc_pipeline::{
     CodecCapability, PipelineConfig, PlatformMediaProvider, RefinementCapability,
     WindowCaptureConfig,
 };
 use rc_render::Renderer;
-use rc_types::{Resolution, Result};
+use rc_types::{Error, Resolution, Result};
+
+/// 进程级无锁编码后端覆盖槽（`0 = 未覆盖，回退读取 RC_ENCODER`；`1..=5` 对应各 `EncoderBackendChoice`）。
+static ENCODER_BACKEND_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// 设置进程内编码后端覆盖（供诊断 CLI `--encoder` 参数使用，线程安全、免改环境变量）。
+pub fn set_encoder_backend_override(choice: EncoderBackendChoice) {
+    let code = match choice {
+        EncoderBackendChoice::Auto => 1,
+        EncoderBackendChoice::Nvenc => 2,
+        EncoderBackendChoice::Vpl => 3,
+        EncoderBackendChoice::Amf => 4,
+        EncoderBackendChoice::Mf => 5,
+    };
+    ENCODER_BACKEND_OVERRIDE.store(code, Ordering::Release);
+}
+
+/// 读取当前生效的编码后端偏好（进程覆盖优先于 `RC_ENCODER` 环境变量）。
+pub fn active_encoder_backend_choice() -> EncoderBackendChoice {
+    match ENCODER_BACKEND_OVERRIDE.load(Ordering::Acquire) {
+        1 => EncoderBackendChoice::Auto,
+        2 => EncoderBackendChoice::Nvenc,
+        3 => EncoderBackendChoice::Vpl,
+        4 => EncoderBackendChoice::Amf,
+        5 => EncoderBackendChoice::Mf,
+        _ => EncoderBackendChoice::from_env(),
+    }
+}
+
+/// 构造软件 Media Foundation 兜底编码器（窗口流硬编配额满或驱动限流时平滑降级）。
+fn create_sw_mf_guarded(enc_cfg: EncoderConfig) -> Result<(Box<dyn Encoder>, &'static str)> {
+    let enc = rc_encode_mf::MfEncoder::with_tier(enc_cfg, rc_encode_mf::EncoderTier::Software)?;
+    Ok((
+        Box::new(GuardedEncoder::new(enc, None)),
+        "mediafoundation-sw",
+    ))
+}
+
+/// 按 GPU 厂商路由、并发硬编配额与跨端码流卫兵统一构造 Windows 编码器。
+///
+/// - `PrimaryDesktop`：主桌面流永久保底硬编（不受窗口流配额挤占）；
+/// - `WindowMode`：遵守 `SessionBudget` 并发配额，超限或命中消费卡驱动会话上限时
+///   平滑回落至软件 MF 编码，避免限流风暴或打断主桌面会话；
+/// - 全部后端输出均经 [`GuardedEncoder`] 统一执行 M1–M7 跨端（macOS VT）码流卫兵校验。
+pub fn create_encoder_for_config(
+    enc_cfg: EncoderConfig,
+    priority: SessionPriority,
+) -> Result<(Box<dyn Encoder>, &'static str)> {
+    enc_cfg.validate()?;
+
+    let choice = active_encoder_backend_choice();
+    let shared = rc_d3d11::SharedDevice::get().ok();
+    let hw_shared = shared
+        .as_ref()
+        .filter(|d| d.kind() == rc_d3d11::DeviceKind::Hardware)
+        .cloned();
+    let vendor_id = hw_shared.as_ref().map_or(0, |d| d.adapter_info().vendor_id);
+
+    let budget = SessionBudget::global();
+    let mut permit: Option<SessionPermit> = match priority {
+        SessionPriority::PrimaryDesktop => budget.try_acquire(SessionPriority::PrimaryDesktop),
+        SessionPriority::WindowMode => {
+            if let Some(p) = budget.try_acquire(SessionPriority::WindowMode) {
+                Some(p)
+            } else if choice == EncoderBackendChoice::Auto {
+                tracing::info!(
+                    active = budget.active_count(),
+                    limit = budget.effective_limit(),
+                    "窗口流并发硬件编码配额已满，平滑回落软件 MF 编码"
+                );
+                return create_sw_mf_guarded(enc_cfg);
+            } else {
+                // 显式强制指定了硬件后端（A/B 诊断）：仍计入活跃硬件会话数，避免 active_count 失真。
+                budget.try_acquire(SessionPriority::PrimaryDesktop)
+            }
+        }
+    };
+
+    let candidates = select_backend_order(vendor_id, choice);
+    let mut last_err: Option<Error> = None;
+
+    for backend in candidates {
+        match backend {
+            BackendKind::Nvenc => {
+                if hw_shared.is_none() {
+                    last_err = Some(Error::Encoder("无硬件 D3D11 设备，无法启用 NVENC".into()));
+                    continue;
+                }
+                if permit.is_none() && priority == SessionPriority::PrimaryDesktop {
+                    permit = budget.try_acquire(SessionPriority::PrimaryDesktop);
+                }
+                match NvencEncoder::try_new(enc_cfg) {
+                    Ok(enc) => {
+                        let guarded = GuardedEncoder::new(enc, permit.take());
+                        return Ok((Box::new(guarded), backend.as_str()));
+                    }
+                    Err(NvencErr::SessionLimit(msg)) => {
+                        tracing::warn!(
+                            priority = ?priority,
+                            "NVENC 命中驱动并发会话上限，收紧配额：{msg}"
+                        );
+                        if let Some(p) = permit.take() {
+                            p.reject_for_driver_limit();
+                        } else {
+                            budget.note_driver_session_limit();
+                        }
+                        if priority == SessionPriority::WindowMode
+                            && choice == EncoderBackendChoice::Auto
+                        {
+                            return create_sw_mf_guarded(enc_cfg);
+                        }
+                        last_err = Some(Error::Encoder(msg));
+                    }
+                    Err(err) => {
+                        tracing::warn!("NVENC 编码器初始化失败，尝试后续候选：{err:?}");
+                        last_err = Some(err.into_rc_error());
+                    }
+                }
+            }
+            BackendKind::Vpl => {
+                let Some(dev) = hw_shared.as_ref() else {
+                    last_err = Some(Error::Encoder(
+                        "无硬件 D3D11 设备，无法启用 Intel oneVPL".into(),
+                    ));
+                    continue;
+                };
+                if permit.is_none() && priority == SessionPriority::PrimaryDesktop {
+                    permit = budget.try_acquire(SessionPriority::PrimaryDesktop);
+                }
+                match VplEncoder::new(Arc::clone(dev), enc_cfg) {
+                    Ok(enc) => {
+                        let guarded = GuardedEncoder::new(enc, permit.take());
+                        return Ok((Box::new(guarded), backend.as_str()));
+                    }
+                    Err(VplErr::SessionLimit(msg)) => {
+                        tracing::warn!(
+                            priority = ?priority,
+                            "Intel oneVPL 命中并发/显存上限，收紧配额：{msg}"
+                        );
+                        if let Some(p) = permit.take() {
+                            p.reject_for_driver_limit();
+                        } else {
+                            budget.note_driver_session_limit();
+                        }
+                        if priority == SessionPriority::WindowMode
+                            && choice == EncoderBackendChoice::Auto
+                        {
+                            return create_sw_mf_guarded(enc_cfg);
+                        }
+                        last_err = Some(Error::Encoder(msg));
+                    }
+                    Err(err) => {
+                        tracing::warn!("Intel oneVPL 编码器初始化失败，尝试后续候选：{err:?}");
+                        last_err = Some(err.into_rc_error());
+                    }
+                }
+            }
+            BackendKind::Amf => {
+                let Some(dev) = hw_shared.as_ref() else {
+                    last_err = Some(Error::Encoder("无硬件 D3D11 设备，无法启用 AMD AMF".into()));
+                    continue;
+                };
+                if permit.is_none() && priority == SessionPriority::PrimaryDesktop {
+                    permit = budget.try_acquire(SessionPriority::PrimaryDesktop);
+                }
+                match AmfEncoder::new(Arc::clone(dev), enc_cfg) {
+                    Ok(enc) => {
+                        let guarded = GuardedEncoder::new(enc, permit.take());
+                        return Ok((Box::new(guarded), backend.as_str()));
+                    }
+                    Err(AmfErr::SessionLimit(msg)) => {
+                        tracing::warn!(
+                            priority = ?priority,
+                            "AMD AMF 命中并发/显存上限，收紧配额：{msg}"
+                        );
+                        if let Some(p) = permit.take() {
+                            p.reject_for_driver_limit();
+                        } else {
+                            budget.note_driver_session_limit();
+                        }
+                        if priority == SessionPriority::WindowMode
+                            && choice == EncoderBackendChoice::Auto
+                        {
+                            return create_sw_mf_guarded(enc_cfg);
+                        }
+                        last_err = Some(Error::Encoder(msg));
+                    }
+                    Err(err) => {
+                        tracing::warn!("AMD AMF 编码器初始化失败，尝试后续候选：{err:?}");
+                        last_err = Some(err.into_rc_error());
+                    }
+                }
+            }
+            BackendKind::MediaFoundation => match rc_encode_mf::MfEncoder::new(enc_cfg) {
+                Ok(enc) => {
+                    let is_hw = enc.info().hardware;
+                    let held = if is_hw {
+                        permit.take().or_else(|| {
+                            (priority == SessionPriority::PrimaryDesktop)
+                                .then(|| budget.try_acquire(SessionPriority::PrimaryDesktop))
+                                .flatten()
+                        })
+                    } else {
+                        // 软件 MF 不占用硬件并发会话槽位
+                        drop(permit.take());
+                        None
+                    };
+                    let label = if is_hw {
+                        backend.as_str()
+                    } else {
+                        "mediafoundation-sw"
+                    };
+                    let guarded = GuardedEncoder::new(enc, held);
+                    return Ok((Box::new(guarded), label));
+                }
+                Err(err) => {
+                    tracing::warn!("Media Foundation 编码器初始化失败：{err}");
+                    last_err = Some(err);
+                }
+            },
+        }
+    }
+
+    drop(permit);
+    if priority == SessionPriority::WindowMode && choice == EncoderBackendChoice::Auto {
+        if let Ok(sw) = create_sw_mf_guarded(enc_cfg) {
+            return Ok(sw);
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| Error::Encoder("无可用 Windows 视频编码器".into())))
+}
 
 struct WinMediaProvider;
 
@@ -64,8 +303,10 @@ impl PlatformMediaProvider for WinMediaProvider {
     }
 
     fn create_encoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Encoder>, &'static str)> {
-        let enc = rc_encode_mf::MfEncoder::new(rc_pipeline::default_encoder_config(cfg))?;
-        Ok((Box::new(enc), "mediafoundation"))
+        create_encoder_for_config(
+            rc_pipeline::default_encoder_config(cfg),
+            SessionPriority::PrimaryDesktop,
+        )
     }
 
     fn create_decoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>, &'static str)> {
@@ -137,7 +378,10 @@ impl PlatformMediaProvider for WinMediaProvider {
         &self,
         cfg: &PipelineConfig,
     ) -> Result<(Box<dyn Encoder>, &'static str)> {
-        self.create_encoder(cfg)
+        create_encoder_for_config(
+            rc_pipeline::default_encoder_config(cfg),
+            SessionPriority::WindowMode,
+        )
     }
 }
 
@@ -438,6 +682,7 @@ fn collect_hardware_info() -> DeviceHardwareInfo {
 
 /// 幂等注册全部 Windows 硬件提供者与原生钩子（应在主程序/Agent/CLI 入口最早阶段调用）。
 pub fn register_all() {
+    media_caps::invalidate_legacy_cache_if_migrating();
     let _ = rc_pipeline::register_platform_provider(Arc::new(WinMediaProvider));
     let _ = rc_audio_win::register();
     let _ = rc_clipboard_win::register();

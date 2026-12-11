@@ -13,18 +13,131 @@
 
 pub mod probe;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{Interface, GUID};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    ID3D11VideoDevice, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
+    ID3D11Texture2D, ID3D11VideoDevice, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_DECODER_CONFIG,
     D3D11_VIDEO_DECODER_DESC,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_DESC1,
+    DXGI_ADAPTER_FLAG_SOFTWARE,
+};
+
+/// NVIDIA PCI Vendor ID。
+pub const VENDOR_NVIDIA: u32 = 0x10DE;
+/// Intel PCI Vendor ID。
+pub const VENDOR_INTEL: u32 = 0x8086;
+/// AMD PCI Vendor ID。
+pub const VENDOR_AMD: u32 = 0x1002;
+
+/// 共享 D3D11 设备所绑定 GPU 适配器的身份摘要（构造期采集，热路径零锁只读）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AdapterInfo {
+    /// PCI Vendor ID（如 NVIDIA `0x10DE` / Intel `0x8086` / AMD `0x1002`）。
+    pub vendor_id: u32,
+    /// PCI Device ID。
+    pub device_id: u32,
+    /// 适配器局部唯一标识（`LUID` 打包为 `(HighPart << 32) | LowPart`）。
+    pub luid: u64,
+    /// 适配器描述文本（UTF-8）。
+    pub description: String,
+}
+
+/// 进程级无锁在途编码纹理登记表。
+///
+/// 职责与「编码器注册表持有 COM 强引用（防地址 ABA 复用）」严格解耦：
+/// - 异步编码器在 `submit_encode` 时登记原始 `ID3D11Texture2D*`，在硬件完成 `Unmap` 后通过
+///   RAII [`InFlightTextureGuard`] 自动注销；
+/// - 采集端轮转 `NV12_RING` 选槽位时调用 [`Self::contains`] O(1) 跳过在途纹理，
+///   杜绝 2-deep 异步编码期间采集覆写正在被 GPU 编码引擎读取的纹理。
+/// - 允许同一指针被并发登记多次（占用独立槽位），释放其中一次不影响其余引用。
+pub struct InFlightTextureSet {
+    slots: [AtomicUsize; Self::CAPACITY],
+}
+
+impl InFlightTextureSet {
+    /// 同时追踪的最大在途纹理槽位数（覆盖主桌面 + 多路单应用窗口 2-deep 并发）。
+    pub const CAPACITY: usize = 32;
+
+    /// 创建空的无锁在途纹理登记表。
+    pub fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicUsize::new(0)),
+        }
+    }
+
+    /// 登记一张正在被编码器异步读取的纹理指针，返回 RAII 守卫（Drop 自动注销）。
+    ///
+    /// 空指针或极罕见 32 槽全满时返回 `None`（绝不阻塞）。
+    pub fn acquire(self: &Arc<Self>, raw_ptr: usize) -> Option<InFlightTextureGuard> {
+        if raw_ptr == 0 {
+            return None;
+        }
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot
+                .compare_exchange(0, raw_ptr, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(InFlightTextureGuard {
+                    set: Arc::clone(self),
+                    slot: idx,
+                });
+            }
+        }
+        tracing::debug!(
+            "[d3d11] InFlightTextureSet {} 槽全满，跳过本次登记以避免阻塞",
+            Self::CAPACITY
+        );
+        None
+    }
+
+    /// 查询该纹理指针当前是否正被任意编码器异步读取（无锁 O(CAPACITY)）。
+    #[inline]
+    pub fn contains(&self, raw_ptr: usize) -> bool {
+        if raw_ptr == 0 {
+            return false;
+        }
+        self.slots
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == raw_ptr)
+    }
+
+    /// 当前已登记在途的纹理槽位数（诊断与单测用）。
+    pub fn active_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.load(Ordering::Acquire) != 0)
+            .count()
+    }
+}
+
+impl Default for InFlightTextureSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 单次在途纹理登记的 RAII 守卫：离开作用域时自动归还槽位，防止异常路径泄漏。
+pub struct InFlightTextureGuard {
+    set: Arc<InFlightTextureSet>,
+    slot: usize,
+}
+
+impl Drop for InFlightTextureGuard {
+    fn drop(&mut self) {
+        self.set.slots[self.slot].store(0, Ordering::Release);
+    }
+}
 
 /// 设备创建标志。
 ///
@@ -44,18 +157,28 @@ pub enum DeviceKind {
     Warp,
 }
 
-struct SharedDeviceInner {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-}
-
 /// 进程级共享 D3D11 设备单例。
+///
+/// `device` 与 `context` 构造完成后不可变，且在构造期已强制开启
+/// `ID3D11Multithread::SetMultithreadProtected(true)`，因此热路径零 Mutex 争抢；
+/// 需要跨多次调用保持 immediate context 3D 管线状态一致的场景（如着色器渲染/色转）
+/// 使用 [`SharedDevice::lock_render`] 串行化。
 pub struct SharedDevice {
     kind: DeviceKind,
-    inner: Arc<Mutex<SharedDeviceInner>>,
-    /// immediate context 管线状态互斥锁，防止多窗口渲染线程并发覆盖渲染目标/视口。
+    adapter_info: AdapterInfo,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    /// immediate context 3D 管线状态互斥锁，防止多窗口渲染与着色器色转并发覆盖 RTV/视口。
     render_lock: Mutex<()>,
+    /// 无锁在途编码纹理登记表（采集选槽与 2-deep 异步编码器协同防覆写）。
+    in_flight_textures: Arc<InFlightTextureSet>,
 }
+
+// SAFETY: D3D11 设备与上下文在 `finalize_device` 中已强制开启
+// `ID3D11Multithread::SetMultithreadProtected(true)`，支持多线程安全调用与 COM AddRef/Release；
+// `device` 与 `context` 字段构造后不可变。
+unsafe impl Send for SharedDevice {}
+unsafe impl Sync for SharedDevice {}
 
 static SHARED_DEVICE: OnceLock<std::result::Result<Arc<SharedDevice>, String>> = OnceLock::new();
 
@@ -78,6 +201,16 @@ impl SharedDevice {
     }
 
     fn create() -> std::result::Result<SharedDevice, String> {
+        let mut last_err = String::from("未执行任何创建尝试");
+        // 优先绑定承载主显示输出的硬件适配器，确保双显卡笔记本采集/色转/编码落在同一 GPU LUID。
+        if let Some(primary) = Self::find_primary_hardware_adapter() {
+            match Self::try_create_on_adapter(&primary) {
+                Ok((device, context)) => {
+                    return Self::finalize_device(DeviceKind::Hardware, device, context);
+                }
+                Err(err) => last_err = format!("主显示硬件适配器创建失败：{err}"),
+            }
+        }
         let attempts: [(
             DeviceKind,
             windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE,
@@ -85,24 +218,101 @@ impl SharedDevice {
             (DeviceKind::Hardware, D3D_DRIVER_TYPE_HARDWARE),
             (DeviceKind::Warp, D3D_DRIVER_TYPE_WARP),
         ];
-        let mut last_err = String::from("未执行任何创建尝试");
         for (kind, driver_type) in attempts {
             match Self::try_create_driver(driver_type) {
                 Ok((device, context)) => {
-                    let mt: ID3D11Multithread = device.cast().map_err(|e| e.to_string())?;
-                    unsafe {
-                        let _ = mt.SetMultithreadProtected(true);
-                    }
-                    return Ok(Self {
-                        kind,
-                        inner: Arc::new(Mutex::new(SharedDeviceInner { device, context })),
-                        render_lock: Mutex::new(()),
-                    });
+                    return Self::finalize_device(kind, device, context);
                 }
                 Err(err) => last_err = format!("{kind:?} 设备创建失败：{err}"),
             }
         }
         Err(last_err)
+    }
+
+    fn finalize_device(
+        kind: DeviceKind,
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+    ) -> std::result::Result<SharedDevice, String> {
+        let mt: ID3D11Multithread = device.cast().map_err(|e| e.to_string())?;
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+        let adapter_info = Self::query_adapter_info(&device).unwrap_or_default();
+        Ok(SharedDevice {
+            kind,
+            adapter_info,
+            device,
+            context,
+            render_lock: Mutex::new(()),
+            in_flight_textures: Arc::new(InFlightTextureSet::new()),
+        })
+    }
+
+    fn find_primary_hardware_adapter() -> Option<IDXGIAdapter1> {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+            idx += 1;
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                continue;
+            }
+            if unsafe { adapter.EnumOutputs(0) }.is_ok() {
+                return Some(adapter);
+            }
+        }
+        None
+    }
+
+    fn try_create_on_adapter(
+        adapter: &IDXGIAdapter1,
+    ) -> std::result::Result<(ID3D11Device, ID3D11DeviceContext), String> {
+        let mut device = None;
+        let mut context = None;
+        let hr = unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                windows::Win32::Foundation::HMODULE::default(),
+                device_flags(),
+                Some(&[
+                    windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
+                    windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_10_0,
+                ]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        hr.map_err(|err| format!("{err:?}"))?;
+        let device = device.ok_or_else(|| "D3D11CreateDevice 未返回设备".to_string())?;
+        let context = context.ok_or_else(|| "D3D11CreateDevice 未返回上下文".to_string())?;
+        Ok((device, context))
+    }
+
+    fn query_adapter_info(device: &ID3D11Device) -> Option<AdapterInfo> {
+        let dxgi_device: IDXGIDevice = device.cast().ok()?;
+        let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
+        let adapter1: IDXGIAdapter1 = adapter.cast().ok()?;
+        let desc: DXGI_ADAPTER_DESC1 = unsafe { adapter1.GetDesc1() }.ok()?;
+        let end = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let description = String::from_utf16_lossy(&desc.Description[..end]);
+        let luid =
+            ((desc.AdapterLuid.HighPart as u32 as u64) << 32) | (desc.AdapterLuid.LowPart as u64);
+        Some(AdapterInfo {
+            vendor_id: desc.VendorId,
+            device_id: desc.DeviceId,
+            luid,
+            description,
+        })
     }
 
     fn try_create_driver(
@@ -137,22 +347,24 @@ impl SharedDevice {
         self.kind
     }
 
-    /// 设备 COM 引用（Clone，借用安全）。
-    pub fn device(&self) -> ID3D11Device {
-        self.inner
-            .lock()
-            .expect("shared device lock")
-            .device
-            .clone()
+    /// 所绑定 GPU 适配器的厂商/LUID/名称信息（热路径无锁只读）。
+    pub fn adapter_info(&self) -> &AdapterInfo {
+        &self.adapter_info
     }
 
-    /// 上下文 COM 引用（Clone，借用安全）。
+    /// 无锁在途编码纹理登记表（供采集选槽与 2-deep 异步编码器协同防覆写）。
+    pub fn in_flight_textures(&self) -> &Arc<InFlightTextureSet> {
+        &self.in_flight_textures
+    }
+
+    /// 设备 COM 引用（无锁 Clone，线程安全）。
+    pub fn device(&self) -> ID3D11Device {
+        self.device.clone()
+    }
+
+    /// 上下文 COM 引用（无锁 Clone，线程安全）。
     pub fn context(&self) -> ID3D11DeviceContext {
-        self.inner
-            .lock()
-            .expect("shared device lock")
-            .context
-            .clone()
+        self.context.clone()
     }
 
     /// 获取渲染管线互斥锁，确保多窗口线程不会并发修改 immediate context 全局状态。
@@ -219,7 +431,6 @@ impl SharedDevice {
         width: u32,
         height: u32,
     ) -> std::result::Result<ID3D11Texture2D, String> {
-        let inner = self.inner.lock().expect("shared device lock");
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -237,13 +448,54 @@ impl SharedDevice {
             MiscFlags: 0,
         };
         let mut texture = None;
-        unsafe {
-            inner
-                .device
-                .CreateTexture2D(&desc, None, Some(&mut texture))
-        }
-        .map_err(|err| format!("创建 NV12 纹理失败：{err:?}"))?;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+            .map_err(|err| format!("创建 NV12 纹理失败：{err:?}"))?;
         texture.ok_or_else(|| "CreateTexture2D 未返回纹理".to_string())
+    }
+
+    /// 在共享设备上创建一张带初始 NV12 像素数据的纹理（用于原厂编码器真机探测与诊断 CLI）。
+    ///
+    /// - `width` 与 `height` 必须为非零偶数；
+    /// - `nv12_bytes` 长度须精确等于 `width * height * 3 / 2`（连续 Y 平面 + 交错 UV 平面）；
+    /// - 创建后主动 `Flush()` 立即上下文，确保跨引擎（NVENC/VPL/AMF）可见。
+    pub fn create_nv12_texture_with_data(
+        &self,
+        width: u32,
+        height: u32,
+        nv12_bytes: &[u8],
+    ) -> std::result::Result<ID3D11Texture2D, String> {
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(format!(
+                "NV12 纹理尺寸必须为非零偶数，收到 {width}x{height}"
+            ));
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(3))
+            .map(|v| v / 2)
+            .ok_or_else(|| format!("NV12 纹理尺寸溢出：{width}x{height}"))?;
+        if nv12_bytes.len() != expected_len {
+            return Err(format!(
+                "NV12 缓冲长度不匹配：期望 {expected_len} 字节，收到 {}",
+                nv12_bytes.len()
+            ));
+        }
+        let texture = self.create_nv12_texture(width, height)?;
+        let resource: ID3D11Resource = texture
+            .cast()
+            .map_err(|err| format!("NV12 纹理转 ID3D11Resource 失败：{err:?}"))?;
+        unsafe {
+            self.context.UpdateSubresource(
+                &resource,
+                0,
+                None,
+                nv12_bytes.as_ptr().cast(),
+                width,
+                0,
+            );
+            self.context.Flush();
+        }
+        Ok(texture)
     }
 
     /// 显卡经 DXVA 支持的硬件视频解码档（`D3D11_DECODER_PROFILE_*`，只要能输出 NV12 的）。
@@ -315,6 +567,48 @@ mod tests {
         D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0, D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
         D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
     };
+
+    #[test]
+    fn in_flight_texture_set_tracks_duplicate_and_raii_release() {
+        let set = Arc::new(InFlightTextureSet::new());
+        assert!(set.acquire(0).is_none());
+        assert!(!set.contains(0));
+
+        let g1 = set.acquire(0x1000).expect("first acquire");
+        let g2 = set.acquire(0x1000).expect("duplicate acquire");
+        assert!(set.contains(0x1000));
+        assert_eq!(set.active_count(), 2);
+
+        drop(g1);
+        assert!(
+            set.contains(0x1000),
+            "dropping one guard must keep duplicate active"
+        );
+        assert_eq!(set.active_count(), 1);
+
+        drop(g2);
+        assert!(!set.contains(0x1000));
+        assert_eq!(set.active_count(), 0);
+    }
+
+    #[test]
+    fn in_flight_texture_set_caps_without_blocking() {
+        let set = Arc::new(InFlightTextureSet::new());
+        let mut guards = Vec::new();
+        for i in 1..=InFlightTextureSet::CAPACITY {
+            guards.push(set.acquire(i * 0x100).expect("within capacity"));
+        }
+        assert!(
+            set.acquire(0xDEAD).is_none(),
+            "overflow returns None without blocking"
+        );
+        guards.pop();
+        let reused = set.acquire(0xDEAD).expect("slot freed after drop");
+        assert!(set.contains(0xDEAD));
+        drop(reused);
+        drop(guards);
+        assert_eq!(set.active_count(), 0);
+    }
 
     /// 实机：显卡报哪些硬件解码档、三种主流码流在各级分辨率下建不建得出解码器。
     /// `cargo test -p rc-d3d11 video_decoder_on_this_machine -- --ignored --nocapture`

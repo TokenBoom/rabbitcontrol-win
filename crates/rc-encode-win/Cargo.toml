@@ -1,0 +1,13 @@
+[package]
+name = "rc-encode-win"
+description = "RabbitControl Windows encoder router, session budget, and macOS-compatible bitstream guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rc-capture.workspace = true
+rc-encode.workspace = true
+rc-types.workspace = true
+tracing.workspace = true

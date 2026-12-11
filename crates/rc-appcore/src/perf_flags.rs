@@ -26,6 +26,23 @@ pub enum CscBackendPref {
     Shader,
 }
 
+/// 视频编码后端偏好（环境变量 `RC_ENCODER`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EncoderBackendPref {
+    /// 按当前 GPU 适配器厂商自动路由（NVENC / Intel oneVPL / AMD AMF，兜底 MF）。
+    #[default]
+    Auto,
+    /// 强制 NVIDIA NVENC 原生编码后端。
+    Nvenc,
+    /// 强制 Intel oneVPL 原生编码后端。
+    Vpl,
+    /// 强制 AMD AMF 原生编码后端。
+    Amf,
+    /// 强制回退 Media Foundation 编码后端（灰度 A/B 对照用）。
+    Mf,
+}
+
 /// 运行期性能功能开关集合（支持本地偏好与环境变量覆盖）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -40,6 +57,8 @@ pub struct PerfFlags {
     pub csc_backend: CscBackendPref,
     /// 播放端启用 WASAPI 低延迟共享流（环境变量 `RC_AUDIO_LOW_LATENCY`）。
     pub audio_low_latency: bool,
+    /// 视频编码后端偏好（环境变量 `RC_ENCODER`）。
+    pub encoder_backend: EncoderBackendPref,
 }
 
 impl Default for PerfFlags {
@@ -50,6 +69,7 @@ impl Default for PerfFlags {
             raw_input: true,
             csc_backend: CscBackendPref::Vp,
             audio_low_latency: true,
+            encoder_backend: EncoderBackendPref::Auto,
         }
     }
 }
@@ -68,12 +88,13 @@ impl PerfFlags {
     /// 导出当前开关状态摘要，供诊断日志记录。
     pub fn diagnostic_summary(&self) -> String {
         format!(
-            "present={:?} immersive_hwnd={} raw_input={} csc={:?} audio_low_latency={}",
+            "present={:?} immersive_hwnd={} raw_input={} csc={:?} audio_low_latency={} encoder={:?}",
             self.present_mode,
             self.immersive_hwnd,
             self.raw_input,
             self.csc_backend,
-            self.audio_low_latency
+            self.audio_low_latency,
+            self.encoder_backend
         )
     }
 
@@ -106,6 +127,18 @@ impl PerfFlags {
         if let Some(val) = lookup("RC_AUDIO_LOW_LATENCY").and_then(|s| parse_bool(&s)) {
             self.audio_low_latency = val;
         }
+        if let Some(val) = lookup("RC_ENCODER") {
+            match val.trim().to_ascii_lowercase().as_str() {
+                "auto" => self.encoder_backend = EncoderBackendPref::Auto,
+                "nvenc" => self.encoder_backend = EncoderBackendPref::Nvenc,
+                "vpl" | "onevpl" | "qsv" | "intel" => {
+                    self.encoder_backend = EncoderBackendPref::Vpl
+                }
+                "amf" | "amd" => self.encoder_backend = EncoderBackendPref::Amf,
+                "mf" | "mediafoundation" => self.encoder_backend = EncoderBackendPref::Mf,
+                _ => {}
+            }
+        }
         self
     }
 }
@@ -130,6 +163,7 @@ mod tests {
         assert!(flags.raw_input);
         assert_eq!(flags.csc_backend, CscBackendPref::Vp);
         assert!(flags.audio_low_latency);
+        assert_eq!(flags.encoder_backend, EncoderBackendPref::Auto);
     }
 
     #[test]
@@ -140,6 +174,7 @@ mod tests {
             "RC_RAW_INPUT" => Some("0".into()),
             "RC_CSC" => Some("shader".into()),
             "RC_AUDIO_LOW_LATENCY" => Some("false".into()),
+            "RC_ENCODER" => Some(" nvenc ".into()),
             _ => None,
         });
         assert_eq!(flags.present_mode, PresentModePref::Vsync);
@@ -147,14 +182,17 @@ mod tests {
         assert!(!flags.raw_input);
         assert_eq!(flags.csc_backend, CscBackendPref::Shader);
         assert!(!flags.audio_low_latency);
+        assert_eq!(flags.encoder_backend, EncoderBackendPref::Nvenc);
 
         let fallback = PerfFlags::from_lookup(|key| match key {
             "RC_PRESENT_MODE" => Some("unknown".into()),
             "RC_IMMERSIVE_HWND" => Some("maybe".into()),
             "RC_CSC" => Some("cuda".into()),
+            "RC_ENCODER" => Some("bogus".into()),
             _ => None,
         });
         assert_eq!(fallback, PerfFlags::default());
         assert!(fallback.diagnostic_summary().contains("present=Auto"));
+        assert!(fallback.diagnostic_summary().contains("encoder=Auto"));
     }
 }

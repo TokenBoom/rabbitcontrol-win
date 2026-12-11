@@ -4,7 +4,7 @@
 
 #![allow(unsafe_code)]
 
-use crate::DeviceKind;
+use crate::{AdapterInfo, DeviceKind};
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
@@ -14,7 +14,9 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+};
 
 /// D3D11 设备探测结果。
 #[derive(Debug, Clone)]
@@ -31,6 +33,39 @@ pub struct DeviceProbe {
     pub dedicated_video_memory_bytes: u64,
     /// 生效特性级别原始值（如 0xB000 = FL 11.0）。
     pub feature_level: u32,
+}
+
+/// 轻量枚举主显示硬件适配器身份（纯 DXGI 枚举，绝不调用 `D3D11CreateDevice`，不加载 GPU UMD）。
+///
+/// 选卡规则与 `SharedDevice::find_primary_hardware_adapter` 严格一致：优先挂载显示输出的硬件卡，
+/// 否则退回第一块非软件硬件卡；供 `media_caps` 在主进程构造能力缓存键时使用。
+pub fn probe_primary_adapter_info() -> Option<AdapterInfo> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let mut fallback: Option<AdapterInfo> = None;
+    let mut idx = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+        idx += 1;
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+            continue;
+        }
+        let info = AdapterInfo {
+            vendor_id: desc.VendorId,
+            device_id: desc.DeviceId,
+            luid: ((desc.AdapterLuid.HighPart as u32 as u64) << 32)
+                | (desc.AdapterLuid.LowPart as u64),
+            description: rc_win32core::wide_to_string(&desc.Description),
+        };
+        if unsafe { adapter.EnumOutputs(0) }.is_ok() {
+            return Some(info);
+        }
+        if fallback.is_none() {
+            fallback = Some(info);
+        }
+    }
+    fallback
 }
 
 /// 探测设备创建能力：优先硬件设备，失败回落 WARP；两者皆失败上抛末次错误。

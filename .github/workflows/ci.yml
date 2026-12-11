@@ -76,8 +76,8 @@ jobs:
           shared-key: windows-release-x86_64
 
       - name: Build (locked release)
-        # 主界面 + 启动器 + 后台被控进程 + 守护服务：四个可执行文件必须一起发布
-        run: cargo build --locked --release -p rc-ui -p rc-daemon -p rc-host-win
+        # 主界面 + 启动器 + 后台被控进程 + 守护服务 + 诊断/隔离探针 CLI：五个可执行文件一起发布
+        run: cargo build --locked --release -p rc-ui -p rc-daemon -p rc-host-win -p rc-cli
         shell: pwsh
 
       - name: Verify zero dev private key in release binaries
@@ -99,8 +99,8 @@ jobs:
           $stageDir = Join-Path $distDir $stageName
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          # rabbitcontrol.exe 是给用户双击的启动器（无窗口地拉起主程序），要和主程序放在一起
-          foreach ($exe in @("rabbitcontrol.exe", "rabbitcontrol-win.exe", "rc-host-agent.exe", "rc-daemon.exe")) {
+          # rabbitcontrol.exe 是给用户双击的启动器（无窗口地拉起主程序），rc-cli.exe 同时供隔离探针与真机诊断复用
+          foreach ($exe in @("rabbitcontrol.exe", "rabbitcontrol-win.exe", "rc-host-agent.exe", "rc-daemon.exe", "rc-cli.exe")) {
             $src = Join-Path "target/release" $exe
             if (-not (Test-Path $src)) { throw "missing $src" }
             Copy-Item $src $stageDir

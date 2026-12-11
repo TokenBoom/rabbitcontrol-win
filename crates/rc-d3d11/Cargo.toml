@@ -8,4 +8,5 @@ license.workspace = true
 
 [dependencies]
 rc-win32core = { path = "../rc-win32core" }
+tracing.workspace = true
 windows.workspace = true

@@ -3,6 +3,7 @@
 mod auth_probe;
 mod capture_probe;
 mod conv_bench;
+mod dump_bitstream;
 mod hw_loop;
 mod loopback;
 mod mem_probe;
@@ -10,9 +11,38 @@ mod power_probe;
 mod probe_caps;
 mod relay_check;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+/// 编码后端覆盖选项（CLI `--encoder`，显式指定时覆盖 `RC_ENCODER`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EncoderArg {
+    /// 按当前主显示 GPU 厂商自动选择原厂硬编，MF 兜底。
+    Auto,
+    /// 强制 NVIDIA NVENC。
+    Nvenc,
+    /// 强制 Intel oneVPL / QuickSync。
+    Vpl,
+    /// 强制 AMD AMF。
+    Amf,
+    /// 强制 Media Foundation（A/B 对照用）。
+    Mf,
+}
+
+impl EncoderArg {
+    /// 转换为 `rc_encode_win::EncoderBackendChoice`。
+    pub fn choice(self) -> rc_encode_win::EncoderBackendChoice {
+        match self {
+            Self::Auto => rc_encode_win::EncoderBackendChoice::Auto,
+            Self::Nvenc => rc_encode_win::EncoderBackendChoice::Nvenc,
+            Self::Vpl => rc_encode_win::EncoderBackendChoice::Vpl,
+            Self::Amf => rc_encode_win::EncoderBackendChoice::Amf,
+            Self::Mf => rc_encode_win::EncoderBackendChoice::Mf,
+        }
+    }
+}
 
 /// 命令行入口。
 #[derive(Parser)]
@@ -67,9 +97,27 @@ pub enum Command {
         /// 编码档：auto = 硬件在前、软件兜底（会话里的选法）。
         #[arg(long, value_enum, default_value_t = hw_loop::TierArg::Auto)]
         tier: hw_loop::TierArg,
+        /// 编码后端覆盖（省略时遵循 RC_ENCODER 环境变量或自动路由）。
+        #[arg(long, value_enum)]
+        encoder: Option<EncoderArg>,
         /// 用每帧换相的棋盘纹理（编解码都有活干，能量出这一档是真走显卡还是走 CPU）。
         #[arg(long, default_value_t = false)]
         texture: bool,
+    },
+    /// 导出编码码流并执行全量跨端（macOS VideoToolbox M1–M7）兼容性审查。
+    DumpBitstream {
+        /// 码流类型。
+        #[arg(long, value_enum, default_value_t = hw_loop::CodecArg::H264)]
+        codec: hw_loop::CodecArg,
+        /// 编码后端覆盖（省略时遵循 RC_ENCODER 环境变量或自动路由）。
+        #[arg(long, value_enum)]
+        encoder: Option<EncoderArg>,
+        /// 验收场景（s1 1080p60 基础 / s2 周期强制 IDR / s3 码率阶跃 / s4 flush 恢复 / s5 1440p60 HiDPI）。
+        #[arg(long, value_enum, default_value_t = dump_bitstream::ScenarioArg::S1)]
+        scenario: dump_bitstream::ScenarioArg,
+        /// 可选输出文件路径（H.264/HEVC 写 Annex-B 裸流；AV1 写 4 字节小端帧长前缀 OBU 序列）。
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// 实测 BGRA → NV12 视频处理器转换（含缩放）的 GPU 耗时。
     ConvBench {
@@ -126,6 +174,9 @@ pub enum Command {
         /// 码流类型。
         #[arg(long, value_enum, default_value_t = hw_loop::CodecArg::H264)]
         codec: hw_loop::CodecArg,
+        /// 编码后端覆盖（省略时遵循 RC_ENCODER 环境变量或自动路由）。
+        #[arg(long, value_enum)]
+        encoder: Option<EncoderArg>,
     },
     /// 联调登录回归（探测 → 登录 → 设备列表，凭据不落盘）。
     AuthProbe {
@@ -171,9 +222,25 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             seconds,
             codec,
             tier,
+            encoder,
             texture,
-        } => hw_loop::run(width, height, fps, seconds, codec, tier, texture)
-            .map(|()| ExitCode::SUCCESS),
+        } => hw_loop::run(hw_loop::HwLoopOpts {
+            width,
+            height,
+            fps,
+            seconds,
+            codec,
+            tier,
+            encoder,
+            texture,
+        })
+        .map(|()| ExitCode::SUCCESS),
+        Command::DumpBitstream {
+            codec,
+            encoder,
+            scenario,
+            out,
+        } => dump_bitstream::run(codec, encoder, scenario, out).map(|()| ExitCode::SUCCESS),
         Command::ConvBench {
             width,
             height,
@@ -196,8 +263,18 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             source,
             strict,
             codec,
-        } => loopback::run(duration, width, height, fps, source, strict, codec)
-            .map(|()| ExitCode::SUCCESS),
+            encoder,
+        } => loopback::run(loopback::LoopbackOpts {
+            duration_s: duration,
+            width,
+            height,
+            fps,
+            source,
+            strict,
+            codec,
+            encoder,
+        })
+        .map(|()| ExitCode::SUCCESS),
         Command::AuthProbe {
             origin,
             email,

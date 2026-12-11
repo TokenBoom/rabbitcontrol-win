@@ -78,17 +78,42 @@ const CHROMA_TOLERANCE: i32 = 6;
 /// 单帧编 / 解码的超时预算。
 const FRAME_DEADLINE_US: u32 = 2_000_000;
 
+/// `hw-loop` 运行参数。
+pub struct HwLoopOpts {
+    /// 分辨率宽。
+    pub width: u32,
+    /// 分辨率高。
+    pub height: u32,
+    /// 帧率。
+    pub fps: u32,
+    /// 时长（秒）。
+    pub seconds: u64,
+    /// 码流类型。
+    pub codec: CodecArg,
+    /// 编码档。
+    pub tier: TierArg,
+    /// 可选编码后端覆盖。
+    pub encoder: Option<super::EncoderArg>,
+    /// 是否使用每帧换相的棋盘纹理。
+    pub texture: bool,
+}
+
 /// 运行编解码回环。全部帧解码成功、亮度色度都对得上、中途要的关键帧真的来了，才算通过。
-pub fn run(
-    width: u32,
-    height: u32,
-    fps: u32,
-    seconds: u64,
-    codec: CodecArg,
-    tier: TierArg,
-    texture: bool,
-) -> Result<(), String> {
+pub fn run(opts: HwLoopOpts) -> Result<(), String> {
+    let HwLoopOpts {
+        width,
+        height,
+        fps,
+        seconds,
+        codec,
+        tier,
+        encoder: encoder_arg,
+        texture,
+    } = opts;
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)?;
+    if let Some(choice) = encoder_arg {
+        rc_platform_win::set_encoder_backend_override(choice.choice());
+    }
     rc_platform_win::register_all();
     // 先把能力探测跑一遍：会话里的编码器按探测出来的突发上限方案建，回环也要用同一套
     let _ = rc_platform_win::media_caps::probed_or_probe();
@@ -96,8 +121,9 @@ pub fn run(
         rc_d3d11::SharedDevice::get().map_err(|err| format!("共享 D3D11 设备不可用：{err}"))?;
     let frames = (fps * seconds as u32).clamp(2, 600);
     println!(
-        "== 编解码回环 ==\n{width}x{height} @ {fps} fps · {frames} 帧 · {:?} 8 Mbps · 编码档 {tier:?} · {}",
+        "== 编解码回环 ==\n{width}x{height} @ {fps} fps · {frames} 帧 · {:?} 8 Mbps · 编码档 {tier:?} · 后端偏好 {:?} · {}",
         codec.codec(),
+        rc_platform_win::active_encoder_backend_choice(),
         if texture {
             "合成棋盘纹理帧（每帧换相，编解码都有活干）"
         } else {
@@ -105,41 +131,51 @@ pub fn run(
         }
     );
 
-    let mut encoder = rc_encode_mf::MfEncoder::with_tier(
-        EncoderConfig {
-            codec: codec.codec(),
-            resolution: Resolution::new(width, height),
-            fps,
-            bitrate_bps: 8_000_000,
-            ..EncoderConfig::default()
-        },
-        tier.tier(),
-    )
-    .map_err(|err| format!("编码器创建失败：{err}"))?;
+    let enc_cfg = EncoderConfig {
+        codec: codec.codec(),
+        resolution: Resolution::new(width, height),
+        fps,
+        bitrate_bps: 8_000_000,
+        ..EncoderConfig::default()
+    };
+    let (mut encoder, encoder_label): (Box<dyn Encoder>, &'static str) = match tier {
+        TierArg::Software => {
+            let enc = rc_encode_mf::MfEncoder::with_tier(enc_cfg, tier.tier())
+                .map_err(|err| format!("软件编码器创建失败：{err}"))?;
+            (
+                Box::new(rc_encode_win::GuardedEncoder::new(enc, None)),
+                "mediafoundation-sw",
+            )
+        }
+        TierArg::Auto | TierArg::Hardware => {
+            let (enc, label) = rc_platform_win::create_encoder_for_config(
+                enc_cfg,
+                rc_encode_win::SessionPriority::PrimaryDesktop,
+            )
+            .map_err(|err| format!("编码器创建失败：{err}"))?;
+            if tier == TierArg::Hardware && label == "mediafoundation-sw" {
+                return Err("指定了 --tier hardware，但当前仅创建出软件编码器".to_string());
+            }
+            (enc, label)
+        }
+    };
     let mut decoder = rc_decode_mf::new_decoder(rc_decode_mf::MfDecoderConfig {
         codec: codec.codec(),
         frame_size: Resolution::new(width, height),
         ..rc_decode_mf::MfDecoderConfig::default()
     })
     .map_err(|err| format!("解码器创建失败：{err}"))?;
-    let encoder_info = encoder.info().clone();
+    let enc_caps = encoder.capabilities();
     println!(
-        "编码：{}（{}，{}按需关键帧，{}）",
-        encoder_info.mft,
-        if encoder_info.hardware {
+        "编码：{encoder_label}（{}，最大 {}×{}，流水线={}）",
+        if enc_caps.hardware {
             "硬件"
         } else {
             "软件"
         },
-        if encoder_info.force_keyframe {
-            "支持"
-        } else {
-            "不支持"
-        },
-        match encoder_info.vbv_bytes {
-            Some(bytes) => format!("突发上限 VBV {bytes} 字节"),
-            None => "默认码控".to_string(),
-        }
+        enc_caps.max_resolution.width,
+        enc_caps.max_resolution.height,
+        encoder.supports_pipelined_encode(),
     );
     println!(
         "解码：{}（注册表里标的是{}）",
@@ -175,8 +211,9 @@ pub fn run(
             fill_checkerboard(&mut plane, width, height, luma, index % 2);
         }
         unsafe {
-            context.UpdateSubresource(&source_resource, 0, None, plane.as_ptr().cast(), width, 0)
-        };
+            context.UpdateSubresource(&source_resource, 0, None, plane.as_ptr().cast(), width, 0);
+            context.Flush();
+        }
         // 截止时间与帧时间戳同属一个时钟域（主机时钟），与管线里的用法一致
         let frame = rc_capture::CapturedFrame {
             texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
@@ -186,7 +223,7 @@ pub fn run(
             is_repeat: false,
             resource_guard: None,
         };
-        let deadline = Timestamp(frame.timestamp.0 + FRAME_DEADLINE_US);
+        let deadline = Timestamp(frame.timestamp.0.wrapping_add(FRAME_DEADLINE_US));
         // 和管线里一样：想要关键帧就走 `request_idr`，下一帧不带 force 参数
         if index == idr_at {
             encoder.request_idr();

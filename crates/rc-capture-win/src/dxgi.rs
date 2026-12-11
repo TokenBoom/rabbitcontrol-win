@@ -107,7 +107,36 @@ const NO_CONTENT_FRAMES: u32 = 0;
 /// 锁屏 / 熄屏状态的查询间隔（两种查询都是系统调用，不必每帧都查）。
 const STATE_POLL_INTERVAL_US: u64 = 250_000;
 /// 帧纹理环长度。
-pub(crate) const NV12_RING: usize = 6;
+/// NV12 帧纹理环槽位数：1 采集写入 + 1 邮箱待取 + 2 异步硬件编码在途 + 4 余量，
+/// 配合 `SharedDevice::in_flight_textures()` 无锁跳过在途槽，绝不阻塞、绝不覆写编码中纹理。
+pub(crate) const NV12_RING: usize = 8;
+
+/// 从 NV12 纹理环中无锁挑选下一个未被异步编码器占用的空闲槽位。
+///
+/// 最多扫描一圈（O(N) 常量时间，绝不阻塞）；若极端情况下全槽都在途，
+/// 退回当前起始槽位并记一条 debug 日志以保证采集热路径不卡死。
+pub(crate) fn pick_free_nv12_slot(
+    ring: &[ID3D11Texture2D],
+    ring_next: &mut usize,
+    in_flight: &rc_d3d11::InFlightTextureSet,
+) -> usize {
+    let len = ring.len();
+    if len == 0 {
+        return 0;
+    }
+    let start = *ring_next % len;
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        let ptr = Interface::as_raw(&ring[idx]) as usize;
+        if !in_flight.contains(ptr) {
+            *ring_next = (idx + 1) % len;
+            return idx;
+        }
+    }
+    tracing::debug!("[capture] NV12 纹理环 {len} 槽全部在途，退回槽位 {start} 以避免阻塞采集");
+    *ring_next = (start + 1) % len;
+    start
+}
 
 /// 可恢复的采集错误（资源问题按「重建可解决」上报，不拆会话）。
 fn recoverable(msg: impl Into<String>) -> Error {
@@ -897,8 +926,12 @@ impl DxgiBackend {
         else {
             return Err(Error::InvalidConfig("视频处理器缺失".into()));
         };
-        let index = self.ring_next;
-        self.ring_next = (index + 1) % self.nv12_ring.len().max(1);
+        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let index = pick_free_nv12_slot(
+            &self.nv12_ring,
+            &mut self.ring_next,
+            shared.in_flight_textures(),
+        );
         let Some(nv12) = self.nv12_ring.get(index) else {
             return Err(Error::InvalidConfig("NV12 帧纹理环缺失".into()));
         };
@@ -910,9 +943,19 @@ impl DxgiBackend {
                 source: o.placement.source,
                 dest: o.placement.dest,
             });
+            // 与同进程 D3D11 渲染线程共用 immediate context 3D 管线状态，持 render_lock 串行化。
+            let _render_guard = shared.lock_render();
             sc.convert(index, ptr.as_ref())?;
+            unsafe {
+                shared.context().Flush();
+            }
         } else {
             blt_to(converter, index, overlay)?;
+            // 非阻塞 Flush 将 3D/VP 队列的 NV12 写入推进内核调度器，建立跨 GPU 引擎 fence，
+            // 防止独立视频编码引擎（NVENC/oneVPL/AMF）提前读取到上一帧未完成的显存数据。
+            unsafe {
+                shared.context().Flush();
+            }
         }
         Ok(nv12.clone())
     }

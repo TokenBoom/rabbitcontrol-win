@@ -43,8 +43,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
 
 use crate::dxgi::{
-    blt_to, copy_resource, create_converter, texture_size, Nv12Guard, Relay, VideoConverter,
-    NV12_RING,
+    blt_to, copy_resource, create_converter, pick_free_nv12_slot, texture_size, Nv12Guard, Relay,
+    VideoConverter, NV12_RING,
 };
 use crate::WindowCaptureConfigWin;
 
@@ -470,13 +470,21 @@ impl CaptureBackend for WgcWindowBackend {
         else {
             return Err(Error::InvalidConfig("WGC 视频处理器缺失".into()));
         };
-        let index = self.ring_next;
-        self.ring_next = (index + 1) % self.nv12_ring.len().max(1);
+        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let index = pick_free_nv12_slot(
+            &self.nv12_ring,
+            &mut self.ring_next,
+            shared.in_flight_textures(),
+        );
         let Some(nv12) = self.nv12_ring.get(index).cloned() else {
             return Err(Error::InvalidConfig("WGC NV12 环缺失".into()));
         };
         copy_resource(&relay_reader, bgra)?;
         blt_to(converter, index, None)?;
+        // 非阻塞 Flush 建立 3D/VP 队列到独立视频编码引擎的内核跨引擎 fence。
+        unsafe {
+            shared.context().Flush();
+        }
 
         self.seq += 1;
         let now_us = rc_win32core::host_time_us();

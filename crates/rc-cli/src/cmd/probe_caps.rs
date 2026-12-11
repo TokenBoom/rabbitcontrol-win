@@ -11,11 +11,16 @@ pub(crate) fn run() -> ExitCode {
     // 平台注册：缓存条目的静帧细化能力取自 provider（这里必须先注册）。
     rc_platform_win::register_all();
     let caps = rc_platform_win::media_caps::probe();
-    rc_platform_win::media_caps::save_caps_to_core_cache(&caps);
+    let saved = rc_platform_win::media_caps::save_caps_to_core_cache(&caps);
     println!(
-        "probe-caps 完成：encode {} 档 / decode {} 档，已写入 hardware-caps-cache.json",
+        "probe-caps 完成：encode {} 档 / decode {} 档，{}",
         caps.encode.len(),
-        caps.decode.len()
+        caps.decode.len(),
+        if saved {
+            "已写入 hardware-caps-win-v2.json"
+        } else {
+            "已跳过写缓存（非 Auto 编码覆盖或写盘失败）"
+        }
     );
     ExitCode::SUCCESS
 }

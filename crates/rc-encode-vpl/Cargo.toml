@@ -1,0 +1,17 @@
+[package]
+name = "rc-encode-vpl"
+description = "RabbitControl Windows native Intel oneVPL / QuickSync 2-deep async zero-copy hardware encoder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rc-capture.workspace = true
+rc-encode.workspace = true
+rc-types.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rc-d3d11 = { path = "../rc-d3d11" }
+windows.workspace = true

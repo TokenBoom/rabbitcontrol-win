@@ -23,14 +23,25 @@
 
 #![deny(missing_docs)]
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
+use rc_capture::{CapturedFrame, FrameTexture};
 use rc_client_core::codec_selector::{
     default_hardware_caps_cache_path, load_hardware_caps_cache, save_hardware_caps_cache,
     HardwareCapsCacheEntry, HardwareCapsCacheKey,
 };
+use rc_encode::Encoder;
+use rc_encode_amf::{probe_amf, AmfEncoder};
+use rc_encode_nvenc::{probe_nvenc, NvencEncoder};
+use rc_encode_vpl::{probe_vpl, VplEncoder};
+use rc_encode_win::{
+    select_backend_order, validate_access_unit, BackendKind, EncoderBackendChoice, GopInspector,
+    GuardedEncoder, WIN_ENCODER_CACHE_EPOCH,
+};
 use rc_pipeline::{ChromaSubsampling, CodecCapability, LatencyTier};
-use rc_types::Resolution;
+use rc_types::{CaptureSeq, FrameKind, Resolution, Timestamp};
+use windows::core::Interface;
 
 /// 一次探测的结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,30 +57,85 @@ pub struct MediaCaps {
 
 static CAPS: OnceLock<MediaCaps> = OnceLock::new();
 
-/// 从 core 的磁盘缓存（hardware-caps-cache.json）读出能力表：命中说明之前的
+/// 升级迁移一次性清理：当 `hardware-caps-win-v2.json` 尚不存在时删除旧版 `hardware-caps-cache.json`，
+/// 确保在 `rc-client-core` 首次读取默认缓存前即失效老 MF 能力表（由 `register_all()` 最早阶段调用）。
+pub(crate) fn invalidate_legacy_cache_if_migrating() {
+    if crate::active_encoder_backend_choice() == EncoderBackendChoice::Auto
+        && load_hardware_caps_cache(&win_caps_cache_path(), &win_caps_cache_key()).is_none()
+    {
+        let _ = std::fs::remove_file(default_hardware_caps_cache_path());
+    }
+}
+
+/// Windows 原生编码架构（`win-enc-v2`）独立磁盘缓存路径。
+///
+/// 刻意与 `rc-client-core` 自身读写的 `hardware-caps-cache.json` 隔离，
+/// 避免双方缓存键不一致引起反复覆盖抖动；首次从老版本迁移且 `win-enc-v2` 缓存缺失时，
+/// 同步清理旧 `hardware-caps-cache.json`，确保 `rc-client-core` 不会命中过期 MF 能力表。
+fn win_caps_cache_path() -> std::path::PathBuf {
+    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v2.json")
+}
+
+/// 构造带 Windows 原生编码架构代次指纹与主显示适配器标识的能力缓存键。
+///
+/// 适配器信息经纯 DXGI `probe_primary_adapter_info` 获取，绝不调用 `D3D11CreateDevice`，
+/// 确保主进程缓存命中时不加载显卡用户态驱动（UMD）。
+fn win_caps_cache_key() -> HardwareCapsCacheKey {
+    let mut key = HardwareCapsCacheKey::current_default();
+    key.driver_version = format!("{}|{}", key.driver_version, WIN_ENCODER_CACHE_EPOCH);
+    if let Some(adapter) = rc_d3d11::probe::probe_primary_adapter_info() {
+        key.gpu_id = format!(
+            "{:04x}:{:04x}:{}",
+            adapter.vendor_id, adapter.device_id, adapter.description
+        );
+    }
+    key
+}
+
+/// 从 Windows 原生能力磁盘缓存（`hardware-caps-win-v2.json`）读出能力表：命中说明之前的
 /// 探测（本进程兜底或探测子进程）已经完成，直接复用——主进程不再加载媒体栈
 /// （显卡驱动用户态堆与 MFT 是待机内存的大头）。
+///
+/// 当通过 `RC_ENCODER` / `--encoder` 显式覆盖为非 `Auto` 后端时，强制绕过磁盘缓存，
+/// 防止 A/B 对照测试误读或污染默认能力缓存。
 fn load_caps_from_core_cache() -> Option<MediaCaps> {
-    let entry: HardwareCapsCacheEntry = load_hardware_caps_cache(
-        &default_hardware_caps_cache_path(),
-        &HardwareCapsCacheKey::current_default(),
-    )?;
+    if crate::active_encoder_backend_choice() != EncoderBackendChoice::Auto {
+        return None;
+    }
+    let path = win_caps_cache_path();
+    let entry: HardwareCapsCacheEntry = load_hardware_caps_cache(&path, &win_caps_cache_key())?;
     Some(MediaCaps {
         encode: entry.encode_caps,
         decode: entry.decode_caps,
-        notes: vec!["来自磁盘缓存（hardware-caps-cache.json）".to_string()],
+        notes: vec![format!(
+            "来自磁盘缓存（hardware-caps-win-v2.json · {WIN_ENCODER_CACHE_EPOCH}）"
+        )],
     })
 }
 
-/// 把探测结果写进 core 的磁盘缓存（供下次启动直接读、免探测）。
-pub fn save_caps_to_core_cache(caps: &MediaCaps) {
-    let entry = HardwareCapsCacheEntry::new(
+/// 把探测结果写进磁盘缓存（供下次启动直接读、免探测）；返回是否实际写入。
+///
+/// 同步刷新 `hardware-caps-win-v2.json` 与 `rc-client-core` 的默认缓存文件，
+/// 保证两层缓存版本一致、不发生互相覆盖抖动。
+pub fn save_caps_to_core_cache(caps: &MediaCaps) -> bool {
+    if crate::active_encoder_backend_choice() != EncoderBackendChoice::Auto {
+        return false;
+    }
+    let win_entry = HardwareCapsCacheEntry::new(
+        win_caps_cache_key(),
+        caps.encode.clone(),
+        caps.decode.clone(),
+        rc_pipeline::platform_refinement_capability(),
+    );
+    let core_entry = HardwareCapsCacheEntry::new(
         HardwareCapsCacheKey::current_default(),
         caps.encode.clone(),
         caps.decode.clone(),
         rc_pipeline::platform_refinement_capability(),
     );
-    let _ = save_hardware_caps_cache(&default_hardware_caps_cache_path(), &entry);
+    let ok_win = save_hardware_caps_cache(&win_caps_cache_path(), &win_entry).is_ok();
+    let _ = save_hardware_caps_cache(&default_hardware_caps_cache_path(), &core_entry);
+    ok_win
 }
 
 /// 让外部探测进程（`rc-cli probe-caps`）跑一次真探测并把结果写进缓存；等待其退出。
@@ -89,6 +155,7 @@ fn spawn_probe_child_and_wait() -> bool {
     }
     let Ok(mut child) = std::process::Command::new(&cli)
         .arg("probe-caps")
+        .env_remove("RC_ENCODER")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -191,15 +258,18 @@ pub fn probed_or_probe() -> &'static MediaCaps {
         // 命中磁盘缓存就复用：主进程不加载媒体栈（显卡驱动与 MFT 是待机内存的
         // 大头），真探测挪到探测子进程（rc-cli probe-caps）里跑完即退。
         load_caps_from_core_cache().unwrap_or_else(|| {
-            if spawn_probe_child_and_wait() {
+            // 首次从旧 MF 升级至 win-enc-v2 且新缓存不存在时，清除陈旧的 core 默认缓存防止命中旧表。
+            invalidate_legacy_cache_if_migrating();
+            if crate::active_encoder_backend_choice() == EncoderBackendChoice::Auto
+                && spawn_probe_child_and_wait()
+            {
                 if let Some(caps) = load_caps_from_core_cache() {
                     return caps;
                 }
             }
-            // 兜底：探测子进程不可用（缺失 / 超时 / 失败）才在本进程真探测，
-            // 并把结果写回缓存供下次启动直接用。
+            // 兜底：探测子进程不可用（缺失 / 超时 / 失败）或显式指定了 RC_ENCODER 覆盖时在本进程真探测。
             let caps = probe();
-            save_caps_to_core_cache(&caps);
+            let _ = save_caps_to_core_cache(&caps);
             caps
         })
     })
@@ -242,7 +312,7 @@ pub fn probe() -> MediaCaps {
         None => "没有 D3D11 设备：只能软件档".to_string(),
     });
     for codec in CODECS {
-        probe_encode(codec, &mut caps);
+        probe_encode(codec, device.as_ref(), &mut caps);
         probe_decode(codec, device.as_deref(), &mut caps);
     }
     caps
@@ -263,7 +333,247 @@ fn probe_config(codec: rc_encode::Codec, size: Resolution) -> rc_encode::Encoder
     }
 }
 
-fn probe_encode(codec: rc_encode::Codec, caps: &mut MediaCaps) {
+/// 硬件编码按 codec 的吞吐封顶（px/s，依次为 H.264 / HEVC / AV1，与 core 默认表一致）。
+const ENCODE_HW_PIXEL_RATE_CEILING: [u64; 3] = [280_000_000, 750_000_000, 400_000_000];
+/// 原生编码器真实吞吐探测帧数（含 2 帧预热 + 10 帧采样，防首帧冷启动偏慢失真）。
+const NATIVE_PROBE_FRAMES: usize = 12;
+
+/// 生成确定性伪噪声 NV12 画面（高空间复杂度，迫使硬件编码器真实做满运动/变换工作）。
+fn synth_nv12_noise(width: u32, height: u32, seed: u32) -> Vec<u8> {
+    let y_len = (width as usize) * (height as usize);
+    let uv_len = y_len / 2;
+    let mut buf = vec![128u8; y_len + uv_len];
+    let mut state = seed.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A;
+    for b in &mut buf[..y_len] {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        // 有限范围亮度 16..=235，符合 BT.709 Studio Range
+        *b = 16 + ((state as u8) % 220);
+    }
+    buf
+}
+
+/// 实测原厂原生硬件编码器（NVENC / Intel oneVPL / AMD AMF）：
+/// 1. 先走轻量 `probe_*` 查支持与最大分辨率；
+/// 2. 真建编码器并经 [`GuardedEncoder`] 编 12 帧 1080p 噪声帧；
+/// 3. 核验真实码流（`validate_access_unit` + `GopInspector` 闭合无 B 帧）与中位编码耗时，
+///    折算保守 `max_pixel_rate`（留 20% 余量并与 codec 封顶取小，彻底杜绝 M8 虚高）。
+fn probe_native_encode(
+    backend: BackendKind,
+    device: &Arc<rc_d3d11::SharedDevice>,
+    codec: rc_encode::Codec,
+    caps: &mut MediaCaps,
+) -> bool {
+    let ladder_top = encode_ladder(codec)[0];
+    let probed_max = match backend {
+        BackendKind::Nvenc => probe_nvenc(codec).ok().map(|p| (p.max_width, p.max_height)),
+        BackendKind::Vpl => probe_vpl(device, codec).map(|p| (p.max_width, p.max_height)),
+        BackendKind::Amf => probe_amf(device, codec).map(|p| (p.max_width, p.max_height)),
+        BackendKind::MediaFoundation => None,
+    };
+    let Some((raw_max_w, raw_max_h)) = probed_max else {
+        caps.notes.push(format!(
+            "{codec:?} 编码·原生({}): 驱动/硬件不支持",
+            backend.as_str()
+        ));
+        return false;
+    };
+
+    let max_w = raw_max_w.min(ladder_top.width);
+    let max_h = raw_max_h.min(ladder_top.height);
+    let test_size = Resolution::new(max_w.min(1920), max_h.min(1080)).to_even();
+    let cfg = probe_config(codec, test_size);
+
+    let mut enc: Box<dyn Encoder> = match backend {
+        BackendKind::Nvenc => match NvencEncoder::try_new(cfg) {
+            Ok(e) => Box::new(GuardedEncoder::new(e, None)),
+            Err(err) => {
+                caps.notes
+                    .push(format!("{codec:?} 编码·原生(nvenc) 真建失败：{err:?}"));
+                return false;
+            }
+        },
+        BackendKind::Vpl => match VplEncoder::new(Arc::clone(device), cfg) {
+            Ok(e) => Box::new(GuardedEncoder::new(e, None)),
+            Err(err) => {
+                caps.notes
+                    .push(format!("{codec:?} 编码·原生(onevpl) 真建失败：{err:?}"));
+                return false;
+            }
+        },
+        BackendKind::Amf => match AmfEncoder::new(Arc::clone(device), cfg) {
+            Ok(e) => Box::new(GuardedEncoder::new(e, None)),
+            Err(err) => {
+                caps.notes
+                    .push(format!("{codec:?} 编码·原生(amf) 真建失败：{err:?}"));
+                return false;
+            }
+        },
+        BackendKind::MediaFoundation => return false,
+    };
+
+    // 创建 2 张交替噪声 NV12 纹理，避免触发同纹理在途拦截。
+    let tex0 = match device.create_nv12_texture_with_data(
+        test_size.width,
+        test_size.height,
+        &synth_nv12_noise(test_size.width, test_size.height, 1),
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            caps.notes.push(format!(
+                "{codec:?} 编码·原生({}) 探测纹理创建失败：{err}",
+                backend.as_str()
+            ));
+            return false;
+        }
+    };
+    let tex1 = match device.create_nv12_texture_with_data(
+        test_size.width,
+        test_size.height,
+        &synth_nv12_noise(test_size.width, test_size.height, 2),
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            caps.notes.push(format!(
+                "{codec:?} 编码·原生({}) 探测纹理创建失败：{err}",
+                backend.as_str()
+            ));
+            return false;
+        }
+    };
+
+    let mut gop = GopInspector::new(codec);
+    let mut sample_us = Vec::with_capacity(NATIVE_PROBE_FRAMES);
+    let mut idr_seen = 0u32;
+
+    for idx in 0..NATIVE_PROBE_FRAMES {
+        let tex = if idx.is_multiple_of(2) { &tex0 } else { &tex1 };
+        let ts_us = (idx as u32).saturating_mul(33_333);
+        let frame = CapturedFrame {
+            texture: FrameTexture::D3D11(Interface::as_raw(tex)),
+            timestamp: Timestamp(ts_us),
+            dirty: None,
+            seq: CaptureSeq((idx + 1) as u64),
+            is_repeat: false,
+            resource_guard: None,
+        };
+        let deadline = Timestamp(ts_us.wrapping_add(200_000));
+        let t0 = Instant::now();
+        let encoded = match enc.encode(&frame, idx == 0, deadline) {
+            Ok(f) => f,
+            Err(err) => {
+                caps.notes.push(format!(
+                    "{codec:?} 编码·原生({}) 第 {idx} 帧自测失败：{err}",
+                    backend.as_str()
+                ));
+                return false;
+            }
+        };
+        let elapsed_us = t0.elapsed().as_micros().max(1) as u64;
+        if idx >= 2 {
+            sample_us.push(elapsed_us);
+        }
+        if let Err(err) = validate_access_unit(codec, &encoded.data) {
+            caps.notes.push(format!(
+                "{codec:?} 编码·原生({}) 码流格式非法：{err}",
+                backend.as_str()
+            ));
+            return false;
+        }
+        if encoded.kind == FrameKind::Idr {
+            idr_seen += 1;
+        }
+        gop.feed(&encoded.data);
+    }
+
+    let summary = gop.summary();
+    if idr_seen == 0 || !summary.is_closed() {
+        caps.notes.push(format!(
+            "{codec:?} 编码·原生({}) GOP 核对不通过（idr={idr_seen}, bi={}, cra={}, leading={}, hidden={}）",
+            backend.as_str(),
+            summary.slices.bi,
+            summary.clean_keyframes,
+            summary.leading_slices,
+            summary.hidden_keyframes,
+        ));
+        return false;
+    }
+
+    sample_us.sort_unstable();
+    let median_us = sample_us
+        .get(sample_us.len() / 2)
+        .copied()
+        .unwrap_or(8_000)
+        .max(250);
+    let pixels_per_frame = u64::from(test_size.width) * u64::from(test_size.height);
+    // 实测吞吐留 20% 安全余量，并与 codec 封顶取小（防 M8 过估导致 P 帧 25ms 超时掉帧）
+    let measured_px_s = pixels_per_frame
+        .saturating_mul(800_000)
+        .checked_div(median_us)
+        .unwrap_or(0);
+    let ceiling = ENCODE_HW_PIXEL_RATE_CEILING[codec_index(codec)];
+    let pixel_rate = measured_px_s.clamp(62_000_000, ceiling);
+
+    caps.encode.push(CodecCapability {
+        codec,
+        hardware: true,
+        max_width: max_w,
+        max_height: max_h,
+        max_pixel_rate: pixel_rate,
+        screen_content_tools: false,
+        chroma: ChromaSubsampling::Yuv420,
+        latency_tier: LatencyTier::UltraLow,
+    });
+    caps.notes.push(format!(
+        "{codec:?} 编码·原生({})：{}×{}，中位 {:.2} ms/帧 → 上限 {} px/s（封顶 {}）；闭合 GOP（IDR={}，P={}，B={}）",
+        backend.as_str(),
+        max_w,
+        max_h,
+        median_us as f64 / 1000.0,
+        pixel_rate,
+        ceiling,
+        idr_seen,
+        summary.slices.inter,
+        summary.slices.bi,
+    ));
+    true
+}
+
+fn probe_encode(
+    codec: rc_encode::Codec,
+    device: Option<&Arc<rc_d3d11::SharedDevice>>,
+    caps: &mut MediaCaps,
+) {
+    let choice = crate::active_encoder_backend_choice();
+    let hw_dev = device.filter(|d| d.kind() == rc_d3d11::DeviceKind::Hardware);
+    let vendor_id = hw_dev.map_or(0, |d| d.adapter_info().vendor_id);
+    let order = select_backend_order(vendor_id, choice);
+
+    let mut try_mf = false;
+    for backend in order {
+        match backend {
+            BackendKind::Nvenc | BackendKind::Vpl | BackendKind::Amf => {
+                if let Some(dev) = hw_dev {
+                    if probe_native_encode(backend, dev, codec, caps) {
+                        return;
+                    }
+                } else {
+                    caps.notes.push(format!(
+                        "{codec:?} 编码·原生({})：无硬件 D3D11 设备，跳过",
+                        backend.as_str()
+                    ));
+                }
+            }
+            BackendKind::MediaFoundation => {
+                try_mf = true;
+            }
+        }
+    }
+
+    if !try_mf {
+        return;
+    }
     for size in encode_ladder(codec) {
         let result = rc_encode_mf::probe_encoder(
             probe_config(codec, *size),

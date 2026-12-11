@@ -33,17 +33,42 @@ pub enum Source {
 /// 呈现帧数达到采集帧数的这个比例才算通过（编码慢于帧率时调度器会丢帧，属正常）。
 const PASS_RATIO: f64 = 0.8;
 
+/// `loopback` 运行参数。
+pub struct LoopbackOpts {
+    /// 运行时长（秒）。
+    pub duration_s: u64,
+    /// 分辨率宽。
+    pub width: u32,
+    /// 分辨率高。
+    pub height: u32,
+    /// 目标帧率。
+    pub fps: u32,
+    /// 采集源。
+    pub source: Source,
+    /// 严格模式（禁止回落合成帧）。
+    pub strict: bool,
+    /// 码流类型。
+    pub codec: super::hw_loop::CodecArg,
+    /// 可选编码后端覆盖。
+    pub encoder: Option<super::EncoderArg>,
+}
+
 /// 运行全链路回环。全部后端就绪、且呈现帧数达标才算通过。
-pub fn run(
-    duration_s: u64,
-    width: u32,
-    height: u32,
-    fps: u32,
-    source: Source,
-    strict: bool,
-    codec: super::hw_loop::CodecArg,
-) -> Result<(), String> {
+pub fn run(opts: LoopbackOpts) -> Result<(), String> {
+    let LoopbackOpts {
+        duration_s,
+        width,
+        height,
+        fps,
+        source,
+        strict,
+        codec,
+        encoder: encoder_arg,
+    } = opts;
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)?;
+    if let Some(choice) = encoder_arg {
+        rc_platform_win::set_encoder_backend_override(choice.choice());
+    }
     // 先把能力探测跑一遍：真实会话在探测之后才建编码器，突发上限方案已经量出来了
     let _ = rc_platform_win::media_caps::probed_or_probe();
     let duration = Duration::from_secs(duration_s);
@@ -320,11 +345,16 @@ fn select_capture(
     }
 }
 
-/// 合成动画帧的采集后端：每帧在 CPU 侧画一块左右移动的亮条 + 逐行渐变，整帧上传到一张 NV12 纹理。
+/// 合成动画帧纹理环槽位数（适配 2-deep 异步编码器，杜绝覆写在途纹理）。
+const SYNTHETIC_RING_LEN: usize = 4;
+
+/// 合成动画帧的采集后端：每帧在 CPU 侧画一块左右移动的亮条 + 逐行渐变，
+/// 轮转上传至 4 槽 NV12 纹理环（跳过 `SharedDevice::in_flight_textures` 在途槽位并 `Flush()`）。
 struct SyntheticCapture {
     shared: Arc<rc_d3d11::SharedDevice>,
-    texture: ID3D11Texture2D,
-    resource: ID3D11Resource,
+    textures: Vec<ID3D11Texture2D>,
+    resources: Vec<ID3D11Resource>,
+    ring_cursor: usize,
     plane: Vec<u8>,
     width: u32,
     height: u32,
@@ -349,16 +379,23 @@ impl SyntheticCapture {
     fn new(width: u32, height: u32, fps: u32, origin_us: u64) -> std::result::Result<Self, String> {
         let shared =
             rc_d3d11::SharedDevice::get().map_err(|err| format!("共享 D3D11 设备不可用：{err}"))?;
-        let texture = shared
-            .create_nv12_texture(width, height)
-            .map_err(|err| format!("创建合成帧纹理失败：{err}"))?;
-        let resource = texture
-            .cast()
-            .map_err(|err| format!("合成帧纹理转资源失败：{err}"))?;
+        let mut textures = Vec::with_capacity(SYNTHETIC_RING_LEN);
+        let mut resources = Vec::with_capacity(SYNTHETIC_RING_LEN);
+        for _ in 0..SYNTHETIC_RING_LEN {
+            let texture = shared
+                .create_nv12_texture(width, height)
+                .map_err(|err| format!("创建合成帧纹理失败：{err}"))?;
+            let resource: ID3D11Resource = texture
+                .cast()
+                .map_err(|err| format!("合成帧纹理转资源失败：{err}"))?;
+            textures.push(texture);
+            resources.push(resource);
+        }
         Ok(Self {
             shared,
-            texture,
-            resource,
+            textures,
+            resources,
+            ring_cursor: 0,
             plane: vec![0; (width * height * 3 / 2) as usize],
             width,
             height,
@@ -368,6 +405,22 @@ impl SyntheticCapture {
             seq: 0,
             index: 0,
         })
+    }
+
+    /// 选取一张未被异步编码器占用的空闲 NV12 纹理槽位。
+    fn pick_free_slot(&mut self) -> usize {
+        let in_flight = self.shared.in_flight_textures();
+        for offset in 0..self.textures.len() {
+            let idx = (self.ring_cursor + offset) % self.textures.len();
+            let raw = Interface::as_raw(&self.textures[idx]) as usize;
+            if !in_flight.contains(raw) {
+                self.ring_cursor = (idx + 1) % self.textures.len();
+                return idx;
+            }
+        }
+        let idx = self.ring_cursor;
+        self.ring_cursor = (idx + 1) % self.textures.len();
+        idx
     }
 
     /// 画第 `index` 帧：Y 平面逐行渐变 + 一块左右往返的亮条，UV 平面中性。
@@ -409,21 +462,23 @@ impl CaptureBackend for SyntheticCapture {
         self.next_frame_at = Some(due + self.interval);
 
         self.paint();
+        let slot = self.pick_free_slot();
         let context = self.shared.context();
         unsafe {
             context.UpdateSubresource(
-                &self.resource,
+                &self.resources[slot],
                 0,
                 None,
                 self.plane.as_ptr().cast(),
                 self.width,
                 0,
-            )
-        };
+            );
+            context.Flush();
+        }
         self.seq += 1;
         let now_us = rc_win32core::host_time_us();
         Ok(Some(CapturedFrame {
-            texture: FrameTexture::D3D11(Interface::as_raw(&self.texture)),
+            texture: FrameTexture::D3D11(Interface::as_raw(&self.textures[slot])),
             // 与真实采集一样：内容变化时刻，会话时钟域
             timestamp: Timestamp(
                 u32::try_from(now_us.saturating_sub(self.origin_us)).unwrap_or(u32::MAX),
@@ -432,7 +487,7 @@ impl CaptureBackend for SyntheticCapture {
             seq: rc_types::CaptureSeq(self.seq),
             is_repeat: false,
             resource_guard: Some(Arc::new(TextureGuard {
-                _texture: self.texture.clone(),
+                _texture: self.textures[slot].clone(),
             })),
         }))
     }

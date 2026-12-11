@@ -7,7 +7,8 @@ param(
         "target\release\rabbitcontrol.exe",
         "target\release\rabbitcontrol-win.exe",
         "target\release\rc-host-agent.exe",
-        "target\release\rc-daemon.exe"
+        "target\release\rc-daemon.exe",
+        "target\release\rc-cli.exe"
     )
 )
 
