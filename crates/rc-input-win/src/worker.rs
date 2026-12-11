@@ -42,6 +42,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::build_unicode_inputs;
+use crate::display_probe::{
+    map_to_physical, map_to_virtual, query_primary_bounds, Bounds, BoundsTracker,
+};
 use crate::helper_client::{
     mouse_button_code, mouse_button_mask, to_helper_event, HelperInputClient, HelperScreenBounds,
 };
@@ -370,10 +373,7 @@ impl SasKeyTracker {
 }
 
 struct WorkerState {
-    origin_x: f64,
-    origin_y: f64,
-    screen_w: u32,
-    screen_h: u32,
+    bounds: BoundsTracker,
     checker: ElevatedWindowChecker,
     helper: HelperInputClient,
     last_mouse: Option<(u16, u16, i32, i32)>,
@@ -383,13 +383,27 @@ struct WorkerState {
 
 impl WorkerState {
     fn new() -> Self {
+        let probed = query_primary_bounds();
+        let bounds = BoundsTracker::new(probed, Instant::now());
+        let mut helper = HelperInputClient::new();
+        // 惰性客户端此时未建连：仅记录边界，建连后自动重放（零 I/O）
+        helper.set_screen_bounds(helper_bounds(bounds.current()));
+        tracing::info!(
+            "[input] 注入目标屏幕初始边界 {}x{} @({},{})（{}）",
+            bounds.current().width,
+            bounds.current().height,
+            bounds.current().origin_x,
+            bounds.current().origin_y,
+            if probed.is_some() {
+                "主显示器探测"
+            } else {
+                "探测失败，回退默认"
+            }
+        );
         Self {
-            origin_x: 0.0,
-            origin_y: 0.0,
-            screen_w: 1920,
-            screen_h: 1080,
+            bounds,
             checker: ElevatedWindowChecker::new(),
-            helper: HelperInputClient::new(),
+            helper,
             last_mouse: None,
             helper_held_buttons: 0,
             sas_tracker: SasKeyTracker::default(),
@@ -397,11 +411,34 @@ impl WorkerState {
     }
 
     fn to_physical(&self, x: u16, y: u16) -> (i32, i32) {
-        let px = (self.origin_x + (f64::from(x) / 65535.0) * f64::from(self.screen_w.max(1)))
-            .round() as i32;
-        let py = (self.origin_y + (f64::from(y) / 65535.0) * f64::from(self.screen_h.max(1)))
-            .round() as i32;
-        (px, py)
+        map_to_physical(self.bounds.current(), x, y)
+    }
+
+    /// core 未显式下发边界时按 1 s 节流重新探测主屏物理边界（显示模式 / 缩放变化后自愈）。
+    fn refresh_implicit_bounds(&mut self) {
+        let Some(new_bounds) = self
+            .bounds
+            .maybe_refresh(Instant::now(), query_primary_bounds)
+        else {
+            return;
+        };
+        tracing::info!(
+            "[input] 注入目标屏幕边界变化 → {}x{} @({},{})",
+            new_bounds.width,
+            new_bounds.height,
+            new_bounds.origin_x,
+            new_bounds.origin_y
+        );
+        self.apply_bounds_side_effects(new_bounds);
+    }
+
+    /// 边界变化后的联动：同步辅助器客户端并按新边界重算最近一次鼠标物理坐标。
+    fn apply_bounds_side_effects(&mut self, bounds: Bounds) {
+        self.helper.set_screen_bounds(helper_bounds(bounds));
+        if let Some((x, y, _, _)) = self.last_mouse {
+            let (px, py) = map_to_physical(bounds, x, y);
+            self.last_mouse = Some((x, y, px, py));
+        }
     }
 
     fn to_virtual(&self, x: u16, y: u16) -> (i32, i32) {
@@ -413,13 +450,7 @@ impl WorkerState {
                 GetSystemMetrics(SM_CYVIRTUALSCREEN),
             )
         };
-        let vw = vw.max(1) as f64;
-        let vh = vh.max(1) as f64;
-        let px = self.origin_x + (f64::from(x) / 65535.0) * f64::from(self.screen_w.max(1));
-        let py = self.origin_y + (f64::from(y) / 65535.0) * f64::from(self.screen_h.max(1));
-        let nx = ((px - f64::from(vx)) * 65535.0 / vw).round() as i32;
-        let ny = ((py - f64::from(vy)) * 65535.0 / vh).round() as i32;
-        (nx.clamp(0, 65535), ny.clamp(0, 65535))
+        map_to_virtual(self.bounds.current(), x, y, (vx, vy, vw, vh))
     }
 
     fn current_pointer_physical(&self) -> (i32, i32) {
@@ -435,6 +466,15 @@ impl WorkerState {
     }
 
     fn handle_event(&mut self, event: InputEvent) {
+        if matches!(
+            event,
+            InputEvent::MouseMove { .. }
+                | InputEvent::MouseButton { .. }
+                | InputEvent::MouseWheel { .. }
+                | InputEvent::MouseWheelPixel { .. }
+        ) {
+            self.refresh_implicit_bounds();
+        }
         match event {
             InputEvent::Sync => {}
             InputEvent::MouseMove { x, y } => {
@@ -781,16 +821,14 @@ fn worker_loop(shared: Arc<(Mutex<InputQueue>, Condvar)>) {
                 width,
                 height,
             } => {
-                state.origin_x = origin_x;
-                state.origin_y = origin_y;
-                state.screen_w = width;
-                state.screen_h = height;
-                state.helper.set_screen_bounds(HelperScreenBounds {
-                    origin_x: origin_x.round() as i32,
-                    origin_y: origin_y.round() as i32,
+                let explicit = Bounds {
+                    origin_x,
+                    origin_y,
                     width,
                     height,
-                });
+                };
+                state.bounds.set_explicit(explicit);
+                state.apply_bounds_side_effects(explicit);
             }
             WorkerCmd::InjectUnicode { text, reply } => {
                 let res = state.handle_unicode(&text);
@@ -806,6 +844,16 @@ fn worker_loop(shared: Arc<(Mutex<InputQueue>, Condvar)>) {
                 let _ = reply.send(res);
             }
         }
+    }
+}
+
+/// 跟踪器边界 → 辅助器客户端边界（物理像素取整）。
+fn helper_bounds(bounds: Bounds) -> HelperScreenBounds {
+    HelperScreenBounds {
+        origin_x: bounds.origin_x.round() as i32,
+        origin_y: bounds.origin_y.round() as i32,
+        width: bounds.width,
+        height: bounds.height,
     }
 }
 

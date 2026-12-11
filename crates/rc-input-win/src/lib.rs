@@ -16,6 +16,7 @@
 #![deny(missing_docs)]
 #![allow(unsafe_code)] // SendInput / UTF-16 INPUT FFI 边界
 
+mod display_probe;
 mod helper_client;
 mod worker;
 

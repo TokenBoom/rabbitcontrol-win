@@ -130,3 +130,22 @@ fn request_shutdown_clears_backlog_and_exits_immediately() {
     q.request_shutdown();
     assert!(q.pop_next().is_none());
 }
+
+#[test]
+fn explicit_bounds_recompute_last_mouse_physical_and_map_bottom_right() {
+    let mut state = WorkerState::new();
+    state.last_mouse = Some((65535, 65535, 0, 0));
+    let explicit = Bounds {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        width: 2560,
+        height: 1440,
+    };
+    state.bounds.set_explicit(explicit);
+    state.apply_bounds_side_effects(explicit);
+    assert_eq!(state.last_mouse, Some((65535, 65535, 2560, 1440)));
+    assert_eq!(state.to_physical(65535, 65535), (2560, 1440));
+    // 显式后 1 s 节流窗口外也不会被探测覆盖
+    state.refresh_implicit_bounds();
+    assert_eq!(state.bounds.current(), explicit);
+}
