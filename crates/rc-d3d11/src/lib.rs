@@ -14,7 +14,7 @@
 pub mod probe;
 mod texture_ring;
 
-pub use texture_ring::TextureRing;
+pub use texture_ring::{RebuildHook, TextureRing, TEXTURE_RING_LEN};
 
 /// 进程级解码器世代计数：每个解码器销毁（其纹理环随之释放）时自增，
 /// 供渲染器据此判断缓存的解码纹理视图是否可能已失效。
