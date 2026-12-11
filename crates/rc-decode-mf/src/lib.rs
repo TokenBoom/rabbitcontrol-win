@@ -32,10 +32,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rc_d3d11::SharedDevice;
+use rc_d3d11::TextureRing;
 use rc_decode::{DecodeOutput, DecodeSubmitStatus, Decoder};
 use rc_encode::Codec;
 use rc_types::{Error, FrameKind, Resolution, Result, Timestamp};
-use ring::TextureRing;
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::{
@@ -186,6 +186,13 @@ pub struct MfDecoder {
 
 // COM 指针只在一次调用的线程上使用；Send 为满足 Decoder 契约的一次性移交。
 unsafe impl Send for MfDecoder {}
+
+impl Drop for MfDecoder {
+    fn drop(&mut self) {
+        // 字段释放顺序不变（Drop::drop 先于字段析构）；渲染器据世代号丢弃缓存的解码纹理视图。
+        rc_d3d11::bump_decoder_epoch();
+    }
+}
 
 fn mfw(e: windows::core::Error) -> Error {
     Error::InvalidConfig(format!("{e:?}"))
@@ -679,7 +686,8 @@ impl MfDecoder {
             .unwrap_or((texture_width, texture_height));
         let target = self
             .ring
-            .copy_subresource(&source, subresource, width, height)?;
+            .copy_subresource(&source, subresource, width, height)
+            .map_err(Error::InvalidConfig)?;
         Ok((target, width, height))
     }
 
@@ -711,9 +719,7 @@ impl MfDecoder {
                 "解码样本缓冲太小：要 {needed} 字节，只有 {current}"
             )));
         }
-        let uploaded = self
-            .ring
-            .upload_nv12_packed(data, stride as u32, width, height);
+        let uploaded = ring::upload_nv12_packed(&mut self.ring, data, stride as u32, width, height);
         buffer.Unlock().map_err(invalid("解锁解码样本缓冲失败"))?;
         let target = uploaded?;
         Ok((target, width, height))

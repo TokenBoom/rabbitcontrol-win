@@ -12,8 +12,25 @@
 #![allow(unsafe_code)] // 本 crate 整体为 FFI 边界：unsafe 仅限 windows-rs 投影调用点
 
 pub mod probe;
+mod texture_ring;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+pub use texture_ring::TextureRing;
+
+/// 进程级解码器世代计数：每个解码器销毁（其纹理环随之释放）时自增，
+/// 供渲染器据此判断缓存的解码纹理视图是否可能已失效。
+pub static DECODER_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 解码器销毁时调用：世代 +1。
+pub fn bump_decoder_epoch() {
+    DECODER_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 读取当前解码器世代。
+pub fn decoder_epoch() -> u64 {
+    DECODER_EPOCH.load(Ordering::Relaxed)
+}
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
