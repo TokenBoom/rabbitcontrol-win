@@ -42,6 +42,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "installservice"; Description: "Install background service (supports lock screen, UAC, and elevated windows)"; GroupDescription: "Background Service:"
 
 [Dirs]
 Name: "{app}\Update"; Permissions: users-modify
@@ -55,13 +56,13 @@ Name: "{group}\{cm:UninstallProgram,RabbitControl}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\RabbitControl"; Filename: "{app}\rabbitcontrol.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\rabbitcontrol.exe"; Description: "{cm:LaunchProgram,RabbitControl}"; Flags: nowait postinstall skipifsilent
-; 仅在自动更新静默安装传入特定参数时自动拉起新版应用
-Filename: "{app}\rabbitcontrol.exe"; Flags: nowait postinstall; Check: IsAutoUpdate
+Filename: "{app}\rabbitcontrol.exe"; Description: "{cm:LaunchProgram,RabbitControl}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; 仅在自动更新静默安装传入特定参数时自动拉起新版应用（以原登录普通用户身份启动）
+Filename: "{app}\rabbitcontrol.exe"; Flags: nowait postinstall runasoriginaluser; Check: IsAutoUpdate
 
 [UninstallRun]
 Filename: "{sys}\net.exe"; Parameters: "stop RabbitControlDaemon"; Flags: runhidden waituntilterminated; RunOnceId: "StopDaemon"
-Filename: "{app}\rc-daemon.exe"; Parameters: "teardown"; Flags: runhidden waituntilterminated; RunOnceId: "TeardownDaemon"
+Filename: "{app}\rc-daemon.exe"; Parameters: "teardown --purge"; Flags: runhidden waituntilterminated; RunOnceId: "TeardownDaemon"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM rabbitcontrol-win.exe /IM rc-host-agent.exe /IM rabbitcontrol.exe /IM rc-daemon.exe /IM rc-cli.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillRunningProcesses"
 
 [UninstallDelete]
@@ -107,35 +108,104 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM ' + ImageName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
+function IsServiceOptedOut(): Boolean;
+var
+  OptOut: Cardinal;
+begin
+  Result := False;
+  if RegQueryDWordValue(HKLM, 'SOFTWARE\RabbitControl', 'ServiceOptOut', OptOut) then
+  begin
+    if OptOut = 1 then
+      Result := True;
+  end;
+end;
+
+function IsDaemonRunning(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec(
+    ExpandConstant('{sys}\cmd.exe'),
+    '/C sc.exe query RabbitControlDaemon | findstr /I "RUNNING"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  ) and (ResultCode = 0);
+end;
+
+function IsDaemonStoppedOrAbsent(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  if Exec(
+    ExpandConstant('{sys}\sc.exe'),
+    'query RabbitControlDaemon',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  ) and (ResultCode = 1060) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  Result := Exec(
+    ExpandConstant('{sys}\cmd.exe'),
+    '/C sc.exe query RabbitControlDaemon | findstr /I "STOPPED"',
+    '',
+    SW_HIDE,
+    ewWaitUntilTerminated,
+    ResultCode
+  ) and (ResultCode = 0);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
   Retry: Integer;
 begin
   Result := '';
-  DaemonWasRunning := False;
+  DaemonWasRunning := IsDaemonRunning();
 
-  // 停服前记录守护服务是否在跑，安装完成后按需恢复
-  if Exec(ExpandConstant('{sys}\cmd.exe'), '/C sc.exe query RabbitControlDaemon | findstr /I "RUNNING"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  // 同步停止后台服务并轮询等待进入 STOPPED（最长 10 秒）
+  if not IsDaemonStoppedOrAbsent() then
   begin
-    if ResultCode = 0 then
-      DaemonWasRunning := True;
+    Exec(ExpandConstant('{sys}\net.exe'), 'stop RabbitControlDaemon', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    for Retry := 1 to 20 do
+    begin
+      if IsDaemonStoppedOrAbsent() then
+        Break;
+      Sleep(500);
+    end;
+    // 若 10 秒仍未停稳、即将强杀，先清空 SCM 失败自动重启策略，避免 5 秒后被 SCM 复活锁住目标文件
+    if not IsDaemonStoppedOrAbsent() then
+    begin
+      Exec(
+        ExpandConstant('{sys}\sc.exe'),
+        'failure RabbitControlDaemon reset= 0 actions= ""',
+        '',
+        SW_HIDE,
+        ewWaitUntilTerminated,
+        ResultCode
+      );
+    end;
   end;
-
-  // 同步停止后台服务并等待彻底退出，防止覆盖前仍被占用或再次拉起代理
-  Exec(ExpandConstant('{sys}\net.exe'), 'stop RabbitControlDaemon', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
   KillProcess('rabbitcontrol-win.exe');
   KillProcess('rc-host-agent.exe');
   KillProcess('rabbitcontrol.exe');
   KillProcess('rc-daemon.exe');
+  KillProcess('rc-cli.exe');
 
-  // 轮询确认主进程与后台进程均已退出，释放 DLL 文件句柄后再进入安装阶段
+  // 轮询确认主进程、后台代理、守护/辅助器及诊断工具均已退出，释放全部句柄后再覆盖安装
   for Retry := 1 to 15 do
   begin
     if (not IsProcessRunning('rabbitcontrol-win.exe')) and
        (not IsProcessRunning('rc-host-agent.exe')) and
-       (not IsProcessRunning('rc-daemon.exe')) then
+       (not IsProcessRunning('rabbitcontrol.exe')) and
+       (not IsProcessRunning('rc-daemon.exe')) and
+       (not IsProcessRunning('rc-cli.exe')) then
       Break;
     Sleep(200);
   end;
@@ -145,9 +215,25 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
+  ShouldSetupService: Boolean;
 begin
-  if (CurStep = ssPostInstall) and DaemonWasRunning then
+  if CurStep = ssPostInstall then
   begin
-    Exec(ExpandConstant('{sys}\net.exe'), 'start RabbitControlDaemon', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if IsAutoUpdate() then
+      ShouldSetupService := DaemonWasRunning or (not IsServiceOptedOut())
+    else
+      ShouldSetupService := WizardIsTaskSelected('installservice');
+
+    if ShouldSetupService then
+    begin
+      Exec(
+        ExpandConstant('{app}\rc-daemon.exe'),
+        'setup',
+        '',
+        SW_HIDE,
+        ewWaitUntilTerminated,
+        ResultCode
+      );
+    end;
   end;
 end;

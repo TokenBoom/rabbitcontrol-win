@@ -38,14 +38,65 @@ const OPEN_RETRIES: u32 = 8;
 /// 每次重试间隔。
 const OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(2);
 
-/// Win32 剪贴板后端（无状态：变更计数来自系统全局序号）。
+/// Win32 剪贴板后端（锁屏/UAC 安全桌面期间冻结变更序号并在解锁时无声重锚，防泄密与解锁后误回放旧板）。
 #[derive(Debug, Default)]
-pub struct WinClipboard;
+pub struct WinClipboard {
+    /// 对外上报的合成单调变更序号（仅在未锁屏且系统序号相对上次未锁屏基线真实推进时递增）。
+    reported_count: u64,
+    /// 最近一次在未锁屏桌面采样的 Win32 `GetClipboardSequenceNumber()` 基线。
+    last_raw_seq: Option<u64>,
+    /// 上一次观测或操作是否处于锁屏 / UAC 安全桌面（用于解锁瞬间无声重锚）。
+    was_locked: bool,
+    /// 锁屏 / UAC 期间是否丢弃过对端写入（解锁后通知 core 清除旧 `last_written` 去重基准）。
+    pending_invalidation: bool,
+}
 
 impl WinClipboard {
     /// 创建后端实例。
     pub fn new() -> Result<Self> {
-        Ok(Self)
+        Ok(Self::default())
+    }
+
+    /// 按安全桌面门控计算剪贴板合成变更序号（纯逻辑，便于无锁屏单测覆盖）：
+    /// - 锁屏 / UAC 安全桌面期间置位 `was_locked` 并返回冻结的 `reported_count`，绝不调用 `raw_seq`；
+    /// - 首次未锁屏采样或由锁屏切回未锁屏时，仅无声重锚 `last_raw_seq = Some(seq)`、**绝不递增**
+    ///   `reported_count`，彻底防止连接前旧剪贴板或锁屏期间后台变更在解锁瞬间外泄；
+    /// - 稳态未锁屏下仅当 `last_raw_seq != Some(seq)` 时递增 `reported_count`。
+    pub(crate) fn change_count_with_state(
+        &mut self,
+        locked: bool,
+        raw_seq: impl FnOnce() -> u64,
+    ) -> u64 {
+        if locked {
+            self.was_locked = true;
+            return self.reported_count;
+        }
+        let seq = raw_seq();
+        if self.last_raw_seq.is_none() || self.was_locked {
+            self.last_raw_seq = Some(seq);
+            self.was_locked = false;
+            return self.reported_count;
+        }
+        if self.last_raw_seq != Some(seq) {
+            self.last_raw_seq = Some(seq);
+            self.reported_count = self.reported_count.saturating_add(1);
+        }
+        self.reported_count
+    }
+
+    /// 记录一次锁屏 / UAC 期间被抑制的对端写入。
+    pub(crate) fn note_suppressed_write(&mut self) {
+        self.was_locked = true;
+        self.pending_invalidation = true;
+    }
+
+    /// 按锁定态消费「锁屏期抑制写入导致需重置 `last_written`」标记（仅解锁后消费一次）。
+    pub(crate) fn take_invalidation_with_state(&mut self, locked: bool) -> bool {
+        if locked || !self.pending_invalidation {
+            return false;
+        }
+        self.pending_invalidation = false;
+        true
     }
 }
 
@@ -62,10 +113,18 @@ fn open_clipboard_bounded() -> bool {
 
 impl ClipboardBackend for WinClipboard {
     fn change_count(&mut self) -> Result<u64> {
-        Ok(unsafe { GetClipboardSequenceNumber() } as u64)
+        Ok(
+            self.change_count_with_state(rc_win32core::is_secure_desktop_or_locked(), || unsafe {
+                u64::from(GetClipboardSequenceNumber())
+            }),
+        )
     }
 
     fn read_text(&mut self) -> Result<Option<String>> {
+        if rc_win32core::is_secure_desktop_or_locked() {
+            self.was_locked = true;
+            return Ok(None);
+        }
         if !open_clipboard_bounded() {
             // 板被其它进程长时间占用：按「当前无文本」降级，节流后 core 会再轮询
             return Ok(None);
@@ -76,6 +135,10 @@ impl ClipboardBackend for WinClipboard {
     }
 
     fn write_text(&mut self, text: &str) -> Result<()> {
+        if rc_win32core::is_secure_desktop_or_locked() {
+            self.note_suppressed_write();
+            return Ok(());
+        }
         if !open_clipboard_bounded() {
             return Err(Error::Io(std::io::Error::other(
                 "OpenClipboard: 有界重试耗尽",
@@ -84,6 +147,16 @@ impl ClipboardBackend for WinClipboard {
         let outcome = unsafe { write_locked_text(text) };
         let _ = unsafe { CloseClipboard() };
         outcome
+    }
+
+    fn on_epoch_reset(&mut self) {
+        self.last_raw_seq = None;
+        self.was_locked = false;
+        self.pending_invalidation = false;
+    }
+
+    fn take_external_invalidation(&mut self) -> bool {
+        self.take_invalidation_with_state(rc_win32core::is_secure_desktop_or_locked())
     }
 }
 
@@ -145,43 +218,5 @@ pub fn register() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 交互会话可用性探测：锁屏 / 非交互窗口站下剪贴板不可用，测试降级跳过。
-    fn clipboard_available() -> bool {
-        let mut backend = WinClipboard::new().expect("构造后端");
-        backend.change_count().is_ok()
-            && open_clipboard_bounded()
-            && unsafe { CloseClipboard() }.is_ok()
-    }
-
-    #[test]
-    fn change_count_is_readable_and_monotonic() {
-        let mut backend = WinClipboard::new().expect("构造后端");
-        let a = backend.change_count().expect("读取变更计数");
-        let b = backend.change_count().expect("再次读取变更计数");
-        assert!(b >= a);
-    }
-
-    #[test]
-    fn text_roundtrip_restores_clipboard() {
-        if !clipboard_available() {
-            eprintln!("剪贴板不可用（锁屏/非交互会话），跳过往返测试");
-            return;
-        }
-        let mut backend = WinClipboard::new().expect("构造后端");
-        // 保存现场 → 写入已知文本 → 读回校验 → 恢复现场
-        let saved = backend.read_text().expect("读取现场");
-        backend
-            .write_text("RabbitControl 剪贴板往返测试 ✅")
-            .expect("写入");
-        let read = backend.read_text().expect("读回");
-        assert_eq!(read.as_deref(), Some("RabbitControl 剪贴板往返测试 ✅"));
-        match saved {
-            Some(prev) => backend.write_text(&prev).expect("恢复现场"),
-            // 原本无文本：写回空串（clear-only 语义允许）
-            None => backend.write_text("").expect("清空恢复"),
-        }
-    }
-}
+#[path = "lib_tests.rs"]
+mod tests;

@@ -698,6 +698,7 @@ pub fn register_all() {
     let _ = rc_client_core::window_platform::register_window_platform_hooks(Arc::new(
         window_mode::WinWindowPlatformHooks::new(),
     ));
+    let _ = rc_win32core::register_wake_display_nudge(rc_input_win::wake_display_nudge_via_helper);
     net_iface_win::register();
     register_outbound_interface_binder();
 }

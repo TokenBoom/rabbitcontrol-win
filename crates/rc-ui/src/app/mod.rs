@@ -1767,9 +1767,9 @@ impl App {
                         Ok(running) => {
                             self.set_switch_on("AutoStartToggle", running)?;
                             let caption = if running {
-                                "后台服务运行中（开机自动启动）"
+                                "后台服务运行中（支持锁屏、UAC 安全桌面、管理员窗口远控与 Ctrl+Alt+Del）"
                             } else {
-                                "已关闭；注册系统服务实现开机自启与提权代理"
+                                "便携模式（未启用服务）：锁屏与 UAC 弹窗期间画面会暂停；开启以启用锁屏/UAC/管理员窗口远控（需 UAC 授权）"
                             };
                             self.label("AutoStartCaption", caption)?;
                         }

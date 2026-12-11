@@ -942,7 +942,7 @@
                 </Grid.ColumnDefinitions>
                 <StackPanel Spacing="2">
                   <TextBlock Text="开机自动启动（后台服务）" Style="{StaticResource BodyText}"/>
-                  <TextBlock x:Name="AutoStartCaption" Text="注册系统服务实现开机自启与提权代理；开启时弹 UAC 授权" Style="{StaticResource CaptionText}"/>
+                  <TextBlock x:Name="AutoStartCaption" Text="注册系统服务以支持开机自启、锁屏、UAC 安全桌面、管理员窗口远控与 Ctrl+Alt+Del；开启时弹 UAC 授权" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
                 </StackPanel>
                 <ToggleSwitch x:Name="AutoStartToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0" IsEnabled="True"/>
               </Grid>
