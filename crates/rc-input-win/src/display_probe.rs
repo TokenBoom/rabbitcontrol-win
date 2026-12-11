@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{POINT, POINTL};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, DEVMODEW, ENUM_CURRENT_SETTINGS,
-    MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
 };
 
 /// 隐式（未被 core 显式下发）边界的最小重新探测间隔。
@@ -65,7 +65,10 @@ fn primary_device_name() -> Option<Vec<u16>> {
     let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-    if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+    // SAFETY: `cbSize` 声明为 `MONITORINFOEXW`，API 会写入 `szDevice`；指针必须从整个结构体派生，
+    // 而不是仅派生自 `monitorInfo` 字段，避免越界写入超出引用的来源范围。
+    let info_ptr = std::ptr::addr_of_mut!(info).cast::<MONITORINFO>();
+    if !unsafe { GetMonitorInfoW(monitor, info_ptr) }.as_bool() {
         return None;
     }
     let len = info

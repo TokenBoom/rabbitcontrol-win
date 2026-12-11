@@ -49,7 +49,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, DEVMODEW, ENUM_CURRENT_SETTINGS,
-    ENUM_DISPLAY_SETTINGS_MODE, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+    ENUM_DISPLAY_SETTINGS_MODE, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
 };
 
 use rc_types::{Error, Resolution, Result};
@@ -140,7 +140,9 @@ fn primary_device_name() -> Option<String> {
     };
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-    if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+    // SAFETY: `cbSize` 声明为 `MONITORINFOEXW`（API 会写 `szDevice`），指针须从整个结构体派生。
+    let info_ptr = std::ptr::addr_of_mut!(info).cast::<MONITORINFO>();
+    if !unsafe { GetMonitorInfoW(monitor, info_ptr) }.as_bool() {
         return None;
     }
     let name = wide_to_string(&info.szDevice);
