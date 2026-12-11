@@ -1,52 +1,61 @@
-//! Windows Service 集成（M5b.1）：SCM 分发、状态上报、停止信号、会话监管。
+//! Windows Service 集成：SCM 分发、事件驱动 `SESSIONCHANGE` / `STOP` / `SHUTDOWN` 监管、幂等装卸。
 //!
-//! - `run_service`：`StartServiceCtrlDispatcherW` 进入服务主循环；
-//! - 控制处理器只接受 STOP；服务内两个线程：管道 IPC 服务端 + 会话监管
-//!   （轮询活动控制台会话，`CreateProcessAsUserW` 拉起 agent，注销回收）；
-//! - 停止：控制处理器置停止标志 → 管道线程退出 → 主线程上报 STOPPED。
+//! - `service_main` 注册 `SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE`；
+//! - 日志直接通过 `app_log::init_in_dir(C:\ProgramData\RabbitControl\logs, "daemon", ...)` 落盘，
+//!   绝不修改进程全局环境变量 `RC_CONFIG_DIR`；
+//! - `install` / `setup` / `control(true)` / `teardown` 全部 100% 幂等，配合易失 `ManualStop` 与
+//!   非易失 `ServiceOptOut` 及 `SoftwareSASGeneration = existing | 1`。
 
-#![allow(unsafe_code)] // SCM / WTS / 进程创建 FFI 边界
+#![allow(unsafe_code)] // SCM / WTS FFI 边界
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE};
-use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_ALREADY_RUNNING,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE, NO_ERROR,
+};
+use windows::Win32::Storage::FileSystem::DELETE;
 use windows::Win32::System::Services::*;
-use windows::Win32::System::Threading::{CreateProcessAsUserW, GetExitCodeProcess};
+use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGOFF,
+    WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
+};
 
-use rc_appcore::named_pipe::{encode_wide, PipeServer};
+use rc_appcore::app_log::{LogConfig, LogLevel, DEFAULT_RETENTION_DAYS};
+use rc_appcore::named_pipe::{encode_wide, OwnedEvent, PipeServer};
+use rc_win32core::token::{active_console_session_id, enable_service_privileges};
 
 use crate::protocol::{
     authorize, parse_request, render_response, Request, Response, MAX_FRAME_BYTES, PIPE_NAME,
 };
+use crate::registry;
 use crate::security::{pipe_client_identity, session_user_sid, PipeSecurity};
+use crate::supervisor::{run_supervisor_loop, SupervisorSignals, AGENT_EXE};
 
 /// 服务注册名（SCM 键）。
 pub const SERVICE_NAME: &str = "RabbitControlDaemon";
 /// 服务显示名。
 pub const SERVICE_DISPLAY: &str = "RabbitControl 后台服务";
 /// 服务描述。
-pub const SERVICE_DESC: &str = "RabbitControl 被控提权代理与 agent 监管（LocalSystem）";
-/// agent 可执行名（与 rc-daemon 同目录）：登录会话内的后台被控进程。
-pub const AGENT_EXE: &str = rc_appcore::agent_ipc::AGENT_EXE;
+pub const SERVICE_DESC: &str = "RabbitControl 锁屏/UAC 桌面辅助与后台被控服务监管（LocalSystem）";
 
 /// 全局停止标志（控制处理器 / 管道线程共享）。
 static STOP: AtomicBool = AtomicBool::new(false);
-/// 用户从托盘主动退出后台进程后置位：不再拉起，直到主界面打开（`resume`）或服务重启。
-static STANDDOWN: AtomicBool = AtomicBool::new(false);
-/// 服务状态句柄（SetServiceStatus 用；服务生命周期内有效）。
-static STATUS_HANDLE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+/// 服务状态句柄（`SetServiceStatus` 用；服务生命周期内有效）。
+static STATUS_HANDLE: OnceLock<isize> = OnceLock::new();
+/// 监管与服务主线程共享内核事件信号（初始化一次，由 SCM `control_handler` 与 IPC 线程触发）。
+static SIGNALS: OnceLock<Arc<SupervisorSignals>> = OnceLock::new();
 
 /// SCM 服务主入口（子命令 `run`）。
 pub fn run_service() -> Result<(), String> {
     let mut name = encode_wide(SERVICE_NAME);
     let mut table = [
         SERVICE_TABLE_ENTRYW {
-            lpServiceName: windows::core::PWSTR(name.as_mut_ptr()),
+            lpServiceName: PWSTR(name.as_mut_ptr()),
             lpServiceProc: Some(service_main),
         },
         SERVICE_TABLE_ENTRYW::default(),
@@ -56,7 +65,7 @@ pub fn run_service() -> Result<(), String> {
 }
 
 /// 服务主函数（SCM 线程调用）。
-unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows::core::PWSTR) {
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let Ok(handler) = RegisterServiceCtrlHandlerExW(
         PCWSTR(encode_wide(SERVICE_NAME).as_ptr()),
         Some(control_handler),
@@ -65,44 +74,68 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows::core::PW
         return;
     };
     STATUS_HANDLE.set(handler.0 as isize).ok();
-    report_status(SERVICE_START_PENDING, 0);
-    // 日志：守护服务跑在 Session 0 的系统账户下，日志落在它自己的配置目录里（不是登录用户的那个）
-    let prefs = rc_appcore::local_prefs::LocalPrefs::load_from(
-        &rc_appcore::local_prefs::LocalPrefs::path(),
-    );
-    if let Err(err) = rc_appcore::app_log::init("daemon", &prefs.log_config()) {
+    report_status(SERVICE_START_PENDING, 3_000);
+
+    let logs_dir = registry::ensure_programdata_logs_dir();
+    let log_cfg = LogConfig {
+        enabled: true,
+        level: LogLevel::Info,
+        retention_days: DEFAULT_RETENTION_DAYS,
+    };
+    if let Err(err) = rc_appcore::app_log::init_in_dir(&logs_dir, "daemon", &log_cfg) {
         tracing::error!("{err}");
     }
-    tracing::info!("rc-daemon 服务启动（pid {}）", std::process::id());
-    // 平台钩子（后续 host 能力下沉 daemon 时直接可用；当前无副作用）
-    rc_platform_win::register_all();
+    let enabled_privs = enable_service_privileges();
+    tracing::info!(
+        "rc-daemon 服务启动（pid={}，已启用服务特权 {} 项，日志目录 {}）",
+        std::process::id(),
+        enabled_privs,
+        logs_dir.display()
+    );
+
+    let Ok(stop_event) = OwnedEvent::new_manual_reset() else {
+        tracing::error!("[rc-daemon] 创建停机事件失败");
+        report_status(SERVICE_STOPPED, 0);
+        return;
+    };
+    let Ok(wake_event) = OwnedEvent::new_manual_reset() else {
+        tracing::error!("[rc-daemon] 创建监管唤醒事件失败");
+        report_status(SERVICE_STOPPED, 0);
+        return;
+    };
+
+    // 继承易失 ManualStop（服务崩溃重启保留用户退出态，系统重启内核自动清零）
+    let initial_standdown = registry::is_manual_stop();
+    let signals = Arc::new(SupervisorSignals {
+        stop_event: Arc::new(stop_event),
+        wake_event: Arc::new(wake_event),
+        standdown: Arc::new(AtomicBool::new(initial_standdown)),
+        fast_retry_hint: Arc::new(AtomicBool::new(true)),
+    });
+    let _ = SIGNALS.set(Arc::clone(&signals));
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let pipe_thread = std::thread::Builder::new()
         .name("rc-daemon-pipe".into())
         .spawn({
             let stop_flag = Arc::clone(&stop_flag);
-            move || pipe_serve_loop(&stop_flag)
+            let signals = Arc::clone(&signals);
+            move || pipe_serve_loop(&stop_flag, &signals)
         });
     let supervisor_thread = std::thread::Builder::new()
         .name("rc-daemon-supervisor".into())
         .spawn({
-            let stop_flag = Arc::clone(&stop_flag);
-            move || supervise_sessions(&stop_flag)
+            let signals = Arc::clone(&signals);
+            move || run_supervisor_loop(signals)
         });
 
-    report_status(SERVICE_RUNNING, SERVICE_ACCEPT_STOP);
+    report_status(SERVICE_RUNNING, 0);
 
-    // 主线程等待停止标志（控制处理器置位或管道软停通道）
-    loop {
-        if STOP.load(Ordering::SeqCst) {
-            stop_flag.store(true, Ordering::SeqCst);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(300));
-    }
+    // 零轮询阻塞等待停机内核事件
+    let _ = WaitForSingleObject(signals.stop_event.raw(), INFINITE);
+    stop_flag.store(true, Ordering::SeqCst);
 
-    report_status(SERVICE_STOP_PENDING, 3000);
+    report_status(SERVICE_STOP_PENDING, 5_000);
     if let Ok(t) = pipe_thread {
         let _ = t.join();
     }
@@ -112,18 +145,38 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows::core::PW
     report_status(SERVICE_STOPPED, 0);
 }
 
-/// SCM 控制处理器：仅接受 STOP。
+/// SCM 控制处理器：实时响应 `STOP` / `SHUTDOWN` / `SESSIONCHANGE`。
 unsafe extern "system" fn control_handler(
     control: u32,
-    _event_type: u32,
+    event_type: u32,
     _event_data: *mut core::ffi::c_void,
     _context: *mut core::ffi::c_void,
 ) -> u32 {
-    if control == SERVICE_CONTROL_STOP {
-        STOP.store(true, Ordering::SeqCst);
-        return windows::Win32::Foundation::NO_ERROR.0;
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            STOP.store(true, Ordering::SeqCst);
+            if let Some(signals) = SIGNALS.get() {
+                signals.stop_event.set();
+                signals.wake();
+            }
+            NO_ERROR.0
+        }
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            if let Some(signals) = SIGNALS.get() {
+                match event_type {
+                    WTS_CONSOLE_CONNECT | WTS_SESSION_LOGON => signals.wake_with_fast_retry(),
+                    WTS_CONSOLE_DISCONNECT
+                    | WTS_SESSION_LOGOFF
+                    | WTS_SESSION_LOCK
+                    | WTS_SESSION_UNLOCK => signals.wake(),
+                    _ => {}
+                }
+            }
+            NO_ERROR.0
+        }
+        SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
+        _ => ERROR_CALL_NOT_IMPLEMENTED.0,
     }
-    windows::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED.0
 }
 
 /// 上报服务状态。
@@ -136,7 +189,7 @@ fn report_status(state: SERVICE_STATUS_CURRENT_STATE, wait_hint_ms: u32) {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: if state == SERVICE_RUNNING {
-            SERVICE_ACCEPT_STOP
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
         } else {
             0
         },
@@ -150,8 +203,8 @@ fn report_status(state: SERVICE_STATUS_CURRENT_STATE, wait_hint_ms: u32) {
     }
 }
 
-/// 管道 IPC 服务循环：应答本机进程的请求，并按调用方身份限制特权操作。
-fn pipe_serve_loop(stop: &AtomicBool) {
+/// 管道 IPC 服务循环：应答本机进程的生命周期与 `send-sas` 请求。
+fn pipe_serve_loop(stop: &AtomicBool, signals: &SupervisorSignals) {
     let security = match PipeSecurity::interactive_only() {
         Ok(security) => security,
         Err(err) => {
@@ -185,7 +238,7 @@ fn pipe_serve_loop(stop: &AtomicBool) {
                     .as_ref()
                     .map(|(session_id, sid)| (*session_id, sid.as_slice()));
                 match authorize(&request, caller.as_ref(), console) {
-                    Ok(()) => execute(request),
+                    Ok(()) => execute(request, signals),
                     Err(reason) => {
                         tracing::warn!("[rc-daemon] 拒绝请求 {request:?}：{reason}");
                         Response::err(format!("拒绝：{reason}"))
@@ -201,37 +254,53 @@ fn pipe_serve_loop(stop: &AtomicBool) {
 
 /// 当前活动控制台会话及其登录用户 `(会话号, 用户 SID)`；没有登录桌面时为 `None`。
 fn console_identity() -> Option<(u32, Vec<u8>)> {
-    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
-    if session_id == 0xFFFF_FFFF {
-        return None;
-    }
+    let session_id = active_console_session_id()?;
     Some((session_id, session_user_sid(session_id)?))
 }
 
 /// 执行一条已通过鉴权的请求。
-fn execute(request: Request) -> Response {
+fn execute(request: Request, signals: &SupervisorSignals) -> Response {
     match request {
         Request::Ping => {
             Response::ok_json(format!("{{\"version\":\"{}\"}}", env!("CARGO_PKG_VERSION")))
         }
-        Request::Inject { payload } => crate::inject::inject_proxy_payload(&payload),
+        Request::SendSas => match rc_win32core::sas::send_sas_from_service() {
+            Ok(triggered) => {
+                tracing::info!("[rc-daemon] send-sas 执行完成（triggered={triggered}）");
+                Response::ok_sas(triggered)
+            }
+            Err(err) => {
+                tracing::warn!("[rc-daemon] send-sas 失败：{err}");
+                Response::err(err)
+            }
+        },
         Request::Status => Response::ok_json(format!(
             "{{\"version\":\"{}\",\"agent\":\"{}\",\"standdown\":{},\"uptime_sec\":{}}}",
             env!("CARGO_PKG_VERSION"),
             AGENT_EXE,
-            STANDDOWN.load(Ordering::SeqCst),
+            signals.standdown.load(Ordering::SeqCst),
             uptime_sec()
         )),
         Request::Standdown => {
-            STANDDOWN.store(true, Ordering::SeqCst);
+            signals.standdown.store(true, Ordering::SeqCst);
+            if let Err(err) = registry::set_manual_stop(true) {
+                tracing::warn!("[rc-daemon] 写入易失 ManualStop=1 失败：{err}");
+            }
+            signals.wake();
             Response::ok_json("{}".to_string())
         }
         Request::Resume => {
-            STANDDOWN.store(false, Ordering::SeqCst);
+            signals.standdown.store(false, Ordering::SeqCst);
+            if let Err(err) = registry::set_manual_stop(false) {
+                tracing::warn!("[rc-daemon] 清除易失 ManualStop=0 失败：{err}");
+            }
+            signals.wake_with_fast_retry();
             Response::ok_json("{}".to_string())
         }
         Request::StopDaemon => {
             STOP.store(true, Ordering::SeqCst);
+            signals.stop_event.set();
+            signals.wake();
             Response::ok_json("{}".to_string())
         }
     }
@@ -239,7 +308,7 @@ fn execute(request: Request) -> Response {
 
 /// 进程启动时刻（服务运行时长基准）。
 fn start_instant() -> std::time::Instant {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
     *START.get_or_init(std::time::Instant::now)
 }
 
@@ -247,148 +316,62 @@ fn uptime_sec() -> u64 {
     start_instant().elapsed().as_secs()
 }
 
-/// 会话监管轮询周期。
-const SUPERVISE_INTERVAL: Duration = Duration::from_secs(5);
-/// 受管 agent 进程句柄（会话注销时终止；isize 便于跨线程，0 = 无）。
-static AGENT_PROCESS: std::sync::Mutex<Option<isize>> = std::sync::Mutex::new(None);
+// ── SCM CLI（100% 幂等 install / uninstall / start / stop / setup / teardown）──
 
-/// 活动控制台会话监管：有会话 → 拉起 agent；会话消失 → 终止 agent。
-fn supervise_sessions(stop: &AtomicBool) {
-    let poll_step = Duration::from_millis(200);
-    loop {
-        if stop.load(Ordering::SeqCst) {
-            terminate_agent();
-            return;
-        }
-        let session_id = unsafe { WTSGetActiveConsoleSessionId() };
-        if session_id == 0xFFFF_FFFF {
-            // 无活动控制台会话（注销中）
-            terminate_agent();
-        } else {
-            ensure_agent(session_id);
-        }
-        // 分段休眠以便收到停止信号后尽快回收代理并退出
-        let mut elapsed = Duration::ZERO;
-        while elapsed < SUPERVISE_INTERVAL {
-            if stop.load(Ordering::SeqCst) {
-                terminate_agent();
-                return;
-            }
-            std::thread::sleep(poll_step);
-            elapsed += poll_step;
-        }
-    }
+/// 为服务配置描述与崩溃自动重启策略（5s / 10s / 30s，重置周期 24h）。
+unsafe fn configure_service_metadata(service: SC_HANDLE) {
+    let mut desc = encode_wide(SERVICE_DESC);
+    let desc_union = SERVICE_DESCRIPTIONW {
+        lpDescription: PWSTR(desc.as_mut_ptr()),
+    };
+    let _ = ChangeServiceConfig2W(
+        service,
+        SERVICE_CONFIG_DESCRIPTION,
+        Some((&desc_union as *const SERVICE_DESCRIPTIONW).cast()),
+    );
+
+    let mut actions = [
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 5_000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 10_000,
+        },
+        SC_ACTION {
+            Type: SC_ACTION_RESTART,
+            Delay: 30_000,
+        },
+    ];
+    let failure_actions = SERVICE_FAILURE_ACTIONSW {
+        dwResetPeriod: 86_400,
+        lpRebootMsg: PWSTR::null(),
+        lpCommand: PWSTR::null(),
+        cActions: actions.len() as u32,
+        lpsaActions: actions.as_mut_ptr(),
+    };
+    let _ = ChangeServiceConfig2W(
+        service,
+        SERVICE_CONFIG_FAILURE_ACTIONS,
+        Some((&failure_actions as *const SERVICE_FAILURE_ACTIONSW).cast()),
+    );
 }
 
-/// 确保活动会话内有 agent 在跑（已有则跳过）。
-fn ensure_agent(session_id: u32) {
-    {
-        // 已有受管 agent：仍在运行则跳过；已退出（崩溃/被用户关闭）则回收句柄后重新拉起
-        let mut guard = AGENT_PROCESS.lock().expect("agent 锁");
-        if let Some(raw) = *guard {
-            if agent_alive(raw) {
-                return;
-            }
-            unsafe {
-                let _ = CloseHandle(HANDLE(raw as *mut core::ffi::c_void));
-            }
-            *guard = None;
-        }
-    }
-    // 用户主动退出过：不再拉起（见 `standdown`）
-    if STANDDOWN.load(Ordering::SeqCst) {
-        return;
-    }
-    unsafe {
-        let mut token = HANDLE::default();
-        if WTSQueryUserToken(session_id, &mut token).is_err() {
-            return; // 会话未登录完成 / 系统服务会话
-        }
-        let mut env = std::ptr::null_mut();
-        let has_env = CreateEnvironmentBlock(&mut env, token, false).is_ok();
-        let exe = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join(AGENT_EXE)))
-            .filter(|p| p.exists());
-        let Some(exe_path) = exe else {
-            let _ = CloseHandle(token);
-            if has_env {
-                let _ = DestroyEnvironmentBlock(env);
-            }
-            return; // agent 未随包部署
-        };
-        let mut command = encode_wide(&format!("\"{}\"", exe_path.display()));
-        let mut desktop = encode_wide("winsta0\\default");
-        let startup = windows::Win32::System::Threading::STARTUPINFOW {
-            cb: std::mem::size_of::<windows::Win32::System::Threading::STARTUPINFOW>() as u32,
-            lpDesktop: windows::core::PWSTR(desktop.as_mut_ptr()),
-            ..Default::default()
-        };
-        let mut process_info = windows::Win32::System::Threading::PROCESS_INFORMATION::default();
-        let ok = CreateProcessAsUserW(
-            token,
-            PCWSTR::null(),
-            windows::core::PWSTR(command.as_mut_ptr()),
-            None,
-            None,
-            false,
-            windows::Win32::System::Threading::CREATE_NO_WINDOW
-                | windows::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT,
-            if has_env { Some(env) } else { None },
-            None,
-            &startup,
-            &mut process_info,
-        );
-        let _ = DestroyEnvironmentBlock(env);
-        let _ = CloseHandle(token);
-        if ok.is_ok() {
-            let _ = CloseHandle(process_info.hThread);
-            *AGENT_PROCESS.lock().expect("agent 锁") = Some(process_info.hProcess.0 as isize);
-        }
-    }
-}
-
-/// 受管 agent 进程是否仍在运行（`GetExitCodeProcess == STILL_ACTIVE`）。
-fn agent_alive(raw: isize) -> bool {
-    let handle = HANDLE(raw as *mut core::ffi::c_void);
-    let mut code = 0u32;
-    unsafe {
-        GetExitCodeProcess(handle, &mut code).is_ok()
-            && code == windows::Win32::Foundation::STILL_ACTIVE.0 as u32
-    }
-}
-
-/// 终止受管 agent（会话注销 / 服务停止）。
-fn terminate_agent() {
-    let handle = AGENT_PROCESS.lock().expect("agent 锁").take();
-    if let Some(raw) = handle {
-        let handle = HANDLE(raw as *mut core::ffi::c_void);
-        unsafe {
-            let _ = windows::Win32::System::Threading::TerminateProcess(handle, 0);
-            let _ = CloseHandle(handle);
-        }
-    }
-}
-
-// ── SCM CLI（install/uninstall/start/stop）──
-
-/// 安装服务（AUTO_START；需管理员）。
+/// 幂等安装或更新服务（`AUTO_START` + `SERVICE_CONFIG_FAILURE_ACTIONS`；需管理员）。
 pub fn install() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("定位自身失败：{e}"))?;
     let bin = encode_wide(&format!("\"{}\" run", exe.display()));
+    let name = encode_wide(SERVICE_NAME);
+    let display = encode_wide(SERVICE_DISPLAY);
     unsafe {
-        let scm = OpenSCManagerW(None, None, SC_MANAGER_CREATE_SERVICE)
+        let scm = OpenSCManagerW(None, None, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT)
             .map_err(|e| format!("打开 SCM 失败（需要管理员权限）：{e}"))?;
-        let name = encode_wide(SERVICE_NAME);
-        let display = encode_wide(SERVICE_DISPLAY);
-        let service = CreateServiceW(
+        let created = CreateServiceW(
             scm,
             PCWSTR(name.as_ptr()),
             PCWSTR(display.as_ptr()),
-            SERVICE_QUERY_STATUS
-                | SERVICE_START
-                | SERVICE_STOP
-                | windows::Win32::Storage::FileSystem::DELETE.0,
+            SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | DELETE.0,
             SERVICE_WIN32_OWN_PROCESS,
             SERVICE_AUTO_START,
             SERVICE_ERROR_NORMAL,
@@ -399,27 +382,52 @@ pub fn install() -> Result<(), String> {
             None,
             None,
         );
-        let _ = CloseServiceHandle(scm);
-        let service = service.map_err(|e| match e.code() {
-            code if code == windows::Win32::Foundation::ERROR_SERVICE_EXISTS.to_hresult() => {
-                "服务已安装".to_string()
+        let service = match created {
+            Ok(svc) => svc,
+            Err(err) if err.code() == ERROR_SERVICE_EXISTS.to_hresult() => {
+                // 覆盖升级 / 幂等重装：打开既有服务并同步最新二进制路径与自启配置
+                let existing = match OpenServiceW(
+                    scm,
+                    PCWSTR(name.as_ptr()),
+                    SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP,
+                ) {
+                    Ok(svc) => svc,
+                    Err(e) => {
+                        let _ = CloseServiceHandle(scm);
+                        return Err(format!("打开既有服务失败：{e}"));
+                    }
+                };
+                if let Err(e) = ChangeServiceConfigW(
+                    existing,
+                    ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR(SERVICE_NO_CHANGE),
+                    PCWSTR(bin.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR(display.as_ptr()),
+                ) {
+                    let _ = CloseServiceHandle(existing);
+                    let _ = CloseServiceHandle(scm);
+                    return Err(format!("更新既有服务配置失败：{e}"));
+                }
+                existing
             }
-            code if code == windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult() => {
-                "拒绝访问：请以管理员身份运行".to_string()
+            Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                let _ = CloseServiceHandle(scm);
+                return Err("拒绝访问：请以管理员身份运行".to_string());
             }
-            code => format!("创建服务失败：{code}"),
-        })?;
-        // 描述
-        let desc = encode_wide(SERVICE_DESC);
-        let mut desc_union = SERVICE_DESCRIPTIONW {
-            lpDescription: windows::core::PWSTR(desc.as_ptr() as *mut u16),
+            Err(err) => {
+                let _ = CloseServiceHandle(scm);
+                return Err(format!("创建服务失败：{err}"));
+            }
         };
-        let _ = ChangeServiceConfig2W(
-            service,
-            SERVICE_CONFIG_DESCRIPTION,
-            Some(&mut desc_union as *mut SERVICE_DESCRIPTIONW as *const core::ffi::c_void),
-        );
+        configure_service_metadata(service);
         let _ = CloseServiceHandle(service);
+        let _ = CloseServiceHandle(scm);
     }
     if let Err(err) = crate::firewall::register() {
         tracing::warn!("[rc-daemon] 防火墙规则注册失败：{err}");
@@ -442,29 +450,28 @@ unsafe fn wait_service_stopped(service: SC_HANDLE, timeout: Duration) {
     }
 }
 
-/// 卸载服务（先停后删）。
+/// 卸载服务（先停后删；服务本就不存在时返回 `Ok(())` 保持幂等）。
 pub fn uninstall() -> Result<(), String> {
     unsafe {
         let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
             .map_err(|e| format!("打开 SCM 失败（需要管理员权限）：{e}"))?;
         let name = encode_wide(SERVICE_NAME);
-        let service = OpenServiceW(
+        let service = match OpenServiceW(
             scm,
             PCWSTR(name.as_ptr()),
-            SERVICE_QUERY_STATUS
-                | SERVICE_START
-                | SERVICE_STOP
-                | windows::Win32::Storage::FileSystem::DELETE.0,
-        )
-        .map_err(|e| {
-            if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() {
-                "服务未安装".to_string()
-            } else {
-                format!("打开服务失败：{e}")
+            SERVICE_QUERY_STATUS | SERVICE_START | SERVICE_STOP | DELETE.0,
+        ) {
+            Ok(svc) => svc,
+            Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+                let _ = CloseServiceHandle(scm);
+                return Ok(());
             }
-        });
+            Err(e) => {
+                let _ = CloseServiceHandle(scm);
+                return Err(format!("打开服务失败：{e}"));
+            }
+        };
         let _ = CloseServiceHandle(scm);
-        let service = service?;
         let mut status = SERVICE_STATUS::default();
         let _ = ControlService(service, SERVICE_CONTROL_STOP, &mut status);
         wait_service_stopped(service, Duration::from_secs(10));
@@ -478,7 +485,7 @@ pub fn uninstall() -> Result<(), String> {
     }
 }
 
-/// 启动 / 停止服务。
+/// 启动 / 停止服务（幂等：`ERROR_SERVICE_ALREADY_RUNNING` / `ERROR_SERVICE_NOT_ACTIVE` 均视为成功）。
 pub fn control(start: bool) -> Result<(), String> {
     unsafe {
         let scm = OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS)
@@ -492,7 +499,11 @@ pub fn control(start: bool) -> Result<(), String> {
         let _ = CloseServiceHandle(scm);
         let service = opened.map_err(|e| format!("打开服务失败（未安装？）：{e}"))?;
         let outcome = if start {
-            StartServiceW(service, None).map_err(|e| e.to_string())
+            match StartServiceW(service, None) {
+                Ok(()) => Ok(()),
+                Err(e) if e.code() == ERROR_SERVICE_ALREADY_RUNNING.to_hresult() => Ok(()),
+                Err(e) => Err(e.to_string()),
+            }
         } else {
             let mut status = SERVICE_STATUS::default();
             match ControlService(service, SERVICE_CONTROL_STOP, &mut status) {
@@ -500,12 +511,7 @@ pub fn control(start: bool) -> Result<(), String> {
                     wait_service_stopped(service, Duration::from_secs(10));
                     Ok(())
                 }
-                Err(e)
-                    if e.code()
-                        == windows::Win32::Foundation::ERROR_SERVICE_NOT_ACTIVE.to_hresult() =>
-                {
-                    Ok(())
-                }
+                Err(e) if e.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() => Ok(()),
                 Err(e) => Err(e.to_string()),
             }
         };
@@ -514,26 +520,37 @@ pub fn control(start: bool) -> Result<(), String> {
     }
 }
 
-/// 一键安装并启动（GUI UAC 提权单次调用入口）。
+/// 一键幂等安装、启用 `SoftwareSASGeneration` 并启动（安装器与 GUI UAC 提权单次入口）。
 pub fn setup() -> Result<(), String> {
+    let _ = registry::set_service_opt_out(false);
+    let _ = registry::set_manual_stop(false);
+    if let Err(err) = registry::enable_software_sas_generation() {
+        tracing::warn!("[rc-daemon] 写入 SoftwareSASGeneration 位掩码失败：{err}");
+    }
     install()?;
     control(true)?;
-    if let Err(err) = crate::firewall::register() {
-        tracing::warn!("[rc-daemon] 防火墙规则注册失败：{err}");
-    }
-    // 就绪探测：管道可达即成功（最长 ~5s）
+    // 就绪探测：管道可达即成功（最长 ~5s），并发送 resume 确保原本处于 standdown 态的运行中服务立即恢复双子进程
     for _ in 0..10 {
         if rc_appcore::daemon_ipc::call(r#"{"op":"ping"}"#, 3_000).is_ok() {
+            let _ = rc_appcore::daemon_ipc::resume();
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500));
     }
     Err("服务已启动但管道未就绪".into())
 }
 
-/// 一键停止并卸载（GUI UAC 提权单次调用入口）。
-pub fn teardown() -> Result<(), String> {
-    uninstall()
+/// 一键停止并卸载：
+/// - `purge == false`（设置页主动关闭服务）：记录 `ServiceOptOut=1`，后续自动更新尊重用户意愿；
+/// - `purge == true`（卸载器 `teardown --purge`）：彻底删除 `HKLM\SOFTWARE\RabbitControl` 子树零残余。
+pub fn teardown(purge: bool) -> Result<(), String> {
+    uninstall()?;
+    if purge {
+        registry::purge_registry_tree()?;
+    } else if let Err(err) = registry::set_service_opt_out(true) {
+        tracing::warn!("[rc-daemon] 写入 ServiceOptOut=1 失败：{err}");
+    }
+    Ok(())
 }
 
 /// CLI status：优先查 SCM；SCM 不可用时尝试管道 Ping（区分服务未装 vs 停止）。

@@ -450,11 +450,11 @@ pub fn list_online_displays() -> Vec<OnlineDisplay> {
         .collect()
 }
 
-/// 按显示器 ID 打开 DXGI 输出（[`crate::dxgi`] 在它上面建桌面复制）。
+/// 按显示器 ID 打开 DXGI 输出（[`crate::dxgi`] 与 `desktop-helper` 在它上面建桌面复制）。
 ///
 /// `display` 为 `0` 时取主显示器，否则取 [`list_online_displays`] 里同一 ID 的那个。
 /// 找不到（ID 不存在，或者还没有任何显示器接入桌面）时返回 `Err`。
-pub(crate) fn open_output(display: u32) -> Result<IDXGIOutput1> {
+pub fn open_output(display: u32) -> Result<IDXGIOutput1> {
     let attached = enumerate_attached()?;
     let ids = assign_ids(
         &attached

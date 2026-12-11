@@ -1,43 +1,53 @@
-//! RabbitControl Windows 后台服务（LocalSystem，M5b）。
+//! RabbitControl Windows 后台服务（Session 0 LocalSystem）与 Session N 极简桌面辅助器（`desktop-helper`）。
 //!
-//! # 设计
-//!
-//! - 以 Windows Service 运行（`StartServiceCtrlDispatcherW`），
-//!   LocalSystem 权限；安装/卸载/启停/状态作为子命令暴露（需管理员）；
-//! - 职责仅限需要提权或跨会话的操作：UAC 安全桌面/锁屏下的输入
-//!   注入代理（`inject` 操作，LocalSystem 令牌穿透 UIPI）、显示模式
-//!   切换（后续批次）、agent
-//!   （rc-host-agent）进程监管——活动控制台会话出现时以用户令牌
-//!   拉起 agent，注销时终止；用户从托盘退出后不再拉起（`standdown` /
-//!   `resume`）；
-//! - 与管理端经命名管道 `\\.\pipe\rabbitcontrol-daemon` 通信
-//!   （行分隔 JSON，见 [`protocol`]）；管道只放行本机交互登录的用户、
-//!   SYSTEM 与管理员，特权操作逐条核对调用方身份（见 [`security`]）；
-//! - 实际的采集/编解码/渲染全部发生在用户会话的 agent 内，
-//!   Session 0 摸不到用户桌面，本服务不碰媒体链路。
-//!
-//! # 用法
+//! # 子命令
 //!
 //! ```text
-//! rc-daemon run            # SCM 服务入口（勿手动运行）
-//! rc-daemon install        # 注册服务（AUTO_START，需管理员）
-//! rc-daemon uninstall      # 停止并删除服务
-//! rc-daemon start | stop   # 启动/停止服务
-//! rc-daemon status         # SCM 状态 / 管道探测
-//! rc-daemon ping           # 管道探测（服务在跑才可达）
+//! rc-daemon run                                # SCM 服务入口（Session 0，勿手动运行）
+//! rc-daemon desktop-helper --session <sid>     # Session N LocalSystem 极简采集/输入沙盒（由 daemon 拉起）
+//! rc-daemon install                            # 幂等注册或更新服务（AUTO_START + 崩溃重启策略，需管理员）
+//! rc-daemon uninstall                          # 停止并删除服务
+//! rc-daemon start | stop                       # 启动 / 停止服务
+//! rc-daemon setup                              # 一键幂等装启 + SoftwareSASGeneration + 防火墙
+//! rc-daemon teardown [--purge]                 # 停卸服务（--purge 同时清空 HKLM\SOFTWARE\RabbitControl）
+//! rc-daemon status                             # SCM 状态 / 管道探测
+//! rc-daemon ping                               # 管道探测（服务在跑才可达）
 //! ```
 
+#![allow(unsafe_code)] // 入口 PerMonitorV2 DPI 声明
+
+mod desktop_helper;
 mod firewall;
-mod inject;
 mod protocol;
+mod registry;
 mod security;
 mod service;
+mod supervisor;
+
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 
 fn main() {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
         Some("run") => {
             if let Err(err) = service::run_service() {
                 tracing::error!("{err}");
+                std::process::exit(1);
+            }
+        }
+        Some("desktop-helper") => {
+            // 入口第一行双保险声明 PerMonitorV2（配合 build.rs 嵌入的 app.manifest），绝不调用 register_all()
+            unsafe {
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            let Some(session_id) = parse_session_arg(&args[2..]) else {
+                eprintln!("用法：rc-daemon desktop-helper --session <session_id>");
+                std::process::exit(2);
+            };
+            if let Err(err) = desktop_helper::run_desktop_helper(session_id) {
+                tracing::error!("[desktop-helper] 异常退出：{err}");
                 std::process::exit(1);
             }
         }
@@ -47,7 +57,10 @@ fn main() {
         Some("stop") => report(service::control(false)),
         Some("status") => report(service::status()),
         Some("setup") => report(service::setup()),
-        Some("teardown") => report(service::teardown()),
+        Some("teardown") => {
+            let purge = args.iter().skip(2).any(|arg| arg == "--purge");
+            report(service::teardown(purge));
+        }
         Some("ping") => match rc_appcore::daemon_ipc::call(r#"{"op":"ping"}"#, 3_000) {
             Ok(reply) => println!("pong：{reply}"),
             Err(err) => {
@@ -61,11 +74,25 @@ fn main() {
         other => {
             let invoked = other.unwrap_or("<无参数>");
             println!(
-                "rc-daemon {}（未知/缺省子命令：{invoked}）\n用法见文件头注释：run/install/uninstall/start/stop/status/ping",
+                "rc-daemon {}（未知/缺省子命令：{invoked}）\n用法：run / desktop-helper --session <id> / install / uninstall / start / stop / setup / teardown [--purge] / status / ping",
                 env!("CARGO_PKG_VERSION")
             );
         }
     }
+}
+
+fn parse_session_arg(rest: &[String]) -> Option<u32> {
+    let mut i = 0usize;
+    while i < rest.len() {
+        if rest[i] == "--session" {
+            return rest.get(i + 1).and_then(|s| s.parse::<u32>().ok());
+        }
+        if let Some(v) = rest[i].strip_prefix("--session=") {
+            return v.parse::<u32>().ok();
+        }
+        i += 1;
+    }
+    None
 }
 
 fn report(result: Result<(), String>) {

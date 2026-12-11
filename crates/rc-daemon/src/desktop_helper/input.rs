@@ -1,0 +1,408 @@
+//! `desktop-helper` 唯一常驻无窗输入线程（`rc-helper-input`）。
+//!
+//! 核心不变量：
+//! - 全进程仅有一条 `rc-helper-input` 线程持有 `!Send` 的 [`InputDesktopGuard`]，通过有界
+//!   `mpsc::sync_channel(64)`（带回执 oneshot）安全复用多条已鉴权连接（`rc-win-input`、
+//!   `WakeDisplayNudge`、GUI↔Agent 交接期零顶替断连、零跨线程 `SetThreadDesktop` 冲突）；
+//! - 结合 `PerMonitorV2` 清单与 `SetProcessDpiAwarenessContext`，`GetSystemMetrics(SM_*VIRTUALSCREEN)`
+//!   返回真实物理像素虚拟桌面，确保 125%/150%/200% DPI 缩放下锁屏与 UAC 鼠标坐标 100% 精准。
+
+#![allow(unsafe_code)] // SendInput / GetSystemMetrics / GetKeyState FFI 边界
+
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_CAPITAL,
+    VK_NUMLOCK, VK_SCROLL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+use rc_appcore::desktop_ipc::{
+    decode_input_events, DesktopRequest, DesktopResponse, HelperInputEvent,
+};
+use rc_win32core::desktop::InputDesktopGuard;
+
+/// Windows 滚轮单格单位（`WHEEL_DELTA`）。
+const WHEEL_DELTA: i32 = 120;
+/// 输入分发队列容量（防异常客户端无界堆积内存）。
+const INPUT_QUEUE_CAPACITY: usize = 64;
+/// 单次 `InjectUnicode` 允许的最大 UTF-16 码元数量（防恶意超大字符串阻塞线程）。
+const MAX_UNICODE_UNITS: usize = 4_096;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScreenBounds {
+    pub(crate) origin_x: i32,
+    pub(crate) origin_y: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+impl Default for ScreenBounds {
+    fn default() -> Self {
+        Self {
+            origin_x: 0,
+            origin_y: 0,
+            width: 1920,
+            height: 1080,
+        }
+    }
+}
+
+impl ScreenBounds {
+    /// 将相对目标显示器的归一化坐标 `(0..=65535)` 映射至虚拟桌面绝对坐标 `(0..=65535)`。
+    pub(crate) fn to_virtual_coords(
+        self,
+        x: u16,
+        y: u16,
+        vx: i32,
+        vy: i32,
+        vw: i32,
+        vh: i32,
+    ) -> (i32, i32) {
+        let vw = vw.max(1) as f64;
+        let vh = vh.max(1) as f64;
+        let px = f64::from(self.origin_x) + (f64::from(x) / 65535.0) * f64::from(self.width.max(1));
+        let py =
+            f64::from(self.origin_y) + (f64::from(y) / 65535.0) * f64::from(self.height.max(1));
+        let nx = ((px - f64::from(vx)) * 65535.0 / vw).round() as i32;
+        let ny = ((py - f64::from(vy)) * 65535.0 / vh).round() as i32;
+        (nx.clamp(0, 65535), ny.clamp(0, 65535))
+    }
+}
+
+enum InputCmd {
+    Request {
+        request: DesktopRequest,
+        reply: mpsc::SyncSender<DesktopResponse>,
+    },
+    Shutdown,
+}
+
+/// 唯一输入工作线程的线程安全派发句柄（多条连接共享复用，零冲突）。
+pub struct HelperInputDispatcher {
+    tx: mpsc::SyncSender<InputCmd>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl HelperInputDispatcher {
+    /// 启动唯一常驻无窗输入线程 `rc-helper-input`。
+    pub fn start() -> Result<Self, String> {
+        let (tx, rx) = mpsc::sync_channel::<InputCmd>(INPUT_QUEUE_CAPACITY);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let worker = std::thread::Builder::new()
+            .name("rc-helper-input".to_string())
+            .spawn(move || input_worker_loop(rx, init_tx))
+            .map_err(|e| format!("启动 rc-helper-input 线程失败：{e}"))?;
+        init_rx
+            .recv()
+            .map_err(|_| "rc-helper-input 初始化意外中断".to_string())??;
+        Ok(Self {
+            tx,
+            worker: Some(worker),
+        })
+    }
+
+    /// 同步执行一条输入请求并等待回执。
+    pub fn execute(&self, request: DesktopRequest) -> DesktopResponse {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(InputCmd::Request {
+                request,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return DesktopResponse::Error {
+                message: "输入工作线程已退出".to_string(),
+            };
+        }
+        reply_rx.recv().unwrap_or_else(|_| DesktopResponse::Error {
+            message: "输入工作线程未返回响应".to_string(),
+        })
+    }
+}
+
+impl Drop for HelperInputDispatcher {
+    fn drop(&mut self) {
+        let _ = self.tx.send(InputCmd::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn input_worker_loop(rx: mpsc::Receiver<InputCmd>, init_tx: mpsc::SyncSender<Result<(), String>>) {
+    let mut desktop_guard = match InputDesktopGuard::new() {
+        Ok(guard) => {
+            let _ = init_tx.send(Ok(()));
+            guard
+        }
+        Err(err) => {
+            let _ = init_tx.send(Err(err));
+            return;
+        }
+    };
+    let mut bounds = ScreenBounds::default();
+
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            InputCmd::Shutdown => break,
+            InputCmd::Request { request, reply } => {
+                // 每次执行输入前切到当前活动输入桌面（锁屏 Winlogon / UAC / Default）
+                let _ = desktop_guard.attach_input_desktop();
+                let resp = handle_input_request(&mut bounds, request);
+                let _ = reply.send(resp);
+            }
+        }
+    }
+    drop(desktop_guard);
+}
+
+fn handle_input_request(bounds: &mut ScreenBounds, req: DesktopRequest) -> DesktopResponse {
+    match req {
+        DesktopRequest::SetScreenBounds {
+            origin_x,
+            origin_y,
+            width,
+            height,
+        } => {
+            if width == 0 || height == 0 {
+                return DesktopResponse::Error {
+                    message: format!("非法的屏幕尺寸：{width}x{height}"),
+                };
+            }
+            *bounds = ScreenBounds {
+                origin_x,
+                origin_y,
+                width,
+                height,
+            };
+            DesktopResponse::Ok
+        }
+        DesktopRequest::InjectEvents { wire_bytes } => {
+            let events = match decode_input_events(&wire_bytes) {
+                Ok(e) => e,
+                Err(err) => return DesktopResponse::Error { message: err },
+            };
+            if events.is_empty() {
+                return DesktopResponse::Ok;
+            }
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let mut inputs = Vec::with_capacity(events.len() * 2);
+            for ev in events {
+                match ev {
+                    HelperInputEvent::MouseMove { x, y } => {
+                        let (nx, ny) = bounds.to_virtual_coords(x, y, vx, vy, vw, vh);
+                        inputs.push(mouse_input(
+                            (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).0,
+                            0,
+                            nx,
+                            ny,
+                        ));
+                    }
+                    HelperInputEvent::MouseButton { button, pressed } => {
+                        let (down, up, data) = match button {
+                            0 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                            1 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                            2 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                            3 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+                            _ => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+                        };
+                        let flag = if pressed { down.0 } else { up.0 };
+                        inputs.push(mouse_input(flag, data, 0, 0));
+                    }
+                    HelperInputEvent::MouseWheel { delta, horizontal } => {
+                        let data = i32::from(delta) * WHEEL_DELTA;
+                        let flag = if horizontal {
+                            MOUSEEVENTF_HWHEEL.0
+                        } else {
+                            MOUSEEVENTF_WHEEL.0
+                        };
+                        inputs.push(mouse_input(flag, data, 0, 0));
+                    }
+                    HelperInputEvent::MouseWheelPixel { dx, dy } => {
+                        if dy != 0 {
+                            inputs.push(mouse_input(MOUSEEVENTF_WHEEL.0, i32::from(dy), 0, 0));
+                        }
+                        if dx != 0 {
+                            inputs.push(mouse_input(MOUSEEVENTF_HWHEEL.0, -i32::from(dx), 0, 0));
+                        }
+                    }
+                    HelperInputEvent::Key { scancode, pressed } => {
+                        inputs.push(key_input(scancode, pressed));
+                    }
+                }
+            }
+            send_inputs(&inputs)
+        }
+        DesktopRequest::InjectUnicode { text } => {
+            let units: Vec<u16> = text.encode_utf16().take(MAX_UNICODE_UNITS).collect();
+            if units.is_empty() {
+                return DesktopResponse::Ok;
+            }
+            let mut inputs = Vec::with_capacity(units.len() * 2);
+            for unit in units {
+                inputs.push(unicode_input(unit, false));
+                inputs.push(unicode_input(unit, true));
+            }
+            send_inputs(&inputs)
+        }
+        DesktopRequest::SyncLockState { caps, num, scroll } => {
+            let keys = [
+                (VK_CAPITAL.0, 0x3A, false, caps),
+                (VK_NUMLOCK.0, 0x45, true, num),
+                (VK_SCROLL.0, 0x46, false, scroll),
+            ];
+            let mut flips = Vec::new();
+            for (vk, scancode, extended, desired) in keys {
+                let Some(want) = desired else {
+                    continue;
+                };
+                if want != lock_toggle_state(vk) {
+                    flips.push(lock_flip_input(vk, scancode, extended, true));
+                    flips.push(lock_flip_input(vk, scancode, extended, false));
+                }
+            }
+            if !flips.is_empty() {
+                if let DesktopResponse::Error { message } = send_inputs(&flips) {
+                    return DesktopResponse::Error { message };
+                }
+            }
+            DesktopResponse::LockState {
+                caps: lock_toggle_state(VK_CAPITAL.0),
+                num: lock_toggle_state(VK_NUMLOCK.0),
+                scroll: lock_toggle_state(VK_SCROLL.0),
+            }
+        }
+        DesktopRequest::WakeDisplayNudge => {
+            let inputs = [
+                mouse_input(MOUSEEVENTF_MOVE.0, 0, 1, 0),
+                mouse_input(MOUSEEVENTF_MOVE.0, 0, -1, 0),
+            ];
+            send_inputs(&inputs)
+        }
+        _ => DesktopResponse::Error {
+            message: "输入会话不接受采集指令".to_string(),
+        },
+    }
+}
+
+fn send_inputs(inputs: &[INPUT]) -> DesktopResponse {
+    if inputs.is_empty() {
+        return DesktopResponse::Ok;
+    }
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize == inputs.len() {
+        DesktopResponse::Ok
+    } else {
+        DesktopResponse::Error {
+            message: format!("SendInput 仅注入 {sent}/{} 条", inputs.len()),
+        }
+    }
+}
+
+fn mouse_input(flags: u32, mouse_data: i32, dx: i32, dy: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data as u32,
+                dwFlags: MOUSE_EVENT_FLAGS(flags),
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn key_input(scancode: u16, pressed: bool) -> INPUT {
+    let extended = (scancode & 0xE000) == 0xE000;
+    let code = scancode & 0xFF;
+    let mut flags = KEYEVENTF_SCANCODE.0;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY.0;
+    }
+    if !pressed {
+        flags |= KEYEVENTF_KEYUP.0;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: code,
+                dwFlags: KEYBD_EVENT_FLAGS(flags),
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn unicode_input(unit: u16, keyup: bool) -> INPUT {
+    let flags = if keyup {
+        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+    } else {
+        KEYEVENTF_UNICODE
+    };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn lock_flip_input(vk: u16, scancode: u16, extended: bool, pressed: bool) -> INPUT {
+    let mut flags = 0u32;
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY.0;
+    }
+    if !pressed {
+        flags |= KEYEVENTF_KEYUP.0;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scancode,
+                dwFlags: KEYBD_EVENT_FLAGS(flags),
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn lock_toggle_state(vk: u16) -> bool {
+    unsafe { (GetKeyState(i32::from(vk)) & 1) != 0 }
+}
+
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod tests;

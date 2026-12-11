@@ -1,0 +1,107 @@
+use super::*;
+
+#[test]
+fn request_roundtrip_all_ops() {
+    for (frame, expect) in [
+        (r#"{"op":"ping"}"#, Request::Ping),
+        (r#"{"op":"send-sas"}"#, Request::SendSas),
+        (r#"{"op":"status"}"#, Request::Status),
+        (r#"{"op":"stop-daemon"}"#, Request::StopDaemon),
+        (r#"{"op":"standdown"}"#, Request::Standdown),
+        (r#"{"op":"resume"}"#, Request::Resume),
+    ] {
+        assert_eq!(parse_request(frame).expect(frame), expect);
+    }
+    // 已废除的 Session 0 inject 必须被拒绝
+    assert!(parse_request(r#"{"op":"inject","payload":"AA=="}"#).is_err());
+}
+
+#[test]
+fn request_rejects_garbage() {
+    assert!(parse_request("").is_err());
+    assert!(parse_request("not json").is_err());
+    assert!(parse_request(r#"{"op":"unknown"}"#).is_err());
+}
+
+fn caller(session_id: u32, sid: &[u8], elevated: bool, same_dir_allowed: bool) -> CallerIdentity {
+    CallerIdentity {
+        session_id,
+        sid: sid.to_vec(),
+        elevated,
+        is_system: false,
+        is_admin: elevated,
+        at_least_medium: true,
+        same_dir_allowed,
+    }
+}
+
+#[test]
+fn interactive_ops_need_an_identified_interactive_caller() {
+    let user = caller(1, b"S-1-5-21-a", false, true);
+    assert!(authorize(&Request::Ping, Some(&user), None).is_ok());
+    assert!(authorize(&Request::Standdown, Some(&user), None).is_ok());
+    assert!(authorize(&Request::Resume, Some(&user), None).is_ok());
+    assert!(authorize(&Request::Ping, None, None).is_err());
+    assert!(authorize(&Request::Standdown, None, None).is_err());
+
+    let mut low = caller(1, b"S-1-5-21-a", false, true);
+    low.at_least_medium = false;
+    assert!(authorize(&Request::Ping, Some(&low), None).is_err());
+
+    let service = caller(0, b"S-1-5-18", false, false);
+    assert!(authorize(&Request::Ping, Some(&service), None).is_err());
+    let mut system = caller(0, b"S-1-5-18", true, false);
+    system.is_system = true;
+    assert!(authorize(&Request::Ping, Some(&system), None).is_ok());
+}
+
+#[test]
+fn send_sas_requires_same_dir_console_user_or_admin() {
+    let console = (1u32, &b"S-1-5-21-a"[..]);
+    let owner_allowed = caller(1, b"S-1-5-21-a", false, true);
+    assert!(authorize(&Request::SendSas, Some(&owner_allowed), Some(console)).is_ok());
+
+    // 同用户但非白名单进程（如 PowerShell / rc-cli.exe）必须被拒绝
+    let owner_other_exe = caller(1, b"S-1-5-21-a", false, false);
+    assert!(authorize(&Request::SendSas, Some(&owner_other_exe), Some(console)).is_err());
+
+    // 管理员可放行
+    let admin = caller(1, b"S-1-5-21-b", true, false);
+    assert!(authorize(&Request::SendSas, Some(&admin), Some(console)).is_ok());
+
+    // 其他会话或无活跃控制台被拒
+    let other_session = caller(2, b"S-1-5-21-a", false, true);
+    assert!(authorize(&Request::SendSas, Some(&other_session), Some(console)).is_err());
+    assert!(authorize(&Request::SendSas, Some(&owner_allowed), None).is_err());
+}
+
+#[test]
+fn stopping_the_service_needs_elevation() {
+    let user = caller(1, b"S-1-5-21-a", false, true);
+    assert!(authorize(&Request::StopDaemon, Some(&user), None).is_err());
+    let admin = caller(1, b"S-1-5-21-a", true, false);
+    assert!(authorize(&Request::StopDaemon, Some(&admin), None).is_ok());
+}
+
+#[test]
+fn response_frame_roundtrip() {
+    let response = Response::ok_json("{\"version\":\"0.1.0\"}".to_string());
+    let frame = render_response(&response);
+    let parsed: Response = serde_json::from_str(&frame).expect("回读");
+    assert_eq!(parsed, response);
+
+    let sas_ok = render_response(&Response::ok_sas(true));
+    assert_eq!(
+        rc_appcore::daemon_ipc::parse_send_sas_reply(&sas_ok),
+        Ok(true)
+    );
+    let sas_throttled = render_response(&Response::ok_sas(false));
+    assert_eq!(
+        rc_appcore::daemon_ipc::parse_send_sas_reply(&sas_throttled),
+        Ok(false)
+    );
+
+    let err = Response::err("boom");
+    let frame = render_response(&err);
+    assert!(frame.contains("\"error\":\"boom\""));
+}

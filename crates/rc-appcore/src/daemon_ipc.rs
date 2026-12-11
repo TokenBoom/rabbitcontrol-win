@@ -48,7 +48,10 @@ pub fn send_sas() -> Result<bool, String> {
     }
 }
 
-pub(crate) fn parse_send_sas_reply(reply: &str) -> Result<bool, String> {
+/// 解析守护服务对 `{"op":"send-sas"}` 的 JSON 响应帧。
+///
+/// 返回 `Ok(true)` 表示已触发 `SendSAS`，`Ok(false)` 表示命中服务端防风暴限流，`Err` 表示拒绝或格式异常。
+pub fn parse_send_sas_reply(reply: &str) -> Result<bool, String> {
     let parsed: Value =
         serde_json::from_str(reply).map_err(|err| format!("守护服务响应无法解析：{err}"))?;
     let Some(map) = parsed.as_object() else {

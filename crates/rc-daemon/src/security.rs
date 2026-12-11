@@ -1,89 +1,198 @@
-//! 守护管道的访问控制：谁能连、连上之后能做什么。
+//! 守护管道与桌面辅助器管道的访问控制：单句柄四重调用方鉴权（彻底消除 PID 复用 TOCTOU）。
 //!
-//! 服务以 LocalSystem 运行，而 `inject` 会让服务替调用方注入键鼠（穿透 UIPI）。
-//! 这等于一个提权原语，所以分两层设防：
-//!
-//! - **管道 DACL** 只放行 SYSTEM、管理员，以及本机交互登录的用户（`IU`）；
-//! - **逐请求鉴权**（见 [`crate::protocol::authorize`]）：特权操作还要核对
-//!   调用方进程所在会话与用户。
-//!
-//! 取不到调用方身份时一律按「最严格」处理（拒绝）。
+//! 两层设防：
+//! 1. **管道内核 DACL**：仅放行 `SYSTEM`（`SY`）、`BUILTIN\Administrators`（`BA`）与本机交互登录用户（`IU`）；
+//! 2. **单句柄四重核验**（[`authenticate_pipe_client`]）：
+//!    - 一次性 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE, FALSE, pid)` 得到唯一 `client_proc`；
+//!    - 后续会话号、完整性等级（`>= Medium`）、用户 SID / `SYSTEM` / `Administrators`、`PROCESS_NAME_NATIVE`
+//!      同目录最小白名单（仅限 `rabbitcontrol-win.exe` / `rc-host-agent.exe`，**严禁包含 `rc-cli.exe`**）及
+//!      跨进程 `DuplicateHandle` 全部复用同一个 `client_proc` 句柄。
 
-#![allow(unsafe_code)] // 安全描述符 / 令牌查询 FFI 边界
+#![allow(unsafe_code)] // 安全描述符 / 进程与令牌查询 FFI 边界
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, LocalFree, BOOL, HANDLE, HLOCAL};
-use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Security::{
-    GetLengthSid, GetTokenInformation, TokenElevation, TokenSessionId, TokenUser,
-    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
+    GetTokenInformation, TokenElevation, TokenSessionId, SECURITY_ATTRIBUTES,
+    TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
 };
 use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-use rc_appcore::named_pipe::encode_wide;
+use rc_appcore::named_pipe::PipeSecurity as CorePipeSecurity;
+use rc_win32core::token::{
+    active_console_session_id, caller_integrity_at_least_medium, token_is_builtin_admin,
+    token_is_local_system, token_sid_bytes, verify_client_process_same_dir,
+};
 
 /// 管道 DACL：SYSTEM 与管理员完全控制；本机交互登录的用户读写。
-const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 
-/// 一个进程的身份。
+/// 仅允许 `SYSTEM` 与 `BUILTIN\Administrators` 访问的严格 SDDL（用于停止事件与单实例互斥量）。
+pub const SYSTEM_ADMIN_ONLY_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+
+/// 允许访问桌面辅助器与 `send-sas` 的最小同目录可执行文件白名单（严禁包含 `rc-cli.exe`）。
+pub const ALLOWED_CLIENT_EXES: [&str; 2] = ["rabbitcontrol-win.exe", "rc-host-agent.exe"];
+
+/// RAII 进程句柄守卫（供单句柄鉴权 + `DuplicateHandle` 全链路复用，杜绝 PID 复用 TOCTOU）。
+pub struct OwnedProcessHandle(HANDLE);
+
+// SAFETY: Win32 进程内核句柄支持跨线程传递给 `DuplicateHandle` / `CloseHandle`，由 Arc 统一管理生命周期。
+unsafe impl Send for OwnedProcessHandle {}
+unsafe impl Sync for OwnedProcessHandle {}
+
+impl OwnedProcessHandle {
+    /// 底层只读进程句柄（严禁外部手动关闭）。
+    pub fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedProcessHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 私有令牌句柄 RAII。
+struct OwnedToken(HANDLE);
+
+impl Drop for OwnedToken {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 一个进程的身份摘要（供 Session 0 `rc-daemon` 管道逐请求鉴权使用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerIdentity {
     /// 进程所在的 Windows 会话号（0 = 服务会话）。
     pub session_id: u32,
     /// 用户 SID（原始字节）。
     pub sid: Vec<u8>,
-    /// 进程令牌是否已提权（UAC 下「以管理员身份运行」，或服务自身）。
+    /// 进程令牌是否已提权（兼容既有字段语义：`SYSTEM` 或 `TokenElevation != 0`）。
     pub elevated: bool,
+    /// 是否为 `NT AUTHORITY\SYSTEM`。
+    pub is_system: bool,
+    /// 是否为非受限、已提权的 `BUILTIN\Administrators`。
+    pub is_admin: bool,
+    /// 完整性等级是否 `>= Medium`（拒绝 Low / AppContainer 沙盒）。
+    pub at_least_medium: bool,
+    /// 可执行文件是否命中同目录最小白名单（`rabbitcontrol-win.exe` / `rc-host-agent.exe`）。
+    pub same_dir_allowed: bool,
 }
 
-/// 管道的安全属性（持有底层安全描述符，离开作用域自动释放）。
+/// 已通过单句柄四重校验的桌面辅助器客户端（携带同一 `proc_handle` 供 `DuplicateHandle` 使用）。
+pub struct AuthenticatedClient {
+    /// 对端进程 PID（仅用于日志诊断，绝不再用它二次 `OpenProcess`）。
+    pub pid: u32,
+    /// 已通过全部校验的同一进程句柄（含 `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE`）。
+    pub proc_handle: OwnedProcessHandle,
+}
+
+/// 管道的安全属性（复用 `rc_appcore::named_pipe::PipeSecurity`）。
 pub struct PipeSecurity {
-    descriptor: PSECURITY_DESCRIPTOR,
-    attributes: SECURITY_ATTRIBUTES,
+    inner: CorePipeSecurity,
+    attrs: SECURITY_ATTRIBUTES,
 }
 
 impl PipeSecurity {
     /// 只允许本机交互登录的用户、SYSTEM 与管理员连接。
     pub fn interactive_only() -> windows::core::Result<Self> {
-        let sddl = encode_wide(PIPE_SDDL);
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PCWSTR(sddl.as_ptr()),
-                1,
-                &mut descriptor,
-                None,
-            )?;
-        }
-        Ok(Self {
-            descriptor,
-            attributes: SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: descriptor.0,
-                bInheritHandle: BOOL(0),
-            },
-        })
+        let inner = CorePipeSecurity::from_sddl(PIPE_SDDL)?;
+        let attrs = inner.attributes();
+        Ok(Self { inner, attrs })
     }
 
     /// 传给 `CreateNamedPipeW` 的安全属性。
     pub fn attributes(&self) -> *const SECURITY_ATTRIBUTES {
-        &self.attributes
+        let _ = &self.inner;
+        &self.attrs
     }
 }
 
-impl Drop for PipeSecurity {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = LocalFree(HLOCAL(self.descriptor.0));
+/// 对 `desktop-helper` 新连入的命名管道客户端执行单句柄四重校验：
+///
+/// 1. 一次性 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE)`；
+/// 2. 校验会话门禁：`client_session == expected_session == active_console_session_id()`；
+/// 3. 校验完整性门禁：`Integrity >= Medium`；
+/// 4. 校验用户门禁（当前活跃控制台用户 SID / `SYSTEM` / 提权 `Administrators`）与
+///    同目录可执行文件最小白名单（`rabbitcontrol-win.exe` / `rc-host-agent.exe`）。
+pub fn authenticate_desktop_client(
+    pipe: HANDLE,
+    expected_session_id: u32,
+) -> Result<AuthenticatedClient, String> {
+    let mut pid = 0u32;
+    unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }
+        .map_err(|e| format!("获取管道客户端 PID 失败：{e}"))?;
+    if pid == 0 {
+        return Err("拒绝 PID=0 客户端".to_string());
+    }
+    let proc_raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
+            false,
+            pid,
+        )
+    }
+    .map_err(|e| format!("打开客户端进程(pid={pid})句柄失败：{e}"))?;
+    if proc_raw.is_invalid() {
+        return Err(format!("客户端进程(pid={pid})句柄无效"));
+    }
+    let proc_handle = OwnedProcessHandle(proc_raw);
+
+    let mut token_raw = HANDLE::default();
+    unsafe { OpenProcessToken(proc_handle.raw(), TOKEN_QUERY, &mut token_raw) }
+        .map_err(|e| format!("打开客户端(pid={pid})令牌失败：{e}"))?;
+    let token = OwnedToken(token_raw);
+
+    if !caller_integrity_at_least_medium(token.0) {
+        return Err(format!("拒绝低完整性/沙盒进程(pid={pid})"));
+    }
+
+    let client_session = token_u32(token.0, TokenSessionId)
+        .ok_or_else(|| format!("读取客户端(pid={pid})会话号失败"))?;
+    let active_console = active_console_session_id()
+        .ok_or_else(|| "当前无活跃控制台会话，拒绝桌面辅助器连接".to_string())?;
+    if client_session != expected_session_id || active_console != expected_session_id {
+        return Err(format!(
+            "会话不匹配：client={client_session}, expected={expected_session_id}, console={active_console}"
+        ));
+    }
+
+    let is_system = token_is_local_system(token.0);
+    let is_admin = token_is_builtin_admin(token.0);
+    if !is_system && !is_admin {
+        let client_sid = token_sid_bytes(token.0)
+            .ok_or_else(|| format!("读取客户端(pid={pid})用户 SID 失败"))?;
+        let console_sid = session_user_sid(expected_session_id)
+            .ok_or_else(|| format!("无法查询活跃控制台会话 {expected_session_id} 的用户 SID"))?;
+        if client_sid != console_sid {
+            return Err(format!("拒绝非活跃控制台登录用户(pid={pid})"));
         }
     }
+
+    // 同一句柄校验同目录最小白名单（严格不含 rc-cli.exe）
+    if !verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_CLIENT_EXES) {
+        return Err(format!(
+            "客户端(pid={pid})未通过同目录白名单校验（仅放行 rabbitcontrol-win.exe / rc-host-agent.exe）"
+        ));
+    }
+
+    Ok(AuthenticatedClient { pid, proc_handle })
 }
 
-/// 管道对端进程的身份；取不到返回 `None`（调用方据此拒绝）。
+/// 管道对端进程的身份（Session 0 `rc-daemon` 控制面使用，单句柄一次查齐）。
 pub fn pipe_client_identity(pipe: HANDLE) -> Option<CallerIdentity> {
     let mut pid = 0u32;
     unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) }.ok()?;
@@ -92,35 +201,41 @@ pub fn pipe_client_identity(pipe: HANDLE) -> Option<CallerIdentity> {
 
 /// 指定桌面会话登录用户的 SID（服务以 LocalSystem 运行时可用）。
 pub fn session_user_sid(session_id: u32) -> Option<Vec<u8>> {
-    let mut token = HANDLE::default();
-    unsafe { WTSQueryUserToken(session_id, &mut token) }.ok()?;
-    let sid = token_identity(token).map(|identity| identity.sid);
-    unsafe {
-        let _ = CloseHandle(token);
-    }
-    sid
+    let mut token_raw = HANDLE::default();
+    unsafe { WTSQueryUserToken(session_id, &mut token_raw) }.ok()?;
+    let token = OwnedToken(token_raw);
+    token_sid_bytes(token.0)
 }
 
 fn process_identity(pid: u32) -> Option<CallerIdentity> {
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut token = HANDLE::default();
-    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
-    unsafe {
-        let _ = CloseHandle(process);
+    if pid == 0 {
+        return None;
     }
-    opened.ok()?;
-    let identity = token_identity(token);
-    unsafe {
-        let _ = CloseHandle(token);
+    let proc_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    if proc_raw.is_invalid() {
+        return None;
     }
-    identity
-}
+    let proc_handle = OwnedProcessHandle(proc_raw);
+    let mut token_raw = HANDLE::default();
+    unsafe { OpenProcessToken(proc_handle.raw(), TOKEN_QUERY, &mut token_raw) }.ok()?;
+    let token = OwnedToken(token_raw);
 
-fn token_identity(token: HANDLE) -> Option<CallerIdentity> {
+    let session_id = token_u32(token.0, TokenSessionId)?;
+    let sid = token_sid_bytes(token.0)?;
+    let is_system = token_is_local_system(token.0);
+    let is_admin = token_is_builtin_admin(token.0);
+    let elevated = is_system || token_u32(token.0, TokenElevation).is_some_and(|v| v != 0);
+    let at_least_medium = caller_integrity_at_least_medium(token.0);
+    let same_dir_allowed = verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_CLIENT_EXES);
+
     Some(CallerIdentity {
-        session_id: token_u32(token, TokenSessionId)?,
-        sid: token_user_sid(token)?,
-        elevated: token_u32(token, TokenElevation)? != 0,
+        session_id,
+        sid,
+        elevated,
+        is_system,
+        is_admin,
+        at_least_medium,
+        same_dir_allowed,
     })
 }
 
@@ -132,7 +247,7 @@ fn token_u32(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Option<u32> {
         GetTokenInformation(
             token,
             class,
-            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+            Some((&mut value as *mut u32).cast::<core::ffi::c_void>()),
             std::mem::size_of::<u32>() as u32,
             &mut returned,
         )
@@ -141,62 +256,6 @@ fn token_u32(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Option<u32> {
     Some(value)
 }
 
-/// 读取令牌的用户 SID，并拷出原始字节（令牌关闭后仍可比较）。
-fn token_user_sid(token: HANDLE) -> Option<Vec<u8>> {
-    // TOKEN_USER 内含指针：缓冲区按 8 字节对齐
-    const WORDS: usize = 16;
-    let mut buffer = vec![0u64; WORDS];
-    let mut returned = 0u32;
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
-            (WORDS * std::mem::size_of::<u64>()) as u32,
-            &mut returned,
-        )
-    }
-    .ok()?;
-    let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
-    let sid = user.User.Sid;
-    if sid.0.is_null() {
-        return None;
-    }
-    let len = unsafe { GetLengthSid(sid) } as usize;
-    if len == 0 {
-        return None;
-    }
-    Some(unsafe { std::slice::from_raw_parts(sid.0 as *const u8, len) }.to_vec())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn own_process_has_a_usable_identity() {
-        // 本进程一定查得到自己的身份；字段之间满足基本不变量
-        let identity = process_identity(std::process::id()).expect("查询自身身份");
-        assert!(identity.session_id > 0, "测试进程应运行在交互会话");
-        assert!(identity.sid.len() >= 8, "SID 至少包含 8 字节头");
-        // 重复查询得到相同结果
-        assert_eq!(
-            process_identity(std::process::id()).as_ref(),
-            Some(&identity)
-        );
-    }
-
-    #[test]
-    fn an_unknown_pid_has_no_identity() {
-        // PID 0（System Idle Process）打不开：必须返回 None，而不是伪造一个身份
-        assert!(process_identity(0).is_none());
-    }
-
-    #[test]
-    fn the_pipe_dacl_is_the_expected_sddl() {
-        // 文本本身就是要写进管道的授权清单：改动必须是有意的
-        assert_eq!(PIPE_SDDL, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
-        let security = PipeSecurity::interactive_only().expect("解析 SDDL");
-        assert!(!security.attributes().is_null());
-    }
-}
+#[path = "security_tests.rs"]
+mod tests;
