@@ -17,6 +17,7 @@
 //!   所以回调状态 [`CbState`] 无需任何锁（见该结构的安全性说明）。
 //!
 //! # Drop 顺序（有测试覆盖的纯逻辑部分见 `output_queue_tests.rs`；完整顺序由真机 `#[ignore]` 用例覆盖）
+//! 0. push 失败则跳过 2–4、6，仅 `cuCtxDestroy_v2`（见 `Drop` 文档）。
 //! 1. `cuCtxPushCurrent`；置 `shutting_down`（回调变空操作）；
 //! 2. `cuvidDestroyVideoParser`；
 //! 3. `cuvidDestroyDecoder`；
@@ -36,22 +37,21 @@
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use rc_d3d11::{SharedDevice, TextureRing};
 use rc_decode::{DecodeOutput, DecodedFrame, Decoder};
 use rc_types::{Error, FrameKind, Result, Timestamp};
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Resource, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
 
 use crate::abi::*;
 use crate::codec::codec_to_cuvid;
+use crate::cuda_util::{fatal_or_stream, lock, CbError, CtxGuard, MappedFrame, Regs};
 use crate::error::{check, classify_device_error, is_device_fatal, NvdecError};
-use crate::interop::{
-    ceil_even, classify_chroma, classify_first, plan_copies, visible_rect, ArrayDesc, ArrayShape,
-    CopyOp, DstArray, FirstArray, SourceLayout,
-};
+use crate::frame_copy::copy_into_texture;
+use crate::interop::{ceil_even, visible_rect, SourceLayout};
 use crate::loader::{self, NvdecLib};
 use crate::output_queue::{Admit, KeyedHandles, OutputQueue, SyncGate, Verdict};
 use crate::{probe_nvdec, NvdecCaps, NvdecConfig};
@@ -64,53 +64,6 @@ const PARSER_CLOCK_RATE: u32 = 1_000_000;
 const OUTPUT_SURFACES: u32 = 2;
 /// cuvid 允许的解码表面数上限。
 const MAX_DECODE_SURFACES: u32 = 32;
-
-/// 回调里发生的错误（首个错误胜出）。
-#[derive(Debug)]
-enum CbError {
-    /// 这一包码流有问题（参考链断裂 / 缺序列头）：回 `NeedKeyframe`。
-    Stream(String),
-    /// 不可恢复：设备/上下文/不支持的格式：回 `Err`，由工厂重建或降级。
-    Fatal(NvdecError),
-}
-
-/// 已注册的环纹理。
-struct Reg {
-    res: CUgraphicsResource,
-    /// 首次拷贝时查询得到的目的数组形状。
-    shape: Option<ArrayShape>,
-}
-
-/// 注册表：环纹理指针 → `CUgraphicsResource`。
-struct Regs {
-    lib: &'static NvdecLib,
-    handles: KeyedHandles<Reg>,
-}
-
-// SAFETY: `CUgraphicsResource` 仅是不透明句柄；它只在持有对应 CUDA 上下文（push）的线程上被使用，
-// 且整个注册表被 `Mutex` 串行化。重建钩子（要求 `Send`）与解码线程不会并发访问。
-unsafe impl Send for Regs {}
-
-impl Regs {
-    /// 注销全部已注册资源。调用前必须已把本解码器的上下文设为当前。
-    fn unregister_all(&mut self) {
-        for reg in self.handles.drain() {
-            // SAFETY: `reg.res` 由 `cuGraphicsD3D11RegisterResource` 成功返回且从未注销过
-            // （`drain` 保证每个句柄只出现一次）；调用方已 push 上下文。
-            let code = unsafe { (self.lib.cuda.cu_graphics_unregister_resource)(reg.res) };
-            if code != CUDA_SUCCESS {
-                tracing::warn!(
-                    "NVDEC：cuGraphicsUnregisterResource 返回 {}",
-                    crate::error::cuda_result_name(code)
-                );
-            }
-        }
-    }
-}
-
-fn lock(regs: &Mutex<Regs>) -> MutexGuard<'_, Regs> {
-    regs.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// 一张已拷进环纹理的画面。
 struct Produced {
@@ -233,7 +186,9 @@ impl CbState {
                 return 0;
             }
         };
-        let surfaces = u32::from(f.min_num_decode_surfaces).clamp(1, MAX_DECODE_SURFACES);
+        // 至少 2 个解码表面（1 个表面在 `ulMaxDisplayDelay = 0` 下没有余量）；
+        // 这个值既用于创建 decoder，也原样作为回调返回值交还 parser，二者必须一致。
+        let surfaces = u32::from(f.min_num_decode_surfaces).clamp(2, MAX_DECODE_SURFACES);
         let key = SeqKey {
             coded_w: f.coded_width,
             coded_h: f.coded_height,
@@ -294,7 +249,8 @@ impl CbState {
             rect.1,
             surfaces
         );
-        surfaces as i32
+        // 返回值 = 实际创建的 `ulNumDecodeSurfaces`（≥2，parser 据此覆盖初始的 1）。
+        info.ulNumDecodeSurfaces as i32
     }
 
     /// PictureDecode 回调：把 parser 给出的图片参数原样交给 `cuvidDecodePicture`。
@@ -392,252 +348,12 @@ impl CbState {
             width,
             height,
         };
-        self.copy_into_texture(&target, dptr, &src)?;
+        copy_into_texture(self.lib, self.stream, &self.regs, &target, dptr, &src)?;
         Ok(Produced {
             texture: target,
             width,
             height,
         })
-    }
-
-    /// 把 `dptr` 指向的 cuvid NV12 表面拷进已（惰性）注册的环纹理，并在交出前 `cuStreamSynchronize`。
-    fn copy_into_texture(
-        &mut self,
-        target: &ID3D11Texture2D,
-        dptr: u64,
-        src: &SourceLayout,
-    ) -> std::result::Result<(), CbError> {
-        let lib = self.lib;
-        let stream = self.stream;
-        let regs_arc = Arc::clone(&self.regs);
-        let mut regs = lock(&regs_arc);
-        // 环纹理在首次建环或重建后才出现新指针：按指针惰性注册（重建前钩子已注销旧的全部句柄）。
-        let key = target.as_raw() as usize;
-        let reg = regs
-            .handles
-            .get_or_insert_with(key, || register_texture(lib, target))
-            .map_err(CbError::Fatal)?;
-        let mut res = reg.res;
-
-        // SAFETY: `res` 是有效的已注册资源；上下文已 push；`stream` 有效。
-        check("cuGraphicsMapResources", unsafe {
-            (lib.cuda.cu_graphics_map_resources)(1, &mut res, stream)
-        })
-        .map_err(CbError::Fatal)?;
-        let _unmap = UnmapResource { lib, res, stream };
-
-        let mut arr0: CUarray = ptr::null_mut();
-        // SAFETY: 资源已映射；`arr0` 为有效输出槽。
-        check("cuGraphicsSubResourceGetMappedArray", unsafe {
-            (lib.cuda.cu_graphics_sub_resource_get_mapped_array)(&mut arr0, res, 0, 0)
-        })
-        .map_err(CbError::Fatal)?;
-
-        let shape = match reg.shape {
-            Some(s) => s,
-            None => {
-                let s = query_array_shape(lib, res, arr0, src.width, src.height)
-                    .map_err(|m| CbError::Fatal(NvdecError::Unsupported(m)))?;
-                reg.shape = Some(s);
-                s
-            }
-        };
-        let arr1 = if shape == ArrayShape::Planar {
-            let mut a: CUarray = ptr::null_mut();
-            // SAFETY: 资源已映射；`a` 为有效输出槽。
-            check("cuGraphicsSubResourceGetMappedArray(UV)", unsafe {
-                (lib.cuda.cu_graphics_sub_resource_get_mapped_array)(&mut a, res, 1, 0)
-            })
-            .map_err(CbError::Fatal)?;
-            a
-        } else {
-            ptr::null_mut()
-        };
-
-        let ops = plan_copies(shape, src).map_err(|m| CbError::Fatal(NvdecError::Other(m)))?;
-        for op in &ops {
-            let array = match op.dst {
-                DstArray::Index0 => arr0,
-                DstArray::Index1 => arr1,
-            };
-            memcpy_to_array(lib, stream, dptr, src.pitch, op, array).map_err(CbError::Fatal)?;
-        }
-        // 交出纹理前必须等拷贝完成：渲染线程随后会直接采样这张纹理。
-        // SAFETY: `stream` 有效。
-        check("cuStreamSynchronize", unsafe {
-            (lib.cuda.cu_stream_synchronize)(stream)
-        })
-        .map_err(CbError::Fatal)?;
-        Ok(())
-    }
-}
-
-fn fatal_or_stream(e: NvdecError, code: i32) -> CbError {
-    if is_device_fatal(code) {
-        CbError::Fatal(e)
-    } else {
-        CbError::Stream(e.to_string())
-    }
-}
-
-fn register_texture(
-    lib: &NvdecLib,
-    texture: &ID3D11Texture2D,
-) -> std::result::Result<Reg, NvdecError> {
-    let resource: ID3D11Resource = texture
-        .cast()
-        .map_err(|e| NvdecError::Other(format!("纹理转 ID3D11Resource 失败：{e}")))?;
-    let mut res: CUgraphicsResource = ptr::null_mut();
-    // SAFETY: `resource` 存活，其裸指针在调用期间有效；纹理由共享设备创建且 misc flags 为 0
-    // （无 shared/keyed-mutex）；上下文已 push。注册句柄由 `Regs` 持有直到注销。
-    check("cuGraphicsD3D11RegisterResource", unsafe {
-        (lib.cuda.cu_graphics_d3d11_register_resource)(
-            &mut res,
-            resource.as_raw(),
-            CU_GRAPHICS_REGISTER_FLAGS_NONE,
-        )
-    })?;
-    Ok(Reg { res, shape: None })
-}
-
-/// 查询并分类 D3D11 NV12 纹理映射出的 `CUarray` 形状；描述符以 info 日志输出（真机高风险点）。
-fn query_array_shape(
-    lib: &NvdecLib,
-    res: CUgraphicsResource,
-    arr0: CUarray,
-    w: u32,
-    h: u32,
-) -> std::result::Result<ArrayShape, String> {
-    let d0 = describe(lib, arr0).map_err(|e| e.to_string())?;
-    tracing::info!("NVDEC：D3D11 NV12 纹理 {w}x{h} 映射的 CUarray[0] 描述符 = {d0:?}");
-    match classify_first(&d0, w, h)? {
-        FirstArray::Tall => {
-            tracing::info!("NVDEC：目的数组形状 = 单个 H*3/2 高数组（SingleTall）");
-            Ok(ArrayShape::SingleTall)
-        }
-        FirstArray::NeedChroma => {
-            let mut a1: CUarray = ptr::null_mut();
-            // SAFETY: 调用方已映射 `res`；`a1` 为有效输出槽。
-            check("cuGraphicsSubResourceGetMappedArray(UV)", unsafe {
-                (lib.cuda.cu_graphics_sub_resource_get_mapped_array)(&mut a1, res, 1, 0)
-            })
-            .map_err(|e| format!("数组 0 为纯 Y 平面，但取 UV 平面数组失败：{e}"))?;
-            let d1 = describe(lib, a1).map_err(|e| e.to_string())?;
-            tracing::info!("NVDEC：D3D11 NV12 纹理映射的 CUarray[1] 描述符 = {d1:?}");
-            let shape = classify_chroma(&d1, w, h)?;
-            tracing::info!("NVDEC：目的数组形状 = Y/UV 分平面（Planar）");
-            Ok(shape)
-        }
-    }
-}
-
-fn describe(lib: &NvdecLib, array: CUarray) -> std::result::Result<ArrayDesc, NvdecError> {
-    let mut d = CUDA_ARRAY_DESCRIPTOR::default();
-    // SAFETY: `array` 是当前已映射资源上取得的有效数组；`d` 为有效输出槽。
-    check("cuArrayGetDescriptor_v2", unsafe {
-        (lib.cuda.cu_array_get_descriptor)(&mut d, array)
-    })?;
-    Ok(ArrayDesc {
-        width: d.Width,
-        height: d.Height,
-        format: d.Format,
-        channels: d.NumChannels,
-    })
-}
-
-fn memcpy_to_array(
-    lib: &NvdecLib,
-    stream: CUstream,
-    dptr: u64,
-    pitch: usize,
-    op: &CopyOp,
-    array: CUarray,
-) -> std::result::Result<(), NvdecError> {
-    let copy = CUDA_MEMCPY2D {
-        srcMemoryType: CU_MEMORYTYPE_DEVICE,
-        srcDevice: dptr + op.src_offset,
-        srcPitch: pitch,
-        dstMemoryType: CU_MEMORYTYPE_ARRAY,
-        dstArray: array,
-        dstY: op.dst_y,
-        WidthInBytes: op.width_bytes,
-        Height: op.rows,
-        ..Default::default()
-    };
-    // SAFETY: 源为 cuvid 已映射的设备内存（`plan_copies` 已校验可见区域落在表面内）；
-    // 目的为当前已映射资源的有效 `CUarray`；`copy` 在调用期间存活（异步拷贝入参在调用返回时已被驱动读取）。
-    check("cuMemcpy2DAsync_v2", unsafe {
-        (lib.cuda.cu_memcpy_2d_async)(&copy, stream)
-    })
-}
-
-/// `cuvidMapVideoFrame64` 的配对解映射守卫。
-struct MappedFrame {
-    lib: &'static NvdecLib,
-    decoder: CUvideodecoder,
-    dptr: u64,
-}
-
-impl Drop for MappedFrame {
-    fn drop(&mut self) {
-        // SAFETY: 与 `copy_frame` 里成功的 map 配对；`decoder` 此时仍存活（回调内同步使用）。
-        let code = unsafe { (self.lib.cuvid.unmap_video_frame64)(self.decoder, self.dptr) };
-        if code != CUDA_SUCCESS {
-            tracing::warn!(
-                "NVDEC：cuvidUnmapVideoFrame64 返回 {}",
-                crate::error::cuda_result_name(code)
-            );
-        }
-    }
-}
-
-/// `cuGraphicsMapResources` 的配对解映射守卫。
-struct UnmapResource {
-    lib: &'static NvdecLib,
-    res: CUgraphicsResource,
-    stream: CUstream,
-}
-
-impl Drop for UnmapResource {
-    fn drop(&mut self) {
-        // SAFETY: 与成功的 `cuGraphicsMapResources` 配对；`res`/`stream` 仍有效。
-        let code =
-            unsafe { (self.lib.cuda.cu_graphics_unmap_resources)(1, &mut self.res, self.stream) };
-        if code != CUDA_SUCCESS {
-            tracing::warn!(
-                "NVDEC：cuGraphicsUnmapResources 返回 {}",
-                crate::error::cuda_result_name(code)
-            );
-        }
-    }
-}
-
-/// `cuCtxPushCurrent` / `cuCtxPopCurrent` RAII 守卫。
-struct CtxGuard {
-    lib: &'static NvdecLib,
-}
-
-impl CtxGuard {
-    fn push(lib: &'static NvdecLib, ctx: CUcontext) -> std::result::Result<Self, NvdecError> {
-        // SAFETY: `ctx` 是本解码器创建且尚未销毁的上下文。
-        check("cuCtxPushCurrent_v2", unsafe {
-            (lib.cuda.cu_ctx_push_current)(ctx)
-        })?;
-        Ok(Self { lib })
-    }
-}
-
-impl Drop for CtxGuard {
-    fn drop(&mut self) {
-        let mut popped: CUcontext = ptr::null_mut();
-        // SAFETY: 与 `push` 成功的一次 push 配对；`popped` 为有效输出槽。
-        let code = unsafe { (self.lib.cuda.cu_ctx_pop_current)(&mut popped) };
-        if code != CUDA_SUCCESS {
-            tracing::warn!(
-                "NVDEC：cuCtxPopCurrent_v2 返回 {}",
-                crate::error::cuda_result_name(code)
-            );
-        }
     }
 }
 
@@ -652,12 +368,17 @@ unsafe fn guarded(user: *mut c_void, f: impl FnOnce(&mut CbState) -> i32) -> i32
     let Some(state) = NonNull::new(user.cast::<CbState>()) else {
         return 0;
     };
-    // SAFETY: 见函数级 Safety：此刻不存在别的活跃引用。
-    let st = unsafe { &mut *state.as_ptr() };
-    match catch_unwind(AssertUnwindSafe(|| f(&mut *st))) {
+    // 只经 `NonNull` 取引用：`&mut` 的生命周期严格限定在闭包内，catch 之后不再使用它，
+    // 失败标记时重新从指针取得新的独占引用。
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: 见函数级 Safety：此刻不存在别的活跃引用。
+        let st = unsafe { &mut *state.as_ptr() };
+        f(st)
+    }));
+    match result {
         Ok(v) => v,
         Err(_) => {
-            // SAFETY: 同上；panic 已被捕获，状态可继续被标记错误。
+            // SAFETY: 同上；闭包已随 panic 展开结束，旧的 `&mut` 已失效。
             let st = unsafe { &mut *state.as_ptr() };
             st.fail(CbError::Fatal(NvdecError::Other(
                 "parser 回调内部 panic".into(),
@@ -968,60 +689,68 @@ impl NvdecDecoder {
 
 impl Drop for NvdecDecoder {
     /// 顺序见模块文档“Drop 顺序”。不 panic、不阻塞。
+    ///
+    /// 若 `cuCtxPushCurrent` 失败（上下文已失效等），**跳过一切依赖当前上下文的调用**
+    /// （parser/decoder/注销/stream 的销毁），只做 `cuCtxDestroy_v2`（不要求上下文为当前，
+    /// 会连带回收其下全部 CUDA 资源），再释放 Rust 侧内存并 bump epoch。
     fn drop(&mut self) {
         let lib = self.lib;
-        // SAFETY: `ctx` 是本解码器创建的上下文，此处首次也是唯一一次销毁（见下）。
+        // SAFETY: `ctx` 是本解码器创建的上下文，尚未销毁。
         let pushed = unsafe { (lib.cuda.cu_ctx_push_current)(self.ctx) } == CUDA_SUCCESS;
         if !pushed {
-            tracing::warn!("NVDEC：Drop 时 cuCtxPushCurrent_v2 失败，尽力清理");
+            tracing::warn!(
+                "NVDEC：Drop 时 cuCtxPushCurrent_v2 失败，跳过依赖上下文的清理，仅销毁上下文"
+            );
         }
-        {
-            let st = self.state();
-            st.shutting_down = true;
-        }
-        // 2. parser
-        if !self.parser.is_null() {
-            // SAFETY: `parser` 由 `cuvidCreateVideoParser` 创建且仅在此销毁一次。
-            let code = unsafe { (lib.cuvid.destroy_video_parser)(self.parser) };
-            if code != CUDA_SUCCESS {
-                tracing::warn!(
-                    "NVDEC：cuvidDestroyVideoParser 返回 {}",
-                    crate::error::cuda_result_name(code)
-                );
+        self.state().shutting_down = true;
+        if pushed {
+            // 2. parser
+            if !self.parser.is_null() {
+                // SAFETY: `parser` 由 `cuvidCreateVideoParser` 创建且仅在此销毁一次；上下文已 push。
+                let code = unsafe { (lib.cuvid.destroy_video_parser)(self.parser) };
+                if code != CUDA_SUCCESS {
+                    tracing::warn!(
+                        "NVDEC：cuvidDestroyVideoParser 返回 {}",
+                        crate::error::cuda_result_name(code)
+                    );
+                }
             }
-            self.parser = ptr::null_mut();
-        }
-        {
             let st = self.state();
             // 3. decoder
             st.destroy_decoder();
             // 4. 全部注销（环纹理释放之前）
             lock(&st.regs).unregister_all();
-            // 5. 先放输出队列里的纹理引用，再释放环
-            st.out.clear();
-            st.ring = None;
-        }
-        // 6. stream
-        if !self.stream.is_null() {
-            // SAFETY: `stream` 由 `cuStreamCreate` 创建且仅在此销毁一次。
-            let code = unsafe { (lib.cuda.cu_stream_destroy)(self.stream) };
-            if code != CUDA_SUCCESS {
-                tracing::warn!(
-                    "NVDEC：cuStreamDestroy_v2 返回 {}",
-                    crate::error::cuda_result_name(code)
-                );
+            // 6. stream（先于 pop；环纹理在下面第 5 步之后释放，与文档顺序等价：注销已完成）
+            if !self.stream.is_null() {
+                // SAFETY: `stream` 由 `cuStreamCreate` 创建且仅在此销毁一次；上下文已 push。
+                let code = unsafe { (lib.cuda.cu_stream_destroy)(self.stream) };
+                if code != CUDA_SUCCESS {
+                    tracing::warn!(
+                        "NVDEC：cuStreamDestroy_v2 返回 {}",
+                        crate::error::cuda_result_name(code)
+                    );
+                }
             }
-            self.stream = ptr::null_mut();
-        }
-        // 7. pop，再销毁（独占的）上下文
-        if pushed {
             let mut popped: CUcontext = ptr::null_mut();
             // SAFETY: 与上面成功的 push 配对。
             unsafe {
                 (lib.cuda.cu_ctx_pop_current)(&mut popped);
             }
         }
-        // SAFETY: 上下文已 pop，且上面所有从属资源均已销毁。
+        // 句柄已失效/已销毁：置空，之后只剩 Rust 侧释放。
+        self.parser = ptr::null_mut();
+        self.stream = ptr::null_mut();
+        {
+            let st = self.state();
+            if !pushed {
+                st.decoder = ptr::null_mut();
+                lock(&st.regs).forget_all();
+            }
+            // 5. 输出队列与环纹理（此刻 CUDA 侧注册已注销，或将随上下文销毁一并回收）
+            st.out.clear();
+            st.ring = None;
+        }
+        // SAFETY: 上下文不再是当前，且其下资源已按上面分支销毁或将随之回收；只销毁这一次。
         let code = unsafe { (lib.cuda.cu_ctx_destroy)(self.ctx) };
         if code != CUDA_SUCCESS {
             tracing::warn!(
@@ -1030,7 +759,7 @@ impl Drop for NvdecDecoder {
             );
         }
         // 8. 回调状态与世代号
-        // SAFETY: `state` 来自 `Box::leak`，此处唯一一次收回；parser 已销毁，不会再有回调。
+        // SAFETY: `state` 来自 `Box::leak`，此处唯一一次收回；parser 已销毁（或随上下文失效），不会再有回调。
         drop(unsafe { Box::from_raw(self.state.as_ptr()) });
         rc_d3d11::bump_decoder_epoch();
     }

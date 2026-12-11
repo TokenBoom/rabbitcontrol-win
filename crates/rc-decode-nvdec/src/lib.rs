@@ -23,7 +23,11 @@ pub mod output_queue;
 mod probe;
 
 #[cfg(target_os = "windows")]
+mod cuda_util;
+#[cfg(target_os = "windows")]
 mod decoder;
+#[cfg(target_os = "windows")]
+mod frame_copy;
 
 pub use codec::{caps_from_raw, caps_query, codec_to_cuvid, luid_from_bytes, NvdecCaps};
 #[cfg(target_os = "windows")]
