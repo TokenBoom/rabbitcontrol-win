@@ -943,6 +943,7 @@ version = "0.2.16"
 dependencies = [
  "rc-session",
  "rc-types",
+ "rc-win32core",
  "windows 0.58.0",
 ]
 
@@ -960,10 +961,9 @@ name = "rc-daemon"
 version = "0.2.16"
 dependencies = [
  "rc-appcore",
- "rc-input",
- "rc-input-win",
- "rc-platform-win",
- "rc-types",
+ "rc-capture-win",
+ "rc-d3d11",
+ "rc-win32core",
  "serde",
  "serde_json",
  "tracing",
@@ -1114,6 +1114,7 @@ dependencies = [
  "rc-input",
  "rc-types",
  "rc-win32core",
+ "tracing",
  "windows 0.58.0",
 ]
 
