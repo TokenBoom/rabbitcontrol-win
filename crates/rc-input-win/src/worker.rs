@@ -69,7 +69,7 @@ const SCAN_RALT: u16 = 0xE038;
 const SCAN_DELETE_EXT: u16 = 0xE053;
 const SCAN_DELETE_NUMPAD: u16 = 0x0053;
 
-enum WorkerCmd {
+pub(crate) enum WorkerCmd {
     Inject(InputEvent),
     SetScreenBounds {
         origin_x: f64,
