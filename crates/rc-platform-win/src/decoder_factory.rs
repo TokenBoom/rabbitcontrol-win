@@ -42,6 +42,8 @@ impl DecoderBackendKind {
 }
 
 /// 用户解码后端偏好。
+// TODO(D5): Native / Mf 由设置项接线后才会在非测试构建里被构造。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum DecoderPreference {
     /// 自动：原厂在前，MF 兜底。
