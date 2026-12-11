@@ -28,6 +28,7 @@
 #![allow(unsafe_code)] // FFI 边界
 
 pub mod hud;
+mod planar_srv;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -57,7 +58,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain2, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
@@ -464,6 +466,10 @@ pub struct RendererWin {
     swap_size: (u32, u32),
     /// NV12 纹理裸指针到双平面着色器视图的缓存，避免每帧重复创建 COM 对象。
     srv_cache: Vec<(usize, [ID3D11ShaderResourceView; 2])>,
+    /// 本实例已见到的解码器世代；变化时清 `srv_cache`（释放旧环纹理的强引用）。
+    epoch: planar_srv::EpochTracker,
+    /// 过期帧 warn 限频。
+    stale_warn: planar_srv::WarnLimiter,
     #[allow(dead_code)] // 保活上一帧 SRV，防 GPU 引用悬垂
     prev_srvs: Option<[ID3D11ShaderResourceView; 2]>,
     /// 上一帧（成功呈现之后记下）：补丁块到了要用它重画。
@@ -561,6 +567,8 @@ impl RendererWin {
             video_size: (0, 0),
             swap_size,
             srv_cache: Vec::with_capacity(SRV_CACHE_CAP),
+            epoch: planar_srv::EpochTracker::new(rc_d3d11::decoder_epoch()),
+            stale_warn: planar_srv::WarnLimiter::new(std::time::Duration::from_secs(1)),
             prev_srvs: None,
             last_frame: None,
             still: None,
@@ -712,15 +720,32 @@ impl RendererWin {
         ])
     }
 
+    /// 取（或建）帧纹理的 `[Y, UV]` 视图。`Ok(None)` = 过期的分平面帧（同伴已作废），调用方丢弃该帧。
     fn get_or_create_nv12_srvs(
         &mut self,
         raw: usize,
         texture: &ID3D11Texture2D,
-    ) -> Result<[ID3D11ShaderResourceView; 2]> {
+        format: DXGI_FORMAT,
+    ) -> Result<Option<[ID3D11ShaderResourceView; 2]>> {
         if let Some((_, srvs)) = self.srv_cache.iter().find(|(key, _)| *key == raw) {
-            return Ok(srvs.clone());
+            return Ok(Some(srvs.clone()));
         }
-        let srvs = Self::nv12_srvs(&self.device, texture).map_err(|err| {
+        let built = match planar_srv::classify(format, || rc_d3d11::planar_uv_of(raw)) {
+            planar_srv::SrvPlan::Nv12 => Self::nv12_srvs(&self.device, texture),
+            planar_srv::SrvPlan::Planar(uv) => planar_srv::planar_srvs(&self.device, texture, &uv),
+            planar_srv::SrvPlan::Stale => {
+                if self.stale_warn.allow(std::time::Instant::now()) {
+                    tracing::warn!("[render] 分平面帧的 UV 同伴已作废（解码器重建），丢弃该帧");
+                }
+                return Ok(None);
+            }
+            planar_srv::SrvPlan::Unsupported => {
+                return Err(Error::InvalidFrame(format!(
+                    "render-win 不支持的解码纹理格式 {format:?}"
+                )));
+            }
+        };
+        let srvs = built.map_err(|err| {
             tracing::warn!("[render] 创建 NV12 着色器视图失败：{err}");
             mfw(err)
         })?;
@@ -728,7 +753,7 @@ impl RendererWin {
             self.srv_cache.remove(0);
         }
         self.srv_cache.push((raw, srvs.clone()));
-        Ok(srvs)
+        Ok(Some(srvs))
     }
 
     fn active_still(&self) -> Option<&StillLayer> {
@@ -1337,6 +1362,10 @@ impl Renderer for RendererWin {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         let new_size = (desc.Width, desc.Height);
+        // 解码器世代变了：旧环纹理已释放，清缓存解除强引用（last_frame 自持引用，重绘不受影响）
+        if self.epoch.changed(rc_d3d11::decoder_epoch()) {
+            self.srv_cache.clear();
+        }
         if self.video_size != new_size {
             self.srv_cache.clear();
             self.still = None;
@@ -1349,7 +1378,10 @@ impl Renderer for RendererWin {
             }
         }
 
-        let srvs = self.get_or_create_nv12_srvs(raw as usize, texture)?;
+        let Some(srvs) = self.get_or_create_nv12_srvs(raw as usize, texture, desc.Format)? else {
+            // 过期帧：不画、不动 last_frame，屏幕沿用上一帧
+            return Ok(Timestamp(rc_win32core::host_time_us() as u32));
+        };
         let blank = self.blank.clone();
         let composite = self.composite(
             &[srvs[0].clone(), srvs[1].clone(), blank],
