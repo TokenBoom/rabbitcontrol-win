@@ -30,9 +30,11 @@ pub mod wgc;
 
 mod csc;
 mod dirty;
+mod dxgi_recovery;
+mod helper_client;
 
 pub use displays::{
-    display_max_refresh_hz, display_native_resolution, list_main_display_modes,
+    display_info_for, display_max_refresh_hz, display_native_resolution, list_main_display_modes,
     list_online_displays, main_display_backing_resolution, main_display_logical_resolution,
     DisplayModePreset, OnlineDisplay,
 };

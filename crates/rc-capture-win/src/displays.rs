@@ -487,9 +487,65 @@ pub fn open_output(display: u32) -> Result<IDXGIOutput1> {
         .map_err(|e| Error::InvalidConfig(format!("输出不支持 duplication：{e}")))
 }
 
-/// 主显示器当前显示模式的位置与尺寸。
+/// 主显示器当前显示模式的位置与尺寸（锁屏等 `MonitorFromPoint` 失败场景自动回退 `EnumDisplaySettingsW(None, ...)`）。
 fn primary_mode() -> Option<CurrentMode> {
-    current_mode(&primary_device_name()?)
+    if let Some(name) = primary_device_name() {
+        if let Some(mode) = current_mode(&name) {
+            return Some(mode);
+        }
+    }
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let queried = unsafe {
+        EnumDisplaySettingsW(
+            windows::core::PCWSTR::null(),
+            ENUM_CURRENT_SETTINGS,
+            &mut mode,
+        )
+    };
+    if !queried.as_bool() || mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0 {
+        return None;
+    }
+    // SAFETY: `dmPosition` 是 `POINTL`（两个 i32），任何位模式都有效；当前模式一定带位置。
+    let POINTL { x, y } = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
+    Some(CurrentMode {
+        x,
+        y,
+        width: mode.dmPelsWidth,
+        height: mode.dmPelsHeight,
+        refresh_hz: mode.dmDisplayFrequency,
+    })
+}
+
+/// 查询指定显示器的 [`rc_capture::DisplayInfo`]（无需建立 DXGI duplication，锁屏/熄屏冷启动可用）。
+///
+/// `display == 0` 时优先取主显示器当前物理模式（含 `EnumDisplaySettingsW(None, ...)` 兜底）；
+/// 非 0 时按 [`list_online_displays`] 匹配对应显示器 ID，缺失时回退主显示器，均不可用时返回 `Err`。
+pub fn display_info_for(display: u32) -> Result<rc_capture::DisplayInfo> {
+    let resolution = if display == 0 {
+        primary_mode()
+            .map(|m| Resolution::new(m.width, m.height))
+            .ok_or_else(|| Error::InvalidConfig("无法查询主显示器当前分辨率".into()))?
+    } else {
+        let displays = list_online_displays();
+        if let Some(found) = displays.iter().find(|d| d.id == display) {
+            Resolution::new(found.width, found.height)
+        } else if let Some(main_mode) = primary_mode() {
+            Resolution::new(main_mode.width, main_mode.height)
+        } else {
+            return Err(Error::InvalidConfig(format!(
+                "找不到 ID 为 {display} 的显示器且无法读取主屏模式"
+            )));
+        }
+    };
+    Ok(rc_capture::DisplayInfo {
+        id: rc_types::DisplayId(display),
+        resolution,
+        scale: 1.0,
+        hdr: false,
+    })
 }
 
 /// 主显示器物理分辨率。

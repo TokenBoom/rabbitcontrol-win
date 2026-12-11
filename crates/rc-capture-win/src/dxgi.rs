@@ -65,7 +65,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rc_appcore::perf_flags::{CscBackendPref, PerfFlags};
 use rc_capture::{
@@ -81,14 +81,13 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_RESOURCE_MISC_SHARED, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
@@ -100,6 +99,10 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use crate::dirty::{self, Change, RawMove, RawRect};
+use crate::dxgi_recovery::{HelperReturnDebounce, RecoveryAction, RecoveryBackoff};
+use crate::helper_client::{
+    default_arrow_cursor_image, HelperCaptureClient, HelperFrameData, HelperFrameOutcome,
+};
 use crate::DxgiConfig;
 
 /// 重复帧判定阈值：AccumulatedFrames == 0 视为无内容更新。
@@ -153,9 +156,14 @@ pub(crate) fn texture_size(texture: &ID3D11Texture2D) -> (u32, u32) {
     (desc.Width, desc.Height)
 }
 
-/// 当前是否处于「桌面复制不出帧」的状态（锁屏 / UAC 安全桌面 / 显示器熄屏）。
-fn desktop_is_unavailable() -> bool {
-    rc_win32core::screen_is_locked() || rc_win32core::display_is_asleep()
+/// 三态采集源：正常桌面 0 ms 直采 / 锁屏与 UAC 经 Session N 桌面辅助器零拷贝 / 熄屏或便携锁屏挂起。
+enum CaptureSource {
+    /// 正常未锁屏交互桌面（99% 场景）：独立采集设备直采，0.00 ms 额外开销。
+    Direct(DuplicationSource),
+    /// 锁屏 / UAC 安全桌面：经 `desktop-helper` 3 槽只读 NT 共享纹理（或匿名 SHM）零拷贝采集。
+    Helper(HelperCaptureClient),
+    /// 显示器熄屏，或便携无服务模式处于锁屏/UAC：干净挂起等待唤醒或解锁。
+    Suspended,
 }
 
 /// NV12 输出尺寸：协商分辨率不超过桌面尺寸时按协商值缩放，否则输出桌面原尺寸
@@ -276,18 +284,7 @@ impl DuplicationSource {
             desc.ModeDesc.Height,
             display_index
         );
-        let mut query = None;
-        unsafe {
-            device.CreateQuery(
-                &D3D11_QUERY_DESC {
-                    Query: D3D11_QUERY_EVENT,
-                    MiscFlags: 0,
-                },
-                Some(&mut query),
-            )
-        }
-        .map_err(|e| Error::InvalidConfig(format!("创建采集完成查询失败：{e}")))?;
-        let done_query = query.ok_or_else(|| Error::InvalidConfig("采集完成查询未返回".into()))?;
+        let done_query = rc_d3d11::create_event_query(&device).map_err(Error::InvalidConfig)?;
         Ok(Self {
             display,
             device,
@@ -355,9 +352,6 @@ impl DuplicationSource {
                 return Ok(None);
             }
             if code == DXGI_ERROR_ACCESS_LOST {
-                tracing::info!(
-                    "[capture] duplication 访问丢失（锁屏 / 切换桌面 / 显示模式变化），等待重建"
-                );
                 *invalidation = Some(InvalidationReason::AccessLost);
                 return Ok(None);
             }
@@ -383,11 +377,12 @@ impl DuplicationSource {
                 diag.filtered_empty_dirty.fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
             }
-            // 桌面还是中转纹理里那一张；指针的状态照实带回去，画不画由上层定
-            let relay = self
-                .relay
-                .as_ref()
-                .ok_or_else(|| Error::InvalidConfig("中转纹理尚未创建".into()))?;
+            // 桌面还是中转纹理里那一张；若重建后尚未收到过任何桌面帧（relay == None），
+            // 则没有底图可叠加指针，直接跳过等待首帧桌面内容，绝不返回致命错误。
+            let Some(relay) = self.relay.as_ref() else {
+                diag.filtered_empty_dirty.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            };
             return Ok(Some(AcquiredFrame {
                 size: texture_size(&relay.writer),
                 change: Change::Known(Vec::new()),
@@ -395,7 +390,7 @@ impl DuplicationSource {
                 pointer,
             }));
         };
-        self.wait_gpu();
+        self.wait_gpu()?;
         self.frames_served += 1;
         // 显示模式刚变过：这一帧照常交出去（上层随后重建），但元数据对的是另一个尺寸，按全屏算
         let change = if size == (self.desc.ModeDesc.Width, self.desc.ModeDesc.Height) {
@@ -498,21 +493,14 @@ impl DuplicationSource {
         Ok(Some((width, height)))
     }
 
-    /// 等本设备的 GPU 工作做完：中转纹理写完，共享设备那侧才能读。
-    fn wait_gpu(&self) {
+    /// 等本设备的 GPU 工作做完：中转纹理写完，共享设备那侧才能读（复用 `rc_d3d11::wait_gpu_query`）。
+    fn wait_gpu(&self) -> Result<()> {
         unsafe {
             self.context.End(&self.done_query);
             self.context.Flush();
-            let mut spins = 0u32;
-            while self.context.GetData(&self.done_query, None, 0, 0).is_err() {
-                if spins < 50 {
-                    spins += 1;
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(Duration::from_micros(250));
-                }
-            }
         }
+        rc_d3d11::wait_gpu_query(&self.context, &self.done_query, Duration::from_millis(200))
+            .map_err(|e| recoverable(format!("DXGI GPU 写入同步失败：{e}")))
     }
 
     /// 丢弃旧 duplication 重新建立；独立设备不可用时整个源一起重建（幂等，契约 C5）。
@@ -714,13 +702,22 @@ pub(crate) struct Nv12Guard {
 unsafe impl Send for Nv12Guard {}
 unsafe impl Sync for Nv12Guard {}
 
-/// DXGI Desktop Duplication 采集后端。
+/// 指针纹理缓存项（按 `shape_id` 复用，保留热点供辅助器缺省光标回退）。
+type CachedCursorOverlay = (
+    u64,
+    ID3D11VideoProcessorInputView,
+    ID3D11ShaderResourceView,
+    (u32, u32),
+    (i32, i32),
+);
+
+/// DXGI Desktop Duplication 采集后端（支持正常直采 / 锁屏 UAC 桌面辅助器 / 挂起三态无缝切换）。
 pub struct DxgiBackend {
     cfg: DxgiConfig,
     display: DisplayInfo,
     seq: u64,
-    /// 桌面复制源（在独立的采集专用设备上）。
-    source: DuplicationSource,
+    /// 三态采集源（正常直采 / 安全桌面辅助器 / 挂起）。
+    source: CaptureSource,
     bgra_copy: Option<ID3D11Texture2D>,
     /// NV12 帧纹理环（每帧一张，尺寸变化时重建）。
     nv12_ring: Vec<ID3D11Texture2D>,
@@ -728,12 +725,7 @@ pub struct DxgiBackend {
     converter: Option<VideoConverter>,
     shader_converter: Option<crate::csc::ShaderConverter>,
     /// 指针图像的输入视图与着色器视图，按形状标识复用（形状没变就不重传纹理）。
-    overlay: Option<(
-        u64,
-        ID3D11VideoProcessorInputView,
-        ID3D11ShaderResourceView,
-        (u32, u32),
-    )>,
+    overlay: Option<CachedCursorOverlay>,
     /// 上一帧画上去的指针：形状标识 + 盖住的区域（桌面像素坐标）。没画是 `None`。
     drawn: Option<(u64, RawRect)>,
     /// 上一帧的指针叠加（视图和落点）：抓静止快照时照原样再叠一遍，快照才和视频帧一个样。
@@ -746,32 +738,122 @@ pub struct DxgiBackend {
     invalidation: Option<InvalidationReason>,
     /// 上次查询锁屏 / 熄屏状态的主机时钟（微秒），用来节流查询。
     state_checked_at_us: Option<u64>,
-    /// 自上次（重）建 duplication 以来是否还没出过帧（首帧日志用）。
+    /// 自上次（重）建以来是否还没出过帧（首帧日志、静止快照门控与 0 帧防风暴判定共用）。
     awaiting_first_frame: bool,
     /// 最近一帧交出去时报的变化区域（编码输入尺寸的像素坐标），见 [`CaptureBackend::last_dirty_rects`]。
     last_dirty_rects: Vec<Rect>,
     /// 变化区域的链条还连着：上一帧取出来之后成功交出去了，所以这一帧的变化区域接得上。
-    /// 中途有一帧取了没交出去，下一帧的元数据是相对那一帧的，就不能信。
     change_chain_ok: bool,
     /// 采集层无锁诊断计数器（core v0.2.26：供 1 秒帧级对账调试日志读取）。
     diag: Arc<CaptureDiagCounters>,
+    /// 重建退避与重复日志折叠器（彻底消除 250/s 访问丢失日志风暴）。
+    recovery: RecoveryBackoff,
+    /// `Helper → Direct` 300 ms 稳定防抖器（防 UAC/锁屏切换期抖动震荡）。
+    return_debounce: HelperReturnDebounce,
 }
 
 impl DxgiBackend {
-    /// 枚举目标输出并创建 duplication。
-    ///
-    /// 锁屏 / 熄屏状态下 duplication 照样建得出来，只是不出帧：此时不报错，
-    /// 直接进入「挂起待重建」态（返回 `Ok`），避免上层降级到假后端。
+    /// 初始化三态采集后端：
+    /// - 熄屏：进入 `Suspended` + `SessionLocked`（交给 `io_pump` 点亮唤醒）；
+    /// - 锁屏 / UAC：优先连接 Session N `desktop-helper` 立即以真实硬编管线出帧；无服务便携模式回退 `Suspended`；
+    /// - 正常桌面：直接建本进程 `DuplicationSource`（0.00 ms 额外开销）。
     pub fn new(cfg: DxgiConfig) -> Result<Self> {
-        let source = DuplicationSource::new(cfg.display)?;
-        let desc = source.desc();
-        let display = DisplayInfo {
-            id: DisplayId(cfg.display),
-            resolution: Resolution::new(desc.ModeDesc.Width, desc.ModeDesc.Height),
-            scale: 1.0,
-            hdr: false,
+        let (source, display, invalidation) = if rc_win32core::display_is_asleep() {
+            let info = crate::displays::display_info_for(cfg.display).unwrap_or(DisplayInfo {
+                id: DisplayId(cfg.display),
+                resolution: Resolution::new(1920, 1080),
+                scale: 1.0,
+                hdr: false,
+            });
+            tracing::info!("[capture] 初始检测到显示器熄屏：进入挂起态等待亮屏唤醒");
+            (
+                CaptureSource::Suspended,
+                info,
+                Some(InvalidationReason::SessionLocked),
+            )
+        } else if rc_win32core::is_secure_desktop_or_locked() {
+            match HelperCaptureClient::connect(cfg.display, cfg.shows_cursor) {
+                Ok(helper) => {
+                    let info = DisplayInfo {
+                        id: DisplayId(cfg.display),
+                        resolution: Resolution::new(helper.width(), helper.height()),
+                        scale: 1.0,
+                        hdr: false,
+                    };
+                    tracing::info!(
+                        "[capture] 锁屏/安全桌面冷启动：已接入 desktop-helper（{}x{}）",
+                        helper.width(),
+                        helper.height()
+                    );
+                    (CaptureSource::Helper(helper), info, None)
+                }
+                Err(err) => {
+                    let info =
+                        crate::displays::display_info_for(cfg.display).unwrap_or(DisplayInfo {
+                            id: DisplayId(cfg.display),
+                            resolution: Resolution::new(1920, 1080),
+                            scale: 1.0,
+                            hdr: false,
+                        });
+                    tracing::info!(
+                        "[capture] 锁屏/安全桌面且 desktop-helper 不可达（便携模式）：挂起待解锁（{err}）"
+                    );
+                    (
+                        CaptureSource::Suspended,
+                        info,
+                        Some(InvalidationReason::SessionLocked),
+                    )
+                }
+            }
+        } else {
+            match DuplicationSource::new(cfg.display) {
+                Ok(src) => {
+                    let desc = src.desc();
+                    let info = DisplayInfo {
+                        id: DisplayId(cfg.display),
+                        resolution: Resolution::new(desc.ModeDesc.Width, desc.ModeDesc.Height),
+                        scale: 1.0,
+                        hdr: false,
+                    };
+                    (CaptureSource::Direct(src), info, None)
+                }
+                Err(_)
+                    if rc_win32core::desktop::input_desktop_is_not_default()
+                        || rc_win32core::is_secure_desktop_or_locked() =>
+                {
+                    // 启动瞬间恰好切入锁屏/UAC（绕过 50 ms 微缓存实时复检）：自动切换 Helper 或便携挂起，绝不降级假后端
+                    match HelperCaptureClient::connect(cfg.display, cfg.shows_cursor) {
+                        Ok(helper) => {
+                            let info = DisplayInfo {
+                                id: DisplayId(cfg.display),
+                                resolution: Resolution::new(helper.width(), helper.height()),
+                                scale: 1.0,
+                                hdr: false,
+                            };
+                            (CaptureSource::Helper(helper), info, None)
+                        }
+                        Err(_) => {
+                            let info = crate::displays::display_info_for(cfg.display).unwrap_or(
+                                DisplayInfo {
+                                    id: DisplayId(cfg.display),
+                                    resolution: Resolution::new(1920, 1080),
+                                    scale: 1.0,
+                                    hdr: false,
+                                },
+                            );
+                            (
+                                CaptureSource::Suspended,
+                                info,
+                                Some(InvalidationReason::SessionLocked),
+                            )
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         };
-        let mut backend = Self {
+
+        Ok(Self {
             cfg,
             display,
             seq: 0,
@@ -786,15 +868,15 @@ impl DxgiBackend {
             last_overlay: None,
             still: Arc::new(StillSnapshot::default()),
             still_textures: None,
-            invalidation: None,
+            invalidation,
             state_checked_at_us: None,
             awaiting_first_frame: true,
             last_dirty_rects: Vec::new(),
             change_chain_ok: false,
             diag: Arc::new(CaptureDiagCounters::default()),
-        };
-        backend.refresh_suspension();
-        Ok(backend)
+            recovery: RecoveryBackoff::new(),
+            return_debounce: HelperReturnDebounce::new(),
+        })
     }
 
     /// 丢弃全部帧相关的 GPU 资源（duplication 重建 / 尺寸变化时调用）。
@@ -911,19 +993,12 @@ impl DxgiBackend {
         Ok(())
     }
 
-    /// 共享设备上：中转纹理 → 自有 BGRA 纹理 → NV12 帧纹理环的下一张（硬件转换 + 缩放）。
-    /// 要画指针的话，转换时把它当第二路输入叠在上面（在色彩转换之前，和桌面像素走同一条
-    /// 量化 / 缩放的路）。
-    fn convert_to_nv12(
+    /// 共享设备上：将已经写入 `self.bgra_copy` 的桌面帧（加上可选指针）转换并缩放至下一张 NV12 帧纹理。
+    fn convert_bgra_to_nv12(
         &mut self,
-        relay: ID3D11Texture2D,
-        width: u32,
-        height: u32,
         overlay: Option<&PointerOverlay>,
     ) -> Result<ID3D11Texture2D> {
-        self.ensure_pools(width, height)?;
-        let (Some(converter), Some(bgra)) = (self.converter.as_ref(), self.bgra_copy.as_ref())
-        else {
+        let Some(converter) = self.converter.as_ref() else {
             return Err(Error::InvalidConfig("视频处理器缺失".into()));
         };
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
@@ -935,7 +1010,6 @@ impl DxgiBackend {
         let Some(nv12) = self.nv12_ring.get(index) else {
             return Err(Error::InvalidConfig("NV12 帧纹理环缺失".into()));
         };
-        copy_resource(&relay, bgra)?;
         if let Some(sc) = self.shader_converter.as_ref() {
             let ptr = overlay.map(|o| crate::csc::ShaderPointer {
                 srv: &o.srv,
@@ -960,57 +1034,97 @@ impl DxgiBackend {
         Ok(nv12.clone())
     }
 
-    /// 这一帧要画的指针：指针可见、读得出系统光标、并且有露在桌面里的部分。其余情况 `None`。
-    ///
-    /// 形状变了才重传纹理（指针的形状远比位置少变）。`frame` 是桌面尺寸、`output` 是编码输入
-    /// 尺寸，都是像素。
+    /// 这一帧要画的指针：
+    /// - `explicit_image` 为 `Some`（辅助器新上报形状）或 `Direct` 态读取系统光标；
+    /// - `allow_fallback == true`（`Helper` 态）时，若无新形状优先复用缓存 `self.overlay`，
+    ///   缓存亦为空时回退内置 16×16 默认箭头，确保锁屏/UAC 指针永不隐身。
     fn pointer_overlay(
         &mut self,
         pointer: PointerSample,
         frame: (u32, u32),
         output: (u32, u32),
+        explicit_image: Option<rc_win32core::cursor::CursorImage>,
+        allow_fallback: bool,
     ) -> Result<Option<PointerOverlay>> {
+        // Helper 态先消费并缓存随帧下发的光标形状，即使本帧 pointer.visible == false 也不丢弃，
+        // 避免与辅助器侧 last_cursor_shape_id 去重状态永久失步。
+        if allow_fallback {
+            if let Some(image) = explicit_image {
+                let shape_id = image.shape_id();
+                let hotspot = (image.hotspot_x, image.hotspot_y);
+                let already_cached =
+                    matches!(&self.overlay, Some((known, ..)) if *known == shape_id);
+                if !already_cached {
+                    let converter = self
+                        .converter
+                        .as_ref()
+                        .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
+                    let (view, srv) = upload_pointer(converter, &image)?;
+                    self.overlay =
+                        Some((shape_id, view, srv, (image.width, image.height), hotspot));
+                }
+            }
+        }
         if !pointer.visible {
             return Ok(None);
         }
-        let Some(cursor) = rc_win32core::cursor::current_cursor() else {
-            // 读不到（安全桌面上会这样）：这一帧不画，不当作出错
-            return Ok(None);
+
+        let (shape_id, view, srv, cursor_size, hotspot) = if allow_fallback {
+            if let Some((shape_id, view, srv, size, hotspot)) = &self.overlay {
+                (*shape_id, view.clone(), srv.clone(), *size, *hotspot)
+            } else {
+                let fallback = default_arrow_cursor_image();
+                let shape_id = fallback.shape_id();
+                let hotspot = (fallback.hotspot_x, fallback.hotspot_y);
+                let converter = self
+                    .converter
+                    .as_ref()
+                    .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
+                let (view, srv) = upload_pointer(converter, &fallback)?;
+                let size = (fallback.width, fallback.height);
+                self.overlay = Some((shape_id, view.clone(), srv.clone(), size, hotspot));
+                (shape_id, view, srv, size, hotspot)
+            }
+        } else {
+            let Some(cursor) = rc_win32core::cursor::current_cursor() else {
+                return Ok(None);
+            };
+            let Some(image) = cursor.image else {
+                return Ok(None);
+            };
+            let shape_id = image.shape_id();
+            let hotspot = (image.hotspot_x, image.hotspot_y);
+            match &self.overlay {
+                Some((known, view, srv, size, _)) if *known == shape_id => {
+                    (shape_id, view.clone(), srv.clone(), *size, hotspot)
+                }
+                _ => {
+                    let converter = self
+                        .converter
+                        .as_ref()
+                        .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
+                    let (view, srv) = upload_pointer(converter, &image)?;
+                    let size = (image.width, image.height);
+                    self.overlay = Some((shape_id, view.clone(), srv.clone(), size, hotspot));
+                    (shape_id, view, srv, size, hotspot)
+                }
+            }
         };
-        let Some(image) = cursor.image else {
-            return Ok(None);
-        };
+
         let Some(placement) = pointer_placement(
-            (image.width as i32, image.height as i32),
-            (image.hotspot_x, image.hotspot_y),
+            (cursor_size.0 as i32, cursor_size.1 as i32),
+            hotspot,
             (pointer.x, pointer.y),
             (frame.0 as i32, frame.1 as i32),
             (output.0 as i32, output.1 as i32),
         ) else {
             return Ok(None);
         };
-        let shape_id = image.shape_id();
-        let (view, srv, cursor_size) = match &self.overlay {
-            Some((known, view, srv, size)) if *known == shape_id => {
-                (view.clone(), srv.clone(), *size)
-            }
-            _ => {
-                let converter = self
-                    .converter
-                    .as_ref()
-                    .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
-                let (view, srv) = upload_pointer(converter, &image)?;
-                let size = (image.width, image.height);
-                self.overlay = Some((shape_id, view.clone(), srv.clone(), size));
-                (view, srv, size)
-            }
-        };
-        // 盖住的区域：桌面坐标，裁到桌面内（报变化区域用）
         let rect = RawRect {
-            left: (pointer.x - image.hotspot_x).max(0),
-            top: (pointer.y - image.hotspot_y).max(0),
-            right: (pointer.x - image.hotspot_x + image.width as i32).min(frame.0 as i32),
-            bottom: (pointer.y - image.hotspot_y + image.height as i32).min(frame.1 as i32),
+            left: (pointer.x - hotspot.0).max(0),
+            top: (pointer.y - hotspot.1).max(0),
+            right: (pointer.x - hotspot.0 + cursor_size.0 as i32).min(frame.0 as i32),
+            bottom: (pointer.y - hotspot.1 + cursor_size.1 as i32).min(frame.1 as i32),
         };
         Ok(Some(PointerOverlay {
             view,
@@ -1022,19 +1136,20 @@ impl DxgiBackend {
         }))
     }
 
-    /// 有静止快照的请求就抓一张（每次取帧之后都调：屏幕静止时采集线程照样在轮询）。
+    /// 有静止快照的请求就抓一张（三态统一直接读取已落盘的 `self.bgra_copy`，无自拷贝且受首帧门控）。
     fn serve_still_snapshot(&mut self) -> Result<()> {
         if !self.still.requested.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
-        // 挂起 / 还没出过帧：没有画面可抓。让 core 过 100 ms 再来
-        if self.invalidation.is_some() || self.converter.is_none() {
+        // 挂起 / 资源未就绪 / 重建后尚未出过首帧：没有有效画面可抓，让 core 100 ms 后重试
+        if self.invalidation.is_some()
+            || self.converter.is_none()
+            || self.awaiting_first_frame
+            || self.bgra_copy.is_none()
+        {
             return Ok(());
         }
-        let Some(relay) = self.source.relay.as_ref().map(|relay| relay.reader.clone()) else {
-            return Ok(());
-        };
-        match self.read_still_snapshot(&relay) {
+        match self.read_still_snapshot_from_bgra() {
             Ok(frame) => {
                 *self
                     .still
@@ -1048,29 +1163,21 @@ impl DxgiBackend {
         Ok(())
     }
 
-    /// 抓一张静止快照：中转纹理里的桌面（加上和上一帧一样的指针）经视频处理器缩到编码输入
-    /// 尺寸、输出成 BGRA，再读回内存。
-    ///
-    /// 和视频帧走**同一个视频处理器、同样的缩放**：补丁块的像素网格才和视频帧严格对齐
-    /// （core 要求快照和流的尺寸一致；换一个缩放器，块的四边就会和视频错位）。直接取转换成
-    /// NV12 之前的桌面，所以是 RGB 的原图，没有色度抽样和量化的损失。
-    fn read_still_snapshot(&mut self, relay: &ID3D11Texture2D) -> Result<CpuFrame> {
-        let (width, height) = texture_size(relay);
+    /// 直接以 `self.bgra_copy`（已绑定为 `converter.input_view`）作为输入，缩放到编码输入尺寸读回 BGRA。
+    fn read_still_snapshot_from_bgra(&mut self) -> Result<CpuFrame> {
+        let Some(bgra) = self.bgra_copy.as_ref() else {
+            return Err(Error::InvalidConfig("BGRA 拷贝纹理缺失".into()));
+        };
+        let (width, height) = texture_size(bgra);
         let (out_width, out_height) = output_size(self.cfg.resolution, width, height);
-        self.ensure_pools(width, height)?;
         self.ensure_still_textures(out_width, out_height)?;
-        let (Some(converter), Some(bgra), Some(still)) = (
-            self.converter.as_ref(),
-            self.bgra_copy.as_ref(),
-            self.still_textures.as_ref(),
-        ) else {
+        let (Some(converter), Some(still)) =
+            (self.converter.as_ref(), self.still_textures.as_ref())
+        else {
             return Err(Error::InvalidConfig("抓静止快照的资源没建齐".into()));
         };
-        copy_resource(relay, bgra)?;
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
         let readback = unsafe {
-            // 视频帧那一路输出的是 BT.709 有限范围的 NV12；这里要全范围的 RGB。色彩空间是
-            // 视频处理器上的状态，换过去、转完立刻换回来，下一帧视频不受影响
             converter.context.VideoProcessorSetOutputColorSpace1(
                 &converter.processor,
                 DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -1137,11 +1244,10 @@ impl DxgiBackend {
         Ok(())
     }
 
-    /// 节流查询锁屏 / 熄屏状态，进入挂起。
-    ///
-    /// 只置位不清零：清零统一发生在 `rebuild` 成功之后，这样失效在重建前持续上报
-    /// （采集契约），管线也知道该等谁来恢复。
-    fn refresh_suspension(&mut self) {
+    /// 节流检查显示器熄屏与锁屏/安全桌面切换：
+    /// - 显示器熄屏：任意状态下置 `SessionLocked`（触发上层 `mid_session_wake` 亮屏唤醒）；
+    /// - `Direct` 态下检测到锁屏/UAC：置 `AccessLost`（经 `HostPipeline` 0 ms `rebuild()` 无缝切 `Helper` + 强制 IDR）。
+    fn refresh_state_transition(&mut self) {
         if self.invalidation.is_some() {
             return;
         }
@@ -1153,10 +1259,114 @@ impl DxgiBackend {
             return;
         }
         self.state_checked_at_us = Some(now);
-        if desktop_is_unavailable() {
-            tracing::info!("[capture] 锁屏或显示器熄屏：采集挂起（解锁 / 亮屏后自动恢复）");
+        if rc_win32core::display_is_asleep() {
+            tracing::info!("[capture] 显示器熄屏：采集挂起并通知上层亮屏唤醒");
             self.invalidation = Some(InvalidationReason::SessionLocked);
+            return;
         }
+        if matches!(self.source, CaptureSource::Direct(_))
+            && rc_win32core::is_secure_desktop_or_locked()
+        {
+            tracing::info!("[capture] 检测到锁屏/UAC 安全桌面：触发 0 ms 重建切入 desktop-helper");
+            self.invalidation = Some(InvalidationReason::AccessLost);
+        }
+    }
+
+    /// 标记本次失效为 `AccessLost`（若重建后尚未交付首帧，同步通知退避器防风暴并折叠日志）。
+    fn mark_access_lost(&mut self, log_key: &str, message: &str) {
+        if self.awaiting_first_frame {
+            self.recovery.mark_zero_frame_loss();
+        }
+        if let Some(folded) = self.recovery.should_log(log_key, Instant::now()) {
+            if folded > 0 {
+                tracing::info!("[capture] {message}（此前 5 秒已折叠 {folded} 次同类事件）");
+            } else {
+                tracing::info!("[capture] {message}");
+            }
+        }
+        self.invalidation = Some(InvalidationReason::AccessLost);
+    }
+
+    /// 统一完成指针叠加、BGRA → NV12 转换、脏区缩放与 `CapturedFrame` 封装（`Direct` 与 `Helper` 共用）。
+    #[allow(clippy::too_many_arguments)]
+    fn finish_frame_from_bgra(
+        &mut self,
+        width: u32,
+        height: u32,
+        change: Change,
+        desktop_updated: bool,
+        pointer: PointerSample,
+        explicit_cursor: Option<rc_win32core::cursor::CursorImage>,
+        allow_cursor_fallback: bool,
+        change_chain_ok: bool,
+    ) -> Result<Option<CapturedFrame>> {
+        let (out_width, out_height) = output_size(self.cfg.resolution, width, height);
+        let overlay = if self.cfg.shows_cursor {
+            self.pointer_overlay(
+                pointer,
+                (width, height),
+                (out_width, out_height),
+                explicit_cursor,
+                allow_cursor_fallback,
+            )?
+        } else {
+            None
+        };
+        let now_drawn = overlay
+            .as_ref()
+            .map(|overlay| (overlay.shape_id, overlay.rect));
+        if !desktop_updated && now_drawn == self.drawn {
+            self.diag
+                .filtered_empty_dirty
+                .fetch_add(1, Ordering::Relaxed);
+            self.change_chain_ok = change_chain_ok;
+            self.serve_still_snapshot()?;
+            return Ok(None);
+        }
+        let mut change = if change_chain_ok {
+            change
+        } else {
+            Change::Unknown
+        };
+        if let Change::Known(rects) = &mut change {
+            for (_, rect) in self.drawn.into_iter().chain(now_drawn) {
+                if let Some(rect) = rect.to_rect((width, height)) {
+                    rects.push(rect);
+                }
+            }
+        }
+        let nv12 = self.convert_bgra_to_nv12(overlay.as_ref())?;
+        self.drawn = now_drawn;
+        self.last_overlay = overlay;
+        self.seq += 1;
+        if self.awaiting_first_frame {
+            self.awaiting_first_frame = false;
+            let mode = match &self.source {
+                CaptureSource::Direct(_) => "Direct",
+                CaptureSource::Helper(_) => "Helper",
+                CaptureSource::Suspended => "Suspended",
+            };
+            tracing::info!(
+                "[capture] 首帧[{mode}] {width}x{height} → 编码输入 {out_width}x{out_height}"
+            );
+        }
+        self.recovery.record_frame_delivered();
+        let change = dirty::to_output(&change, (width, height), (out_width, out_height));
+        self.last_dirty_rects.clear();
+        self.last_dirty_rects.extend_from_slice(change.rects());
+        self.change_chain_ok = true;
+        let now_us = rc_win32core::host_time_us();
+        let origin = self.cfg.origin_us.unwrap_or(0);
+        let ts = now_us.saturating_sub(origin.min(now_us)) as u32;
+        self.diag.delivered_frames.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(CapturedFrame {
+            texture: FrameTexture::D3D11(Interface::as_raw(&nv12)),
+            timestamp: rc_types::Timestamp(ts),
+            dirty: change.frame_dirty(),
+            seq: rc_types::CaptureSeq(self.seq),
+            is_repeat: false,
+            resource_guard: Some(Arc::new(Nv12Guard { _texture: nv12 })),
+        }))
     }
 }
 
@@ -1297,108 +1507,164 @@ const POINTER_STREAM: u32 = 1;
 
 impl CaptureBackend for DxgiBackend {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<CapturedFrame>> {
-        self.refresh_suspension();
+        self.refresh_state_transition();
         if self.invalidation.is_some() {
             return Ok(None);
         }
-        let mut access_lost = None;
-        let acquired = self.source.acquire_into_relay(
-            timeout,
-            &mut access_lost,
-            self.cfg.shows_cursor,
-            &self.diag,
-        );
-        if let Some(reason) = access_lost {
-            self.invalidation = Some(reason);
-        }
-        let Some(AcquiredFrame {
-            size: (width, height),
-            change,
-            desktop_updated,
-            pointer,
-        }) = acquired?
-        else {
-            // 屏幕静止时的常态：顺手看看有没有静止快照的请求
-            self.serve_still_snapshot()?;
-            return Ok(None);
-        };
-        // 这一帧已经从 duplication 取出来了：成功交出去之前先当链条断了
-        let change_chain_ok = self.change_chain_ok;
-        self.change_chain_ok = false;
-        let relay = self.source.relay_reader()?;
 
-        // 分辨率变化：这一帧照常交出去，下一次采集前上层 rebuild
-        let desktop = self.source.desc();
-        if desktop_updated && (width != desktop.ModeDesc.Width || height != desktop.ModeDesc.Height)
-        {
-            tracing::info!("[capture] 显示分辨率变化 → {width}x{height}，等待重建");
-            self.invalidation = Some(InvalidationReason::ResolutionChanged);
-        }
-        // 桌面变了：抓好还没取走的静止快照是旧画面的，作废
-        if desktop_updated {
-            self.still.discard();
-        }
-
-        self.ensure_pools(width, height)?;
-        let (out_width, out_height) = output_size(self.cfg.resolution, width, height);
-        // 要画指针的话，这一帧画成什么样；不画就是什么都没画
-        let overlay = if self.cfg.shows_cursor {
-            self.pointer_overlay(pointer, (width, height), (out_width, out_height))?
-        } else {
-            None
-        };
-        let now_drawn = overlay
-            .as_ref()
-            .map(|overlay| (overlay.shape_id, overlay.rect));
-        // 桌面没动、指针也没变样：这一帧和上一帧一个像素都不差，不交（铁律 2）。指针帧不交
-        // 不算断链——下一帧桌面的元数据对的是上一个桌面帧，和它无关
-        if !desktop_updated && now_drawn == self.drawn {
-            self.diag
-                .filtered_empty_dirty
-                .fetch_add(1, Ordering::Relaxed);
-            self.change_chain_ok = change_chain_ok;
-            self.serve_still_snapshot()?;
-            return Ok(None);
-        }
-        // 变化区域：桌面自己变的，加上指针挪走的和挪到的两块。上一帧没交出去的话桌面的
-        // 元数据接不上，按全屏算
-        let mut change = if change_chain_ok {
-            change
-        } else {
-            Change::Unknown
-        };
-        if let Change::Known(rects) = &mut change {
-            for (_, rect) in self.drawn.into_iter().chain(now_drawn) {
-                if let Some(rect) = rect.to_rect((width, height)) {
-                    rects.push(rect);
+        match &mut self.source {
+            CaptureSource::Suspended => {
+                self.invalidation = Some(InvalidationReason::SessionLocked);
+                Ok(None)
+            }
+            CaptureSource::Direct(source) => {
+                let mut access_lost = None;
+                let acquired = source.acquire_into_relay(
+                    timeout,
+                    &mut access_lost,
+                    self.cfg.shows_cursor,
+                    &self.diag,
+                );
+                if access_lost.is_some() {
+                    self.mark_access_lost(
+                        "direct_access_lost",
+                        "duplication 访问丢失（锁屏 / 切换桌面 / 显示模式变化），等待重建",
+                    );
+                }
+                let Some(AcquiredFrame {
+                    size: (width, height),
+                    change,
+                    desktop_updated,
+                    pointer,
+                }) = acquired?
+                else {
+                    self.serve_still_snapshot()?;
+                    return Ok(None);
+                };
+                let change_chain_ok = self.change_chain_ok;
+                self.change_chain_ok = false;
+                let (relay, desktop) = match &self.source {
+                    CaptureSource::Direct(s) => (s.relay_reader()?, s.desc()),
+                    _ => return Ok(None),
+                };
+                if desktop_updated
+                    && (width != desktop.ModeDesc.Width || height != desktop.ModeDesc.Height)
+                {
+                    tracing::info!("[capture] 显示分辨率变化 → {width}x{height}，等待重建");
+                    self.invalidation = Some(InvalidationReason::ResolutionChanged);
+                }
+                if desktop_updated {
+                    self.still.discard();
+                }
+                self.ensure_pools(width, height)?;
+                let Some(bgra) = self.bgra_copy.as_ref() else {
+                    return Err(Error::InvalidConfig("BGRA 拷贝纹理缺失".into()));
+                };
+                copy_resource(&relay, bgra)?;
+                self.finish_frame_from_bgra(
+                    width,
+                    height,
+                    change,
+                    desktop_updated,
+                    pointer,
+                    None,
+                    false,
+                    change_chain_ok,
+                )
+            }
+            CaptureSource::Helper(_) => {
+                let (surf_w, surf_h) = match &self.source {
+                    CaptureSource::Helper(h) => (h.width(), h.height()),
+                    _ => return Ok(None),
+                };
+                self.ensure_pools(surf_w, surf_h)?;
+                let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+                let Some(bgra) = self.bgra_copy.as_ref() else {
+                    return Err(Error::InvalidConfig("BGRA 拷贝纹理缺失".into()));
+                };
+                let outcome = match &mut self.source {
+                    CaptureSource::Helper(h) => h.acquire_into_bgra(timeout, bgra, &shared),
+                    _ => return Ok(None),
+                };
+                let outcome = match outcome {
+                    Ok(o) => o,
+                    Err(err) => {
+                        self.mark_access_lost(
+                            "helper_ipc_error",
+                            &format!("desktop-helper 采帧异常，触发重建：{err}"),
+                        );
+                        return Ok(None);
+                    }
+                };
+                match outcome {
+                    HelperFrameOutcome::Timeout { desktop_is_default } => {
+                        if self.return_debounce.observe(
+                            desktop_is_default,
+                            rc_win32core::is_secure_desktop_or_locked(),
+                            Instant::now(),
+                        ) {
+                            tracing::info!(
+                                "[capture] 普通 Default 桌面已稳定 ≥ 300 ms：触发 0 ms 重建切回 Direct 直采"
+                            );
+                            self.invalidation = Some(InvalidationReason::AccessLost);
+                            return Ok(None);
+                        }
+                        self.serve_still_snapshot()?;
+                        Ok(None)
+                    }
+                    HelperFrameOutcome::AccessLost => {
+                        self.mark_access_lost(
+                            "helper_access_lost",
+                            "desktop-helper 报告桌面切换或访问丢失，等待重建",
+                        );
+                        Ok(None)
+                    }
+                    HelperFrameOutcome::Frame(HelperFrameData {
+                        width,
+                        height,
+                        desktop_updated,
+                        pointer_visible,
+                        pointer_x,
+                        pointer_y,
+                        cursor_shape,
+                        desktop_is_default,
+                        change,
+                    }) => {
+                        self.diag.callbacks_total.fetch_add(1, Ordering::Relaxed);
+                        if self.return_debounce.observe(
+                            desktop_is_default,
+                            rc_win32core::is_secure_desktop_or_locked(),
+                            Instant::now(),
+                        ) {
+                            tracing::info!(
+                                "[capture] 普通 Default 桌面已稳定 ≥ 300 ms：交出本帧后切回 Direct 直采"
+                            );
+                            self.invalidation = Some(InvalidationReason::AccessLost);
+                        }
+                        if desktop_updated {
+                            self.still.discard();
+                        }
+                        let change_chain_ok = self.change_chain_ok;
+                        self.change_chain_ok = false;
+                        let pointer = PointerSample {
+                            visible: pointer_visible,
+                            x: pointer_x,
+                            y: pointer_y,
+                        };
+                        self.finish_frame_from_bgra(
+                            width,
+                            height,
+                            change,
+                            desktop_updated,
+                            pointer,
+                            cursor_shape,
+                            true,
+                            change_chain_ok,
+                        )
+                    }
                 }
             }
         }
-        let nv12 = self.convert_to_nv12(relay, width, height, overlay.as_ref())?;
-        self.drawn = now_drawn;
-        self.last_overlay = overlay;
-        self.seq += 1;
-        if self.awaiting_first_frame {
-            self.awaiting_first_frame = false;
-            tracing::info!("[capture] 首帧 {width}x{height} → 编码输入 {out_width}x{out_height}");
-        }
-        // 变化区域换算到编码输入尺寸。
-        let change = dirty::to_output(&change, (width, height), (out_width, out_height));
-        self.last_dirty_rects.clear();
-        self.last_dirty_rects.extend_from_slice(change.rects());
-        self.change_chain_ok = true;
-        let now_us = rc_win32core::host_time_us();
-        let origin = self.cfg.origin_us.unwrap_or(0);
-        let ts = now_us.saturating_sub(origin.min(now_us)) as u32;
-        self.diag.delivered_frames.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(CapturedFrame {
-            texture: FrameTexture::D3D11(Interface::as_raw(&nv12)),
-            timestamp: rc_types::Timestamp(ts),
-            dirty: change.frame_dirty(),
-            seq: rc_types::CaptureSeq(self.seq),
-            is_repeat: false,
-            resource_guard: Some(Arc::new(Nv12Guard { _texture: nv12 })),
-        }))
     }
 
     fn poll_invalidation(&mut self) -> Option<InvalidationReason> {
@@ -1406,28 +1672,126 @@ impl CaptureBackend for DxgiBackend {
     }
 
     fn rebuild(&mut self) -> Result<()> {
-        // 锁屏 / 熄屏还没解除：重建了也不出帧。返回可恢复错误，管线退避约 500ms 后重试。
-        if desktop_is_unavailable() {
-            self.invalidation = Some(InvalidationReason::SessionLocked);
-            return Err(InvalidationReason::SessionLocked
-                .to_capture_error("锁屏或显示器熄屏，采集挂起待恢复"));
-        }
         let resuming = self.invalidation == Some(InvalidationReason::SessionLocked);
+        self.return_debounce.reset();
         self.drop_frame_resources();
         self.forget_changes();
-        self.invalidation = None;
-        if let Err(err) = self.source.rebuild() {
-            // 重建失败：失效持续上报，管线按退避重试
-            self.invalidation = Some(InvalidationReason::AccessLost);
-            return Err(err);
+
+        // 防 250/s 风暴：连续 0 帧失败先短睡退避（≤ 300 ms），超 2 次直接交还 HostPipeline 500 ms 可取消退避
+        match self.recovery.on_rebuild_enter() {
+            RecoveryAction::Immediate => {}
+            RecoveryAction::SleepThenRetry(delay) => std::thread::sleep(delay),
+            RecoveryAction::HandoverToPipeline => {
+                self.source = CaptureSource::Suspended;
+                self.invalidation = Some(InvalidationReason::AccessLost);
+                return Err(recoverable("DXGI 连续 0 帧访问丢失，交由采集管线退避重试"));
+            }
         }
-        let desc = self.source.desc();
-        self.display.resolution = Resolution::new(desc.ModeDesc.Width, desc.ModeDesc.Height);
-        self.awaiting_first_frame = true;
-        if resuming {
-            tracing::info!("[capture] 采集恢复：duplication 已重建");
+
+        // 1. 显示器熄屏：先释放旧源，保持 SessionLocked 触发上层亮屏唤醒
+        if rc_win32core::display_is_asleep() {
+            self.source = CaptureSource::Suspended;
+            self.invalidation = Some(InvalidationReason::SessionLocked);
+            return Err(InvalidationReason::SessionLocked
+                .to_capture_error("显示器熄屏，采集挂起待亮屏唤醒"));
         }
-        Ok(())
+
+        // 2. 锁屏 / UAC 安全桌面：优先接入 Session N desktop-helper；无服务便携模式进入 SessionLocked 挂起
+        if rc_win32core::is_secure_desktop_or_locked() {
+            self.source = CaptureSource::Suspended;
+            match HelperCaptureClient::connect(self.cfg.display, self.cfg.shows_cursor) {
+                Ok(helper) => {
+                    self.display.resolution = Resolution::new(helper.width(), helper.height());
+                    tracing::info!(
+                        "[capture] 已切入 desktop-helper 采集（{}x{}）",
+                        helper.width(),
+                        helper.height()
+                    );
+                    self.source = CaptureSource::Helper(helper);
+                    self.invalidation = None;
+                    self.awaiting_first_frame = true;
+                    return Ok(());
+                }
+                Err(err) => {
+                    if let Some(folded) = self
+                        .recovery
+                        .should_log("helper_unavailable", Instant::now())
+                    {
+                        tracing::info!(
+                            "[capture] 锁屏/UAC 且 desktop-helper 不可达（便携模式挂起，此前折叠 {folded} 次）：{err}"
+                        );
+                    }
+                    self.invalidation = Some(InvalidationReason::SessionLocked);
+                    return Err(InvalidationReason::SessionLocked
+                        .to_capture_error(format!("锁屏/安全桌面且辅助器不可达：{err}")));
+                }
+            }
+        }
+
+        // 3. 正常未锁屏桌面：若原在 Direct 态则就地复用隔离设备重建，否则释放 Helper 并新建 Direct 源
+        let existing_direct = match std::mem::replace(&mut self.source, CaptureSource::Suspended) {
+            CaptureSource::Direct(src) => Some(src),
+            CaptureSource::Helper(_) | CaptureSource::Suspended => None,
+        };
+        let rebuilt = match existing_direct {
+            Some(mut src) => match src.rebuild() {
+                Ok(()) => Ok(src),
+                Err(err) => Err(err),
+            },
+            None => DuplicationSource::new(self.cfg.display),
+        };
+        match rebuilt {
+            Ok(src) => {
+                let desc = src.desc();
+                self.display.resolution =
+                    Resolution::new(desc.ModeDesc.Width, desc.ModeDesc.Height);
+                self.source = CaptureSource::Direct(src);
+                self.invalidation = None;
+                self.awaiting_first_frame = true;
+                if resuming {
+                    tracing::info!("[capture] 采集恢复：已切回 Direct duplication");
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // 竞态兜底（绕过 50 ms 微缓存实时复检）：若在 Direct 重建瞬间恰好锁屏/弹 UAC，立刻尝试接入 Helper
+                if rc_win32core::desktop::input_desktop_is_not_default()
+                    || rc_win32core::is_secure_desktop_or_locked()
+                {
+                    if let Ok(helper) =
+                        HelperCaptureClient::connect(self.cfg.display, self.cfg.shows_cursor)
+                    {
+                        self.display.resolution = Resolution::new(helper.width(), helper.height());
+                        self.source = CaptureSource::Helper(helper);
+                        self.invalidation = None;
+                        self.awaiting_first_frame = true;
+                        return Ok(());
+                    }
+                    self.invalidation = Some(InvalidationReason::SessionLocked);
+                    return Err(InvalidationReason::SessionLocked
+                        .to_capture_error("锁屏/安全桌面，采集挂起待恢复"));
+                }
+                let failures = self.recovery.on_rebuild_error();
+                if let Some(folded) = self
+                    .recovery
+                    .should_log("direct_rebuild_err", Instant::now())
+                {
+                    if folded > 0 {
+                        tracing::warn!(
+                            "[capture] Direct duplication 重建失败（连续第 {failures} 次，此前折叠 {folded} 次，交由管线退避重试）：{err}"
+                        );
+                    } else {
+                        tracing::warn!(
+                            "[capture] Direct duplication 重建失败（连续第 {failures} 次，交由管线退避重试）：{err}"
+                        );
+                    }
+                }
+                self.invalidation = Some(InvalidationReason::AccessLost);
+                // 必须返回可恢复 Capture 错误（绝不直接透传致命 InvalidConfig），让 HostPipeline 500 ms 退避重试
+                Err(InvalidationReason::AccessLost
+                    .to_capture_error(format!("Direct duplication 重建失败：{err}")))
+            }
+        }
     }
 
     fn display_info(&self) -> DisplayInfo {
@@ -1459,235 +1823,11 @@ impl CaptureBackend for DxgiBackend {
     }
 }
 
-/// 诊断：验证「抓静止快照」这条路径——桌面经视频处理器缩到一半、输出成 BGRA、读回。纯灰 128
-/// 的 320×180 桌面正中有一块 64×64 的白方块；缩成 160×90 之后四角该还是 128、正中该是 255。
-/// 不依赖桌面内容，锁屏时也能跑。
-pub fn still_snapshot_self_check() -> std::result::Result<[[u8; 3]; 2], String> {
-    const WIDTH: u32 = 320;
-    const HEIGHT: u32 = 180;
-    const GRAY: u8 = 128;
-    let (out_width, out_height) = (WIDTH / 2, HEIGHT / 2);
-
-    let shared = SharedDevice::get().map_err(|e| e.to_string())?;
-    let device = shared.device();
-    let video_context: ID3D11VideoContext1 = shared
-        .context()
-        .cast()
-        .map_err(|e| format!("上下文无视频接口：{e}"))?;
-    let desktop = create_bgra_texture(&device, WIDTH, HEIGHT, 0).map_err(|e| e.to_string())?;
-    // 桌面像素：灰底，正中 64×64 白
-    let mut pixels: Vec<u8> = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let white = (128..192).contains(&x) && (58..122).contains(&y);
-            pixels.extend_from_slice(&[if white { 255 } else { GRAY }; 3]);
-            pixels.push(255);
-        }
-    }
-    let desktop_resource: ID3D11Resource = desktop.cast().map_err(|e| e.to_string())?;
-    unsafe {
-        shared.context().UpdateSubresource(
-            &desktop_resource,
-            0,
-            None,
-            pixels.as_ptr().cast(),
-            WIDTH * 4,
-            0,
-        )
-    };
-    let frame_rate = DXGI_RATIONAL {
-        Numerator: 60,
-        Denominator: 1,
-    };
-    let converter = unsafe {
-        create_converter(
-            &device,
-            &video_context,
-            &desktop,
-            &[],
-            &D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputWidth: WIDTH,
-                InputHeight: HEIGHT,
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: frame_rate,
-                OutputFrameRate: frame_rate,
-                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-                OutputWidth: out_width,
-                OutputHeight: out_height,
-            },
-        )
-    }
-    .map_err(|e| e.to_string())?;
-    let output =
-        create_bgra_texture(&device, out_width, out_height, 0).map_err(|e| e.to_string())?;
-    let view = create_output_view(&converter, &output).map_err(|e| e.to_string())?;
-    let mut staging = None;
-    unsafe {
-        device.CreateTexture2D(
-            &D3D11_TEXTURE2D_DESC {
-                Width: out_width,
-                Height: out_height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            },
-            None,
-            Some(&mut staging),
-        )
-    }
-    .map_err(|e| format!("创建读回纹理失败：{e}"))?;
-    let staging = staging.ok_or("读回纹理未返回")?;
-    unsafe {
-        converter.context.VideoProcessorSetOutputColorSpace1(
-            &converter.processor,
-            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-        );
-    }
-    blt_into(&converter, &view, None).map_err(|e| e.to_string())?;
-    let frame = unsafe {
-        read_back_bgra(
-            &shared.context(),
-            &output,
-            &staging,
-            (out_width, out_height),
-        )
-    }
-    .map_err(|e| e.to_string())?;
-    let pixel = |x: usize, y: usize| -> [u8; 3] {
-        let at = (y * out_width as usize + x) * 4;
-        frame.data[at..at + 3].try_into().unwrap()
-    };
-    Ok([
-        pixel(4, 4),
-        pixel(out_width as usize / 2, out_height as usize / 2),
-    ])
-}
-
-/// 诊断：实测一次 BGRA → NV12 视频处理器转换（含缩放）的 GPU 耗时，单位毫秒。
-///
-/// 连做 `iterations` 次后用事件查询等 GPU 做完，返回（连做时每次耗时，逐次等待时每次耗时，
-/// 空载基线）。被控端帧率上不去时用它判断是不是固定功能视频处理器成了瓶颈。
-pub fn conversion_gpu_ms(
-    input: (u32, u32),
-    output: (u32, u32),
-    iterations: u32,
-) -> Result<(f32, f32, f32)> {
-    let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
-    let device = shared.device();
-    let context = shared.context();
-    let video_context: ID3D11VideoContext1 = shared
-        .context()
-        .cast()
-        .map_err(|e| Error::InvalidConfig(format!("上下文无视频接口：{e}")))?;
-    let mut bgra = None;
-    unsafe {
-        device.CreateTexture2D(
-            &D3D11_TEXTURE2D_DESC {
-                Width: input.0,
-                Height: input.1,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            },
-            None,
-            Some(&mut bgra),
-        )
-    }
-    .map_err(|e| Error::InvalidConfig(format!("创建输入纹理失败：{e}")))?;
-    let bgra = bgra.ok_or_else(|| Error::InvalidConfig("输入纹理未返回".into()))?;
-    let nv12_ring = (0..NV12_RING)
-        .map(|_| shared.create_nv12_texture(output.0, output.1))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(Error::InvalidConfig)?;
-    let frame_rate = DXGI_RATIONAL {
-        Numerator: 60,
-        Denominator: 1,
-    };
-    let converter = unsafe {
-        create_converter(
-            &device,
-            &video_context,
-            &bgra,
-            &nv12_ring,
-            &D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputWidth: input.0,
-                InputHeight: input.1,
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: frame_rate,
-                OutputFrameRate: frame_rate,
-                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-                OutputWidth: output.0,
-                OutputHeight: output.1,
-            },
-        )?
-    };
-    let mut query = None;
-    unsafe {
-        device.CreateQuery(
-            &D3D11_QUERY_DESC {
-                Query: D3D11_QUERY_EVENT,
-                MiscFlags: 0,
-            },
-            Some(&mut query),
-        )
-    }
-    .map_err(|e| Error::InvalidConfig(format!("创建计时查询失败：{e}")))?;
-    let query: ID3D11Query = query.ok_or_else(|| Error::InvalidConfig("计时查询未返回".into()))?;
-    // 事件查询在它之前的全部 GPU 工作做完之后才变为可用
-    let wait_gpu = || unsafe {
-        context.End(&query);
-        context.Flush();
-        while context.GetData(&query, None, 0, 0).is_err() {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
-    // 与采集后端一样轮转使用帧纹理环
-    let mut ring_next = 0;
-    let mut convert = || {
-        let index = ring_next;
-        ring_next = (index + 1) % converter.output_views.len();
-        blt_to(&converter, index, None)
-    };
-    convert()?;
-    wait_gpu();
-    let started = std::time::Instant::now();
-    for _ in 0..iterations.max(1) {
-        convert()?;
-    }
-    wait_gpu();
-    let batched_ms = started.elapsed().as_secs_f32() * 1000.0 / iterations.max(1) as f32;
-    // 逐次等待：每次转换后都等 GPU 做完再开始下一次（看单次的真实时延）
-    let singles = iterations.div_ceil(4).clamp(1, 30);
-    let started = std::time::Instant::now();
-    for _ in 0..singles {
-        convert()?;
-        wait_gpu();
-    }
-    let single_ms = started.elapsed().as_secs_f32() * 1000.0 / singles as f32;
-    let started = std::time::Instant::now();
-    wait_gpu();
-    Ok((
-        batched_ms,
-        single_ms,
-        started.elapsed().as_secs_f32() * 1000.0,
-    ))
-}
+#[path = "dxgi_self_check.rs"]
+mod self_check;
+pub use self_check::{
+    conversion_gpu_ms, pointer_overlay_self_check, relay_self_check, still_snapshot_self_check,
+};
 
 /// 在设备之间 / 设备内整张拷贝 BGRA 纹理。
 pub(crate) fn copy_resource(src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
@@ -1868,168 +2008,6 @@ unsafe fn read_back_bgra(
     })
 }
 
-/// 诊断：验证「指针叠在画面上」这条合成路径，读回四个位置的亮度：指针不在的地方、指针不透明
-/// 的地方、半透明的地方、全透明的地方。纯灰 128 的桌面上叠一张 8×8 的白色指针（左 4 列不
-/// 透明、中 3 列 alpha 128、最右一列全透明），按 BT.709 有限范围四处的亮度该是
-/// 126 / 235 / 181 / 126 上下。不依赖桌面内容，锁屏时也能跑。
-///
-/// 四处都对得上才算过：过不了说明这台显卡的视频处理器不按 alpha 混第二路输入，
-/// 「使用被控端鼠标」时指针会画错——把它报出来，别让用户以为是自己看花了。
-pub fn pointer_overlay_self_check() -> std::result::Result<[u8; 4], String> {
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
-
-    const WIDTH: u32 = 320;
-    const HEIGHT: u32 = 180;
-    const GRAY: u8 = 128;
-    // 指针左上角落在 (100, 60)
-    const AT: (i32, i32) = (100, 60);
-
-    let shared = SharedDevice::get().map_err(|e| e.to_string())?;
-    let device = shared.device();
-    let context = shared.context();
-    let video_context: ID3D11VideoContext1 = shared
-        .context()
-        .cast()
-        .map_err(|e| format!("上下文无视频接口：{e}"))?;
-    let desktop = create_bgra_texture(&device, WIDTH, HEIGHT, 0).map_err(|e| e.to_string())?;
-    let gray: Vec<u8> = [GRAY, GRAY, GRAY, 255u8]
-        .iter()
-        .copied()
-        .cycle()
-        .take((WIDTH * HEIGHT * 4) as usize)
-        .collect();
-    let desktop_resource: ID3D11Resource = desktop.cast().map_err(|e| e.to_string())?;
-    unsafe {
-        context.UpdateSubresource(
-            &desktop_resource,
-            0,
-            None,
-            gray.as_ptr().cast(),
-            WIDTH * 4,
-            0,
-        )
-    };
-    let nv12 = shared
-        .create_nv12_texture(WIDTH, HEIGHT)
-        .map_err(|e| e.to_string())?;
-    let frame_rate = DXGI_RATIONAL {
-        Numerator: 60,
-        Denominator: 1,
-    };
-    let converter = unsafe {
-        create_converter(
-            &device,
-            &video_context,
-            &desktop,
-            std::slice::from_ref(&nv12),
-            &D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputWidth: WIDTH,
-                InputHeight: HEIGHT,
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: frame_rate,
-                OutputFrameRate: frame_rate,
-                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-                OutputWidth: WIDTH,
-                OutputHeight: HEIGHT,
-            },
-        )
-    }
-    .map_err(|e| e.to_string())?;
-    // 8×8 的白色指针：左边 4 列不透明、中间 3 列 alpha 128、最后一列全透明（行优先存放）
-    let mut bgra = Vec::with_capacity(8 * 8 * 4);
-    for _row in 0..8 {
-        for col in 0..8 {
-            let alpha = match col {
-                0..=3 => 255,
-                4..=6 => 128,
-                _ => 0,
-            };
-            bgra.extend_from_slice(&[255, 255, 255, alpha]);
-        }
-    }
-    let image = rc_win32core::cursor::CursorImage {
-        width: 8,
-        height: 8,
-        hotspot_x: 0,
-        hotspot_y: 0,
-        bgra,
-    };
-    let (view, srv) = upload_pointer(&converter, &image).map_err(|e| e.to_string())?;
-    let placement = pointer_placement(
-        (8, 8),
-        (0, 0),
-        AT,
-        (WIDTH as i32, HEIGHT as i32),
-        (WIDTH as i32, HEIGHT as i32),
-    )
-    .ok_or("指针落点算不出来")?;
-    let overlay = PointerOverlay {
-        view,
-        srv,
-        cursor_size: (8, 8),
-        placement,
-        rect: RawRect {
-            left: AT.0,
-            top: AT.1,
-            right: AT.0 + 8,
-            bottom: AT.1 + 8,
-        },
-        shape_id: image.shape_id(),
-    };
-    blt_to(&converter, 0, Some(&overlay)).map_err(|e| e.to_string())?;
-
-    // 读回：NV12 → 暂存纹理 → CPU
-    let mut staging = None;
-    unsafe {
-        device.CreateTexture2D(
-            &D3D11_TEXTURE2D_DESC {
-                Width: WIDTH,
-                Height: HEIGHT,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            },
-            None,
-            Some(&mut staging),
-        )
-    }
-    .map_err(|e| format!("创建读回暂存纹理失败：{e}"))?;
-    let staging = staging.ok_or("读回暂存纹理未返回")?;
-    let nv12_resource: ID3D11Resource = nv12.cast().map_err(|e| e.to_string())?;
-    let staging_resource: ID3D11Resource = staging.cast().map_err(|e| e.to_string())?;
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    let sample = unsafe {
-        context.CopyResource(&staging_resource, &nv12_resource);
-        context
-            .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|e| format!("读回映射失败：{e}"))?;
-        let base = mapped.pData as *const u8;
-        let pitch = mapped.RowPitch as usize;
-        let luma = |x: i32, y: i32| *base.add(y as usize * pitch + x as usize);
-        // 桌面里指针不在的地方 / 指针不透明的那几列 / 半透明的那几列 / 全透明的那一列
-        let samples = [
-            luma(20, 20),
-            luma(AT.0 + 1, AT.1 + 4),
-            luma(AT.0 + 5, AT.1 + 4),
-            luma(AT.0 + 7, AT.1 + 4),
-        ];
-        context.Unmap(&staging_resource, 0);
-        samples
-    };
-    Ok(sample)
-}
-
 /// 在 `device` 上建一张 BGRA 纹理（`misc_flags`：跨设备共享时传 `D3D11_RESOURCE_MISC_SHARED`）。
 pub(crate) fn create_bgra_texture(
     device: &ID3D11Device,
@@ -2063,312 +2041,6 @@ pub(crate) fn create_bgra_texture(
     texture.ok_or_else(|| Error::InvalidConfig("BGRA 纹理未返回".into()))
 }
 
-/// 诊断：验证跨设备中转链路（采集专用设备 → 共享纹理 → 共享设备 → NV12）。
-///
-/// 在采集专用设备上写一张纯灰 BGRA 纹理，走与真实帧完全相同的路径搬到共享设备并转换成
-/// NV12，读回中心像素，返回（亮度，U）。不依赖桌面内容，锁屏 / 熄屏时也能跑。
-pub fn relay_self_check() -> std::result::Result<(u8, u8), String> {
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
-
-    const WIDTH: u32 = 320;
-    const HEIGHT: u32 = 180;
-    const GRAY: u8 = 128;
-
-    let mut source = DuplicationSource::new(0).map_err(|e| e.to_string())?;
-    let src = create_bgra_texture(&source.device, WIDTH, HEIGHT, 0).map_err(|e| e.to_string())?;
-    let pixels: Vec<u8> = [GRAY, GRAY, GRAY, 255u8]
-        .iter()
-        .copied()
-        .cycle()
-        .take((WIDTH * HEIGHT * 4) as usize)
-        .collect();
-    let src_resource: ID3D11Resource = src.cast().map_err(|e| e.to_string())?;
-    unsafe {
-        source.context.UpdateSubresource(
-            &src_resource,
-            0,
-            None,
-            pixels.as_ptr().cast(),
-            WIDTH * 4,
-            0,
-        )
-    };
-    source
-        .ensure_relay(WIDTH, HEIGHT)
-        .map_err(|e| e.to_string())?;
-    let writer = source
-        .relay
-        .as_ref()
-        .ok_or("中转纹理尚未创建")?
-        .writer
-        .clone();
-    // 与真实帧一样：在采集专用设备上拷进中转纹理，等它写完，再交给共享设备
-    let writer_resource: ID3D11Resource = writer.cast().map_err(|e| e.to_string())?;
-    unsafe { source.context.CopyResource(&writer_resource, &src_resource) };
-    source.wait_gpu();
-    let reader = source.relay_reader().map_err(|e| e.to_string())?;
-
-    let shared = SharedDevice::get().map_err(|e| e.to_string())?;
-    let device = shared.device();
-    let context = shared.context();
-    let bgra = create_bgra_texture(&device, WIDTH, HEIGHT, 0).map_err(|e| e.to_string())?;
-    let reader_resource: ID3D11Resource = reader.cast().map_err(|e| e.to_string())?;
-    let bgra_resource: ID3D11Resource = bgra.cast().map_err(|e| e.to_string())?;
-    unsafe { context.CopyResource(&bgra_resource, &reader_resource) };
-    let nv12 = shared
-        .create_nv12_texture(WIDTH, HEIGHT)
-        .map_err(|e| e.to_string())?;
-    let video_context: ID3D11VideoContext1 = shared
-        .context()
-        .cast()
-        .map_err(|e| format!("上下文无视频接口：{e}"))?;
-    let frame_rate = DXGI_RATIONAL {
-        Numerator: 60,
-        Denominator: 1,
-    };
-    let converter = unsafe {
-        create_converter(
-            &device,
-            &video_context,
-            &bgra,
-            std::slice::from_ref(&nv12),
-            &D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
-                InputWidth: WIDTH,
-                InputHeight: HEIGHT,
-                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                InputFrameRate: frame_rate,
-                OutputFrameRate: frame_rate,
-                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-                OutputWidth: WIDTH,
-                OutputHeight: HEIGHT,
-            },
-        )
-    }
-    .map_err(|e| e.to_string())?;
-    blt_to(&converter, 0, None).map_err(|e| e.to_string())?;
-
-    // 读回：NV12 → 暂存纹理 → CPU
-    let mut staging = None;
-    unsafe {
-        device.CreateTexture2D(
-            &D3D11_TEXTURE2D_DESC {
-                Width: WIDTH,
-                Height: HEIGHT,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            },
-            None,
-            Some(&mut staging),
-        )
-    }
-    .map_err(|e| format!("创建读回暂存纹理失败：{e}"))?;
-    let staging = staging.ok_or("读回暂存纹理未返回")?;
-    let nv12_resource: ID3D11Resource = nv12.cast().map_err(|e| e.to_string())?;
-    let staging_resource: ID3D11Resource = staging.cast().map_err(|e| e.to_string())?;
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    let sample = unsafe {
-        context.CopyResource(&staging_resource, &nv12_resource);
-        context
-            .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|e| format!("读回映射失败：{e}"))?;
-        let base = mapped.pData as *const u8;
-        let pitch = mapped.RowPitch as usize;
-        let luma = *base.add((HEIGHT / 2) as usize * pitch + (WIDTH / 2) as usize);
-        let chroma = *base
-            .add(HEIGHT as usize * pitch + (HEIGHT / 4) as usize * pitch + (WIDTH / 2) as usize);
-        context.Unmap(&staging_resource, 0);
-        (luma, chroma)
-    };
-    Ok(sample)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn frame_with(tag: u8) -> CpuFrame {
-        CpuFrame {
-            width: 1,
-            height: 1,
-            format: PixelFormat::Bgra8,
-            stride: 4,
-            data: vec![tag; 4],
-        }
-    }
-
-    #[test]
-    fn still_snapshot_is_requested_then_served_then_taken_once() {
-        let still = StillSnapshot::default();
-        // 会话线程第一次来要：留下请求，这一拍空手回去
-        assert!(still.snapshot_still_frame().is_none());
-        assert!(still.requested.load(Ordering::Acquire));
-        // 采集线程看到请求、取走，抓好放进盒子
-        assert!(still.requested.swap(false, Ordering::AcqRel));
-        *still.frame.lock().unwrap() = Some(frame_with(7));
-        // 会话线程来取：拿到抓好的那张，不重复下请求
-        let served = still.snapshot_still_frame().expect("抓好的一张");
-        assert_eq!(served.data, vec![7; 4]);
-        assert!(!still.requested.load(Ordering::Acquire));
-        // 只发一次：再来就是下新请求
-        assert!(still.snapshot_still_frame().is_none());
-        assert!(still.requested.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn a_still_snapshot_goes_stale_when_the_desktop_moves() {
-        let still = StillSnapshot::default();
-        *still.frame.lock().unwrap() = Some(frame_with(1));
-        // 桌面动了：抓好的旧画面作废，不能贴到新画面上
-        still.discard();
-        assert!(still.snapshot_still_frame().is_none());
-    }
-
-    /// 实机：静止快照的读回（桌面经视频处理器缩到一半、输出 BGRA）。
-    /// `cargo test -p rc-capture-win still_snapshot -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn still_snapshot_scales_and_reads_back() {
-        let [corner, center] = still_snapshot_self_check().expect("自检跑完");
-        eprintln!("静止快照自检：四角 {corner:?} / 正中 {center:?}（期望 128 / 255）");
-        for (name, pixel, want) in [("四角", corner, 128), ("正中", center, 255)] {
-            for channel in pixel {
-                assert!(
-                    (i16::from(channel) - want).abs() <= 2,
-                    "{name}处 {pixel:?}，期望 {want}"
-                );
-            }
-        }
-    }
-
-    /// 实机：指针叠加的合成（视频处理器第二路输入按 alpha 混）。
-    /// `cargo test -p rc-capture-win pointer_overlay -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn pointer_overlay_blends_by_alpha() {
-        let samples = pointer_overlay_self_check().expect("自检跑完");
-        eprintln!("指针叠加自检：桌面 {} / 不透明 {} / 半透明 {} / 全透明 {}（期望 126 / 235 / 181 / 126）", samples[0], samples[1], samples[2], samples[3]);
-        let near = |got: u8, want: i32| (i32::from(got) - want).abs() <= 12;
-        assert!(near(samples[0], 126), "桌面处 {}/126", samples[0]);
-        assert!(near(samples[1], 235), "不透明处 {}/235", samples[1]);
-        assert!(near(samples[2], 181), "半透明处 {}/181", samples[2]);
-        assert!(near(samples[3], 126), "全透明处 {}/126", samples[3]);
-    }
-
-    #[test]
-    fn pointer_placement_scales_and_clips() {
-        let full = pointer_placement((32, 32), (4, 4), (100, 60), (320, 180), (320, 180)).unwrap();
-        assert_eq!(
-            full.dest,
-            RECT {
-                left: 96,
-                top: 56,
-                right: 128,
-                bottom: 88
-            }
-        );
-        assert_eq!(
-            full.source,
-            RECT {
-                left: 0,
-                top: 0,
-                right: 32,
-                bottom: 32
-            }
-        );
-        // 流缩到一半：指针跟着缩，位置按比例
-        let scaled = pointer_placement((32, 32), (4, 4), (100, 60), (320, 180), (160, 90)).unwrap();
-        assert_eq!(
-            scaled.dest,
-            RECT {
-                left: 48,
-                top: 28,
-                right: 64,
-                bottom: 44
-            }
-        );
-        assert_eq!(
-            scaled.source,
-            RECT {
-                left: 0,
-                top: 0,
-                right: 32,
-                bottom: 32
-            }
-        );
-        // 伸出左上角：露出来的 30×31 画在 (0,0)，取图区域扣掉画面外的 2 列 1 行
-        let corner = pointer_placement((32, 32), (4, 4), (2, 3), (320, 180), (320, 180)).unwrap();
-        assert_eq!(
-            corner.dest,
-            RECT {
-                left: 0,
-                top: 0,
-                right: 30,
-                bottom: 31
-            }
-        );
-        assert_eq!(
-            corner.source,
-            RECT {
-                left: 2,
-                top: 1,
-                right: 32,
-                bottom: 32
-            }
-        );
-        // 伸出右下角同理
-        let far = pointer_placement((32, 32), (0, 0), (310, 170), (320, 180), (320, 180)).unwrap();
-        assert_eq!(
-            far.dest,
-            RECT {
-                left: 310,
-                top: 170,
-                right: 320,
-                bottom: 180
-            }
-        );
-        assert_eq!(
-            far.source,
-            RECT {
-                left: 0,
-                top: 0,
-                right: 10,
-                bottom: 10
-            }
-        );
-        // 整张在画面外
-        assert!(pointer_placement((32, 32), (0, 0), (400, 60), (320, 180), (320, 180)).is_none());
-        assert!(pointer_placement((32, 32), (0, 0), (-40, 60), (320, 180), (320, 180)).is_none());
-    }
-
-    #[test]
-    fn negotiated_resolution_is_clamped_to_the_desktop_and_even() {
-        let desktop = (3840, 2160);
-        assert_eq!(output_size(None, 3840, 2160), desktop);
-        assert_eq!(
-            output_size(Some(Resolution::new(1920, 1080)), 3840, 2160),
-            (1920, 1080)
-        );
-        // 协商分辨率比桌面还大：不放大，输出桌面原尺寸
-        assert_eq!(
-            output_size(Some(Resolution::new(4096, 2160)), 3840, 2160),
-            desktop
-        );
-        // 奇数尺寸取偶
-        assert_eq!(
-            output_size(Some(Resolution::new(1919, 1079)), 3840, 2160),
-            (1918, 1078)
-        );
-    }
-}
+#[path = "dxgi_tests.rs"]
+mod tests;
