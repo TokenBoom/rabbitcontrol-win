@@ -12,6 +12,7 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+mod decoder_factory;
 pub mod media_caps;
 mod net_iface_win;
 mod window_mode;
@@ -318,19 +319,8 @@ impl PlatformMediaProvider for WinMediaProvider {
     }
 
     fn create_decoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>, &'static str)> {
-        // H.264 / HEVC / AV1 都按本机实际有的解码 MFT 来（硬件在前、软件兜底）；声明尺寸
-        // 取协商出来的画面尺寸——商店的解码扩展认死理，不带尺寸配不起来
-        let dec = rc_decode_mf::new_decoder(rc_decode_mf::MfDecoderConfig {
-            codec: cfg.codec,
-            frame_size: cfg.resolution.to_even(),
-            max_resolution: Resolution::new(
-                cfg.resolution.width.max(4096),
-                cfg.resolution.height.max(4096),
-            ),
-            // 会话里的解码器按默认线程数跑；单线程只是能力探测时为了量得准
-            single_thread: false,
-        })?;
-        Ok((Box::new(dec), "mediafoundation"))
+        // TODO(D5): 偏好接设置项；目前恒为 Auto。
+        decoder_factory::create_decoder_via_factory(cfg, decoder_factory::DecoderPreference::Auto)
     }
 
     /// 建连热路径会调：只读探测好的结果，探测没做完就当不支持（不在这里等探测）。
