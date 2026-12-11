@@ -121,11 +121,26 @@ fn probe_rejects_zero_and_unknown_luid() {
     ));
 }
 
+/// 真机：共享设备所在适配器必须是 NVIDIA，且 H.264 / HEVC 至少一种被 NVDEC 支持并给出合理上限。
 #[test]
+#[ignore = "需要 NVIDIA 真机（主 agent 在 Windows 测试机上运行）"]
+#[cfg(target_os = "windows")]
 fn probe_real_gpu_when_available() {
-    if !is_available() {
-        eprintln!("skip: 本机无可用 NVDEC");
+    assert!(is_available(), "本机 NVDEC 驱动库不可用");
+    let shared = rc_d3d11::SharedDevice::get().expect("共享 D3D11 设备");
+    let info = shared.adapter_info();
+    assert_eq!(
+        info.vendor_id, 0x10DE,
+        "共享设备不在 NVIDIA 适配器上：{info:?}"
+    );
+    let h264 = probe_nvdec(Codec::H264, info.luid).expect("H.264 探测");
+    let hevc = probe_nvdec(Codec::Hevc, info.luid).expect("HEVC 探测");
+    assert!(h264.supported || hevc.supported, "H.264/HEVC 均不被支持");
+    for caps in [h264, hevc].iter().filter(|c| c.supported) {
+        assert!(
+            caps.max_width >= 1920 && caps.max_height >= 1080,
+            "{caps:?}"
+        );
+        assert!(caps.min_width > 0 && caps.min_width <= 256, "{caps:?}");
     }
-    // 真机探测需要已知 LUID（rc_d3d11 SharedDevice 提供）；本 crate 不依赖 rc-d3d11，
-    // 联调在 D2b 的集成用例中完成。
 }

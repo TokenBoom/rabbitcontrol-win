@@ -101,6 +101,33 @@ const _: () = {
     assert!(std::mem::offset_of!(CUDA_MEMCPY2D, Height) == 120);
 };
 
+/// `CUarray_format`：无符号 8 位整数（`CU_AD_FORMAT_UNSIGNED_INT8`）。
+pub const CU_AD_FORMAT_UNSIGNED_INT8: u32 = 0x01;
+
+/// `CUDA_ARRAY_DESCRIPTOR`（`CUDA_ARRAY_DESCRIPTOR_v2`，`cuArrayGetDescriptor_v2` 输出）。
+///
+/// 对照 CUDA toolkit `cuda.h`：`size_t Width; size_t Height; CUarray_format Format;
+/// unsigned int NumChannels;`。x64 偏移：Width 0, Height 8, Format 16, NumChannels 20 → 共 24。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CUDA_ARRAY_DESCRIPTOR {
+    /// 数组宽度（元素数，非字节）。
+    pub Width: usize,
+    /// 数组高度（行数）；一维数组为 0。
+    pub Height: usize,
+    /// 元素格式（`CU_AD_FORMAT_*`）。
+    pub Format: u32,
+    /// 每元素通道数（1/2/4）。
+    pub NumChannels: u32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<CUDA_ARRAY_DESCRIPTOR>() == 24);
+    assert!(std::mem::offset_of!(CUDA_ARRAY_DESCRIPTOR, Format) == 16);
+    assert!(std::mem::offset_of!(CUDA_ARRAY_DESCRIPTOR, NumChannels) == 20);
+};
+
 // ---- 函数指针类型（`CUDAAPI` = `__stdcall` → `extern "system"`）----
 
 /// `cuInit`。
@@ -160,3 +187,6 @@ pub type FnCuStreamCreate =
 pub type FnCuStreamSynchronize = unsafe extern "system" fn(stream: CUstream) -> CUresult;
 /// `cuStreamDestroy_v2`。
 pub type FnCuStreamDestroy = unsafe extern "system" fn(stream: CUstream) -> CUresult;
+/// `cuArrayGetDescriptor_v2`（查询 `CUarray` 的宽/高/格式/通道数）。
+pub type FnCuArrayGetDescriptor =
+    unsafe extern "system" fn(desc: *mut CUDA_ARRAY_DESCRIPTOR, array: CUarray) -> CUresult;

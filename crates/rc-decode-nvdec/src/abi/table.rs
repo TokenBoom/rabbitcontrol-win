@@ -65,6 +65,7 @@ fn_table! {
             cu_graphics_map_resources: FnCuGraphicsMapResources = c"cuGraphicsMapResources",
             cu_graphics_unmap_resources: FnCuGraphicsUnmapResources = c"cuGraphicsUnmapResources",
             cu_graphics_sub_resource_get_mapped_array: FnCuGraphicsSubResourceGetMappedArray = c"cuGraphicsSubResourceGetMappedArray",
+            cu_array_get_descriptor: FnCuArrayGetDescriptor = c"cuArrayGetDescriptor_v2",
             cu_memcpy_2d_async: FnCuMemcpy2DAsync = c"cuMemcpy2DAsync_v2",
             cu_stream_create: FnCuStreamCreate = c"cuStreamCreate",
             cu_stream_synchronize: FnCuStreamSynchronize = c"cuStreamSynchronize",

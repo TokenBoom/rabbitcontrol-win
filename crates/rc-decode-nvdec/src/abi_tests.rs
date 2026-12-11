@@ -83,6 +83,7 @@ fn resolve_requests_every_documented_symbol() {
         "cuGraphicsMapResources",
         "cuGraphicsUnmapResources",
         "cuGraphicsSubResourceGetMappedArray",
+        "cuArrayGetDescriptor_v2",
         "cuMemcpy2DAsync_v2",
         "cuStreamCreate",
         "cuStreamSynchronize",

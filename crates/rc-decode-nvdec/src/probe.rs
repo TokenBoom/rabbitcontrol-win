@@ -31,7 +31,10 @@ mod win {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
 
     use super::{Codec, NvdecCaps, NvdecError};
-    use crate::abi::{CUcontext, CUdevice, CudaFns, CUDA_SUCCESS};
+    use crate::abi::{
+        CUcontext, CUdevice, CudaFns, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_SUPPORTED,
+        CUDA_SUCCESS,
+    };
     use crate::codec::{caps_from_raw, caps_query, luid_from_bytes};
     use crate::error::{check, classify_device_error};
     use crate::loader;
@@ -120,17 +123,29 @@ mod win {
         }
 
         // 驱动提供 cuDeviceGetLuid 时二次校验 CUDA 设备对应的 LUID 与传入值一致。
+        // 该调用在部分环境（如非 WDDM 的 TCC/计算模式设备）返回 NOT_SUPPORTED / INVALID_VALUE：
+        // 此时无法二次校验，依赖上面 `cuD3D11GetDevice` 已按适配器取设备，跳过而非报错。
         if let Some(get_luid) = cuda.cu_device_get_luid {
             let mut bytes = [0u8; 8];
             let mut node_mask = 0u32;
             // SAFETY: `bytes` 至少 8 字节（LUID 大小），`node_mask` 为有效输出槽。
             let code = unsafe { get_luid(bytes.as_mut_ptr(), &mut node_mask, dev) };
-            check("cuDeviceGetLuid", code)?;
-            let cuda_luid = luid_from_bytes(bytes);
-            if cuda_luid != luid {
-                return Err(NvdecError::Unsupported(format!(
-                    "CUDA 设备 LUID 0x{cuda_luid:016x} 与渲染适配器 LUID 0x{luid:016x} 不一致"
-                )));
+            match code {
+                CUDA_SUCCESS => {
+                    let cuda_luid = luid_from_bytes(bytes);
+                    if cuda_luid != luid {
+                        return Err(NvdecError::Unsupported(format!(
+                            "CUDA 设备 LUID 0x{cuda_luid:016x} 与渲染适配器 LUID 0x{luid:016x} 不一致"
+                        )));
+                    }
+                }
+                CUDA_ERROR_NOT_SUPPORTED | CUDA_ERROR_INVALID_VALUE => {
+                    tracing::debug!(
+                        "NVDEC probe：cuDeviceGetLuid 返回 {}，跳过 LUID 二次校验",
+                        crate::error::cuda_result_name(code)
+                    );
+                }
+                other => return Err(check("cuDeviceGetLuid", other).unwrap_err()),
             }
         }
 

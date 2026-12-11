@@ -80,3 +80,12 @@ pub fn classify_device_error(call: &'static str, code: CUresult) -> NvdecError {
         _ => NvdecError::Cuda { call, code },
     }
 }
+
+/// 该 `CUresult` 是否属于“设备/上下文/内存级”致命错误（上报 `Err` 由工厂重建），
+/// 而非“这一包码流有问题”（回 `NeedKeyframe` 等下一个 IDR 即可）。
+///
+/// 致命：OOM(2)、未初始化(3)、无设备(100)、非法设备(101)、非法上下文(201)、
+/// 700–720 段的设备侧异常（非法地址/启动失败/硬件栈错误等）、未知(999)。
+pub const fn is_device_fatal(code: CUresult) -> bool {
+    matches!(code, 2 | 3 | 100 | 101 | 201 | 700..=720 | 999)
+}
