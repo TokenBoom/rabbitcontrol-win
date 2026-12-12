@@ -87,6 +87,7 @@ fn resolve_requests_every_documented_symbol() {
         "cuMemcpy2DAsync_v2",
         "cuStreamCreate",
         "cuStreamSynchronize",
+        "cuCtxSynchronize",
         "cuStreamDestroy_v2",
     ] {
         assert!(cuda.iter().any(|n| n == name), "缺少 {name}");

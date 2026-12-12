@@ -15,6 +15,7 @@
 
 pub mod abi;
 mod codec;
+pub mod diag;
 mod error;
 pub mod interop;
 #[cfg(target_os = "windows")]

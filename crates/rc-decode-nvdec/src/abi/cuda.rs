@@ -185,6 +185,8 @@ pub type FnCuStreamCreate =
     unsafe extern "system" fn(stream: *mut CUstream, flags: u32) -> CUresult;
 /// `cuStreamSynchronize`。
 pub type FnCuStreamSynchronize = unsafe extern "system" fn(stream: CUstream) -> CUresult;
+/// `cuCtxSynchronize`（等待当前上下文内所有流上的工作完成）。
+pub type FnCuCtxSynchronize = unsafe extern "system" fn() -> CUresult;
 /// `cuStreamDestroy_v2`。
 pub type FnCuStreamDestroy = unsafe extern "system" fn(stream: CUstream) -> CUresult;
 /// `cuArrayGetDescriptor_v2`（查询 `CUarray` 的宽/高/格式/通道数）。

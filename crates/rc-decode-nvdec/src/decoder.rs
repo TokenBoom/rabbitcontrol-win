@@ -49,6 +49,7 @@ use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
 use crate::abi::*;
 use crate::codec::codec_to_cuvid;
 use crate::cuda_util::{fatal_or_stream, lock, CbError, CtxGuard, MappedFrame, Regs};
+use crate::diag::{log_due, Counters, DisplayMode, LogDue, PacketClock, Pending, Tuning};
 use crate::error::{check, classify_device_error, is_device_fatal, NvdecError};
 use crate::frame_copy::copy_into_pair;
 use crate::interop::{ceil_even, visible_rect, SourceLayout};
@@ -105,6 +106,12 @@ struct CbState {
     /// 当前可见区域 `(left, top, width, height)` 与表面高度（`ceil_even(coded_h)`）。
     visible: Option<((u32, u32, u32, u32), u32)>,
     shutting_down: bool,
+    /// 诊断计数器（decode 线程私有）。
+    cnt: Counters,
+    /// 运行期调参（默认值即生产默认）。
+    tuning: Tuning,
+    /// 解码顺序模式：本包最近一次 PictureDecode 解出的画面。
+    pending: Option<Pending>,
 }
 
 impl CbState {
@@ -135,6 +142,7 @@ impl CbState {
         if self.shutting_down {
             return 0;
         }
+        self.cnt.sequence_cb += 1;
         if f.codec != self.cuvid_codec {
             self.fail(CbError::Fatal(NvdecError::Unsupported(format!(
                 "码流 codec {} 与解码器 codec {} 不符",
@@ -258,6 +266,7 @@ impl CbState {
         if self.shutting_down {
             return 0;
         }
+        self.cnt.decode_cb += 1;
         if self.decoder.is_null() {
             self.fail(CbError::Stream("尚未收到序列头（缺 SPS/VPS）".into()));
             return 0;
@@ -265,6 +274,13 @@ impl CbState {
         // SAFETY: `decoder` 有效；`pic` 由 parser 提供，在本回调期间有效且可写。
         let code = unsafe { (self.lib.cuvid.decode_picture)(self.decoder, pic) };
         if code == CUDA_SUCCESS {
+            // SAFETY: `pic` 在回调期间有效（见上）。
+            let p = unsafe { &*pic };
+            self.pending = Some(Pending {
+                picture_index: p.CurrPicIdx,
+                progressive: p.field_pic_flag == 0,
+                top_field_first: p.bottom_field_flag == 0,
+            });
             return 1;
         }
         let e = NvdecError::Cuda {
@@ -284,8 +300,40 @@ impl CbState {
         if self.shutting_down {
             return 0;
         }
-        match self.copy_frame(info) {
+        self.cnt.display_cb += 1;
+        if info.picture_index < 0 {
+            // parser 的“跳过帧”通知，没有可映射的表面。
+            self.cnt.display_negative += 1;
+            return 1;
+        }
+        if self.tuning.display_mode == DisplayMode::DecodeOrder {
+            // 解码顺序模式：画面由 `show_pending` 在 parse 返回后输出，parser 的（可能被
+            // 重排/显示延迟压住的）display 通知只计数，避免同一画面重复输出。
+            self.cnt.display_ignored += 1;
+            return 1;
+        }
+        let p = Pending {
+            picture_index: info.picture_index,
+            progressive: info.progressive_frame != 0,
+            top_field_first: info.top_field_first != 0,
+        };
+        self.emit(p)
+    }
+
+    /// 解码顺序模式：parse 返回后把本包刚解出的画面拷出并入队。
+    fn show_pending(&mut self) {
+        if let Some(p) = self.pending.take() {
+            if !self.shutting_down && self.err.is_none() {
+                self.emit(p);
+            }
+        }
+    }
+
+    /// 拷贝并入队；失败写 `err`。返回 parser 回调返回值（1 成功 / 0 失败）。
+    fn emit(&mut self, p: Pending) -> i32 {
+        match self.copy_frame(p) {
             Ok(frame) => {
+                self.cnt.copy_ok += 1;
                 let evicted = self.out.push(frame);
                 if evicted > 0 {
                     tracing::debug!("NVDEC：输出队列溢出，丢弃 {evicted} 张最旧画面");
@@ -293,13 +341,14 @@ impl CbState {
                 1
             }
             Err(e) => {
+                self.cnt.copy_err += 1;
                 self.fail(e);
                 0
             }
         }
     }
 
-    fn copy_frame(&mut self, info: &CUVIDPARSERDISPINFO) -> std::result::Result<Produced, CbError> {
+    fn copy_frame(&mut self, pend: Pending) -> std::result::Result<Produced, CbError> {
         let (rect, surface_h) = self
             .visible
             .ok_or_else(|| CbError::Stream("display 回调早于序列回调".into()))?;
@@ -307,9 +356,23 @@ impl CbState {
             return Err(CbError::Stream("display 回调时解码器不存在".into()));
         }
         let lib = self.lib;
+        if self.tuning.ctx_sync {
+            // 依据：cuvidDecodePicture 在 cuvid 内部流上异步完成，cuvidMapVideoFrame 靠
+            // `output_stream` 与之排序；我们的流是 NON_BLOCKING，不与 legacy 默认流隐式同步。
+            // 为排除“拷贝早于解码完成而读到旧表面（内容滞后）”的任何可能，map 前用
+            // `cuCtxSynchronize` 等上下文内全部流（含 cuvid 内部流）完成。同步后端本就每帧
+            // `cuStreamSynchronize`，额外代价是解码本身的时长（1080p 约 1–2 ms）。
+            // SAFETY: 上下文已 push。
+            check("cuCtxSynchronize", unsafe {
+                (lib.cuda.cu_ctx_synchronize)()
+            })
+            .map_err(CbError::Fatal)?;
+        }
+        // 依据：NVIDIA NvDecoder.cpp——progressive_frame / top_field_first 取自 display 信息，
+        // `output_stream` 与随后拷贝所用的是同一条流（此处即 `self.stream`，H1 已满足）。
         let mut proc = CUVIDPROCPARAMS {
-            progressive_frame: info.progressive_frame,
-            top_field_first: info.top_field_first,
+            progressive_frame: i32::from(pend.progressive),
+            top_field_first: i32::from(pend.top_field_first),
             output_stream: self.stream,
             ..Default::default()
         };
@@ -319,7 +382,7 @@ impl CbState {
         let code = unsafe {
             (lib.cuvid.map_video_frame64)(
                 self.decoder,
-                info.picture_index,
+                pend.picture_index,
                 &mut dptr,
                 &mut pitch,
                 &mut proc,
@@ -422,7 +485,7 @@ pub struct NvdecDecoder {
     parser: CUvideoparser,
     state: NonNull<CbState>,
     gate: SyncGate,
-    packet_seq: i64,
+    clock: PacketClock,
 }
 
 // SAFETY: 解码器可被移交给别的线程使用/Drop：CUDA 上下文是进程级对象，所有 CUDA 调用都经
@@ -477,6 +540,8 @@ impl NvdecDecoder {
             return Err(check("cuCtxPopCurrent_v2", pop).unwrap_err().into());
         }
 
+        let tuning = Tuning::from_env();
+        tracing::info!("NVDEC 调参：{tuning:?}");
         let regs = Arc::new(Mutex::new(Regs {
             lib,
             handles: KeyedHandles::new(),
@@ -501,6 +566,9 @@ impl NvdecDecoder {
             err: None,
             visible: None,
             shutting_down: false,
+            cnt: Counters::default(),
+            tuning,
+            pending: None,
         });
         // 此后任何失败都靠 Drop 兜底清理（Drop 对空句柄安全）。
         let mut dec = Self {
@@ -510,7 +578,7 @@ impl NvdecDecoder {
             parser: ptr::null_mut(),
             state: NonNull::from(Box::leak(state)),
             gate: SyncGate::new(),
-            packet_seq: 0,
+            clock: PacketClock::default(),
         };
 
         let _guard = CtxGuard::push(lib, ctx).map_err(Error::from)?;
@@ -530,7 +598,7 @@ impl NvdecDecoder {
             ulClockRate: PARSER_CLOCK_RATE,
             ulErrorThreshold: 0,
             // 0 延迟：收到一个 picture 即回调 display，不为重排缓存。
-            ulMaxDisplayDelay: 0,
+            ulMaxDisplayDelay: tuning.max_display_delay,
             flags: pack_parser_flags(false, false),
             pUserData: dec.state.as_ptr().cast(),
             pfnSequenceCallback: Some(cb_sequence),
@@ -612,22 +680,38 @@ impl Decoder for NvdecDecoder {
         let _ctx = CtxGuard::push(self.lib, self.ctx).map_err(Error::from)?;
         self.state().err = None;
 
-        let mut flags = CUVID_PKT_ENDOFPICTURE | CUVID_PKT_TIMESTAMP;
+        // 依据：cuviddec.h——ENDOFPICTURE 表示包恰含一幅完整画面（本项目每包 = 一个 access unit）；
+        // TIMESTAMP 下时间戳取单调递增的合成值（永不为 0），parser 不会把画面当成同一时刻。
+        let mut flags = CUVID_PKT_TIMESTAMP;
+        if self.state().tuning.end_of_picture {
+            flags |= CUVID_PKT_ENDOFPICTURE;
+        }
         if self.gate.take_discontinuity() {
             flags |= CUVID_PKT_DISCONTINUITY;
         }
-        self.packet_seq = self.packet_seq.wrapping_add(1);
+        let ts = self.clock.advance();
+        {
+            let st = self.state();
+            st.pending = None;
+            st.cnt.packets += 1;
+        }
         let mut packet = CUVIDSOURCEDATAPACKET {
             flags,
             payload_size,
             payload: data.as_ptr(),
-            timestamp: self.packet_seq,
+            timestamp: ts,
         };
         // SAFETY: `parser` 有效；`packet` 在调用期间存活且 `payload` 指向 `data` 的 `payload_size` 字节；
         // 上下文已 push。回调经 `pUserData` 访问 `CbState`——此处只持有裸指针 `state_ptr`，
         // 没有活跃的 `&mut CbState`，满足 `CbState` 的无锁访问前提。
         let code = unsafe { (self.lib.cuvid.parse_video_data)(self.parser, &mut packet) };
 
+        if code == CUDA_SUCCESS && self.state().tuning.display_mode == DisplayMode::DecodeOrder {
+            self.state().show_pending();
+        }
+        if code != CUDA_SUCCESS {
+            self.state().cnt.parse_nonzero += 1;
+        }
         let err = self.state().err.take();
         match err {
             Some(CbError::Fatal(e)) => {
@@ -662,6 +746,14 @@ impl Decoder for NvdecDecoder {
         // SAFETY: 回调已全部返回；与 `state()` 同理取得唯一引用。
         let st = unsafe { &mut *self.state.as_ptr() };
         let (verdict, dropped) = self.gate.finish(&mut st.out);
+        if matches!(verdict, Verdict::Nothing | Verdict::NeedKeyframe) {
+            st.cnt.empty_packets += 1;
+        }
+        match log_due(st.cnt.packets) {
+            LogDue::Info => tracing::info!("{}", st.cnt.summary()),
+            LogDue::Debug => tracing::debug!("{}", st.cnt.summary()),
+            LogDue::No => {}
+        }
         if dropped > 0 {
             tracing::debug!("NVDEC：一个包产出多张画面，丢弃 {dropped} 张旧画面，仅交出最新");
         }
@@ -713,6 +805,7 @@ impl Drop for NvdecDecoder {
             );
         }
         self.state().shutting_down = true;
+        tracing::info!("{}", self.state().cnt.summary());
         // 2. parser：宿主侧对象，销毁不依赖当前 CUDA 上下文，故 push 失败时也尽力销毁
         // （`shutting_down` 已置位，销毁期间若再触发回调也是空操作）。失败只记日志，
         // 最坏泄漏这一个宿主侧 parser 对象，不会产生悬垂回调（回调状态在其后才释放，

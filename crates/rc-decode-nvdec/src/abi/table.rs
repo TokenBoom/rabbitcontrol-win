@@ -69,6 +69,7 @@ fn_table! {
             cu_memcpy_2d_async: FnCuMemcpy2DAsync = c"cuMemcpy2DAsync_v2",
             cu_stream_create: FnCuStreamCreate = c"cuStreamCreate",
             cu_stream_synchronize: FnCuStreamSynchronize = c"cuStreamSynchronize",
+            cu_ctx_synchronize: FnCuCtxSynchronize = c"cuCtxSynchronize",
             cu_stream_destroy: FnCuStreamDestroy = c"cuStreamDestroy_v2",
         }
         optional {
