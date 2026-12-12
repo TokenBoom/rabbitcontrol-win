@@ -480,7 +480,7 @@ pub struct RendererWin {
     blank: ID3D11ShaderResourceView,
     /// 渲染层无锁诊断计数器（core v0.2.26：1 秒帧级对账调试日志）。
     diag: Arc<RenderDiagCounters>,
-    /// 过期分平面帧（UV 同伴已作废而被丢弃）累计数。`RenderDiagCounters` 在 core 里、本卡不改 core，
+    /// 过期分平面帧（缺少 UV 私有数据而被丢弃）累计数。`RenderDiagCounters` 在 core 里、本卡不改 core，
     /// 故单独持有，经 [`RendererWin::stale_frames`] 读取。
     stale_frames: std::sync::atomic::AtomicU64,
     control: Arc<RenderControl>,
@@ -724,7 +724,7 @@ impl RendererWin {
         ])
     }
 
-    /// 取（或建）帧纹理的 `[Y, UV]` 视图。`Ok(None)` = 过期的分平面帧（同伴已作废），调用方丢弃该帧。
+    /// 取（或建）帧纹理的 `[Y, UV]` 视图。`Ok(None)` = 缺 UV 私有数据的分平面帧（异常），调用方丢弃该帧。
     fn get_or_create_srvs(
         &mut self,
         raw: usize,
@@ -734,12 +734,12 @@ impl RendererWin {
         if let Some((_, srvs)) = self.srv_cache.iter().find(|(key, _)| *key == raw) {
             return Ok(Some(srvs.clone()));
         }
-        let built = match planar_srv::classify(format, || rc_d3d11::planar_uv_of(raw)) {
+        let built = match planar_srv::classify(format, || rc_d3d11::planar_uv_of(texture)) {
             planar_srv::SrvPlan::Nv12 => Self::nv12_srvs(&self.device, texture),
             planar_srv::SrvPlan::Planar(uv) => planar_srv::planar_srvs(&self.device, texture, &uv),
             planar_srv::SrvPlan::Stale => {
                 if self.stale_warn.allow(std::time::Instant::now()) {
-                    tracing::warn!("[render] 分平面帧的 UV 同伴已作废（解码器重建），丢弃该帧");
+                    tracing::warn!("[render] 分平面帧缺少 UV 私有数据（异常），丢弃该帧");
                 }
                 return Ok(None);
             }
@@ -760,7 +760,7 @@ impl RendererWin {
         Ok(Some(srvs))
     }
 
-    /// 因分平面 UV 同伴已作废而被丢弃的过期帧累计数（`Relaxed`）。
+    /// 因分平面 缺少 UV 私有数据而被丢弃的过期帧累计数（`Relaxed`）。
     pub fn stale_frames(&self) -> u64 {
         self.stale_frames.load(Ordering::Relaxed)
     }

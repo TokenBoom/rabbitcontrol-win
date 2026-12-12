@@ -413,7 +413,7 @@ impl CbState {
         };
         copy_into_pair(self.lib, self.stream, &self.regs, &target, dptr, &src)?;
         Ok(Produced {
-            // 对外的帧纹理是 Y 纹理；UV 同伴由 `rc_d3d11::planar_uv_of` 查询。
+            // 对外的帧纹理是 Y 纹理；UV 同伴挂在 Y 纹理私有数据上，由 `rc_d3d11::planar_uv_of` 查询。
             texture: target.y,
             width,
             height,

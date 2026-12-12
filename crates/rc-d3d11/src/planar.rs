@@ -4,17 +4,16 @@
 //! Y = `R8_UNORM`（W×H）、UV = `R8G8_UNORM`（W/2×H/2），均为 DEFAULT 用法 + `SHADER_RESOURCE`
 //! （CUDA 注册不需要 RENDER_TARGET，也不能带 shared / keyed-mutex 标志）。
 //!
-//! 对外的“帧纹理”是 Y 纹理；渲染器通过全局同伴登记表由 Y 纹理指针取得 UV 纹理。
-//!
-//! # 登记表的锁纪律
-//! 登记表是 `Mutex<HashMap>`，**只在登记 / 注销 / 渲染器 SRV 缓存未命中时取锁**；渲染器侧按 Y 指针缓存
-//! SRV，命中时**不会**调用 [`planar_uv_of`]，所以逐帧热路径上没有任何锁。
+//! 对外的“帧纹理”是 Y 纹理；UV 纹理经 `ID3D11Texture2D::SetPrivateDataInterface` 挂在 Y 纹理对象上
+//! （键为 [`PLANAR_UV_GUID`]）。D3D11 对挂接的接口 `AddRef`，Y 纹理销毁时自动 `Release`，
+//! 所以：无全局表、无锁、无需注销；只要 Y 纹理还活着就能取到 UV，环重建 / Drop 也不会让旧帧串号。
+//! 渲染器仅在 SRV 缓存未命中时调用 [`planar_uv_of`]，逐帧热路径不涉及。
 
-use std::collections::HashMap;
-use std::mem;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::ffi::c_void;
+use std::mem::{self, ManuallyDrop};
+use std::sync::Arc;
 
-use windows::core::Interface;
+use windows::core::{IUnknown, Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
@@ -27,64 +26,62 @@ use crate::SharedDevice;
 /// 平面环的槽数（与 `TextureRing` 一致）：第 N 帧的纹理在第 N+4 帧到来时才会改写。
 pub const PLANAR_RING_LEN: usize = 4;
 
-/// 泛型登记表（纯逻辑，便于脱离 D3D11 单测）。
-struct Registry<T> {
-    map: Mutex<HashMap<usize, T>>,
+/// Y 纹理上挂接 UV 同伴纹理所用的私有数据 GUID（本项目固定值，不得更改：
+/// 更改会让新旧模块互相看不到对方挂接的 UV）。
+pub const PLANAR_UV_GUID: GUID = GUID::from_u128(0x6f3a1c52_9d47_4b8e_a1c3_5e7d20b94f86);
+
+/// 把 `uv` 作为同伴挂到 `y` 纹理对象上（D3D11 对 `uv` 持一份强引用，`y` 销毁时释放）。
+/// 同 GUID 重复挂接会覆盖旧值。
+pub fn attach_planar_uv(y: &ID3D11Texture2D, uv: &ID3D11Texture2D) -> Result<(), String> {
+    let unknown: IUnknown = uv
+        .cast()
+        .map_err(|e| format!("UV 纹理转 IUnknown 失败：{e:?}"))?;
+    // SAFETY: `y` 是有效纹理；GUID 指向有效常量；`unknown` 是有效 COM 接口，
+    // D3D11 内部自行 AddRef，调用返回后我们的 `unknown` 仍按常规 Drop。
+    unsafe { y.SetPrivateDataInterface(&PLANAR_UV_GUID, &unknown) }
+        .map_err(|e| format!("SetPrivateDataInterface 挂接 UV 纹理失败：{e:?}"))
 }
 
-impl<T: Clone> Registry<T> {
-    fn new() -> Self {
-        Self {
-            map: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HashMap<usize, T>> {
-        self.map.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// 登记；同键重复登记覆盖旧值并返回它。
-    fn register(&self, key: usize, value: T) -> Option<T> {
-        self.lock().insert(key, value)
-    }
-
-    fn unregister(&self, key: usize) -> Option<T> {
-        self.lock().remove(&key)
-    }
-
-    fn get(&self, key: usize) -> Option<T> {
-        self.lock().get(&key).cloned()
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.lock().len()
-    }
-}
-
-fn global() -> &'static Registry<ID3D11Texture2D> {
-    static REG: OnceLock<Registry<ID3D11Texture2D>> = OnceLock::new();
-    REG.get_or_init(Registry::new)
-}
-
-/// 登记 `Y 纹理裸指针 → UV 纹理`（登记表持有 UV 的强引用）。重复登记同一 Y 指针会覆盖。
-pub fn register_planar_uv(y_raw: usize, uv: ID3D11Texture2D) {
-    // 被覆盖的旧值在锁外释放，避免在持锁期间触发 COM Release。
-    let old = global().register(y_raw, uv);
-    drop(old);
-}
-
-/// 注销 Y 指针对应的同伴登记。必须发生在 Y 纹理释放**之前**（否则指针可能被复用而串号）。
-pub fn unregister_planar_uv(y_raw: usize) {
-    let old = global().unregister(y_raw);
-    drop(old);
-}
-
-/// 查询 Y 纹理的 UV 同伴（克隆，持强引用）；未登记返回 `None`（即普通 NV12 纹理）。
+/// 取 Y 纹理挂接的 UV 同伴（强引用，调用方持有一份独立引用计数）；
+/// 没有私有数据（普通纹理 / 异常情形）返回 `None`。
 ///
-/// 取全局锁：渲染器只能在 SRV 缓存未命中时调用，**不得放进逐帧热路径**。
-pub fn planar_uv_of(y_raw: usize) -> Option<ID3D11Texture2D> {
-    global().get(y_raw)
+/// 仅在渲染器 SRV 缓存未命中时调用，不要放进逐帧热路径。
+pub fn planar_uv_of(y: &ID3D11Texture2D) -> Option<ID3D11Texture2D> {
+    let mut size = mem::size_of::<*mut c_void>() as u32;
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `size` 与缓冲区 `raw`（一个指针大小）匹配；对接口类私有数据，D3D11 写入接口指针并
+    // 为其 AddRef（所有权转给我们）；GUID 为有效常量。`size` 不符或未设置时返回错误、不写缓冲。
+    let hr = unsafe {
+        y.GetPrivateData(
+            &PLANAR_UV_GUID,
+            &mut size,
+            Some(&mut raw as *mut *mut c_void as *mut c_void),
+        )
+    };
+    if hr.is_err() || raw.is_null() || size as usize != mem::size_of::<*mut c_void>() {
+        if !raw.is_null() {
+            // SAFETY: `raw` 是已 AddRef 的 IUnknown 指针，接管后 Drop 即释放这份引用。
+            drop(unsafe { IUnknown::from_raw(raw) });
+        }
+        return None;
+    }
+    // SAFETY: `raw` 是 D3D11 为我们 AddRef 过的 IUnknown 指针；`from_raw` 接管这份引用。
+    let unknown = unsafe { IUnknown::from_raw(raw) };
+    unknown.cast::<ID3D11Texture2D>().ok()
+}
+
+/// 按裸指针查询 UV 同伴（`FrameTexture::D3D11` 携带的是裸指针）。
+///
+/// # Safety
+/// `y_raw` 必须是一个存活的 `ID3D11Texture2D` 接口指针，且在本调用期间保持存活
+/// （帧持有者持有该纹理的强引用）。本函数以 `ManuallyDrop` 借用，不增减其引用计数。
+pub unsafe fn planar_uv_of_raw(y_raw: *mut c_void) -> Option<ID3D11Texture2D> {
+    if y_raw.is_null() {
+        return None;
+    }
+    // SAFETY: 由调用方保证 `y_raw` 有效且存活；`ManuallyDrop` 保证不会 Release 一份我们并不拥有的引用。
+    let borrowed = ManuallyDrop::new(unsafe { ID3D11Texture2D::from_raw(y_raw) });
+    planar_uv_of(&borrowed)
 }
 
 /// 一对 Y/UV 纹理。
@@ -97,7 +94,7 @@ pub struct PlanarPair {
 }
 
 impl PlanarPair {
-    /// Y 纹理裸指针（登记表键）。
+    /// Y 纹理裸指针（SRV 缓存键）。
     pub fn y_raw(&self) -> usize {
         self.y.as_raw() as usize
     }
@@ -136,7 +133,7 @@ fn create_plane(
     texture.ok_or_else(|| format!("CreateTexture2D 未返回 {what} 平面纹理"))
 }
 
-/// 在共享设备上创建 Y/UV 纹理对（`width`、`height` 为非零偶数）。**不**登记同伴表（见 [`PlanarTextureRing`]）。
+/// 在共享设备上创建 Y/UV 纹理对（`width`、`height` 为非零偶数），并立即把 UV 挂到 Y 上（[`attach_planar_uv`]）。
 ///
 /// 标志：DEFAULT 用法 + `BIND_SHADER_RESOURCE`，无 RENDER_TARGET、无 shared/keyed-mutex 杂项标志。
 pub fn create_planar_pair(
@@ -149,6 +146,7 @@ pub fn create_planar_pair(
     }
     let y = create_plane(shared, width, height, DXGI_FORMAT_R8_UNORM, "Y")?;
     let uv = create_plane(shared, width / 2, height / 2, DXGI_FORMAT_R8G8_UNORM, "UV")?;
+    attach_planar_uv(&y, &uv)?;
     Ok(PlanarPair { y, uv })
 }
 
@@ -156,7 +154,7 @@ pub fn create_planar_pair(
 pub type PlanarRebuildHook = Box<dyn FnMut(&[PlanarPair]) + Send>;
 
 /// 4 槽 Y/UV 纹理对环，尺寸变化时整套重建。语义对齐 `TextureRing`：
-/// 首次建环不触发钩子；重建时先调钩子、再注销登记、最后丢旧环。
+/// 首次建环不触发钩子；重建时先调钩子、再丢旧环（UV 随 Y 纹理销毁自动释放）。
 pub struct PlanarTextureRing {
     before_rebuild: Option<PlanarRebuildHook>,
     shared: Arc<SharedDevice>,
@@ -188,13 +186,11 @@ impl PlanarTextureRing {
     }
 
     fn drop_ring(&mut self) {
-        for pair in mem::take(&mut self.ring) {
-            unregister_planar_uv(pair.y_raw());
-            // `pair` 在本迭代末释放：注销先于 Y 纹理释放。
-        }
+        // 旧纹理对随 Vec 释放；UV 的挂接引用由 Y 纹理销毁时自动 Release。
+        drop(mem::take(&mut self.ring));
     }
 
-    /// 取下一个目标纹理对，尺寸变化时重建整套（含 UV 同伴登记）。
+    /// 取下一个目标纹理对，尺寸变化时重建整套（每对已挂接 UV 同伴）。
     pub fn next_target(&mut self, width: u32, height: u32) -> Result<PlanarPair, String> {
         if self.ring.is_empty() || self.size != (width, height) {
             let had_old = !self.ring.is_empty();
@@ -211,9 +207,6 @@ impl PlanarTextureRing {
             let fresh = (0..PLANAR_RING_LEN)
                 .map(|_| create_planar_pair(&self.shared, width, height))
                 .collect::<Result<Vec<_>, String>>()?;
-            for pair in &fresh {
-                register_planar_uv(pair.y_raw(), pair.uv.clone());
-            }
             self.ring = fresh;
             self.size = (width, height);
             self.next = 0;
@@ -226,7 +219,6 @@ impl PlanarTextureRing {
 
 impl Drop for PlanarTextureRing {
     fn drop(&mut self) {
-        // 先注销登记，字段（含纹理）随后才释放。
         self.drop_ring();
     }
 }

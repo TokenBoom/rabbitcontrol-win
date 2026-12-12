@@ -3,64 +3,83 @@ use std::sync::Arc;
 
 use super::*;
 
-#[test]
-fn registry_register_lookup_unregister() {
-    let r: Registry<u32> = Registry::new();
-    assert_eq!(r.get(1), None);
-    assert_eq!(r.register(1, 10), None);
-    assert_eq!(r.get(1), Some(10));
-    assert_eq!(r.unregister(1), Some(10));
-    assert_eq!(r.get(1), None);
-    assert_eq!(r.unregister(1), None);
-}
-
-#[test]
-fn registry_duplicate_register_overwrites() {
-    let r: Registry<u32> = Registry::new();
-    r.register(7, 1);
-    assert_eq!(r.register(7, 2), Some(1));
-    assert_eq!(r.get(7), Some(2));
-    assert_eq!(r.len(), 1);
-}
-
-#[test]
-fn registry_concurrent_register_unregister() {
-    let r: Arc<Registry<usize>> = Arc::new(Registry::new());
-    let handles: Vec<_> = (0..8usize)
-        .map(|t| {
-            let r = Arc::clone(&r);
-            std::thread::spawn(move || {
-                for i in 0..500usize {
-                    let key = t * 1000 + i;
-                    r.register(key, key);
-                    assert_eq!(r.get(key), Some(key));
-                    if i % 2 == 0 {
-                        assert_eq!(r.unregister(key), Some(key));
-                    }
-                }
-            })
-        })
-        .collect();
-    for h in handles {
-        h.join().unwrap();
+/// 观察 COM 引用计数：AddRef 后立刻 Release，返回 Release 后的计数。
+fn refcount(t: &ID3D11Texture2D) -> u32 {
+    let raw = t.as_raw();
+    // SAFETY: `t` 存活；AddRef/Release 成对调用，净引用计数不变。
+    unsafe {
+        let vtbl = &*(*(raw as *mut *const windows::core::IUnknown_Vtbl));
+        (vtbl.AddRef)(raw);
+        (vtbl.Release)(raw)
     }
-    assert_eq!(r.len(), 8 * 250);
+}
+
+fn device() -> Option<Arc<SharedDevice>> {
+    let d = SharedDevice::get().ok();
+    if d.is_none() {
+        eprintln!("无可用 D3D11 设备，跳过");
+    }
+    d
 }
 
 #[test]
-fn ring_hook_timing_register_and_unregister() {
-    let Ok(shared) = SharedDevice::get() else {
-        eprintln!("无可用 D3D11 设备，跳过");
-        return;
-    };
+fn guid_is_stable() {
+    assert_eq!(
+        PLANAR_UV_GUID,
+        GUID::from_u128(0x6f3a1c52_9d47_4b8e_a1c3_5e7d20b94f86)
+    );
+}
+
+#[test]
+fn attach_get_roundtrip_and_raw_borrow() {
+    let Some(shared) = device() else { return };
+    let p = create_planar_pair(&shared, 64, 32).unwrap();
+    let uv = planar_uv_of(&p.y).expect("已挂接");
+    assert_eq!(uv.as_raw(), p.uv.as_raw());
+    drop(uv);
+    let before = refcount(&p.y);
+    // SAFETY: `p.y` 在调用期间存活。
+    let uv2 = unsafe { planar_uv_of_raw(p.y.as_raw()) }.expect("裸指针借用");
+    assert_eq!(uv2.as_raw(), p.uv.as_raw());
+    drop(uv2);
+    assert_eq!(refcount(&p.y), before, "裸指针借用不得改 Y 的引用计数");
+    // SAFETY: 空指针被显式拒绝。
+    assert!(unsafe { planar_uv_of_raw(std::ptr::null_mut()) }.is_none());
+}
+
+#[test]
+fn plain_r8_texture_has_no_companion() {
+    let Some(shared) = device() else { return };
+    let y = create_plane(&shared, 16, 16, DXGI_FORMAT_R8_UNORM, "Y").unwrap();
+    assert!(planar_uv_of(&y).is_none());
+}
+
+#[test]
+fn attach_holds_and_releases_uv_reference() {
+    let Some(shared) = device() else { return };
+    let y = create_plane(&shared, 16, 16, DXGI_FORMAT_R8_UNORM, "Y").unwrap();
+    let uv = create_plane(&shared, 8, 8, DXGI_FORMAT_R8G8_UNORM, "UV").unwrap();
+    let base = refcount(&uv);
+    attach_planar_uv(&y, &uv).unwrap();
+    assert_eq!(refcount(&uv), base + 1, "挂接持一份强引用");
+    let got = planar_uv_of(&y).unwrap();
+    assert_eq!(refcount(&uv), base + 2, "取出得到一份独立引用");
+    drop(got);
+    assert_eq!(refcount(&uv), base + 1);
+    drop(y);
+    assert_eq!(refcount(&uv), base, "Y 销毁后挂接引用自动释放");
+}
+
+#[test]
+fn ring_hook_timing_and_old_frames_keep_uv() {
+    let Some(shared) = device() else { return };
     let mut ring = PlanarTextureRing::new(shared);
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(AtomicUsize::new(0));
     let (c, s) = (Arc::clone(&calls), Arc::clone(&seen));
     ring.set_before_rebuild(Box::new(move |old| {
-        // 钩子触发时旧纹理对仍已登记（注销发生在钩子之后）。
         for p in old {
-            assert!(planar_uv_of(p.y_raw()).is_some());
+            assert!(planar_uv_of(&p.y).is_some());
         }
         c.fetch_add(1, Ordering::SeqCst);
         s.store(old.len(), Ordering::SeqCst);
@@ -68,24 +87,24 @@ fn ring_hook_timing_register_and_unregister() {
 
     let first = ring.next_target(64, 64).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0, "首次建环不触发钩子");
-    let uv = planar_uv_of(first.y_raw()).expect("已登记");
+    let uv = planar_uv_of(&first.y).expect("已挂接");
     assert_eq!(uv.as_raw(), first.uv.as_raw());
     for _ in 0..PLANAR_RING_LEN {
         ring.next_target(64, 64).unwrap();
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0, "同尺寸不重建");
 
-    let old_y = first.y_raw();
     let second = ring.next_target(128, 64).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(seen.load(Ordering::SeqCst), PLANAR_RING_LEN);
-    // 旧登记已注销（`first` 仍持有 Y 纹理，指针不会被复用）。
-    assert!(planar_uv_of(old_y).is_none());
-    assert!(planar_uv_of(second.y_raw()).is_some());
-
-    let live = second.y_raw();
+    // 旧帧只要 Y 还活着就仍能取到 UV（不因环重建而 Stale）。
+    assert!(planar_uv_of(&first.y).is_some());
+    assert!(planar_uv_of(&second.y).is_some());
     drop(ring);
-    assert!(planar_uv_of(live).is_none(), "Drop 注销全部登记");
+    assert!(
+        planar_uv_of(&second.y).is_some(),
+        "环 Drop 后帧持有者的 Y 仍带 UV"
+    );
 }
 
 #[test]

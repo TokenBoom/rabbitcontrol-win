@@ -605,7 +605,7 @@ impl Readback {
         height: u32,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
         let (w, h) = (width as usize, height as usize);
-        if let Some(uv_texture) = rc_d3d11::planar_uv_of(texture.as_raw() as usize) {
+        if let Some(uv_texture) = rc_d3d11::planar_uv_of(texture) {
             let y = self.read_plane(shared, texture, DXGI_FORMAT_R8_UNORM, w, h, 1)?;
             let uv =
                 self.read_plane(shared, &uv_texture, DXGI_FORMAT_R8G8_UNORM, w / 2, h / 2, 2)?;

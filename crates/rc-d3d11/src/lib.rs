@@ -16,8 +16,8 @@ pub mod probe;
 mod texture_ring;
 
 pub use planar::{
-    create_planar_pair, planar_uv_of, register_planar_uv, unregister_planar_uv, PlanarPair,
-    PlanarRebuildHook, PlanarTextureRing, PLANAR_RING_LEN,
+    attach_planar_uv, create_planar_pair, planar_uv_of, planar_uv_of_raw, PlanarPair,
+    PlanarRebuildHook, PlanarTextureRing, PLANAR_RING_LEN, PLANAR_UV_GUID,
 };
 pub use texture_ring::{RebuildHook, TextureRing, TEXTURE_RING_LEN};
 

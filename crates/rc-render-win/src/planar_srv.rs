@@ -1,7 +1,7 @@
 //! 解码纹理 → 双平面 SRV 的选路与世代 / 限频的纯逻辑，以及 Y/UV 分平面纹理对的 SRV 创建。
 //!
 //! NV12 单纹理走原路径；NVDEC 的分平面对（Y=`R8_UNORM`、UV=`R8G8_UNORM`）经
-//! `rc_d3d11::planar_uv_of` 取同伴后各建一张视图，着色器不变（仍是 `[y_srv, uv_srv]`）。
+//! `rc_d3d11::planar_uv_of`（读 Y 纹理私有数据）取同伴后各建一张视图，着色器不变（仍是 `[y_srv, uv_srv]`）。
 
 use std::time::{Duration, Instant};
 
@@ -20,13 +20,13 @@ pub(crate) enum SrvPlan<T> {
     Nv12,
     /// 分平面 Y 纹理，带 UV 同伴。
     Planar(T),
-    /// R8 纹理但同伴已不存在（旧环已作废）：过期帧，丢弃并沿用上一帧。
+    /// R8 纹理但没有 UV 私有数据（异常情形）：丢弃并沿用上一帧。
     Stale,
     /// 不支持的格式。
     Unsupported,
 }
 
-/// 格式 → 路径。`lookup` 仅在 R8 时才调用（它会取全局登记表锁）。
+/// 格式 → 路径。`lookup` 仅在 R8 时才调用（读 Y 纹理上的私有数据）。
 pub(crate) fn classify<T>(format: DXGI_FORMAT, lookup: impl FnOnce() -> Option<T>) -> SrvPlan<T> {
     if format == DXGI_FORMAT_NV12 {
         SrvPlan::Nv12

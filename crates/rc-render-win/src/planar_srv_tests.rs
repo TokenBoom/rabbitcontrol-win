@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 #[test]
 fn nv12_does_not_touch_registry() {
-    let plan = classify::<u8>(DXGI_FORMAT_NV12, || panic!("NV12 不应查登记表"));
+    let plan = classify::<u8>(DXGI_FORMAT_NV12, || panic!("NV12 不应查私有数据"));
     assert!(matches!(plan, SrvPlan::Nv12));
 }
 
@@ -23,7 +23,7 @@ fn r8_without_companion_is_stale() {
 
 #[test]
 fn other_formats_unsupported_without_lookup() {
-    let plan = classify::<u8>(DXGI_FORMAT_B8G8R8A8_UNORM, || panic!("不应查表"));
+    let plan = classify::<u8>(DXGI_FORMAT_B8G8R8A8_UNORM, || panic!("不应查私有数据"));
     assert!(matches!(plan, SrvPlan::Unsupported));
 }
 
