@@ -13,6 +13,7 @@ members = [
     "crates/rc-decode-mf",
     "crates/rc-decode-sync",
     "crates/rc-decode-nvdec",
+    "crates/rc-decode-vpl",
     "crates/rc-render-win",
     "crates/rc-input-win",
     "crates/rc-audio-win",

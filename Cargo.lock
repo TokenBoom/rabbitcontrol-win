@@ -1014,6 +1014,17 @@ name = "rc-decode-sync"
 version = "0.2.17"
 
 [[package]]
+name = "rc-decode-vpl"
+version = "0.2.17"
+dependencies = [
+ "rc-encode",
+ "rc-encode-vpl",
+ "rc-types",
+ "tracing",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "rc-diff"
 version = "0.2.76"
 source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.76#a520ac86391be6c77a5b3e5d984c00e49541ce4a"
