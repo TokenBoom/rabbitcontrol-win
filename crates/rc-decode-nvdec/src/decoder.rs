@@ -686,7 +686,10 @@ impl Decoder for NvdecDecoder {
         if self.state().tuning.end_of_picture {
             flags |= CUVID_PKT_ENDOFPICTURE;
         }
-        if self.gate.take_discontinuity() {
+        // flush / 错误后只会放行 IDR（见 SyncGate::admit），而带 DISCONTINUITY 的 IDR 包会被 parser
+        // 丢弃（真机实测），所以该标志只在非 IDR 包上才生效；IDR 本身就会让 parser 重置参考链。
+        let discontinuity = self.gate.take_discontinuity();
+        if discontinuity && kind != FrameKind::Idr {
             flags |= CUVID_PKT_DISCONTINUITY;
         }
         let ts = self.clock.advance();

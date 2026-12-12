@@ -117,7 +117,9 @@ impl SyncGate {
     pub fn new() -> Self {
         Self {
             waiting_keyframe: true,
-            discontinuity: true,
+            // 首包不带 DISCONTINUITY：真机实测（RTX 3080 Ti，HEVC/H.264）带该标志的首个 IDR 包
+            // 会被 parser 丢弃（decode 回调落后一包、H.264 整段零输出）。
+            discontinuity: false,
             dropped_total: 0,
         }
     }
