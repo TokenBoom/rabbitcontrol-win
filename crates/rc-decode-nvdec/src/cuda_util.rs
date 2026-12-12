@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Resource, ID3D11Texture2D};
 use crate::abi::*;
 use crate::error::{check, is_device_fatal, NvdecError};
 use crate::interop::{check_plane_desc, ArrayDesc, CopyOp, Plane};
+use crate::keyed_handles::KeyedHandles;
 use crate::loader::NvdecLib;
-use crate::output_queue::KeyedHandles;
 
 /// 回调里发生的错误（首个错误胜出）。
 #[derive(Debug)]

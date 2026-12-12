@@ -10,6 +10,7 @@ license.workspace = true
 # `Codec` 枚举定义在 rc-encode（core 的跨平台编解码共用类型）。
 rc-encode.workspace = true
 rc-types.workspace = true
+rc-decode-sync = { path = "../rc-decode-sync" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tracing.workspace = true

@@ -144,3 +144,13 @@ fn probe_real_gpu_when_available() {
         assert!(caps.min_width > 0 && caps.min_width <= 256, "{caps:?}");
     }
 }
+
+#[test]
+fn device_fatal_codes_are_split_from_stream_errors() {
+    for fatal in [2, 3, 100, 101, 201, 700, 719, 999] {
+        assert!(crate::is_device_fatal(fatal), "{fatal}");
+    }
+    for stream in [1, 200, 300, 400, 801] {
+        assert!(!crate::is_device_fatal(stream), "{stream}");
+    }
+}

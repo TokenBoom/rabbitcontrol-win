@@ -11,6 +11,7 @@ members = [
     "crates/rc-encode-amf",
     "crates/rc-encode-mf",
     "crates/rc-decode-mf",
+    "crates/rc-decode-sync",
     "crates/rc-decode-nvdec",
     "crates/rc-render-win",
     "crates/rc-input-win",

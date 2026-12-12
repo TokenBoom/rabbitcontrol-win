@@ -1,5 +1,5 @@
 //! 需要 NVIDIA 真机的集成用例（`#[ignore]`，由主 agent 在 Windows 测试机上运行：
-//! `cargo test -p rc-decode-nvdec -- --ignored`）。纯逻辑用例见 `output_queue_tests.rs` / `interop_tests.rs`。
+//! `cargo test -p rc-decode-nvdec -- --ignored`）。纯逻辑用例见 `rc-decode-sync` 的 `output_queue_tests.rs` / `interop_tests.rs`。
 
 use std::sync::atomic::Ordering;
 

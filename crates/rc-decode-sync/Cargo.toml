@@ -1,0 +1,9 @@
+[package]
+name = "rc-decode-sync"
+description = "RabbitControl Windows sync decoder backend contract: keyframe gate, bounded output queue, diagnostics log policy (platform-agnostic)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

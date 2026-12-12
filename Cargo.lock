@@ -1001,12 +1001,17 @@ dependencies = [
  "rc-capture",
  "rc-d3d11",
  "rc-decode",
+ "rc-decode-sync",
  "rc-encode",
  "rc-types",
  "rc-win32core",
  "tracing",
  "windows 0.58.0",
 ]
+
+[[package]]
+name = "rc-decode-sync"
+version = "0.2.17"
 
 [[package]]
 name = "rc-diff"

@@ -1,4 +1,4 @@
-//! 同步后端“一进一出”契约的纯逻辑状态机（不依赖 CUDA / D3D11，可在任意平台单测）。
+//! 同步后端“一进一出”契约的纯逻辑状态机（不依赖任何 GPU/平台 API，可在任意平台单测）。
 //!
 //! 对应方案文档 §3.2“同步后端契约”：`supports_pipelined_decode() == false`，每次
 //! `decode()` 返回**恰好一个**结果；一个码流包可能触发 0 / 1 / n 次 display 回调：
@@ -107,7 +107,7 @@ pub enum Admit {
 #[derive(Debug)]
 pub struct SyncGate {
     waiting_keyframe: bool,
-    /// 下一个包需要带 `CUVID_PKT_DISCONTINUITY`（flush / 错误后让 parser 丢弃跨包状态）。
+    /// 下一个包需要带“不连续”标志（flush / 错误后让 parser 丢弃跨包状态）。
     discontinuity: bool,
     dropped_total: u64,
 }
@@ -199,62 +199,6 @@ impl SyncGate {
 }
 
 impl Default for SyncGate {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// 以裸指针为键的句柄表（环纹理指针 → `CUgraphicsResource` 等）。
-///
-/// 纯逻辑：不触碰任何 FFI，注册/注销由调用方在 `get_or_insert_with` / `drain` 的返回值上完成。
-/// 线性查找：环只有 4 项，比哈希更快且无分配。
-#[derive(Debug)]
-pub struct KeyedHandles<H> {
-    entries: Vec<(usize, H)>,
-}
-
-impl<H> KeyedHandles<H> {
-    /// 空表。
-    pub fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-
-    /// 表项数。
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// 是否为空。
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// 取 `key` 对应的句柄；不存在则用 `make` 惰性创建（失败不入表）。
-    pub fn get_or_insert_with<E>(
-        &mut self,
-        key: usize,
-        make: impl FnOnce() -> Result<H, E>,
-    ) -> Result<&mut H, E> {
-        let idx = match self.entries.iter().position(|(k, _)| *k == key) {
-            Some(i) => i,
-            None => {
-                let h = make()?;
-                self.entries.push((key, h));
-                self.entries.len() - 1
-            }
-        };
-        Ok(&mut self.entries[idx].1)
-    }
-
-    /// 取走全部句柄（重建环前 / Drop 时逐个注销）。
-    pub fn drain(&mut self) -> Vec<H> {
-        self.entries.drain(..).map(|(_, h)| h).collect()
-    }
-}
-
-impl<H> Default for KeyedHandles<H> {
     fn default() -> Self {
         Self::new()
     }

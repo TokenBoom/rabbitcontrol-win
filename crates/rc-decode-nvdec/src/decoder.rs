@@ -3,7 +3,7 @@
 //! # 契约（方案文档 §3.2“同步后端契约”）
 //! - `supports_pipelined_decode() == false`，只经 [`Decoder::decode`] 工作；
 //! - 每次 `decode()` 恰好返回一个结果：0 张→`Nothing`/`NeedKeyframe`；多张→最新一张，其余丢弃并计数；
-//!   裁决逻辑在平台无关的 [`crate::output_queue`]（有单测），本文件只负责 FFI 接线；
+//!   裁决逻辑在平台无关的 `rc_decode_sync::output_queue`（有单测），本文件只负责 FFI 接线；
 //! - `decode()` 入口先清空输出队列，任何错误路径都不留孤儿输出；
 //! - `deadline_ts`：本后端没有任何等待点（`cuvidParseVideoData` 与 `cuvidMapVideoFrame64` 都是同步完成的，
 //!   不存在“有界等待”可与之挂钩），且 `deadline_ts` 来自会话时钟、与本地主机时钟不可比，所以与 MF 一致：
@@ -16,7 +16,7 @@
 //! - parser 的三个回调**只在 `decode()` 内的 `cuvidParseVideoData` 调用线程上同步触发**，不新增线程，
 //!   所以回调状态 [`CbState`] 无需任何锁（见该结构的安全性说明）。
 //!
-//! # Drop 顺序（有测试覆盖的纯逻辑部分见 `output_queue_tests.rs`；完整顺序由真机 `#[ignore]` 用例覆盖）
+//! # Drop 顺序（有测试覆盖的纯逻辑部分见 `rc-decode-sync` 的 `output_queue_tests.rs`；完整顺序由真机 `#[ignore]` 用例覆盖）
 //! 0. push 失败则跳过 2–4、6，仅 `cuCtxDestroy_v2`（见 `Drop` 文档）。
 //! 1. `cuCtxPushCurrent`；置 `shutting_down`（回调变空操作）；
 //! 2. `cuvidDestroyVideoParser`；
@@ -53,9 +53,10 @@ use crate::diag::{log_due, Counters, DisplayMode, LogDue, PacketClock, Pending, 
 use crate::error::{check, classify_device_error, is_device_fatal, NvdecError};
 use crate::frame_copy::copy_into_pair;
 use crate::interop::{ceil_even, visible_rect, SourceLayout};
+use crate::keyed_handles::KeyedHandles;
 use crate::loader::{self, NvdecLib};
-use crate::output_queue::{Admit, KeyedHandles, OutputQueue, SyncGate, Verdict};
 use crate::{probe_nvdec, NvdecCaps, NvdecConfig};
+use rc_decode_sync::output_queue::{Admit, OutputQueue, SyncGate, Verdict};
 
 /// parser 的 `ulMaxNumDecodeSurfaces` 初值：取最小，由 SequenceCallback 返回协商值覆盖。
 const PARSER_INITIAL_SURFACES: u32 = 1;
