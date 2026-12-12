@@ -1,15 +1,18 @@
 //! oneVPL 运行时动态加载与 D3D11 会话创建（仅 Windows）。
 //!
-//! 只从 System32 加载（`LOAD_LIBRARY_SEARCH_SYSTEM32`，防 DLL 搜索劫持）；库在进程内常驻
-//! （永不 `FreeLibrary`），函数表加载一次后只读共享（`OnceLock`，读取无锁）。
-//! 候选 DLL 与编码侧一致；解码需要 oneVPL 2.x dispatcher（`MFXLoad` 系列 + `MFXEnumImplementations`），
+//! 只从 System32 加载（`LOAD_LIBRARY_SEARCH_SYSTEM32`，防 DLL 搜索劫持）；候选 DLL 仅在
+//! 符号绑定不全时立即 `FreeLibrary`，一旦加载成功进入 `OnceLock` 函数表便在进程内常驻不卸载
+//! （之后只读共享、读取无锁）。
+//! 解码需要 oneVPL 2.x dispatcher（`MFXLoad` 系列 + `MFXEnumImplementations`），
 //! 缺少任一必需符号的库视为不可用并换下一个候选。
 
 #![allow(unsafe_code)]
 
 use std::ffi::{c_void, CStr};
+use std::marker::PhantomData;
 use std::sync::OnceLock;
 
+use rc_encode::Codec;
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
@@ -17,9 +20,17 @@ use windows::Win32::System::LibraryLoader::{
 };
 
 use crate::abi_dec::*;
-use crate::error::{check, VplDecError};
-use crate::probe::{device_matches_luid, impl_is_hw_d3d11};
+use crate::error::{check, status_name, VplDecError};
+use crate::probe::{
+    caps_from_impl_desc, codec_to_mfx, device_matches_luid, impl_is_hw_d3d11, select_impl_index,
+};
 
+/// 候选 DLL 列表（名称沿用编码侧顺序）。
+///
+/// 注意：`bind_symbols` 强制要求 oneVPL 2.x dispatcher 导出符号（`MFXLoad` / `MFXCreateConfig` /
+/// `MFXSetConfigFilterProperty` / `MFXEnumImplementations` / `MFXCreateSession` 等）；只有导出这些
+/// dispatcher 符号的库（如 `libvpl.dll` 或自带 2.x dispatcher 导出的运行时）才会绑定成功，
+/// 其余仅含旧版 Media SDK 导出的库会在 `bind_symbols` 返回 `None` 后立刻 `FreeLibrary` 并跳过。
 const CANDIDATES: &[&str] = &[
     "libvpl.dll",
     "libmfx-gen.dll",
@@ -41,6 +52,8 @@ pub struct VplDecLib {
     pub(crate) enum_implementations: FnMfxEnumImplementations,
     pub(crate) release_impl_description: FnMfxDispReleaseImplDescription,
     pub(crate) close: FnMfxClose,
+    /// `MFXVideoCORE_SetHandle`。
+    pub core_set_handle: FnMfxVideoCoreSetHandle,
     /// `MFXVideoCORE_SyncOperation`。
     pub core_sync_operation: FnMfxVideoCoreSyncOperation,
     /// `MFXVideoDECODE_Query`。
@@ -124,6 +137,7 @@ impl VplDecLib {
                 enum_implementations: load_sym(h, c"MFXEnumImplementations")?,
                 release_impl_description: load_sym(h, c"MFXDispReleaseImplDescription")?,
                 close: load_sym(h, c"MFXClose")?,
+                core_set_handle: load_sym(h, c"MFXVideoCORE_SetHandle")?,
                 core_sync_operation: load_sym(h, c"MFXVideoCORE_SyncOperation")?,
                 decode_query: load_sym(h, c"MFXVideoDECODE_Query")?,
                 decode_header: load_sym(h, c"MFXVideoDECODE_DecodeHeader")?,
@@ -212,16 +226,29 @@ impl Drop for LoaderGuard {
 }
 
 /// 一份 `MFXEnumImplementations` 返回的描述句柄，Drop 时 `MFXDispReleaseImplDescription`。
-pub struct ImplDescGuard {
+///
+/// 生命周期 `'a` 绑定到提供 `mfxLoader` 的 [`VplSession`] 或内部 `LoaderGuard`，
+/// 在编译期保证本守卫绝不会活过所属 loader（杜绝释放已卸载 loader 上的描述句柄造成的 UAF）。
+pub struct ImplDescGuard<'a> {
     lib: &'static VplDecLib,
     loader: mfxLoader,
     hdl: mfxHDL,
+    _owner: PhantomData<&'a ()>,
 }
 
-impl ImplDescGuard {
+impl<'a> ImplDescGuard<'a> {
     /// 取 `sess` 所选实现的 `format` 描述（`MFX_IMPLCAPS_*`）。
-    pub fn acquire(sess: &VplSession, format: u32) -> Result<Self, VplDecError> {
+    pub fn acquire(sess: &'a VplSession, format: u32) -> Result<Self, VplDecError> {
         Self::acquire_raw(sess.lib, sess.loader, sess.impl_index, format)
+    }
+
+    /// 枚举阶段使用：借用 `guard` 的 loader（`'a` 绑定到 `guard` 生命周期）。
+    fn acquire_from_loader(
+        guard: &'a LoaderGuard,
+        index: u32,
+        format: u32,
+    ) -> Result<Self, VplDecError> {
+        Self::acquire_raw(guard.lib, guard.loader, index, format)
     }
 
     fn acquire_raw(
@@ -231,7 +258,7 @@ impl ImplDescGuard {
         format: u32,
     ) -> Result<Self, VplDecError> {
         let mut hdl: mfxHDL = std::ptr::null_mut();
-        // SAFETY: `loader` 有效；`hdl` 为有效输出槽。
+        // SAFETY: `loader` 在 `'a` 内有效；`hdl` 为有效输出槽。
         let st = unsafe { (lib.enum_implementations)(loader, index, format, &mut hdl) };
         check("MFXEnumImplementations", st)?;
         if hdl.is_null() {
@@ -240,7 +267,12 @@ impl ImplDescGuard {
                 status: MFX_ERR_NULL_PTR,
             });
         }
-        Ok(Self { lib, loader, hdl })
+        Ok(Self {
+            lib,
+            loader,
+            hdl,
+            _owner: PhantomData,
+        })
     }
 
     /// 描述结构指针（类型取决于 `format`；有效期至守卫释放）。
@@ -249,16 +281,17 @@ impl ImplDescGuard {
     }
 }
 
-impl Drop for ImplDescGuard {
+impl Drop for ImplDescGuard<'_> {
     fn drop(&mut self) {
-        // SAFETY: `hdl` 来自 `MFXEnumImplementations`，仅在此释放一次，loader 仍存活（守卫晚于 loader 释放）。
+        // SAFETY: `hdl` 来自 `MFXEnumImplementations`，仅在此释放一次；
+        // 生命周期 `'a` 保证 `self.loader` 在此处仍存活。
         unsafe {
             let _ = (self.lib.release_impl_description)(self.loader, self.hdl);
         }
     }
 }
 
-/// 在 loader 上设置一个过滤属性；**非 `MFX_ERR_NONE` 一律报错**（杜绝过滤失效后静默回落）。
+/// 在 loader 上设置一个过滤属性；任何非 `MFX_ERR_NONE`（含警告）一律报错，杜绝过滤失效后静默回落。
 fn set_filter_u32(
     lib: &'static VplDecLib,
     loader: mfxLoader,
@@ -277,22 +310,47 @@ fn set_filter_u32(
     let st = unsafe {
         (lib.set_config_filter_property)(cfg, name.as_ptr().cast(), mfxVariant::from_u32(value))
     };
-    check("MFXSetConfigFilterProperty", st).map_err(|e| {
-        VplDecError::Unsupported(format!("无法设置过滤 {}：{e}", name.to_string_lossy()))
-    })?;
+    if st != MFX_ERR_NONE {
+        return Err(VplDecError::Unsupported(format!(
+            "无法设置过滤 {}：{} ({st})",
+            name.to_string_lossy(),
+            status_name(st),
+        )));
+    }
     Ok(())
 }
 
-/// 在 `adapter_luid` 所指适配器上创建 oneVPL **硬件 D3D11** 会话。
+/// 在 `adapter_luid` 所指适配器上创建 oneVPL **硬件 D3D11** 会话（取首个匹配实现）。
 ///
-/// 1. `MFXSetConfigFilterProperty` 过滤 `Impl=HARDWARE`、`AccelerationMode=VIA_D3D11`，任何一步返回码非成功 → `Unsupported`；
-/// 2. 逐个 `MFXEnumImplementations`：用 `MFX_IMPLCAPS_DEVICE_ID_EXTENDED` 核对 `LUIDValid` 与 `DeviceLUID`，
-///    再用 `MFX_IMPLCAPS_IMPLDESCSTRUCTURE` 核对所选实现 `Impl == HARDWARE` 且 `AccelerationMode == VIA_D3D11`；
-/// 3. 只对通过核对的下标 `MFXCreateSession`。无匹配 → `Unsupported`，**不回落到软件实现、不回落到 `MFXInitEx`**
-///    （`MFXInitEx` 无法按 LUID 选卡）。
+/// 如需在同 LUID 多实现场景下按目标编码择优，请用 [`open_d3d11_session_for_codec`]。
+pub fn open_d3d11_session(adapter_luid: u64) -> Result<VplSession, VplDecError> {
+    open_d3d11_session_impl(adapter_luid, None)
+}
+
+/// 在 `adapter_luid` 所指适配器上创建 oneVPL **硬件 D3D11** 会话，并优先选择
+/// `mfxDecoderDescription` 覆盖 `codec` 的实现；若同一 LUID 下所有 HW D3D11 实现均未覆盖该编码，
+/// 则回退取首个 LUID 匹配的 HW D3D11 实现（由上层能力检查决定是否拒绝）。
+///
+/// 1. `MFXSetConfigFilterProperty` 过滤 `Impl=HARDWARE`、`AccelerationMode=VIA_D3D11`，任何非 `MFX_ERR_NONE` → `Unsupported`；
+/// 2. 逐个 `MFXEnumImplementations`：
+///    - 先查 `MFX_IMPLCAPS_IMPLDESCSTRUCTURE`：仅此调用返回 `MFX_ERR_NOT_FOUND` 表示下标越界并终止枚举；
+///      校验 `Version.Major >= 1`、`Impl == HARDWARE` 且 `AccelerationMode == VIA_D3D11`；
+///    - 再查 `MFX_IMPLCAPS_DEVICE_ID_EXTENDED`：该调用返回 `MFX_ERR_NOT_FOUND` 等错误仅跳过当前项（不中断枚举）；
+///      核对 `LUIDValid` 与 `DeviceLUID`；
+/// 3. 按 `select_impl_index` 择优后调用 `MFXCreateSession`。无匹配 → `Unsupported`，**不回落到软件实现、不回落到 `MFXInitEx`**。
 ///
 /// 不使用 `DeviceLUID` 过滤属性，而是枚举后自行核对：权威头文件未规定该过滤属性名，核对结果才可信。
-pub fn open_d3d11_session(adapter_luid: u64) -> Result<VplSession, VplDecError> {
+pub fn open_d3d11_session_for_codec(
+    adapter_luid: u64,
+    codec: Codec,
+) -> Result<VplSession, VplDecError> {
+    open_d3d11_session_impl(adapter_luid, Some(codec_to_mfx(codec)))
+}
+
+fn open_d3d11_session_impl(
+    adapter_luid: u64,
+    preferred_codec_id: Option<u32>,
+) -> Result<VplSession, VplDecError> {
     if adapter_luid == 0 {
         return Err(VplDecError::Unsupported(
             "适配器 LUID 为 0，无法定位 oneVPL 设备".into(),
@@ -319,59 +377,81 @@ pub fn open_d3d11_session(adapter_luid: u64) -> Result<VplSession, VplDecError> 
         MFX_ACCEL_MODE_VIA_D3D11,
     )?;
 
+    let mut candidates: Vec<(u32, bool)> = Vec::new();
     for i in 0..MAX_IMPLS {
-        // 设备 LUID。
-        let ext = match ImplDescGuard::acquire_raw(lib, loader, i, MFX_IMPLCAPS_DEVICE_ID_EXTENDED)
-        {
-            Ok(g) => g,
-            Err(VplDecError::Vpl {
-                status: MFX_ERR_NOT_FOUND,
-                ..
-            }) => break,
-            Err(e) => {
-                tracing::debug!(index = i, "枚举 oneVPL 实现的设备 ID 失败：{e}");
-                continue;
-            }
-        };
-        // SAFETY: `ext` 是 `MFX_IMPLCAPS_DEVICE_ID_EXTENDED` 返回的 `mfxExtendedDeviceId`，守卫存活期内有效。
-        let dev = unsafe { &*(ext.as_ptr() as *const mfxExtendedDeviceId) };
-        if !device_matches_luid(dev, adapter_luid) {
-            continue;
-        }
-        drop(ext);
-
-        let desc = ImplDescGuard::acquire_raw(lib, loader, i, MFX_IMPLCAPS_IMPLDESCSTRUCTURE)?;
-        // SAFETY: 同上，`IMPLDESCSTRUCTURE` 返回 `mfxImplDescription`，前缀布局见 `abi_dec`。
+        // 先枚举 IMPLDESCSTRUCTURE：仅此处的 MFX_ERR_NOT_FOUND 表示下标超界。
+        let desc =
+            match ImplDescGuard::acquire_from_loader(&guard, i, MFX_IMPLCAPS_IMPLDESCSTRUCTURE) {
+                Ok(g) => g,
+                Err(VplDecError::Vpl {
+                    status: MFX_ERR_NOT_FOUND,
+                    ..
+                }) => break,
+                Err(e) => {
+                    tracing::debug!(index = i, "枚举 oneVPL 实现描述失败：{e}");
+                    continue;
+                }
+            };
+        // SAFETY: `desc` 是 `IMPLDESCSTRUCTURE` 返回的 `mfxImplDescription`，在守卫存活期内有效。
         let head = unsafe { &*(desc.as_ptr() as *const mfxImplDescriptionHead) };
         if !impl_is_hw_d3d11(head) {
-            tracing::debug!(index = i, "LUID 匹配但实现非 硬件+D3D11，跳过");
+            tracing::debug!(index = i, "跳过非硬件+D3D11 或版本不合规的 oneVPL 实现");
             continue;
         }
+        let covers_codec = match preferred_codec_id {
+            // SAFETY: `desc` 存活期内 `head` 及其内部指针均有效。
+            Some(cid) => unsafe { caps_from_impl_desc(head, cid) }.supported,
+            None => true,
+        };
         drop(desc);
 
-        let mut session: mfxSession = std::ptr::null_mut();
-        // SAFETY: `loader` 有效；`session` 为有效输出槽；`i` 为刚核对过的实现下标。
-        let st = unsafe { (lib.create_session)(loader, i, &mut session) };
-        check("MFXCreateSession", st)?;
-        if session.is_null() {
-            return Err(VplDecError::Vpl {
-                call: "MFXCreateSession",
-                status: MFX_ERR_NULL_PTR,
-            });
+        // 再查 DEVICE_ID_EXTENDED：单项缺扩展设备 ID 时 `MFX_ERR_NOT_FOUND` 仅跳过本项，不终止枚举。
+        let ext =
+            match ImplDescGuard::acquire_from_loader(&guard, i, MFX_IMPLCAPS_DEVICE_ID_EXTENDED) {
+                Ok(g) => g,
+                Err(e) => {
+                    tracing::debug!(index = i, "枚举 oneVPL 扩展设备 ID 失败，跳过本项：{e}");
+                    continue;
+                }
+            };
+        // SAFETY: `ext` 是 `DEVICE_ID_EXTENDED` 返回的 `mfxExtendedDeviceId`，守卫存活期内有效。
+        let dev = unsafe { &*(ext.as_ptr() as *const mfxExtendedDeviceId) };
+        let matched = device_matches_luid(dev, adapter_luid);
+        drop(ext);
+        if !matched {
+            continue;
         }
-        // 所有权转移给 `VplSession`（其 Drop 释放会话+loader），阻止 `guard` 重复卸载。
-        guard.loader = std::ptr::null_mut();
-        return Ok(VplSession {
-            lib,
-            loader,
-            session,
-            impl_index: i,
-        });
+
+        candidates.push((i, covers_codec));
+        if covers_codec {
+            break;
+        }
     }
 
-    Err(VplDecError::Unsupported(format!(
-        "未找到 LUID 0x{adapter_luid:016x} 上的 oneVPL 硬件 D3D11 实现"
-    )))
+    let Some(chosen) = select_impl_index(&candidates) else {
+        return Err(VplDecError::Unsupported(format!(
+            "未找到 LUID 0x{adapter_luid:016x} 上的 oneVPL 硬件 D3D11 实现"
+        )));
+    };
+
+    let mut session: mfxSession = std::ptr::null_mut();
+    // SAFETY: `loader` 有效；`session` 为有效输出槽；`chosen` 为刚核对过的实现下标。
+    let st = unsafe { (lib.create_session)(loader, chosen, &mut session) };
+    check("MFXCreateSession", st)?;
+    if session.is_null() {
+        return Err(VplDecError::Vpl {
+            call: "MFXCreateSession",
+            status: MFX_ERR_NULL_PTR,
+        });
+    }
+    // 所有权转移给 `VplSession`（其 Drop 释放会话+loader），阻止 `guard` 重复卸载。
+    guard.loader = std::ptr::null_mut();
+    Ok(VplSession {
+        lib,
+        loader,
+        session,
+        impl_index: chosen,
+    })
 }
 
 /// 本机能否加载可用的 oneVPL 解码运行时（不创建会话）。

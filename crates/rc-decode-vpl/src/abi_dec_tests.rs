@@ -93,3 +93,10 @@ fn probe_params_are_nv12_420_video_memory() {
     assert_eq!(p.mfx.FrameInfo.ChromaFormat, MFX_CHROMAFORMAT_YUV420);
     assert_eq!(p.AsyncDepth, 1);
 }
+
+#[test]
+fn struct_version_major_unpacks_high_byte() {
+    assert_eq!(struct_version_major(mfx_struct_version(0, 9)), 0);
+    assert_eq!(struct_version_major(mfx_struct_version(1, 0)), 1);
+    assert_eq!(struct_version_major(mfx_struct_version(2, 5)), 2);
+}

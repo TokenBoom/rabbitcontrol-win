@@ -1,6 +1,6 @@
 [package]
 name = "rc-decode-vpl"
-description = "RabbitControl Windows native Intel oneVPL / QuickSync decoder: decode ABI, dynamic loader and capability probe"
+description = "RabbitControl Windows native Intel oneVPL / QuickSync decoder: ABI, dynamic loader, capability probe and sync Decoder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,12 @@ rc-encode.workspace = true
 rc-types.workspace = true
 # 复用编码侧已逐字段核对的公共 ABI（`rc_encode_vpl::abi`，`pub` 且跨平台可编译）。
 rc-encode-vpl = { path = "../rc-encode-vpl" }
+rc-decode-sync = { path = "../rc-decode-sync" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tracing.workspace = true
 windows.workspace = true
+rc-capture.workspace = true
+rc-decode.workspace = true
+rc-d3d11 = { path = "../rc-d3d11" }
+rc-win32core = { path = "../rc-win32core" }

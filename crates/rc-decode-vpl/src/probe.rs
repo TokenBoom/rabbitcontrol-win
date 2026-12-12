@@ -45,13 +45,27 @@ pub fn device_matches_luid(dev: &mfxExtendedDeviceId, luid: u64) -> bool {
     luid != 0 && dev.LUIDValid != 0 && luid_from_bytes(dev.DeviceLUID) == luid
 }
 
-/// 实现描述是否为硬件 + D3D11 加速（拒绝软件实现与其它加速模式）。
+/// 实现描述是否为硬件 + D3D11 加速（拒绝软件实现、其它加速模式及主版本号 < 1 的未知描述）。
 pub fn impl_is_hw_d3d11(desc: &mfxImplDescriptionHead) -> bool {
-    desc.Impl == MFX_IMPL_TYPE_HARDWARE && desc.AccelerationMode == MFX_ACCEL_MODE_VIA_D3D11
+    struct_version_major(desc.Version) >= 1
+        && desc.Impl == MFX_IMPL_TYPE_HARDWARE
+        && desc.AccelerationMode == MFX_ACCEL_MODE_VIA_D3D11
+}
+
+/// 在同一 LUID 下的多个 HW D3D11 实现候选中择优：
+/// 每项为 `(impl_index, covers_preferred_codec)`；优先取首个覆盖目标 codec 的实现，
+/// 若均未覆盖则回退取首个匹配项。
+pub fn select_impl_index(candidates: &[(u32, bool)]) -> Option<u32> {
+    candidates
+        .iter()
+        .find(|(_, covers)| *covers)
+        .or_else(|| candidates.first())
+        .map(|(idx, _)| *idx)
 }
 
 /// 从实现描述的 `Dec` 部分提取 `codec_id` 的能力。
 ///
+/// 先校验 `desc.Version.Major >= 1` 与 `desc.Dec.Version.Major >= 1`；
 /// 只统计 `MemHandleType == MFX_RESOURCE_DX11_TEXTURE` 且（`NumColorFormats == 0` 或包含 NV12）的
 /// `MemDesc` 条目，取其 `Width.Max` / `Height.Max` 最大值；没有符合条件的条目视为不支持。
 ///
@@ -64,8 +78,12 @@ pub unsafe fn caps_from_impl_desc(desc: *const mfxImplDescriptionHead, codec_id:
         return caps;
     }
     // SAFETY: 调用方保证 `desc` 有效。
-    let dec = unsafe { &(*desc).Dec };
-    if dec.Codecs.is_null() {
+    let head = unsafe { &*desc };
+    if struct_version_major(head.Version) < 1 {
+        return caps;
+    }
+    let dec = &head.Dec;
+    if struct_version_major(dec.Version) < 1 || dec.Codecs.is_null() {
         return caps;
     }
     for ci in 0..dec.NumCodecs as usize {
@@ -135,11 +153,12 @@ pub fn probe_vpl(codec: Codec, luid: u64) -> Result<VplCaps, VplDecError> {
 #[cfg(target_os = "windows")]
 fn probe_windows(codec: Codec, luid: u64) -> Result<VplCaps, VplDecError> {
     use crate::error::check;
-    use crate::loader::{lib, open_d3d11_session, ImplDescGuard};
+    use crate::loader::{lib, open_d3d11_session_for_codec, ImplDescGuard};
 
     let codec_id = codec_to_mfx(codec);
     // 会话（含 loader）在本函数内创建并由 RAII 守卫在所有路径（含 `?` 提前返回）释放。
-    let sess = open_d3d11_session(luid)?;
+    // 按目标 codec 择优，与解码器构造路径选中的实现完全一致。
+    let sess = open_d3d11_session_for_codec(luid, codec)?;
     let l = lib()?;
 
     let desc = ImplDescGuard::acquire(&sess, MFX_IMPLCAPS_IMPLDESCSTRUCTURE)?;

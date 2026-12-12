@@ -34,8 +34,10 @@ fn head_with(codecs: &mut Vec<mfxDecCodecDesc>) -> Box<mfxImplDescriptionHead> {
     // SAFETY: 全零对该前缀结构（整数/数组/可空指针）是合法值。
     let mut h: Box<mfxImplDescriptionHead> =
         Box::new(unsafe { MaybeUninit::zeroed().assume_init() });
+    h.Version = mfx_struct_version(1, 0);
     h.Impl = MFX_IMPL_TYPE_HARDWARE;
     h.AccelerationMode = MFX_ACCEL_MODE_VIA_D3D11;
+    h.Dec.Version = mfx_struct_version(1, 0);
     h.Dec.NumCodecs = codecs.len() as u16;
     h.Dec.Codecs = codecs.as_mut_ptr();
     h
@@ -146,15 +148,60 @@ fn luid_matching_rules() {
 }
 
 #[test]
-fn impl_must_be_hardware_d3d11() {
+fn impl_must_be_hardware_d3d11_and_valid_version() {
     let mut codecs = vec![];
     let mut head = head_with(&mut codecs);
     assert!(impl_is_hw_d3d11(&head));
+    head.Version = mfx_struct_version(0, 9);
+    assert!(!impl_is_hw_d3d11(&head), "Impl Version.Major < 1 必须拒绝");
+    head.Version = mfx_struct_version(1, 0);
     head.Impl = 1; // MFX_IMPL_TYPE_SOFTWARE
     assert!(!impl_is_hw_d3d11(&head));
     head.Impl = MFX_IMPL_TYPE_HARDWARE;
     head.AccelerationMode = 0x0200; // D3D9
     assert!(!impl_is_hw_d3d11(&head));
+}
+
+#[test]
+fn caps_reject_zero_major_version_on_impl_or_dec() {
+    let mut f: Vec<u32> = vec![MFX_FOURCC_NV12];
+    let mut mems = vec![mem(MFX_RESOURCE_DX11_TEXTURE, 4096, 4096, &mut f)];
+    let mut profs = vec![prof(1, &mut mems)];
+    let mut codecs = vec![codec_desc(MFX_CODEC_HEVC, 183, &mut profs)];
+    let mut head = head_with(&mut codecs);
+
+    head.Version = mfx_struct_version(0, 1);
+    // SAFETY: `head` 与内部指针有效。
+    assert_eq!(
+        unsafe { caps_from_impl_desc(&*head, MFX_CODEC_HEVC) },
+        VplCaps::default()
+    );
+
+    head.Version = mfx_struct_version(1, 0);
+    head.Dec.Version = mfx_struct_version(0, 1);
+    // SAFETY: 同上。
+    assert_eq!(
+        unsafe { caps_from_impl_desc(&*head, MFX_CODEC_HEVC) },
+        VplCaps::default()
+    );
+
+    head.Dec.Version = mfx_struct_version(1, 0);
+    // SAFETY: 同上。
+    assert!(unsafe { caps_from_impl_desc(&*head, MFX_CODEC_HEVC) }.supported);
+}
+
+#[test]
+fn select_impl_index_prefers_codec_coverage_with_fallback() {
+    assert_eq!(select_impl_index(&[]), None);
+    // 第二个实现覆盖目标 codec：优先选第二个
+    assert_eq!(
+        select_impl_index(&[(0, false), (2, true), (3, true)]),
+        Some(2)
+    );
+    // 均未覆盖时回退取首个 LUID 匹配的 HW 实现
+    assert_eq!(select_impl_index(&[(1, false), (4, false)]), Some(1));
+    // 首个即覆盖
+    assert_eq!(select_impl_index(&[(0, true), (1, false)]), Some(0));
 }
 
 #[test]

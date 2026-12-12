@@ -17,20 +17,27 @@ use std::ffi::c_void;
 pub use rc_encode_vpl::abi::{
     mfxBitstream, mfxConfig, mfxExtBuffer, mfxFrameAllocRequest, mfxFrameData, mfxFrameInfo,
     mfxFrameSurface1, mfxHDL, mfxHDLPair, mfxIMPL, mfxInitParam, mfxLoader, mfxMemId, mfxSession,
-    mfxStatus, mfxSyncPoint, mfxVariant, mfxVersion, FnMfxClose, FnMfxCreateConfig,
-    FnMfxCreateSession, FnMfxInitEx, FnMfxLoad, FnMfxSetConfigFilterProperty, FnMfxUnload,
-    FnMfxVideoCoreSyncOperation, MFX_ACCEL_MODE_VIA_D3D11, MFX_BITSTREAM_COMPLETE_FRAME,
-    MFX_CHROMAFORMAT_YUV420, MFX_CODEC_AV1, MFX_CODEC_AVC, MFX_CODEC_HEVC, MFX_ERR_ABORTED,
-    MFX_ERR_DEVICE_FAILED, MFX_ERR_DEVICE_LOST, MFX_ERR_GPU_HANG, MFX_ERR_INCOMPATIBLE_VIDEO_PARAM,
-    MFX_ERR_INVALID_HANDLE, MFX_ERR_INVALID_VIDEO_PARAM, MFX_ERR_LOCK_MEMORY, MFX_ERR_MEMORY_ALLOC,
-    MFX_ERR_MORE_BITSTREAM, MFX_ERR_MORE_DATA, MFX_ERR_MORE_SURFACE, MFX_ERR_NONE,
-    MFX_ERR_NOT_ENOUGH_BUFFER, MFX_ERR_NOT_FOUND, MFX_ERR_NOT_INITIALIZED, MFX_ERR_NULL_PTR,
-    MFX_ERR_UNDEFINED_BEHAVIOR, MFX_ERR_UNKNOWN, MFX_ERR_UNSUPPORTED, MFX_FOURCC_NV12,
-    MFX_HANDLE_D3D11_DEVICE, MFX_IMPL_TYPE_HARDWARE, MFX_PICSTRUCT_PROGRESSIVE,
-    MFX_WRN_DEVICE_BUSY, MFX_WRN_INCOMPATIBLE_VIDEO_PARAM, MFX_WRN_IN_EXECUTION,
-    MFX_WRN_OUT_OF_RANGE, MFX_WRN_PARTIAL_ACCELERATION, MFX_WRN_VALUE_NOT_CHANGED,
-    MFX_WRN_VIDEO_PARAM_CHANGED,
+    mfxStatus, mfxSyncPoint, mfxVariant, mfxVersion, mfx_struct_version, FnMfxClose,
+    FnMfxCreateConfig, FnMfxCreateSession, FnMfxInitEx, FnMfxLoad, FnMfxSetConfigFilterProperty,
+    FnMfxUnload, FnMfxVideoCoreSetHandle, FnMfxVideoCoreSyncOperation, MFX_ACCEL_MODE_VIA_D3D11,
+    MFX_BITSTREAM_COMPLETE_FRAME, MFX_CHROMAFORMAT_YUV420, MFX_CODEC_AV1, MFX_CODEC_AVC,
+    MFX_CODEC_HEVC, MFX_ERR_ABORTED, MFX_ERR_DEVICE_FAILED, MFX_ERR_DEVICE_LOST, MFX_ERR_GPU_HANG,
+    MFX_ERR_INCOMPATIBLE_VIDEO_PARAM, MFX_ERR_INVALID_HANDLE, MFX_ERR_INVALID_VIDEO_PARAM,
+    MFX_ERR_LOCK_MEMORY, MFX_ERR_MEMORY_ALLOC, MFX_ERR_MORE_BITSTREAM, MFX_ERR_MORE_DATA,
+    MFX_ERR_MORE_SURFACE, MFX_ERR_NONE, MFX_ERR_NOT_ENOUGH_BUFFER, MFX_ERR_NOT_FOUND,
+    MFX_ERR_NOT_INITIALIZED, MFX_ERR_NULL_PTR, MFX_ERR_UNDEFINED_BEHAVIOR, MFX_ERR_UNKNOWN,
+    MFX_ERR_UNSUPPORTED, MFX_FOURCC_NV12, MFX_HANDLE_D3D11_DEVICE, MFX_IMPL_TYPE_HARDWARE,
+    MFX_PICSTRUCT_PROGRESSIVE, MFX_WRN_DEVICE_BUSY, MFX_WRN_INCOMPATIBLE_VIDEO_PARAM,
+    MFX_WRN_IN_EXECUTION, MFX_WRN_OUT_OF_RANGE, MFX_WRN_PARTIAL_ACCELERATION,
+    MFX_WRN_VALUE_NOT_CHANGED, MFX_WRN_VIDEO_PARAM_CHANGED,
 };
+
+/// 从 `mfxStructVersion` 打包值（`MFX_STRUCT_VERSION(MAJOR, MINOR) = (MAJOR << 8) | MINOR`）
+/// 提取主版本号 `Major`（见 `mfxdefs.h`）。
+#[inline]
+pub const fn struct_version_major(version: u16) -> u8 {
+    (version >> 8) as u8
+}
 
 // ---------------------------------------------------------------------------
 // 补充常量（mfxdefs.h / mfxstructures.h / mfxcommon.h）
@@ -331,9 +338,8 @@ pub struct mfxRange32U {
 }
 
 /// `mfxImplDescription` 前缀（`Version` … `Dec`）。`Enc`/`VPP`/尾部字段不需要，**只能经指针读取，
-/// 不得按值构造或复制整个结构**。
+/// 不得按值构造或复制整个结构**（故不派生 `Copy`/`Clone`）。
 #[repr(C)]
-#[derive(Clone, Copy)]
 pub struct mfxImplDescriptionHead {
     pub Version: u16,
     pub Impl: mfxImplType,
