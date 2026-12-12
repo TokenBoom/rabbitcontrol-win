@@ -67,7 +67,18 @@ fn attach_holds_and_releases_uv_reference() {
     drop(got);
     assert_eq!(refcount(&uv), base + 1);
     drop(y);
-    assert_eq!(refcount(&uv), base, "Y 销毁后挂接引用自动释放");
+    // D3D11 可能把资源的最终销毁推迟到命令上下文 Flush 之后：有界重试，避免驱动/调试层差异导致偶发失败。
+    let mut settled = refcount(&uv);
+    for _ in 0..64 {
+        if settled == base {
+            break;
+        }
+        // SAFETY: 共享设备的即时上下文有效；Flush 只提交命令，让延迟销毁的资源得以释放。
+        unsafe { shared.context().Flush() };
+        std::thread::yield_now();
+        settled = refcount(&uv);
+    }
+    assert_eq!(settled, base, "Y 销毁后挂接引用自动释放");
 }
 
 #[test]

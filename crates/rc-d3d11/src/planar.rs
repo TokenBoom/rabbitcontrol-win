@@ -58,11 +58,10 @@ pub fn planar_uv_of(y: &ID3D11Texture2D) -> Option<ID3D11Texture2D> {
             Some(&mut raw as *mut *mut c_void as *mut c_void),
         )
     };
+    // 先校验再接管：只有 D3D11 成功写入一个指针大小的接口指针时 `raw` 才是被 AddRef 过的
+    // IUnknown；失败时 D3D11 不写缓冲（`raw` 仍为空）；若 `size` 不是指针大小（有人用同 GUID 设了
+    // 裸字节），缓冲内容不是接口指针，绝不能当 COM 对象释放（宁可返回 None）。
     if hr.is_err() || raw.is_null() || size as usize != mem::size_of::<*mut c_void>() {
-        if !raw.is_null() {
-            // SAFETY: `raw` 是已 AddRef 的 IUnknown 指针，接管后 Drop 即释放这份引用。
-            drop(unsafe { IUnknown::from_raw(raw) });
-        }
         return None;
     }
     // SAFETY: `raw` 是 D3D11 为我们 AddRef 过的 IUnknown 指针；`from_raw` 接管这份引用。
