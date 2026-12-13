@@ -110,8 +110,60 @@ pub fn mean(sum: f64, n: u32) -> f64 {
     }
 }
 
+/// PCI Vendor ID：NVIDIA。
+pub const VENDOR_NVIDIA: u32 = 0x10DE;
+/// PCI Vendor ID：Intel。
+pub const VENDOR_INTEL: u32 = 0x8086;
+
+/// 纯逻辑侧的后端选择模式（与 CLI `BackendArg` 一一对应，不依赖 clap）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendSelection {
+    /// 只测 NVIDIA NVDEC。
+    Nvdec,
+    /// 只测 Intel oneVPL。
+    Vpl,
+    /// 只测 Media Foundation。
+    Mf,
+    /// 主共享设备对应的原厂解码器 + Media Foundation（Intel 主设备选 `vpl+mf`，其余选 `nvdec+mf`）。
+    Both,
+    /// 依次测试全部后端（`nvdec`、`vpl`、`mf`）。
+    All,
+}
+
+/// 按选择模式与主共享设备厂商 ID 解析待测解码后端列表（保持执行顺序）。
+///
+/// - `Both`：主设备为 Intel（`0x8086`）时返回 `["vpl", "mf"]`，其余返回 `["nvdec", "mf"]`；
+/// - `All`：返回 `["nvdec", "vpl", "mf"]`。
+pub fn select_backend_names(
+    selection: BackendSelection,
+    primary_vendor_id: u32,
+) -> &'static [&'static str] {
+    match selection {
+        BackendSelection::Nvdec => &["nvdec"],
+        BackendSelection::Vpl => &["vpl"],
+        BackendSelection::Mf => &["mf"],
+        BackendSelection::Both => {
+            if primary_vendor_id == VENDOR_INTEL {
+                &["vpl", "mf"]
+            } else {
+                &["nvdec", "mf"]
+            }
+        }
+        BackendSelection::All => &["nvdec", "vpl", "mf"],
+    }
+}
+
+/// 是否为显式单后端模式：为真时，该后端不可用按失败而非跳过处理。
+/// `Both` / `All` 允许缺失对应厂商的后端跳过（但至少须有一个后端实测通过）。
+pub fn is_explicit_single_backend(selection: BackendSelection) -> bool {
+    matches!(
+        selection,
+        BackendSelection::Nvdec | BackendSelection::Vpl | BackendSelection::Mf
+    )
+}
+
 /// 传给解码器的 `max_resolution`：各维取 `max(请求尺寸, 4096)`，
-/// 因此不会小于 `parse_size` 允许的最大请求（8192）所需；实际能力上限由 NVDEC 自身探测裁决。
+/// 因此不会小于 `parse_size` 允许的最大请求（8192）所需；实际能力上限由各原厂后端自身探测裁决。
 pub fn max_resolution_for(size: (u32, u32)) -> (u32, u32) {
     (size.0.max(4096), size.1.max(4096))
 }
@@ -119,7 +171,13 @@ pub fn max_resolution_for(size: (u32, u32)) -> (u32, u32) {
 /// NVDEC 创建失败是否应按真故障处理：适配器是 NVIDIA 且 NVDEC 库可用。
 /// 只有“确实没有 NVIDIA / 驱动不可用”才算跳过。
 pub fn nvdec_failure_is_fatal(adapter_vendor_id: u32, nvdec_available: bool) -> bool {
-    adapter_vendor_id == 0x10DE && nvdec_available
+    adapter_vendor_id == VENDOR_NVIDIA && nvdec_available
+}
+
+/// oneVPL 创建失败是否应按真故障处理：适配器是 Intel 且 oneVPL 运行时可用。
+/// 只有“确实没有 Intel / 运行时不可用”才算跳过。
+pub fn vpl_failure_is_fatal(adapter_vendor_id: u32, vpl_available: bool) -> bool {
+    adapter_vendor_id == VENDOR_INTEL && vpl_available
 }
 
 /// 在候选 `(输入序号, PSNR)` 里挑最接近的输入序号。
@@ -168,7 +226,7 @@ pub fn percentiles(samples: &mut [u64]) -> Percentiles {
 /// 单个解码后端的自检结果。
 #[derive(Debug, Clone, Default)]
 pub struct BackendReport {
-    /// 后端名（`nvdec` / `mf`）。
+    /// 后端名（`nvdec` / `vpl` / `mf`）。
     pub name: String,
     /// 解码器自述（MF 的 MFT 名等）。
     pub detail: String,

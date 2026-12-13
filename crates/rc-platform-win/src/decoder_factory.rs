@@ -1,9 +1,9 @@
 //! 解码器工厂：按渲染适配器 VendorId 与用户偏好路由解码后端（方案 §3.1）。
 //!
-//! 已实装：Media Foundation（兜底）与 NVIDIA NVDEC（`rc-decode-nvdec`，需 `Native` 偏好才启用）；
-//! VPL / AMF 由后续任务卡实装，工厂遇到未实现后端直接跳过。
+//! 已实装：Media Foundation（兜底）、NVIDIA NVDEC（`rc-decode-nvdec`）与 Intel oneVPL
+//! （`rc-decode-vpl`），原厂后端均需 `Native` 偏好才启用；AMF 由后续任务卡实装，工厂遇到未实现后端直接跳过。
 //!
-//! **默认策略**：在 A/B 数据证明 NVDEC 更优之前，`DecoderPreference::Auto` 只选 MF（行为不变），
+//! **默认策略**：在 A/B 数据证明原厂解码更优之前，`DecoderPreference::Auto` 只选 MF（行为不变），
 //! `Native` 才启用原厂后端。偏好来自环境变量 `RC_DECODER=auto|native|mf`（见 [`preference_from_env`]）。
 //!
 //! **能力探测一致性（方案 §3.1）**：`media_caps` 目前以 MF 为准上报解码能力，Auto 默认 MF 时一致。
@@ -26,8 +26,7 @@ const VENDOR_AMD: u32 = 0x1002;
 pub(crate) enum DecoderBackendKind {
     /// NVIDIA NVDEC。
     Nvdec,
-    /// Intel VPL（后续任务卡实装）。
-    #[allow(dead_code)]
+    /// Intel oneVPL / QuickSync。
     Vpl,
     /// AMD AMF（后续任务卡实装）。
     #[allow(dead_code)]
@@ -40,7 +39,7 @@ impl DecoderBackendKind {
     fn name(self) -> &'static str {
         match self {
             Self::Nvdec => "nvdec",
-            Self::Vpl => "vpl",
+            Self::Vpl => "onevpl",
             Self::Amf => "amf",
             Self::MfHardware => "mediafoundation",
         }
@@ -108,12 +107,13 @@ pub(crate) fn route_candidates(
     out
 }
 
-/// 该后端当前是否已实装且本机可用。VPL / AMF 尚未实现。
+/// 该后端当前是否已实装且本机可用。AMF 尚未实现。
 fn implemented(kind: DecoderBackendKind) -> bool {
     match kind {
         DecoderBackendKind::MfHardware => true,
         DecoderBackendKind::Nvdec => rc_decode_nvdec::is_available(),
-        DecoderBackendKind::Vpl | DecoderBackendKind::Amf => false,
+        DecoderBackendKind::Vpl => rc_decode_vpl::is_available(),
+        DecoderBackendKind::Amf => false,
     }
 }
 
@@ -165,6 +165,20 @@ fn create_nvdec(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
     Ok(Box::new(dec))
 }
 
+fn create_vpl(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
+    // probe 判定 unsupported（codec 不支持 / LUID 不匹配 / 声明尺寸超限）也经 `Error` 返回，
+    // 由调用方降级到 MF。
+    let dec = rc_decode_vpl::VplDecoder::new(rc_decode_vpl::VplDecoderConfig {
+        codec: cfg.codec,
+        frame_size: cfg.resolution.to_even(),
+        max_resolution: Resolution::new(
+            cfg.resolution.width.max(4096),
+            cfg.resolution.height.max(4096),
+        ),
+    })?;
+    Ok(Box::new(dec))
+}
+
 /// 按候选顺序依次尝试 `create`，首个成功者胜出；失败 warn 后降级到下一个。纯逻辑，便于测试。
 pub(crate) fn try_candidates<T>(
     candidates: &[DecoderBackendKind],
@@ -198,10 +212,9 @@ pub(crate) fn create_decoder_via_factory(
     try_candidates(&candidates, |kind| match kind {
         DecoderBackendKind::MfHardware => create_mf(cfg),
         DecoderBackendKind::Nvdec => create_nvdec(cfg),
+        DecoderBackendKind::Vpl => create_vpl(cfg),
         // implemented() 为 false，不会走到；保持穷尽匹配。
-        DecoderBackendKind::Vpl | DecoderBackendKind::Amf => {
-            Err(Error::Decoder("后端未实装".into()))
-        }
+        DecoderBackendKind::Amf => Err(Error::Decoder("后端未实装".into())),
     })
 }
 

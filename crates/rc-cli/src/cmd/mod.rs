@@ -4,6 +4,7 @@ mod auth_probe;
 mod capture_probe;
 mod conv_bench;
 mod decode_selftest;
+mod decode_selftest_backends;
 mod decode_selftest_logic;
 mod dump_bitstream;
 mod hw_loop;
@@ -106,7 +107,7 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         texture: bool,
     },
-    /// 解码自检：合成运动画面 → 硬编 → NVDEC / MF 解码 → 读回算 PSNR，并输出 A/B 对照。
+    /// 解码自检：合成运动画面 → 硬编 → NVDEC / oneVPL / MF 解码 → 读回算 PSNR，并输出 A/B 对照。
     DecodeSelftest {
         /// 码流类型。
         #[arg(long, value_enum, default_value_t = hw_loop::CodecArg::Hevc)]
@@ -117,7 +118,7 @@ pub enum Command {
         /// 起始档帧数。
         #[arg(long, default_value_t = 300)]
         frames: u32,
-        /// 待测解码后端。
+        /// 待测解码后端（both 按主共享设备厂商选 Intel→vpl+mf / 其余→nvdec+mf；all 测 nvdec+vpl+mf）。
         #[arg(long, value_enum, default_value_t = decode_selftest::BackendArg::Both)]
         backend: decode_selftest::BackendArg,
         /// 把结果以 JSON 写到该路径。

@@ -139,11 +139,46 @@ fn reentrant_no_shared_state() {
 
 #[test]
 fn unimplemented_backends_skipped() {
-    // Vpl / Amf 未实装；Nvdec 取决于本机是否装有 NVIDIA 驱动，不在此断言。
-    let routed = route_candidates(0x8086, rc_encode::Codec::H264, DecoderPreference::Native);
+    // 仅 Amf 未实装；Nvdec / Vpl 取决于本机是否装有对应驱动/运行时，不在此断言。
+    let routed = route_candidates(0x1002, rc_encode::Codec::H264, DecoderPreference::Native);
     assert_eq!(select_available(&routed, implemented), vec![MfHardware]);
-    assert!(!implemented(Vpl) && !implemented(Amf));
+    assert!(!implemented(Amf));
     assert!(implemented(MfHardware));
+}
+
+#[test]
+fn intel_native_routes_vpl_and_falls_back_to_mf() {
+    for codec in CODECS {
+        let routed = route_candidates(0x8086, codec, DecoderPreference::Native);
+        assert_eq!(routed, vec![Vpl, MfHardware]);
+
+        // oneVPL 可用时保持 [Vpl, MfHardware] 顺序；创建成功返回标签 "onevpl" 且不调用 MF。
+        let avail = select_available(&routed, |k| matches!(k, Vpl | MfHardware));
+        assert_eq!(avail, vec![Vpl, MfHardware]);
+        let mut tried = Vec::new();
+        let ok = try_candidates(&avail, |k| {
+            tried.push(k);
+            Ok(42u32)
+        });
+        assert_eq!(ok.unwrap(), (42, "onevpl"));
+        assert_eq!(tried, vec![Vpl]);
+
+        // oneVPL 创建失败（如编解码器不支持或会话初始化失败）降级到 MF。
+        let mut fallback_tried = Vec::new();
+        let fb = try_candidates(&avail, |k| {
+            fallback_tried.push(k);
+            match k {
+                Vpl => Err(dec_err("vpl unsupported")),
+                _ => Ok(99u32),
+            }
+        });
+        assert_eq!(fb.unwrap(), (99, "mediafoundation"));
+        assert_eq!(fallback_tried, vec![Vpl, MfHardware]);
+
+        // oneVPL 运行时不可用时跳过 Vpl，仅剩 MF。
+        let without_vpl = select_available(&routed, |k| k == MfHardware);
+        assert_eq!(without_vpl, vec![MfHardware]);
+    }
 }
 
 #[test]

@@ -1,8 +1,10 @@
-//! `decode-selftest` 子命令：真机解码自检与 NVDEC / MF A-B 对照。
+//! `decode-selftest` 子命令：真机解码自检与 NVDEC / oneVPL / MF A-B 对照。
 //!
 //! ```text
-//! rc-cli decode-selftest                                   # hevc 1080p 300 帧，nvdec 与 mf 都跑
+//! rc-cli decode-selftest                                   # hevc 1080p 300 帧；both 按主设备自动选 vpl+mf (Intel) 或 nvdec+mf
+//! rc-cli decode-selftest --codec hevc --backend vpl        # 只测 Intel oneVPL
 //! rc-cli decode-selftest --codec h264 --backend nvdec --json out.json
+//! rc-cli decode-selftest --codec hevc --backend all        # 依次测 nvdec / vpl / mf 并输出对照表
 //! rc-cli decode-selftest --resize 1280x720                 # 中途换分辨率（重新送 IDR）
 //! RUST_LOG=info rc-cli decode-selftest --backend nvdec     # 能看到 NVDEC 的 CUarray 形状日志
 //! ```
@@ -31,9 +33,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 
+use super::decode_selftest_backends::{creation_failure_is_fatal, make_decoder, DiagnosticDevices};
 use super::decode_selftest_logic::{
-    match_window, max_resolution_for, mean, nvdec_failure_is_fatal, percentiles, pick_best, psnr,
-    synth_nv12, synth_uv, synth_y, BackendReport, FullReport,
+    is_explicit_single_backend, match_window, mean, percentiles, pick_best, psnr,
+    select_backend_names, synth_nv12, synth_uv, synth_y, BackendReport, BackendSelection,
+    FullReport,
 };
 use super::hw_loop::{select_benchmark_device, texture_of, CodecArg};
 use super::EncoderArg;
@@ -43,10 +47,26 @@ use super::EncoderArg;
 pub enum BackendArg {
     /// 只测 NVIDIA NVDEC。
     Nvdec,
+    /// 只测 Intel oneVPL / QuickSync。
+    Vpl,
     /// 只测 Media Foundation。
     Mf,
-    /// 两者都测并输出对照表。
+    /// 测主共享设备对应的原厂解码器 + MF（Intel 主设备跑 vpl+mf，其余跑 nvdec+mf）。
     Both,
+    /// 全部测试（nvdec、vpl、mf）并输出对照表；缺失对应厂商的后端记为跳过。
+    All,
+}
+
+impl BackendArg {
+    fn selection(self) -> BackendSelection {
+        match self {
+            Self::Nvdec => BackendSelection::Nvdec,
+            Self::Vpl => BackendSelection::Vpl,
+            Self::Mf => BackendSelection::Mf,
+            Self::Both => BackendSelection::Both,
+            Self::All => BackendSelection::All,
+        }
+    }
 }
 
 /// `decode-selftest` 运行参数。
@@ -149,35 +169,21 @@ pub fn run(opts: SelftestOpts) -> Result<ExitCode, String> {
         encoder: encoder_label.to_string(),
         backends: Vec::new(),
     };
-    let explicit = opts.backend != BackendArg::Both;
-    let names: &[&str] = match opts.backend {
-        BackendArg::Nvdec => &["nvdec"],
-        BackendArg::Mf => &["mf"],
-        BackendArg::Both => &["nvdec", "mf"],
-    };
-    // 主屏接核显、独显为副卡时：NVDEC 在共享设备（核显）上必然因“该适配器无 CUDA 设备”被拒绝，
-    // 这是生产路由的正确行为，但无法测到 NVDEC 本身。诊断时改在 NVIDIA 适配器上单独建设备压测，
-    // 并在输出里明示，避免与生产路由混淆。
-    let mut nvdec_dev: Option<Arc<rc_d3d11::SharedDevice>> = None;
-    if names.contains(&"nvdec") && decode_dev.adapter_info().vendor_id != 0x10DE {
-        match rc_d3d11::SharedDevice::create_for_vendor(0x10DE) {
-            Ok(dev) => {
-                let a = dev.adapter_info();
-                println!(
-                    "注意：共享设备不在 NVIDIA 适配器上；NVDEC 改用诊断设备 {} (0x{:04x}:0x{:04x}) 压测（生产路由在此机器上不会选 NVDEC）",
-                    a.description, a.vendor_id, a.device_id
-                );
-                nvdec_dev = Some(dev);
-            }
-            Err(err) => println!("无法创建 NVIDIA 诊断设备：{err}"),
-        }
+    let selection = opts.backend.selection();
+    let explicit = is_explicit_single_backend(selection);
+    let names = select_backend_names(selection, info.vendor_id);
+    if opts.backend == BackendArg::Both {
+        println!(
+            "后端选择 both（主共享设备 vendor 0x{:04x} → {}）",
+            info.vendor_id,
+            names.join(" + ")
+        );
+    } else {
+        println!("待测解码后端：{}", names.join(" + "));
     }
+    let diag_devices = DiagnosticDevices::prepare(names, &decode_dev);
     for name in names {
-        let dev = if *name == "nvdec" {
-            nvdec_dev.as_ref().unwrap_or(&decode_dev)
-        } else {
-            &decode_dev
-        };
+        let dev = diag_devices.device_for(name, &decode_dev);
         report
             .backends
             .push(run_backend(name, &packets, &opts, dev));
@@ -189,7 +195,7 @@ pub fn run(opts: SelftestOpts) -> Result<ExitCode, String> {
             .map_err(|err| format!("写 JSON {} 失败：{err}", path.display()))?;
         println!("JSON 已写入 {}", path.display());
     }
-    // both 模式下后端不可用只算跳过（但至少要有一个后端实测通过）；显式指定则按失败。
+    // both / all 模式下缺失厂商的后端只算跳过（但至少要有一个后端实测通过）；显式单后端则按失败。
     let any_failed = report
         .backends
         .iter()
@@ -297,54 +303,6 @@ fn encode_phase(
     Ok(label)
 }
 
-/// 构造指定后端的解码器（不经工厂偏好）。
-fn make_decoder(
-    name: &str,
-    codec: rc_encode::Codec,
-    size: (u32, u32),
-    dev: &Arc<rc_d3d11::SharedDevice>,
-) -> Result<(Box<dyn Decoder>, String), String> {
-    let frame_size = Resolution::new(size.0, size.1);
-    match name {
-        "nvdec" => {
-            if !rc_decode_nvdec::is_available() {
-                return Err("NVDEC 不可用（nvcuda/nvcuvid 加载失败或无 NVIDIA 驱动）".into());
-            }
-            let dec = rc_decode_nvdec::NvdecDecoder::new_on(
-                rc_decode_nvdec::NvdecConfig {
-                    codec,
-                    frame_size,
-                    max_resolution: {
-                        let (w, h) = max_resolution_for(size);
-                        Resolution::new(w, h)
-                    },
-                },
-                Arc::clone(dev),
-            )
-            .map_err(|err| format!("NvdecDecoder::new_on 失败：{err}"))?;
-            Ok((Box::new(dec), "NVDEC".to_string()))
-        }
-        _ => {
-            let dec = rc_decode_mf::new_decoder(rc_decode_mf::MfDecoderConfig {
-                codec,
-                frame_size,
-                ..rc_decode_mf::MfDecoderConfig::default()
-            })
-            .map_err(|err| format!("MF 解码器创建失败：{err}"))?;
-            let detail = format!(
-                "{}（{}）",
-                dec.info().mft,
-                if dec.info().hardware {
-                    "硬件"
-                } else {
-                    "软件"
-                }
-            );
-            Ok((Box::new(dec), detail))
-        }
-    }
-}
-
 /// 把码流喂给一个后端并收集统计。
 fn run_backend(
     name: &str,
@@ -361,9 +319,9 @@ fn run_backend(
     let (mut decoder, detail) = match make_decoder(name, opts.codec.codec(), opts.size, dev) {
         Ok(v) => v,
         Err(reason) => {
-            // 有 NVIDIA 适配器且 NVDEC 可用却创建失败 = 真故障，不能当“跳过”。
+            // 适配器匹配对应原厂且运行时可用却创建失败 = 真故障，不能当“跳过”。
             let vendor = dev.adapter_info().vendor_id;
-            if name == "nvdec" && nvdec_failure_is_fatal(vendor, rc_decode_nvdec::is_available()) {
+            if creation_failure_is_fatal(name, vendor) {
                 report.failures.push(reason);
             } else {
                 report.skipped = Some(reason);

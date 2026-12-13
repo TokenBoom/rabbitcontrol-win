@@ -23,7 +23,7 @@ pub const MAX_DECODE_ITERS: u32 = 32;
 /// （每次重试仅 `std::thread::yield_now()`，严禁睡眠轮询；同时受 [`MAX_BUSY_WAIT`] 时长上限约束）。
 pub const MAX_BUSY_RETRIES: u32 = 2000;
 
-/// 单次 `decode()` 内 `MFX_WRN_DEVICE_BUSY` 累计重试时长上限（与 [`MAX_BUSY_RETRIES`] 双重兜底）。
+/// 单次 `decode()` 内 `MFX_WRN_DEVICE_BUSY` 真实 busy 段累计重试时长上限（与 [`MAX_BUSY_RETRIES`] 双重兜底，不含中间 `SyncOperation`/`Init` 耗时）。
 pub const MAX_BUSY_WAIT: Duration = Duration::from_millis(5);
 
 /// 单次 `decode()` 内响应 `MFX_ERR_INCOMPATIBLE_VIDEO_PARAM` 重建解码器的上限。
@@ -95,8 +95,8 @@ impl DecodeLoopState {
         self.reinits
     }
 
-    /// 根据本次 `DecodeFrameAsync` 返回码、是否产出了 `(surface_out, syncp)` 以及本次包内累计
-    /// busy 等待时长 `busy_elapsed` 决定下一步动作。
+    /// 根据本次 `DecodeFrameAsync` 返回码、是否产出了 `(surface_out, syncp)` 以及本次包内真实
+    /// busy 段累计等待时长 `busy_elapsed`（不含中间 `SyncOperation`/`Init` 耗时）决定下一步动作。
     pub fn on_decode_status(
         &mut self,
         status: mfxStatus,

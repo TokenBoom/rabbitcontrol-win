@@ -144,6 +144,41 @@ fn nvdec_failure_fatal_only_with_nvidia_and_available() {
 }
 
 #[test]
+fn vpl_failure_fatal_only_with_intel_and_available() {
+    assert!(vpl_failure_is_fatal(0x8086, true));
+    assert!(!vpl_failure_is_fatal(0x8086, false));
+    assert!(!vpl_failure_is_fatal(0x10DE, true));
+    assert!(!vpl_failure_is_fatal(0x1002, true));
+    assert!(!vpl_failure_is_fatal(0, false));
+}
+
+#[test]
+fn select_backend_names_by_mode_and_vendor() {
+    use BackendSelection::*;
+    for vendor in [0x8086, 0x10DE, 0x1002, 0] {
+        assert_eq!(select_backend_names(Nvdec, vendor), &["nvdec"]);
+        assert_eq!(select_backend_names(Vpl, vendor), &["vpl"]);
+        assert_eq!(select_backend_names(Mf, vendor), &["mf"]);
+        assert_eq!(select_backend_names(All, vendor), &["nvdec", "vpl", "mf"]);
+    }
+    // Both：Intel 主共享设备选 vpl+mf，非 Intel 保持 nvdec+mf。
+    assert_eq!(select_backend_names(Both, 0x8086), &["vpl", "mf"]);
+    assert_eq!(select_backend_names(Both, 0x10DE), &["nvdec", "mf"]);
+    assert_eq!(select_backend_names(Both, 0x1002), &["nvdec", "mf"]);
+    assert_eq!(select_backend_names(Both, 0), &["nvdec", "mf"]);
+}
+
+#[test]
+fn explicit_single_backend_classification() {
+    use BackendSelection::*;
+    assert!(is_explicit_single_backend(Nvdec));
+    assert!(is_explicit_single_backend(Vpl));
+    assert!(is_explicit_single_backend(Mf));
+    assert!(!is_explicit_single_backend(Both));
+    assert!(!is_explicit_single_backend(All));
+}
+
+#[test]
 fn max_resolution_covers_request_and_4096() {
     assert_eq!(max_resolution_for((1920, 1080)), (4096, 4096));
     assert_eq!(max_resolution_for((8192, 2160)), (8192, 4096));

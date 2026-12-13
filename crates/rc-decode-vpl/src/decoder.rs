@@ -457,6 +457,11 @@ impl Decoder for VplDecoder {
             tracing::warn!("oneVPL：decode 入口发现 {orphans} 个孤儿输出，已丢弃");
         }
 
+        // 先校验包长上限，再经 `gate.admit` 准入：即使理论上遇到 >4 GiB 包，
+        // 也不会在报错前提前清除 `waiting_keyframe`。
+        let data_len = u32::try_from(data.len())
+            .map_err(|_| Error::InvalidFrame("码流包超过 4 GiB".into()))?;
+
         match self.gate.admit(kind == FrameKind::Idr, data.is_empty()) {
             Admit::Feed => {}
             Admit::SkipNeedKeyframe => return Ok(DecodeOutput::NeedKeyframe),
@@ -465,8 +470,6 @@ impl Decoder for VplDecoder {
         // oneVPL 不在 mfxBitstream 上设置任何 DISCONTINUITY 标志（避免首 IDR 被丢），只清掉门控位。
         let _ = self.gate.take_discontinuity();
 
-        let data_len = u32::try_from(data.len())
-            .map_err(|_| Error::InvalidFrame("码流包超过 4 GiB".into()))?;
         self.cnt.packets += 1;
 
         let mut bs = mfxBitstream {
@@ -505,6 +508,7 @@ impl Decoder for VplDecoder {
         let mut loop_state = DecodeLoopState::new();
         let mut continue_on_empty = false;
         let mut busy_started: Option<Instant> = None;
+        let mut busy_accum = Duration::ZERO;
 
         loop {
             if bs.DataLength == 0 && !continue_on_empty {
@@ -541,8 +545,13 @@ impl Decoder for VplDecoder {
 
             let busy_elapsed = if matches!(st, MFX_WRN_DEVICE_BUSY | MFX_WRN_ALLOC_TIMEOUT_EXPIRED)
             {
-                busy_started.get_or_insert_with(Instant::now).elapsed()
+                busy_accum.saturating_add(busy_started.get_or_insert_with(Instant::now).elapsed())
             } else {
+                // 离开 busy 段时结算进 `busy_accum` 并清零起点，避免把后续
+                // `SyncOperation` / `Init` 等非 busy 耗时误计入 5ms busy 预算。
+                if let Some(started) = busy_started.take() {
+                    busy_accum = busy_accum.saturating_add(started.elapsed());
+                }
                 Duration::ZERO
             };
 
