@@ -36,181 +36,12 @@ impl App {
         super::super::session_geometry::sample_panel_geometry(&panel)
     }
 
-    /// 舞台当前的物理像素尺寸 `(宽, 高)`；面板隐藏或尚未布局出合法尺寸时为 `None`。
-    pub(crate) fn stage_physical_size(&self) -> Option<(u32, u32)> {
-        if let Some(imm) = self.immersive_window.as_ref() {
-            return Some(imm.physical_size());
-        }
-        self.stage_panel_geometry().map(|geom| geom.physical_size)
-    }
-
-    /// 把舞台此刻的物理像素尺寸补发给会话（`SessionCommand::StageRect`）。
-    ///
-    /// 会话窗口刚建好时触发的 `SizeChanged` 早于 `self.session` 就绪，那一次尺寸被丢掉了；
-    /// 不补发的话交换链一直停在预分配的 1280×720（16:9），被拉伸进任意宽高比的舞台。
-    pub(crate) fn sync_stage_rect(&self) {
-        let Some(active) = self.session.as_ref() else {
-            return;
-        };
-        let Some((width, height)) = self.stage_physical_size() else {
-            return;
-        };
-        active
-            .handle
-            .send(SessionCommand::StageRect { width, height });
-    }
-
     /// 把键盘焦点交给舞台的焦点宿主：XAML 的 KeyDown 只从有键盘焦点的元素往上冒，
     /// 画面面板和舞台自己都拿不到焦点，不给一次就一个按键也收不到。
     pub(crate) fn focus_stage_keyboard(&self) {
         if let Some(host) = self.find_opt::<Control>("SessionKeyHost") {
             let _ = host.Focus(FocusState::Programmatic);
         }
-    }
-
-    pub(crate) fn on_session_pointer(&mut self, event: SessionPointerEvent) -> Result<()> {
-        match event {
-            SessionPointerEvent::ReleaseButtons => {
-                // 捕获丢失 / 指针取消：只释放滞留的鼠标键，避免正常结束 Shift+点击 拖拽时误放键盘修饰键
-                self.release_pressed_buttons();
-                return Ok(());
-            }
-            SessionPointerEvent::ReleaseAll => {
-                // 无论是否切到仅观看或刚断开，只要还记录着按住的键鼠就一律释放，避免远端粘键
-                self.release_pressed_input();
-                return Ok(());
-            }
-            _ => {}
-        }
-        if self.fullscreen {
-            if let SessionPointerEvent::Move { y, .. } = event {
-                if y <= 10.0 {
-                    self.fullscreen_exit_hide_until = None;
-                    if !self.fullscreen_exit_visible {
-                        self.fullscreen_exit_visible = true;
-                        let _ = self.set_visible("SessionExitFullscreenBtn", true);
-                    }
-                } else if y > 56.0 && self.fullscreen_exit_visible {
-                    self.fullscreen_exit_visible = false;
-                    self.fullscreen_exit_hide_until = None;
-                    let _ = self.set_visible("SessionExitFullscreenBtn", false);
-                }
-            }
-        }
-        // 松开事件绝不因几何暂缺、切换观看模式或进入沉浸模式被丢弃：若本键曾按下则先成对释放，
-        // 且失效路径不补发可能错位的 MouseMove（§3.6 / §4.2）。
-        if let SessionPointerEvent::Button {
-            x,
-            y,
-            button,
-            pressed: false,
-        } = event
-        {
-            let was_pressed = self.pressed_buttons.contains(&button);
-            let panel_controlling = self.immersive_window.is_none()
-                && matches!(self.session_view, SessionView::Negotiated { .. })
-                && self
-                    .session
-                    .as_ref()
-                    .is_some_and(|active| !active.watch_only);
-            if panel_controlling {
-                if let Some(geom) = self.stage_panel_geometry() {
-                    if let Some(active) = self.session.as_ref() {
-                        if let Some((nx, ny)) =
-                            super::super::session_geometry::normalize_pointer_with_geometry(
-                                x,
-                                y,
-                                geom,
-                                active.video,
-                            )
-                        {
-                            active
-                                .handle
-                                .send_input(InputEvent::MouseMove { x: nx, y: ny });
-                        }
-                    }
-                }
-            }
-            if was_pressed || panel_controlling {
-                self.pressed_buttons.retain(|b| *b != button);
-                if let Some(active) = self.session.as_ref() {
-                    active.handle.send_input(InputEvent::MouseButton {
-                        button: match button {
-                            0 => rc_input::MouseButton::Left,
-                            1 => rc_input::MouseButton::Right,
-                            _ => rc_input::MouseButton::Middle,
-                        },
-                        pressed: false,
-                    });
-                }
-            }
-            return Ok(());
-        }
-        // 独立沉浸全屏活跃时，面板事件不得进入沉浸输入处理（§4.2）。
-        if self.immersive_window.is_some() {
-            return Ok(());
-        }
-        // 直接字段访问：session 借用与 pressed_* 修改字段不相交。
-        let Some(active) = self.session.as_ref() else {
-            return Ok(());
-        };
-        if !matches!(self.session_view, SessionView::Negotiated { .. }) || active.watch_only {
-            return Ok(());
-        }
-        let handle = &active.handle;
-        let video = active.video;
-        match event {
-            SessionPointerEvent::Move { x, y } => {
-                if let Some(geom) = self.stage_panel_geometry() {
-                    if let Some((nx, ny)) =
-                        super::super::session_geometry::normalize_pointer_with_geometry(
-                            x, y, geom, video,
-                        )
-                    {
-                        handle.send_input(InputEvent::MouseMove { x: nx, y: ny });
-                    }
-                }
-            }
-            SessionPointerEvent::Button {
-                x,
-                y,
-                button,
-                pressed: true,
-            } => {
-                let Some(geom) = self.stage_panel_geometry() else {
-                    return Ok(());
-                };
-                let Some((nx, ny)) =
-                    super::super::session_geometry::normalize_pointer_with_geometry(
-                        x, y, geom, video,
-                    )
-                else {
-                    return Ok(());
-                };
-                handle.send_input(InputEvent::MouseMove { x: nx, y: ny });
-                if !self.pressed_buttons.contains(&button) {
-                    self.pressed_buttons.push(button);
-                }
-                handle.send_input(InputEvent::MouseButton {
-                    button: match button {
-                        0 => rc_input::MouseButton::Left,
-                        1 => rc_input::MouseButton::Right,
-                        _ => rc_input::MouseButton::Middle,
-                    },
-                    pressed: true,
-                });
-            }
-            SessionPointerEvent::Wheel { delta } => {
-                // 经 core 的会话级累加器：按行上报，精密触控板的小增量攒够一行才发（见 `wheel_event`）
-                handle.send_ui_input(&sess::wheel_event(delta), video);
-            }
-            SessionPointerEvent::Button { pressed: false, .. }
-            | SessionPointerEvent::ReleaseButtons
-            | SessionPointerEvent::ReleaseAll => {
-                unreachable!("已在入口处理")
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn on_session_key(&mut self, event: SessionKeyEvent) -> Result<()> {
@@ -347,12 +178,20 @@ impl App {
         );
     }
 
-    pub(crate) fn release_pressed_buttons(&mut self) {
+    fn release_pressed_buttons_inner(&mut self, clear_capture: bool) {
+        let mut to_release = self.consumer_pointer.drain_sent_buttons();
+        for b in self.pressed_buttons.drain(..) {
+            if !to_release.contains(&b) {
+                to_release.push(b);
+            }
+        }
+        if clear_capture {
+            self.pointer_bridge.clear_capture_ledger();
+        }
         let Some(active) = self.session.as_ref() else {
-            self.pressed_buttons.clear();
             return;
         };
-        for button in self.pressed_buttons.drain(..) {
+        for button in to_release {
             active.handle.send_input(InputEvent::MouseButton {
                 button: match button {
                     0 => rc_input::MouseButton::Left,
@@ -398,9 +237,22 @@ impl App {
     }
 
     pub(crate) fn release_pressed_input(&mut self) {
+        self.release_pressed_input_inner(true);
+    }
+
+    /// 供 `LostFocus` 异步消费路径调用：不清空捕获账本（入队时已清空），避免误抹排在后面的新一轮按压。
+    pub(crate) fn release_pressed_input_keep_capture(&mut self) {
+        self.release_pressed_input_inner(false);
+    }
+
+    fn release_pressed_input_inner(&mut self, clear_capture: bool) {
         let Some(active) = self.session.as_ref() else {
             self.pressed_keys.clear();
             self.pressed_buttons.clear();
+            let _ = self.consumer_pointer.drain_sent_buttons();
+            if clear_capture {
+                self.pointer_bridge.clear_capture_ledger();
+            }
             self.pressed_modifiers = 0;
             return;
         };
@@ -416,7 +268,7 @@ impl App {
             });
         }
         self.pressed_modifiers = 0;
-        self.release_pressed_buttons();
+        self.release_pressed_buttons_inner(clear_capture);
     }
 
     /// M3.6：确保独立会话窗口存在并显示（复用既有窗口；首次创建后接线）。
@@ -447,16 +299,20 @@ impl App {
     /// 16:9 尺寸被拉伸进任意宽高比的舞台——渲染层和输入映射的黑边比例就此对不上。
     fn session_surface(&mut self) -> Result<PreallocatedRenderSurface> {
         let panel: SwapChainPanel = self.find("SessionPanel")?;
-        let (width, height) = self.stage_physical_size().unwrap_or((1280, 720));
-        let surface = crate::media::graphics::session_render_surface(&panel, width, height)
-            .map_err(|err| {
-                windows::core::Error::new(
-                    windows::core::HRESULT(0x8000_4005u32 as i32), // E_FAIL
-                    format!("会话画面表面：{err}").into(),
-                )
-            })?;
-        self.session_panel_raw = Some(surface.raw_ptr());
+        let initial_geom = self.stage_panel_geometry();
+        let (surface, ui_handle) =
+            crate::media::graphics::session_render_surface(&panel, initial_geom).map_err(
+                |err| {
+                    windows::core::Error::new(
+                        windows::core::HRESULT(0x8000_4005u32 as i32), // E_FAIL
+                        format!("会话画面表面：{err}").into(),
+                    )
+                },
+            )?;
+        self.session_panel_raw = Some(ui_handle.chain_raw());
+        self.ui_panel_surface = Some(ui_handle);
         rc_render_win::active_render_control().clear_pending_retarget();
+        self.sync_pointer_context();
         Ok(surface)
     }
 
@@ -473,11 +329,14 @@ impl App {
         if use_immersive {
             if self.fullscreen {
                 if self.immersive_window.is_none() {
-                    if let Some(host) = self.session_host.as_ref() {
+                    if let Some(host_hwnd) = self.session_host.as_ref().map(|h| h.hwnd()) {
                         match crate::ui::immersive_window::ImmersiveWindow::open_on_monitor(
-                            host.hwnd(),
+                            host_hwnd,
                         ) {
                             Ok(imm) => {
+                                self.release_pressed_input();
+                                self.stage_sync
+                                    .switch_target(rc_render_win::panel::RenderTargetKind::Hwnd);
                                 let (w, h) = imm.physical_size();
                                 let hwnd_raw = imm.hwnd_raw();
                                 self.immersive_window = Some(imm);
@@ -491,10 +350,10 @@ impl App {
                                     width: w,
                                     height: h,
                                 });
-                                crate::ui::title_drag::cancel_for_hwnd(host.hwnd().0);
+                                crate::ui::title_drag::cancel_for_hwnd(host_hwnd.0);
                                 unsafe {
                                     let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                                        host.hwnd(),
+                                        host_hwnd,
                                         windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
                                     );
                                 }
@@ -536,8 +395,14 @@ impl App {
     }
 
     pub(crate) fn leave_immersive_fullscreen(&mut self) {
+        self.release_pressed_input();
         if let Some(imm) = self.immersive_window.take() {
             imm.close();
+        }
+        self.stage_sync
+            .switch_target(rc_render_win::panel::RenderTargetKind::Panel);
+        if let Some(ui_handle) = self.ui_panel_surface.as_ref() {
+            let _ = ui_handle.state().redrive_pending_rebind();
         }
         let ctrl = rc_render_win::active_render_control();
         ctrl.hud().set_visible(false);
@@ -865,13 +730,26 @@ impl App {
     /// 会话窗口是独立的顶层窗口，必须在界面框架关闭之前自己销毁，否则进程会在系统的输入组件里
     /// 快速失败退出。
     fn close_session_windows(&mut self) {
+        if let Some(mut subs) = self.panel_layout_subs.take() {
+            subs.revoke();
+        }
+        if let Some(mut subs) = self.panel_pointer_subs.take() {
+            subs.revoke();
+        }
         if let Some(imm) = self.immersive_window.take() {
             imm.close();
+        }
+        if self.ui_panel_surface.take().is_some() {
+            if let Some(panel) = self.find_opt::<SwapChainPanel>("SessionPanel") {
+                crate::media::graphics::unbind_panel_swapchain(&panel);
+            }
         }
         let ctrl = rc_render_win::active_render_control();
         ctrl.hud().set_visible(false);
         ctrl.clear_pending_retarget();
         self.session_panel_raw = None;
+        self.stage_sync.detach_window();
+        self.sync_pointer_context();
         if let Some(host) = self.session_host.take() {
             host.close();
         }
@@ -887,6 +765,8 @@ impl App {
         if let Some(active) = self.session.take() {
             sess::disconnect(&active.handle);
         }
+        self.stage_sync.clear_session();
+        self.sync_pointer_context();
         self.close_session_windows();
         // 先撤掉系统网络变化监听：它的回调还挂着往事件通道发消息，得赶在界面框架收尾之前
         self.net_monitor.take();
@@ -999,6 +879,9 @@ impl App {
         if !can_upgrade {
             return Ok(());
         }
+        self.release_pressed_input();
+        self.stage_sync
+            .switch_target(rc_render_win::panel::RenderTargetKind::Panel);
         let surface = self.session_surface()?;
         if let Some(active) = self.session.as_mut() {
             if let Some(watch_only) = watch_only_override {
@@ -1147,9 +1030,12 @@ impl App {
         if let Some(prev_cancel) = self.connect_cancel_flag.take() {
             prev_cancel.store(true, Ordering::Relaxed);
         }
+        self.release_pressed_input();
         if let Some(prev) = self.session.take() {
             sess::disconnect(&prev.handle);
         }
+        self.stage_sync.begin_new_session();
+        self.sync_pointer_context();
         // 换目标重连：上一个会话的冲突队列与占位记录一并作废（#38）
         self.reset_transfer_conflict_state();
         self.window_mode.reset();
@@ -1292,9 +1178,12 @@ impl App {
         self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
         self.pending_reconnect_tick = None;
         self.manual_disconnect = true;
+        self.release_pressed_input();
         if let Some(active) = self.session.take() {
             sess::disconnect(&active.handle);
         }
+        self.stage_sync.clear_session();
+        self.sync_pointer_context();
         // 取消连接：上个会话的冲突队列与占位记录一并作废（#38）
         self.reset_transfer_conflict_state();
         self.session_ended_busy_controlled = false;
@@ -1384,6 +1273,8 @@ impl App {
             }
             sess::disconnect(&active.handle);
         }
+        self.stage_sync.clear_session();
+        self.sync_pointer_context();
         self.reset_tools_state();
         self.close_session_windows();
         self.fullscreen = false;
@@ -1581,6 +1472,8 @@ impl App {
         if let SessionView::Negotiated { watch_only, .. } = &mut self.session_view {
             *watch_only = next;
         }
+        self.stage_sync.bump_stream_gen();
+        self.sync_pointer_context();
         self.apply_session_view();
         self.sync_stage_cursor()?;
         self.sync_quality_menu()?;

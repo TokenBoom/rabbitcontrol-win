@@ -1,6 +1,8 @@
-//! 会话舞台 UI 几何采样（UI 线程唯一入口：一次读取 `ActualWidth/Height` 与 `CompositionScaleX/Y`）。
+//! 会话舞台 UI 几何采样与单一同步通路（UI 线程唯一入口：一次读取 `ActualWidth/Height` 与 `CompositionScaleX/Y`）。
 //!
 //! 本模块严禁把 0 尺寸钳制为 1，也严禁使用主窗口 DPI 覆盖 `SwapChainPanel` 自身合成比例。
+
+pub(crate) mod sync;
 
 use rc_render_win::panel::{PanelGeometry, PanelSample};
 use windows::{

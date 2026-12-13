@@ -67,7 +67,6 @@ pub(crate) enum Action {
     BannerDisconnect,
     SessionDisconnect,
     SessionReconnect,
-    StageRectChanged(u32, u32),
     /// 会话窗口「显示与画质」菜单里选了一项（哪一组、第几个选项）。
     StreamSettingPicked(StreamSetting, usize),
     SessionFullscreen,
@@ -378,6 +377,8 @@ pub(crate) enum Event {
     /// 「断开远程连接」请求发出去的结果（后台线程，附带本地递增序号用于抑制乱序晚到结果）。
     DeviceDisconnectFinished(String, u64, std::result::Result<(), String>),
     SessionLaunched(Box<SessionLaunchOutcome>, String, String),
+    /// 会话窗口舞台布局或合成比例失效（按窗口代次去重，绕过 busy 与安全锁定过滤，§5.1）。
+    StageLayoutInvalidated(u64),
     SessionPointer(SessionPointerEvent),
     SessionKey(SessionKeyEvent),
     Terminal(TerminalEvent),
@@ -426,26 +427,40 @@ pub(crate) struct SessionLaunchOutcome {
     pub(crate) watch_only: bool,
 }
 
-/// 会话舞台鼠标事件（纯值）。
-#[derive(Debug, Clone, Copy)]
+/// 会话舞台鼠标事件（纯值，入队时携带目标代次、已显示几何快照与按压序号，§4.2 / R02 / R06）。
+#[derive(Debug, Clone)]
 pub(crate) enum SessionPointerEvent {
     Move {
+        stamp: Option<super::session_pointer::InputStamp>,
         x: f64,
         y: f64,
     },
-    Button {
+    ButtonDown {
+        stamp: Option<super::session_pointer::InputStamp>,
+        press_seq: u64,
         x: f64,
         y: f64,
         button: u8,
-        pressed: bool,
+    },
+    ButtonUp {
+        stamp: Option<super::session_pointer::InputStamp>,
+        press_seq: Option<u64>,
+        x: f64,
+        y: f64,
+        button: u8,
     },
     Wheel {
+        stamp: Option<super::session_pointer::InputStamp>,
         delta: i32,
     },
-    /// 指针捕获丢失 / 取消：安全释放全部已按下的鼠标键，避免拖拽卡键（不动正在按住的键盘修饰键）。
-    ReleaseButtons,
-    /// 舞台失焦：安全释放全部已按下的键鼠与修饰键。
-    ReleaseAll,
+    /// 指针捕获丢失 / 取消：按 `press_seq` 与内置目标代次精确释放剩余未松开按键（不动键盘修饰键）。
+    CancelPresses {
+        presses: Vec<super::session_pointer::CanceledPress>,
+    },
+    /// 舞台/焦点宿主失焦：按入队目标代次释放当前会话的键鼠与修饰键（新会话/新屏拒收旧失焦）。
+    ReleaseAll {
+        target: super::session_pointer::InputTargetStamp,
+    },
 }
 
 /// 会话键盘事件（纯值）。

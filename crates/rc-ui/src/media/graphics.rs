@@ -1,6 +1,11 @@
 use std::ptr;
+use std::sync::Arc;
 
 use rc_client_core::platform::PreallocatedRenderSurface;
+use rc_render_win::panel::{
+    register_panel_surface, unregister_panel_surface, InverseScaleMatrix, PanelGeometry,
+    PanelSurfaceState,
+};
 use windows::{
     core::{Interface as Interface37, Result},
     Win32::{
@@ -98,37 +103,109 @@ fn create_device(driver: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID3D11DeviceC
     Ok((device.ok_or(E_UNEXPECTED)?, context.ok_or(E_UNEXPECTED)?))
 }
 
-/// 会话渲染表面守卫：保活 0.58 世界交换链 COM 引用直至会话结束。
-/// 面板绑定（SetSwapChain）内部已 AddRef，不需要跨线程解绑（WinRT UI 对象
-/// 不宜跨线程调用，下一会话重建时直接覆写绑定）。
-struct SessionSurfaceGuard {
-    _chain: windows58::Win32::Graphics::Dxgi::IDXGISwapChain1,
-}
-// DXGI 对象自由线程；守卫随会话值一次性移交会话线程，创建线程不再访问
-unsafe impl Send for SessionSurfaceGuard {}
-unsafe impl Sync for SessionSurfaceGuard {}
-
-/// 会话渲染表面：**共享设备**上的 composition 交换链（解码输出纹理同设备可画，
-/// 零拷贝前提），绑定 `SwapChainPanel` 后以裸指针 + 保活守卫交会话线程渲染器领养。
+/// 跨 0.58 → 0.37 世界将同一条 composition 交换链绑定到 `SwapChainPanel`（仅限 UI 线程）。
 ///
-/// `width`/`height` 是面板此刻的物理像素尺寸（调用方拿不到时回退 1280×720）；后续尺寸由
-/// 面板 `SizeChanged` → `StageRect` → `Renderer::resize` 联动。
-/// WinRT 面板投影仅在 0.37 存在：跨 world 以裸指针借用绑定（COM ABI 同构）。
-pub fn session_render_surface(
+/// SAFETY 前提：`chain` 必须是存活的 `IDXGISwapChain1` COM 对象，且仅在 STA UI 线程调用。
+fn bind_chain_to_panel(
     panel: &SwapChainPanel,
-    width: u32,
-    height: u32,
-) -> std::result::Result<PreallocatedRenderSurface, String> {
+    chain: &windows58::Win32::Graphics::Dxgi::IDXGISwapChain1,
+) -> std::result::Result<(), String> {
     use std::mem::ManuallyDrop;
     use windows::Win32::Graphics::Dxgi::IDXGISwapChain as SwapChain37;
     use windows::Win32::System::WinRT::Xaml::ISwapChainPanelNative as PanelNative37;
 
-    // 交换链不接受 0 尺寸（CreateSwapChainForComposition 会直接失败）
+    let native: PanelNative37 = panel.cast().map_err(|e| e.to_string())?;
+    let raw = windows58::core::Interface::as_raw(chain) as usize;
+    // SAFETY: 0.58 与 0.37 的 IDXGISwapChain COM ABI 同构；ManuallyDrop 零所有权借用不改变引用计数。
+    unsafe {
+        let borrowed = std::mem::transmute::<usize, ManuallyDrop<SwapChain37>>(raw);
+        native.SetSwapChain(&*borrowed).map_err(|e| e.to_string())
+    }
+}
+
+/// UI 线程显式解绑面板上的交换链（仅限销毁或停用仍归本会话持有的面板时在 UI 线程调用）。
+pub fn unbind_panel_swapchain(panel: &SwapChainPanel) {
+    use windows::Win32::System::WinRT::Xaml::ISwapChainPanelNative as PanelNative37;
+    if let Ok(native) = panel.cast::<PanelNative37>() {
+        unsafe {
+            let _ = native.SetSwapChain(None);
+        }
+    }
+}
+
+/// 给 composition 交换链设置逆缩放矩阵（`IDXGISwapChain2::SetMatrixTransform`）。
+fn apply_initial_matrix(
+    chain: &windows58::Win32::Graphics::Dxgi::IDXGISwapChain1,
+    matrix: InverseScaleMatrix,
+) -> std::result::Result<(), String> {
+    let sc2: windows58::Win32::Graphics::Dxgi::IDXGISwapChain2 =
+        windows58::core::Interface::cast(chain).map_err(|e| e.to_string())?;
+    let dxgi = matrix.to_dxgi();
+    // SAFETY: `sc2` 是有效的 composition 交换链，`dxgi` 是栈上有限正缩放矩阵。
+    unsafe { sc2.SetMatrixTransform(&dxgi) }.map_err(|e| e.to_string())
+}
+
+/// UI 线程持有的受管面板表面句柄：保活有所有权的交换链 COM 引用与共享表面状态。
+///
+/// 绝不在后台线程析构时操作 XAML；UI 重绑与解绑全部由本句柄在 UI 线程显式执行。
+pub struct UiPanelSurfaceHandle {
+    chain: windows58::Win32::Graphics::Dxgi::IDXGISwapChain1,
+    state: Arc<PanelSurfaceState>,
+}
+
+impl UiPanelSurfaceHandle {
+    /// 对应的共享表面状态。
+    pub fn state(&self) -> &Arc<PanelSurfaceState> {
+        &self.state
+    }
+
+    /// 交换链裸指针身份键值（供 `SurfaceTarget::Panel` 标识，不经此解引用）。
+    pub fn chain_raw(&self) -> usize {
+        self.state.chain_raw()
+    }
+
+    /// UI 线程在 `ResizeBuffers` 完成后对同一条交换链再次执行 `ISwapChainPanelNative::SetSwapChain`。
+    pub fn rebind_to_panel(&self, panel: &SwapChainPanel) -> std::result::Result<(), String> {
+        bind_chain_to_panel(panel, &self.chain)
+    }
+}
+
+/// 会话渲染表面守卫：保活 0.58 世界交换链 COM 引用直至会话结束，并按代次注销弱引用表条目。
+///
+/// 绝不在 `Drop` 中接触任何 XAML 对象（守卫可能在会话后台线程析构）。
+struct SessionSurfaceGuard {
+    _chain: windows58::Win32::Graphics::Dxgi::IDXGISwapChain1,
+    chain_raw: usize,
+    surface_gen: u64,
+    _state: Arc<PanelSurfaceState>,
+}
+
+impl Drop for SessionSurfaceGuard {
+    fn drop(&mut self) {
+        unregister_panel_surface(self.chain_raw, self.surface_gen);
+    }
+}
+
+// DXGI 对象与 Arc<PanelSurfaceState> 均自由线程安全；守卫随会话值一次性移交会话线程。
+unsafe impl Send for SessionSurfaceGuard {}
+unsafe impl Sync for SessionSurfaceGuard {}
+
+/// 会话渲染表面：**共享设备**上的 composition 交换链（零拷贝前提），创建后立即写入逆缩放矩阵、
+/// 绑定 `SwapChainPanel` 并登记逐链 [`PanelSurfaceState`]，分别返回给会话线程的预分配表面与 UI 句柄。
+///
+/// - `initial_geometry` 为 `Some` 时按真实物理像素创建并立即应用逆缩放矩阵（含 100% 单位矩阵）；
+/// - `initial_geometry` 为 `None`（面板尚未布局）时按 `1280×720` 占位创建，布局完成后由尺寸通路重采样。
+pub fn session_render_surface(
+    panel: &SwapChainPanel,
+    initial_geometry: Option<PanelGeometry>,
+) -> std::result::Result<(PreallocatedRenderSurface, UiPanelSurfaceHandle), String> {
+    let (width, height) = initial_geometry
+        .map(|g| g.physical_size)
+        .unwrap_or((1280, 720));
     let (width, height) = (width.max(1), height.max(1));
 
     let shared = rc_d3d11::SharedDevice::get()?;
     let device = shared.device();
-    let native: PanelNative37 = panel.cast().map_err(|e| e.to_string())?;
     let mut desc = windows58::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
         Height: height,
@@ -144,7 +221,7 @@ pub fn session_render_surface(
         AlphaMode: windows58::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED,
         ..Default::default()
     };
-    unsafe {
+    let chain = unsafe {
         let dxgi: windows58::Win32::Graphics::Dxgi::IDXGIDevice =
             windows58::core::Interface::cast(&device).map_err(|e| e.to_string())?;
         let factory: windows58::Win32::Graphics::Dxgi::IDXGIFactory2 = dxgi
@@ -152,21 +229,42 @@ pub fn session_render_surface(
             .and_then(|a| a.GetParent())
             .map_err(|e| e.to_string())?;
         // 优先使用 FLIP_DISCARD 减少合成器缓冲保留，不兼容时回退 FLIP_SEQUENTIAL
-        let chain = factory
+        factory
             .CreateSwapChainForComposition(&device, &desc, None)
             .or_else(|_| {
                 desc.SwapEffect =
                     windows58::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
                 factory.CreateSwapChainForComposition(&device, &desc, None)
             })
-            .map_err(|e| e.to_string())?;
-        // 跨 world：0.58 交换链裸指针 → 0.37 基础接口零所有权借用（不 Release）
-        let raw = windows58::core::Interface::as_raw(&chain) as usize;
-        let borrowed: ManuallyDrop<SwapChain37> = std::mem::transmute(raw);
-        native.SetSwapChain(&*borrowed).map_err(|e| e.to_string())?;
-        Ok(PreallocatedRenderSurface::new(
-            raw,
-            SessionSurfaceGuard { _chain: chain },
-        ))
-    }
+            .map_err(|e| e.to_string())?
+    };
+
+    let applied_matrix = if let Some(geom) = initial_geometry {
+        apply_initial_matrix(&chain, geom.matrix)?;
+        Some(geom.matrix)
+    } else {
+        None
+    };
+
+    bind_chain_to_panel(panel, &chain)?;
+
+    let raw = windows58::core::Interface::as_raw(&chain) as usize;
+    let state = PanelSurfaceState::new(raw, (width, height), applied_matrix);
+    register_panel_surface(&state);
+    let surface_gen = state.surface_gen();
+
+    let ui_handle = UiPanelSurfaceHandle {
+        chain: chain.clone(),
+        state: Arc::clone(&state),
+    };
+    let preallocated = PreallocatedRenderSurface::new(
+        raw,
+        SessionSurfaceGuard {
+            _chain: chain,
+            chain_raw: raw,
+            surface_gen,
+            _state: state,
+        },
+    );
+    Ok((preallocated, ui_handle))
 }

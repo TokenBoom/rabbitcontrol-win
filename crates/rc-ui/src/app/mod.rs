@@ -32,7 +32,6 @@ use windows::{
 use rc_client_core::session_bridge::{SessionHandle, SessionUpdate};
 use windows::Win32::UI::WindowsAndMessaging::{SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE};
 use windows::UI::Xaml::Controls::{SwapChainPanel, ToolTipService};
-use windows::UI::Xaml::Input::PointerEventHandler;
 
 /// 全局禁用控件清单（busy 态）；缺失的条目自动跳过。
 const BUSY_CONTROLS: &[&str] = &[
@@ -195,6 +194,18 @@ pub struct App {
     immersive_window: Option<crate::ui::immersive_window::ImmersiveWindow>,
     /// 会话窗口面板的原始交换链 COM 指针，用于退出沉浸全屏时切回。
     session_panel_raw: Option<usize>,
+    /// UI 线程持有的当前桌面会话受管表面句柄（用于重绑 `SetSwapChain` 与读取已提交几何）。
+    ui_panel_surface: Option<crate::media::graphics::UiPanelSurfaceHandle>,
+    /// 会话舞台尺寸/DPI 单一同步控制器与单调重试调度器。
+    stage_sync: session_geometry::sync::StageSyncController,
+    /// 会话面板布局失效事件令牌（销毁会话窗口时撤销）。
+    panel_layout_subs: Option<session_geometry::sync::PanelLayoutSubscriptions>,
+    /// 会话面板指针/焦点事件令牌（销毁会话窗口时撤销）。
+    panel_pointer_subs: Option<session_pointer::PanelPointerSubscriptions>,
+    /// 面板事件回调与 App 共享的 UI 线程输入上下文与捕获账本。
+    pointer_bridge: session_pointer::SessionPointerBridge,
+    /// 消费端已转发鼠标按压账本与代次过滤器。
+    consumer_pointer: session_pointer::ConsumerInputLedger,
     /// 单应用无缝窗口模式控制器（状态缓存、独立原生多窗口、多流解码渲染）。
     window_mode: window_mode::WindowModeController,
     /// 会话窗口是否处于全屏（Esc 退出用）。
@@ -360,12 +371,13 @@ mod pages;
 #[cfg(debug_assertions)]
 mod preview;
 mod session_geometry;
+mod session_pointer;
 #[cfg(test)]
 mod types_test;
 mod window_mode;
 
+use actions::SessionKeyEvent;
 pub(crate) use actions::{Action, Event, Events, Page};
-use actions::{SessionKeyEvent, SessionPointerEvent};
 
 use rc_appcore::signal_runtime::SignalRuntime;
 
@@ -435,6 +447,11 @@ impl App {
         let session_host_restore_audio = prefs.host_restore_audio_on_exit;
         let local_prefs = local_prefs::LocalPrefs::load_from(&local_prefs::LocalPrefs::path());
         let history_store = TargetHistory::load_from(&history::default_history_path());
+        let stage_sync = session_geometry::sync::StageSyncController::new();
+        let pointer_bridge = session_pointer::SessionPointerBridge::new(
+            stage_sync.layout_dirty(),
+            stage_sync.invalidation_seq(),
+        );
         let mut app = Self {
             canvas,
             root,
@@ -503,6 +520,12 @@ impl App {
             session_host: None,
             immersive_window: None,
             session_panel_raw: None,
+            ui_panel_surface: None,
+            stage_sync,
+            panel_layout_subs: None,
+            panel_pointer_subs: None,
+            pointer_bridge,
+            consumer_pointer: session_pointer::ConsumerInputLedger::default(),
             window_mode: window_mode::WindowModeController::new(),
             fullscreen: false,
             fullscreen_exit_visible: false,
@@ -871,11 +894,9 @@ impl App {
     /// M3.6：会话窗口创建后的专属接线（元素全部位于会话窗口根；
     /// wire() 在 App::new 时执行，彼时会话窗口尚不存在，故独立于此绑定）。
     fn wire_session_window(&mut self) -> Result<()> {
-        let hwnd = self
-            .session_host
-            .as_ref()
-            .map(|h| h.hwnd())
-            .ok_or_else(windows::core::Error::from_win32)?;
+        if self.session_host.is_none() {
+            return Err(windows::core::Error::from_win32());
+        }
         // 顶部状态条与控制中心接线（元素位于会话窗口根，find() 自动路由）。
         self.click("SessionShieldBtn", Action::SessionShieldToggle)?;
         self.click("SecLockNowBtn", Action::SessionLockRemoteNow)?;
@@ -1010,167 +1031,38 @@ impl App {
         self.click("PromptCancel", Action::PromptCancel)?;
         self.wire_terminal()?;
         self.wire_tool_splitter()?;
-        // 会话舞台尺寸变化 → StageRect（渲染器 letterbox 基准，物理像素）
+        // 会话舞台布局失效订阅（SizeChanged + CompositionScaleChanged + Loaded）与指针/焦点接线
         {
-            let sender = self.sender();
+            let window_gen = self
+                .session_host
+                .as_ref()
+                .map(|host| host.window_gen())
+                .unwrap_or(0);
+            self.stage_sync.attach_window(window_gen);
             let panel: SwapChainPanel = self.find("SessionPanel")?;
-            let panel_fe: windows::UI::Xaml::FrameworkElement = panel.cast()?;
-            panel_fe.SizeChanged(windows::UI::Xaml::SizeChangedEventHandler::new(
-                move |_, args| {
-                    if let Some(args) = args {
-                        let scale = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
-                        let size = args.NewSize()?;
-                        let w = (size.Width as f64 * scale).round().max(1.0) as u32;
-                        let h = (size.Height as f64 * scale).round().max(1.0) as u32;
-                        let sender = sender.clone();
-                        sender.send(Event::Click(Action::StageRectChanged(w, h)));
-                    }
-                    Ok(())
-                },
-            ))?;
-        }
-        // 会话舞台输入（M2：鼠标 + 滚轮 + 键盘；watch_only 时不发送）
-        {
-            let sender = self.sender();
-            let panel: SwapChainPanel = self.find("SessionPanel")?;
-            let panel_ui: UIElement = panel.cast()?;
-            let sender_moved = sender.clone();
-            // 坐标要相对舞台面板自己：GetCurrentPoint(None) 给的是相对整个 XAML 根的坐标，
-            // 拿它当面板坐标用，远端指针会偏掉一个标题栏的高度（工具面板开着时还偏一个面板宽）
-            let reference = panel_ui.clone();
-            panel_ui.PointerMoved(PointerEventHandler::new(move |_, args| {
-                if let Some(args) = args {
-                    let pos = args
-                        .GetCurrentPoint(&reference)
-                        .and_then(|pt| pt.Position())?;
-                    let sender = sender_moved.clone();
-                    sender.send(Event::SessionPointer(SessionPointerEvent::Move {
-                        x: f64::from(pos.X),
-                        y: f64::from(pos.Y),
-                    }));
-                }
-                Ok(())
-            }))?;
-            let panel_press: UIElement = panel.clone().cast()?;
-            let sender_press = sender.clone();
-            let reference = panel_press.clone();
-            let capture_target = panel_press.clone();
-            // 点画面时把键盘焦点交给焦点宿主，否则按键不会冒到舞台（鼠标不需要焦点，所以一直能用）
             let key_host: Control = self.find("SessionKeyHost")?;
-            panel_press.PointerPressed(PointerEventHandler::new(move |_, args| {
-                if let Some(args) = args {
-                    let pt = args.GetCurrentPoint(&reference)?;
-                    let pos = pt.Position()?;
-                    let props = pt.Properties()?;
-                    let kind = props.PointerUpdateKind()?;
-                    let button = match kind {
-                        windows::UI::Input::PointerUpdateKind::LeftButtonPressed => 0u8,
-                        windows::UI::Input::PointerUpdateKind::RightButtonPressed => 1,
-                        windows::UI::Input::PointerUpdateKind::MiddleButtonPressed => 2,
-                        _ if props.IsLeftButtonPressed()? => 0,
-                        _ if props.IsRightButtonPressed()? => 1,
-                        _ if props.IsMiddleButtonPressed()? => 2,
-                        _ => return Ok(()),
-                    };
-                    let _ = key_host.Focus(windows::UI::Xaml::FocusState::Programmatic);
-                    // 捕获指针：拖拽窗口/选区滑出舞台边界后再松开也能收到 PointerReleased，避免粘键
-                    if let Ok(pointer) = args.Pointer() {
-                        let _ = capture_target.CapturePointer(&pointer);
-                    }
-                    args.SetHandled(true)?;
-                    let sender = sender_press.clone();
-                    sender.send(Event::SessionPointer(SessionPointerEvent::Button {
-                        x: f64::from(pos.X),
-                        y: f64::from(pos.Y),
-                        button,
-                        pressed: true,
-                    }));
+            let mut layout_subs = session_geometry::sync::PanelLayoutSubscriptions::subscribe(
+                &panel,
+                window_gen,
+                self.stage_sync.layout_dirty(),
+                self.stage_sync.invalidation_seq(),
+                self.sender(),
+            )?;
+            let pointer_subs = match session_pointer::subscribe_panel_pointer(
+                &panel,
+                &key_host,
+                self.sender(),
+                self.pointer_bridge.clone(),
+            ) {
+                Ok(subs) => subs,
+                Err(err) => {
+                    layout_subs.revoke();
+                    return Err(err);
                 }
-                Ok(())
-            }))?;
-            let panel_released: SwapChainPanel = panel.clone();
-            let panel_release: UIElement = panel_released.cast()?;
-            let sender_release = sender.clone();
-            let reference = panel_release.clone();
-            let release_target = panel_release.clone();
-            panel_release.PointerReleased(PointerEventHandler::new(move |_, args| {
-                if let Some(args) = args {
-                    let pt = args.GetCurrentPoint(&reference)?;
-                    let pos = pt.Position()?;
-                    let props = pt.Properties()?;
-                    let kind = props.PointerUpdateKind()?;
-                    let button = match kind {
-                        windows::UI::Input::PointerUpdateKind::LeftButtonReleased => 0u8,
-                        windows::UI::Input::PointerUpdateKind::RightButtonReleased => 1,
-                        windows::UI::Input::PointerUpdateKind::MiddleButtonReleased => 2,
-                        _ => return Ok(()),
-                    };
-                    // 所有按键均已松开时归还指针捕获
-                    let any_held = props.IsLeftButtonPressed().unwrap_or(false)
-                        || props.IsRightButtonPressed().unwrap_or(false)
-                        || props.IsMiddleButtonPressed().unwrap_or(false);
-                    if !any_held {
-                        let _ = release_target.ReleasePointerCaptures();
-                    }
-                    args.SetHandled(true)?;
-                    let sender = sender_release.clone();
-                    sender.send(Event::SessionPointer(SessionPointerEvent::Button {
-                        x: f64::from(pos.X),
-                        y: f64::from(pos.Y),
-                        button,
-                        pressed: false,
-                    }));
-                }
-                Ok(())
-            }))?;
-            let panel_wheel: SwapChainPanel = panel.clone();
-            let panel_wheel_ui: UIElement = panel_wheel.cast()?;
-            let sender_wheel = sender.clone();
-            panel_wheel_ui.PointerWheelChanged(PointerEventHandler::new(move |_, args| {
-                if let Some(args) = args {
-                    let pt = args.GetCurrentPoint(None)?;
-                    let delta = pt.Properties()?.MouseWheelDelta()?;
-                    let sender = sender_wheel.clone();
-                    sender.send(Event::SessionPointer(SessionPointerEvent::Wheel { delta }));
-                    args.SetHandled(true)?;
-                }
-                Ok(())
-            }))?;
-            // 舞台上的系统光标按鼠标模式走（见 `ui::cursor`）：指针进 / 出舞台时记下来，
-            // 进来的那一刻就把光标设对。系统的光标消息比指针事件先到，指针刚进舞台的那一下
-            // 还不知道自己在舞台上——这里补上
-            let panel_hover: UIElement = panel.clone().cast()?;
-            panel_hover.PointerEntered(PointerEventHandler::new(|_, _| {
-                crate::ui::cursor::set_hovering(true);
-                Ok(())
-            }))?;
-            panel_hover.PointerExited(PointerEventHandler::new(|_, _| {
-                crate::ui::cursor::set_hovering(false);
-                Ok(())
-            }))?;
-            let sender_cancel = sender.clone();
-            panel_hover.PointerCanceled(PointerEventHandler::new(move |_, _| {
-                crate::ui::cursor::set_hovering(false);
-                sender_cancel.send(Event::SessionPointer(SessionPointerEvent::ReleaseButtons));
-                Ok(())
-            }))?;
-            let sender_cap_lost = sender.clone();
-            panel_hover.PointerCaptureLost(PointerEventHandler::new(move |_, _| {
-                sender_cap_lost.send(Event::SessionPointer(SessionPointerEvent::ReleaseButtons));
-                Ok(())
-            }))?;
-            let sender_lost_focus = sender.clone();
-            panel_hover.LostFocus(RoutedEventHandler::new(move |_, _| {
-                sender_lost_focus.send(Event::SessionPointer(SessionPointerEvent::ReleaseAll));
-                Ok(())
-            }))?;
-            // 舞台拿到焦点（切回会话窗口、Alt+Tab 回来）也刷新一遍光标：切换窗口时系统会把
-            // 光标设回默认值，指针没动就不会再有光标消息（core v0.2.18「不点击也刷新」，
-            // 会话窗口过程里的 WM_SETFOCUS / WM_ACTIVATE 是同一件事的另一半）
-            panel_hover.GotFocus(RoutedEventHandler::new(|_, _| {
-                crate::ui::cursor::refresh();
-                Ok(())
-            }))?;
+            };
+            self.panel_layout_subs = Some(layout_subs);
+            self.panel_pointer_subs = Some(pointer_subs);
+            self.sync_pointer_context();
         }
         {
             // 键盘：挂在 SessionStage（焦点宿主 `SessionKeyHost` 拿到焦点后才生效）。
@@ -1194,7 +1086,7 @@ impl App {
                 }
                 Ok(())
             }))?;
-            let sender_up = sender.clone();
+            let sender_up = sender;
             stage.KeyUp(KeyEventHandler::new(move |_, args| {
                 if let Some(args) = args {
                     let key = args.Key()?;
@@ -1205,13 +1097,6 @@ impl App {
                         pressed: false,
                     }));
                 }
-                Ok(())
-            }))?;
-            // 焦点宿主丢了焦点（点了工具面板或状态条）：把按住没放的键鼠全松开，免得远端粘键
-            let key_host: UIElement = self.find("SessionKeyHost")?;
-            let sender_lost = sender;
-            key_host.LostFocus(RoutedEventHandler::new(move |_, _| {
-                sender_lost.send(Event::SessionPointer(SessionPointerEvent::ReleaseAll));
                 Ok(())
             }))?;
         }
@@ -1716,6 +1601,9 @@ impl App {
                         }
                     }
                 }
+                Event::StageLayoutInvalidated(window_gen) => {
+                    self.on_stage_layout_invalidated(window_gen);
+                }
                 Event::SessionPointer(pointer) => self.on_session_pointer(pointer)?,
                 Event::SessionKey(key) => self.on_session_key(key)?,
                 Event::NetworkChanged => self.on_network_changed()?,
@@ -2110,8 +1998,9 @@ impl App {
             self.fullscreen_exit_visible = false;
             let _ = self.set_visible("SessionExitFullscreenBtn", false);
         }
-        // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走，并每秒刷新等宽计时器
+        // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走，并驱动 UI 重绑与静屏重试兜底
         self.sync_session_window_buttons()?;
+        self.poll_session_stage_sync();
         if self.tick.is_multiple_of(20) {
             let _ = self.tick_keep_awake();
             if self.session_host.is_some() {
@@ -2254,6 +2143,7 @@ impl App {
                 }
                 self.session_started_tick = self.tick;
                 chrome_dirty = true;
+                self.sync_pointer_context();
                 // 视频尺寸定了、渲染器也起来了：把舞台的实际尺寸补发给渲染器
                 if !self.session.as_ref().is_some_and(|s| s.tools_only) {
                     self.sync_stage_rect();
@@ -2337,9 +2227,16 @@ impl App {
                 chrome_dirty = true;
                 // 实际码流尺寸跟着 DisplayConfig 走：切屏或热切分辨率后输入映射不能再用旧值
                 if *width > 0 && *height > 0 {
+                    let video_changed =
+                        self.session.as_ref().and_then(|s| s.video) != Some((*width, *height));
+                    if video_changed {
+                        self.release_pressed_input();
+                        self.stage_sync.bump_stream_gen();
+                    }
                     if let Some(active) = self.session.as_mut() {
                         active.video = Some((*width, *height));
                     }
+                    self.sync_pointer_context();
                     self.sync_stage_rect();
                 }
                 if let Some(notice) = sess::adaptive_advisory_notice(&self.quality) {
@@ -2386,8 +2283,16 @@ impl App {
                     })
                     .collect();
                 self.quality.display_items = displays.clone();
+                let display_changed = self.quality.active_display_id != 0
+                    && *active_display_id != self.quality.active_display_id;
                 self.quality.active_display_id = *active_display_id;
                 chrome_dirty = true;
+                if display_changed {
+                    self.release_pressed_input();
+                    self.stage_sync.bump_stream_gen();
+                    self.sync_pointer_context();
+                    self.sync_stage_rect();
+                }
             }
             // S2 防窥模式回传状态
             if let SessionUpdate::PrivacyState {
@@ -2435,6 +2340,8 @@ impl App {
                     active.tools_only = false;
                     active.video = Some((*width, *height));
                 }
+                self.stage_sync.bump_stream_gen();
+                self.sync_pointer_context();
                 // 纯工具会话原地热升级出画面：渲染器是这一刻新建的，舞台尺寸要补发
                 self.sync_stage_rect();
                 // 画面恢复：键盘锁定态再对齐一次（core v0.2.76）
@@ -2590,6 +2497,9 @@ impl App {
         }
         if self.session_view != view_before {
             chrome_dirty = true;
+        }
+        if chrome_dirty || self.session_view != view_before {
+            self.sync_pointer_context();
         }
         if chrome_dirty {
             self.sync_quality_menu()?;
@@ -3018,17 +2928,6 @@ impl App {
                 } else {
                     SC_MAXIMIZE as usize
                 })
-            }
-            Action::StageRectChanged(width, height) => {
-                if let Some(active) = self.session.as_ref() {
-                    active
-                        .handle
-                        .send(rc_client_core::session_bridge::SessionCommand::StageRect {
-                            width,
-                            height,
-                        });
-                }
-                Ok(())
             }
             Action::DeviceToggleFav(device_id) => {
                 self.history.lock().unwrap().toggle_favorite(&device_id);

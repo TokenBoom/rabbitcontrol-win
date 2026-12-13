@@ -246,6 +246,11 @@ impl SessionWindow {
         self.hwnd
     }
 
+    /// 本会话窗口实例的单调唯一代次（用于隔离旧窗口的拖动、布局与输入通知）。
+    pub fn window_gen(&self) -> u64 {
+        self.drag_gen
+    }
+
     /// 是否处于最大化。
     pub fn is_maximized(&self) -> bool {
         unsafe { IsZoomed(self.hwnd).as_bool() }
