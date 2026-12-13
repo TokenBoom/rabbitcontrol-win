@@ -982,6 +982,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-decode-amf"
+version = "0.2.17"
+dependencies = [
+ "rc-d3d11",
+ "rc-encode",
+ "rc-encode-amf",
+ "rc-types",
+ "tracing",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "rc-decode-mf"
 version = "0.2.17"
 dependencies = [
