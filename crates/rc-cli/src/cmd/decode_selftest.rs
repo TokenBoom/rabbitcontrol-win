@@ -7,6 +7,7 @@
 //! rc-cli decode-selftest --codec h264 --backend nvdec --json out.json
 //! rc-cli decode-selftest --codec hevc --backend all        # 依次测 nvdec / vpl / amf / mf 并输出对照表
 //! rc-cli decode-selftest --resize 1280x720                 # 中途换分辨率（重新送 IDR）
+//! rc-cli decode-selftest --no-readback --backend both      # 纯测速：跳过 CPU 读回与 PSNR，用 Event Query 测公平 GPU 就绪耗时
 //! RUST_LOG=info rc-cli decode-selftest --backend nvdec     # 能看到 NVDEC 的 CUarray 形状日志
 //! ```
 //!
@@ -35,10 +36,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 
 use super::decode_selftest_backends::{creation_failure_is_fatal, make_decoder, DiagnosticDevices};
+use super::decode_selftest_gpu::{verify_renderer_srvs, GpuReadyWaiter};
 use super::decode_selftest_logic::{
-    is_explicit_single_backend, match_window, mean, percentiles, pick_best, psnr,
+    evaluate_report, is_explicit_single_backend, match_window, mean, percentiles, pick_best, psnr,
     select_backend_names, synth_nv12, synth_uv, synth_y, BackendReport, BackendSelection,
-    FullReport,
+    EvalRules, FullReport,
 };
 use super::hw_loop::{select_benchmark_device, texture_of, CodecArg};
 use super::EncoderArg;
@@ -95,6 +97,8 @@ pub struct SelftestOpts {
     pub encoder: Option<EncoderArg>,
     /// 首帧未立即产出时按失败处理（默认只报告）。
     pub strict_latency: bool,
+    /// 纯测速模式：跳过 CPU staging 回读与 PSNR，改用 D3D11 Event Query 测量公平 GPU 就绪耗时。
+    pub no_readback: bool,
 }
 
 /// 序号匹配窗口半径（输出 k 与输入 k±2 比对）。
@@ -145,8 +149,17 @@ pub fn run(opts: SelftestOpts) -> Result<ExitCode, String> {
     let decode_dev =
         rc_d3d11::SharedDevice::get().map_err(|err| format!("共享 D3D11 设备不可用：{err}"))?;
     let info = decode_dev.adapter_info();
+    let mode_desc = if opts.no_readback {
+        "纯测速模式（--no-readback，跳过 CPU 回读与 PSNR，采集 GPU Event Query 就绪耗时）"
+            .to_string()
+    } else {
+        format!(
+            "PSNR 门槛 Y {:.1} / UV {:.1} dB",
+            opts.min_psnr, opts.min_psnr_uv
+        )
+    };
     println!(
-        "== 解码自检 ==\n{:?} {}x{} · {} 帧{} · 解码 GPU {} (0x{:04x}:0x{:04x}) · PSNR 门槛 Y {:.1} / UV {:.1} dB",
+        "== 解码自检 ==\n{:?} {}x{} · {} 帧{} · 解码 GPU {} (0x{:04x}:0x{:04x}) · {mode_desc}",
         opts.codec.codec(),
         opts.size.0,
         opts.size.1,
@@ -156,8 +169,6 @@ pub fn run(opts: SelftestOpts) -> Result<ExitCode, String> {
         info.description,
         info.vendor_id,
         info.device_id,
-        opts.min_psnr,
-        opts.min_psnr_uv
     );
 
     let (packets, encoder_label) = encode_all(&opts, &encode_dev)?;
@@ -171,6 +182,7 @@ pub fn run(opts: SelftestOpts) -> Result<ExitCode, String> {
         min_psnr: opts.min_psnr,
         min_psnr_uv: opts.min_psnr_uv,
         encoder: encoder_label.to_string(),
+        no_readback: opts.no_readback,
         backends: Vec::new(),
     };
     let selection = opts.backend.selection();
@@ -339,14 +351,14 @@ fn run_backend(
         .iter()
         .position(|p| (p.width, p.height) != opts.size)
         .unwrap_or(usize::MAX);
-    if let Err(msg) = feed_all(&mut *decoder, packets, resize_start, dev, &mut report) {
+    if let Err(msg) = feed_all(&mut *decoder, packets, resize_start, dev, opts, &mut report) {
         report.failures.push(msg);
     }
     finish_report(&mut report, opts);
     report
 }
 
-/// 一次运行中逐帧累积的状态（参考帧环、读回缓冲、PSNR 累加）。
+/// 一次运行中逐帧累积的状态（参考帧环、读回缓冲、PSNR 累加、渲染器 SRV 校验状态）。
 #[derive(Default)]
 struct Sink {
     ring: VecDeque<RefFrame>,
@@ -355,11 +367,14 @@ struct Sink {
     psnr_n: u32,
     uv_sum: f64,
     uv_n: u32,
+    srv_checked_initial: bool,
+    srv_checked_resize: bool,
 }
 
 impl Sink {
-    /// 处理一个解码输出：按输出序号找期望输入，核对尺寸 / 顺序并累计 PSNR。
-    /// `fed` 为此刻已送入的输入数。
+    /// 处理一个解码输出：按输出序号核对尺寸、在首帧及 resize 首帧执行渲染器 SRV 校验；
+    /// 非 `--no-readback` 模式下读回像素并核对顺序与 PSNR。`fed` 为此刻已送入的输入数。
+    #[allow(clippy::too_many_arguments)]
     fn on_frame(
         &mut self,
         frame: &rc_decode::DecodedFrame,
@@ -367,6 +382,7 @@ impl Sink {
         packets: &[Packet],
         resize_start: usize,
         dev: &Arc<rc_d3d11::SharedDevice>,
+        no_readback: bool,
         report: &mut BackendReport,
     ) -> Result<(), String> {
         let expected = report.outputs as usize;
@@ -393,6 +409,25 @@ impl Sink {
             return Ok(());
         }
         let texture = texture_of(frame)?;
+        // 首帧及 resize 后的首个输出帧：真实在 dev.device() 上按 rc-render-win 路径校验双 SRV 创建。
+        let (check_srv, phase_label) = if expected < resize_start && !self.srv_checked_initial {
+            self.srv_checked_initial = true;
+            (true, "首帧")
+        } else if expected >= resize_start && !self.srv_checked_resize {
+            self.srv_checked_resize = true;
+            (true, "resize 后首帧")
+        } else {
+            (false, "")
+        };
+        if check_srv {
+            if let Err(err) = verify_renderer_srvs(dev, &texture) {
+                report.srv_errors += 1;
+                report.failures.push(format!("{phase_label}{err}"));
+            }
+        }
+        if no_readback {
+            return Ok(());
+        }
         let (y, uv) = self
             .readback
             .read_nv12(dev, &texture, frame.width, frame.height)?;
@@ -435,20 +470,33 @@ fn feed_all(
     packets: &[Packet],
     resize_start: usize,
     dev: &Arc<rc_d3d11::SharedDevice>,
+    opts: &SelftestOpts,
     report: &mut BackendReport,
 ) -> Result<(), String> {
     let mut sink = Sink::default();
+    let gpu_waiter = if opts.no_readback {
+        Some(GpuReadyWaiter::new(dev)?)
+    } else {
+        None
+    };
     let mut times_us: Vec<u64> = Vec::with_capacity(packets.len());
+    let mut gpu_ready_times_us: Vec<u64> = if opts.no_readback {
+        Vec::with_capacity(packets.len())
+    } else {
+        Vec::new()
+    };
     for (i, packet) in packets.iter().enumerate() {
-        sink.ring.push_back(RefFrame {
-            index: packet.index,
-            width: packet.width,
-            height: packet.height,
-            y: synth_y(packet.width, packet.height, packet.index),
-            uv: synth_uv(packet.width, packet.height, packet.index),
-        });
-        if sink.ring.len() > RING_CAP {
-            sink.ring.pop_front();
+        if !opts.no_readback {
+            sink.ring.push_back(RefFrame {
+                index: packet.index,
+                width: packet.width,
+                height: packet.height,
+                y: synth_y(packet.width, packet.height, packet.index),
+                uv: synth_uv(packet.width, packet.height, packet.index),
+            });
+            if sink.ring.len() > RING_CAP {
+                sink.ring.pop_front();
+            }
         }
         let deadline =
             Timestamp((rc_win32core::host_time_us() as u32).wrapping_add(FRAME_DEADLINE_US));
@@ -460,10 +508,22 @@ fn feed_all(
         report.inputs += 1;
         match output {
             DecodeOutput::Frame(frame) => {
+                if let Some(waiter) = gpu_waiter.as_ref() {
+                    waiter.wait_ready(dev)?;
+                    gpu_ready_times_us.push(started.elapsed().as_micros() as u64);
+                }
                 if i == 0 {
                     report.first_immediate = true;
                 }
-                sink.on_frame(&frame, i + 1, packets, resize_start, dev, report)?;
+                sink.on_frame(
+                    &frame,
+                    i + 1,
+                    packets,
+                    resize_start,
+                    dev,
+                    opts.no_readback,
+                    report,
+                )?;
             }
             DecodeOutput::Nothing => report.nothing += 1,
             DecodeOutput::NeedKeyframe => report.need_keyframe += 1,
@@ -478,7 +538,15 @@ fn feed_all(
         match decoder.decode(&[], FrameKind::P, deadline) {
             Ok(DecodeOutput::Frame(frame)) => {
                 report.drained += 1;
-                sink.on_frame(&frame, packets.len(), packets, resize_start, dev, report)?;
+                sink.on_frame(
+                    &frame,
+                    packets.len(),
+                    packets,
+                    resize_start,
+                    dev,
+                    opts.no_readback,
+                    report,
+                )?;
             }
             Ok(_) | Err(_) => break,
         }
@@ -487,63 +555,29 @@ fn feed_all(
         .flush()
         .map_err(|err| format!("flush 失败：{err}"))?;
     report.decode_us = percentiles(&mut times_us);
-    report.psnr_avg = mean(sink.psnr_sum, sink.psnr_n);
-    report.uv_psnr_avg = mean(sink.uv_sum, sink.uv_n);
+    if opts.no_readback {
+        report.gpu_ready_us = Some(percentiles(&mut gpu_ready_times_us));
+        report.psnr_avg = f64::NAN;
+        report.uv_psnr_avg = f64::NAN;
+    } else {
+        report.psnr_avg = mean(sink.psnr_sum, sink.psnr_n);
+        report.uv_psnr_avg = mean(sink.uv_sum, sink.uv_n);
+    }
     Ok(())
 }
 
 /// 按判定规则把问题写入 `failures`。
 fn finish_report(report: &mut BackendReport, opts: &SelftestOpts) {
-    if report.outputs == 0 {
-        report.failures.push("没有任何画面输出".to_string());
-    }
-    if report.outputs > 0 {
-        // 无有效样本时 psnr_min 保持 +inf（JSON 里输出 null），按失败处理。
-        if !report.psnr_min.is_finite() {
-            report.failures.push("没有有效的 PSNR-Y 样本".to_string());
-        } else if report.psnr_min < opts.min_psnr {
-            report.failures.push(format!(
-                "PSNR-Y 最小 {:.2} dB 低于门槛 {:.1} dB",
-                report.psnr_min, opts.min_psnr
-            ));
-        }
-        if !report.uv_psnr_min.is_finite() {
-            report.failures.push("没有有效的 PSNR-UV 样本".to_string());
-        } else if report.uv_psnr_min < opts.min_psnr_uv {
-            report.failures.push(format!(
-                "PSNR-UV 最小 {:.2} dB 低于门槛 {:.1} dB",
-                report.uv_psnr_min, opts.min_psnr_uv
-            ));
-        }
-    }
-    if report.order_errors > 0 {
-        report
-            .failures
-            .push(format!("{} 帧输出顺序与输入不一致", report.order_errors));
-    }
-    if report.size_errors > 0 {
-        report
-            .failures
-            .push(format!("{} 帧输出尺寸不符", report.size_errors));
-    }
-    if report.dropped() > 0 {
-        report.failures.push(format!(
-            "丢弃 {} 帧（输入 {}，输出 {}，Nothing {}，NeedKeyframe {}）",
-            report.dropped(),
-            report.inputs,
-            report.outputs,
-            report.nothing,
-            report.need_keyframe
-        ));
-    }
-    if opts.resize.is_some() && report.outputs_after_resize == 0 {
-        report.failures.push("resize 后没有恢复出画面".to_string());
-    }
-    if opts.strict_latency && !report.first_immediate {
-        report
-            .failures
-            .push("第 1 个输入没有立即产出输出（非零显示延迟）".to_string());
-    }
+    evaluate_report(
+        report,
+        &EvalRules {
+            min_psnr: opts.min_psnr,
+            min_psnr_uv: opts.min_psnr_uv,
+            expect_resize: opts.resize.is_some(),
+            strict_latency: opts.strict_latency,
+            no_readback: opts.no_readback,
+        },
+    );
     if !report.first_immediate {
         println!("  注意：第 1 个输入没有立即产出输出");
     }

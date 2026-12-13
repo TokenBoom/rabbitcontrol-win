@@ -257,6 +257,9 @@ pub struct BackendReport {
     pub first_immediate: bool,
     /// 每帧 `decode()` 调用耗时（µs）。
     pub decode_us: Percentiles,
+    /// `--no-readback` 模式下每帧 GPU 就绪总耗时（`decode()` + `Flush` + Event Query，µs）；
+    /// 默认读回模式为 `None`。
+    pub gpu_ready_us: Option<Percentiles>,
     /// Y 平面 PSNR 最小值（dB）。无有效样本时保持 `+inf`，JSON 序列化为 `null`，表格显示 `—`。
     pub psnr_min: f64,
     /// Y 平面 PSNR 平均值（dB）。
@@ -271,6 +274,8 @@ pub struct BackendReport {
     pub order_errors: u32,
     /// 输出尺寸与期望不符的帧数。
     pub size_errors: u32,
+    /// 渲染器双 SRV 端到端校验失败次数（首帧及 resize 后首帧）。
+    pub srv_errors: u32,
     /// `--resize` 后（第二档分辨率）产出的画面数。
     pub outputs_after_resize: u32,
     /// 失败原因（空 = 通过）。
@@ -280,12 +285,86 @@ pub struct BackendReport {
 impl BackendReport {
     /// 是否通过（被跳过不算通过也不算失败，由调用方单独处理）。
     pub fn passed(&self) -> bool {
-        self.skipped.is_none() && self.failures.is_empty()
+        self.skipped.is_none() && self.failures.is_empty() && self.srv_errors == 0
     }
 
     /// 丢弃数 = 输入 − 输出。
     pub fn dropped(&self) -> u32 {
         self.inputs.saturating_sub(self.outputs)
+    }
+}
+
+/// 单个后端自检结果的判定门槛（纯逻辑，跨平台单测直接覆盖）。
+#[derive(Debug, Clone, Copy)]
+pub struct EvalRules {
+    /// Y 平面 PSNR 门槛（dB）。
+    pub min_psnr: f64,
+    /// UV 平面 PSNR 门槛（dB）。
+    pub min_psnr_uv: f64,
+    /// 是否启用了 `--resize`。
+    pub expect_resize: bool,
+    /// 是否严格要求首帧立即产出。
+    pub strict_latency: bool,
+    /// 是否为 `--no-readback` 纯测速模式（跳过 PSNR 门槛，但仍强制校验丢帧/错误/尺寸/SRV/resize）。
+    pub no_readback: bool,
+}
+
+/// 按门槛规则把不合格项写入 `report.failures`。
+pub fn evaluate_report(report: &mut BackendReport, rules: &EvalRules) {
+    if report.outputs == 0 {
+        report.failures.push("没有任何画面输出".to_string());
+    }
+    if !rules.no_readback && report.outputs > 0 {
+        // 无有效样本时 psnr_min 保持 +inf（JSON 里输出 null），按失败处理。
+        if !report.psnr_min.is_finite() {
+            report.failures.push("没有有效的 PSNR-Y 样本".to_string());
+        } else if report.psnr_min < rules.min_psnr {
+            report.failures.push(format!(
+                "PSNR-Y 最小 {:.2} dB 低于门槛 {:.1} dB",
+                report.psnr_min, rules.min_psnr
+            ));
+        }
+        if !report.uv_psnr_min.is_finite() {
+            report.failures.push("没有有效的 PSNR-UV 样本".to_string());
+        } else if report.uv_psnr_min < rules.min_psnr_uv {
+            report.failures.push(format!(
+                "PSNR-UV 最小 {:.2} dB 低于门槛 {:.1} dB",
+                report.uv_psnr_min, rules.min_psnr_uv
+            ));
+        }
+    }
+    if report.order_errors > 0 {
+        report
+            .failures
+            .push(format!("{} 帧输出顺序与输入不一致", report.order_errors));
+    }
+    if report.size_errors > 0 {
+        report
+            .failures
+            .push(format!("{} 帧输出尺寸不符", report.size_errors));
+    }
+    if report.srv_errors > 0 && !report.failures.iter().any(|f| f.contains("SRV")) {
+        report
+            .failures
+            .push(format!("{} 次渲染器 SRV 校验失败", report.srv_errors));
+    }
+    if report.dropped() > 0 {
+        report.failures.push(format!(
+            "丢弃 {} 帧（输入 {}，输出 {}，Nothing {}，NeedKeyframe {}）",
+            report.dropped(),
+            report.inputs,
+            report.outputs,
+            report.nothing,
+            report.need_keyframe
+        ));
+    }
+    if rules.expect_resize && report.outputs_after_resize == 0 {
+        report.failures.push("resize 后没有恢复出画面".to_string());
+    }
+    if rules.strict_latency && !report.first_immediate {
+        report
+            .failures
+            .push("第 1 个输入没有立即产出输出（非零显示延迟）".to_string());
     }
 }
 
@@ -306,6 +385,8 @@ pub struct FullReport {
     pub min_psnr_uv: f64,
     /// 编码后端标签。
     pub encoder: String,
+    /// 是否以 `--no-readback` 纯测速模式运行。
+    pub no_readback: bool,
     /// 各后端结果。
     pub backends: Vec<BackendReport>,
 }
@@ -350,6 +431,17 @@ fn json_f64(v: f64) -> String {
 impl BackendReport {
     fn to_json(&self) -> String {
         let skipped = self.skipped.as_deref().map_or("null".to_string(), json_str);
+        let gpu_ready = self.gpu_ready_us.map_or(String::new(), |g| {
+            format!(
+                ",\"gpu_ready_us\":{{\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}}",
+                g.p50, g.p95, g.p99, g.max
+            )
+        });
+        let srv_errors = if self.srv_errors > 0 {
+            format!(",\"srv_errors\":{}", self.srv_errors)
+        } else {
+            String::new()
+        };
         let failures = self
             .failures
             .iter()
@@ -359,9 +451,9 @@ impl BackendReport {
         format!(
             "{{\"name\":{},\"detail\":{},\"skipped\":{},\"passed\":{},\"inputs\":{},\"outputs\":{},\
              \"dropped\":{},\"nothing\":{},\"need_keyframe\":{},\"first_immediate\":{},\
-             \"decode_us\":{{\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}},\
+             \"decode_us\":{{\"p50\":{},\"p95\":{},\"p99\":{},\"max\":{}}}{},\
              \"psnr_y_min\":{},\"psnr_y_avg\":{},\"psnr_uv_min\":{},\"psnr_uv_avg\":{},\"drained\":{},\"order_errors\":{},\
-             \"size_errors\":{},\"outputs_after_resize\":{},\"failures\":[{}]}}",
+             \"size_errors\":{}{},\"outputs_after_resize\":{},\"failures\":[{}]}}",
             json_str(&self.name),
             json_str(&self.detail),
             skipped,
@@ -376,6 +468,7 @@ impl BackendReport {
             self.decode_us.p95,
             self.decode_us.p99,
             self.decode_us.max,
+            gpu_ready,
             json_f64(self.psnr_min),
             json_f64(self.psnr_avg),
             json_f64(self.uv_psnr_min),
@@ -383,6 +476,7 @@ impl BackendReport {
             self.drained,
             self.order_errors,
             self.size_errors,
+            srv_errors,
             self.outputs_after_resize,
             failures,
         )
@@ -395,6 +489,11 @@ impl FullReport {
         let resize = self
             .resize
             .map_or("null".to_string(), |(w, h)| format!("[{w},{h}]"));
+        let no_readback = if self.no_readback {
+            ",\"no_readback\":true"
+        } else {
+            ""
+        };
         let backends = self
             .backends
             .iter()
@@ -403,7 +502,7 @@ impl FullReport {
             .join(",");
         format!(
             "{{\"codec\":{},\"size\":[{},{}],\"frames\":{},\"resize\":{},\"min_psnr\":{},\"min_psnr_uv\":{},\
-             \"encoder\":{},\"backends\":[{}]}}",
+             \"encoder\":{}{},\"backends\":[{}]}}",
             json_str(&self.codec),
             self.size.0,
             self.size.1,
@@ -412,6 +511,7 @@ impl FullReport {
             json_f64(self.min_psnr),
             json_f64(self.min_psnr_uv),
             json_str(&self.encoder),
+            no_readback,
             backends,
         )
     }
@@ -446,6 +546,26 @@ impl FullReport {
         row(&mut out, "decode µs p95", &|b| b.decode_us.p95.to_string());
         row(&mut out, "decode µs p99", &|b| b.decode_us.p99.to_string());
         row(&mut out, "decode µs max", &|b| b.decode_us.max.to_string());
+        let show_gpu_ready =
+            self.no_readback || self.backends.iter().any(|b| b.gpu_ready_us.is_some());
+        if show_gpu_ready {
+            row(&mut out, "gpu_ready µs p50", &|b| {
+                b.gpu_ready_us
+                    .map_or_else(|| "—".to_string(), |g| g.p50.to_string())
+            });
+            row(&mut out, "gpu_ready µs p95", &|b| {
+                b.gpu_ready_us
+                    .map_or_else(|| "—".to_string(), |g| g.p95.to_string())
+            });
+            row(&mut out, "gpu_ready µs p99", &|b| {
+                b.gpu_ready_us
+                    .map_or_else(|| "—".to_string(), |g| g.p99.to_string())
+            });
+            row(&mut out, "gpu_ready µs max", &|b| {
+                b.gpu_ready_us
+                    .map_or_else(|| "—".to_string(), |g| g.max.to_string())
+            });
+        }
         row(&mut out, "PSNR-Y 最小 dB", &|b| fmt_db(b.psnr_min));
         row(&mut out, "PSNR-Y 平均 dB", &|b| fmt_db(b.psnr_avg));
         row(&mut out, "PSNR-UV 最小 dB", &|b| fmt_db(b.uv_psnr_min));

@@ -29,6 +29,7 @@
 
 pub mod hud;
 mod planar_srv;
+pub mod stage_timing;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -483,6 +484,8 @@ pub struct RendererWin {
     /// 过期分平面帧（缺少 UV 私有数据而被丢弃）累计数。`RenderDiagCounters` 在 core 里、本卡不改 core，
     /// 故单独持有，经 [`RendererWin::stale_frames`] 读取。
     stale_frames: std::sync::atomic::AtomicU64,
+    /// 阶段时间线追踪器（方案 §4 R-c：零堆分配定长环，每 300 帧限频输出 debug 日志）。
+    stage_timing: stage_timing::StageTimingTracker,
     control: Arc<RenderControl>,
     hud_overlay: HudOverlay,
     /// 单抽头的像素着色器（不带足迹滤波），供实测用例与它对照。
@@ -578,6 +581,7 @@ impl RendererWin {
             blank,
             diag: Arc::new(RenderDiagCounters::default()),
             stale_frames: std::sync::atomic::AtomicU64::new(0),
+            stage_timing: stage_timing::StageTimingTracker::new(),
             control: active_render_control(),
             hud_overlay: HudOverlay::new(),
             #[cfg(test)]
@@ -763,6 +767,11 @@ impl RendererWin {
     /// 因分平面 缺少 UV 私有数据而被丢弃的过期帧累计数（`Relaxed`）。
     pub fn stale_frames(&self) -> u64 {
         self.stale_frames.load(Ordering::Relaxed)
+    }
+
+    /// 读取渲染器阶段时间线统计快照（方案 §4 R-c：decode→submit 与 submit→present p50/p99）。
+    pub fn stage_timing_snapshot(&self) -> stage_timing::StageTimingSnapshot {
+        self.stage_timing.snapshot(self.stale_frames())
     }
 
     fn active_still(&self) -> Option<&StillLayer> {
@@ -1395,6 +1404,7 @@ impl Renderer for RendererWin {
             }
         }
         let blank = self.blank.clone();
+        let submit_us = rc_win32core::host_time_us() as u32;
         let composite = self.composite(
             &[srvs[0].clone(), srvs[1].clone(), blank],
             false,
@@ -1407,9 +1417,25 @@ impl Renderer for RendererWin {
             self.last_frame = None;
             return Err(err);
         }
+        let present_done_us = rc_win32core::host_time_us() as u32;
+        if self
+            .stage_timing
+            .record(frame.decode_done_ts.0, submit_us, present_done_us)
+        {
+            let snap = self.stage_timing.snapshot(self.stale_frames());
+            tracing::debug!(
+                "[render-timing] frames={} stale={} decode->submit p50/p99={}/{}µs submit->present p50/p99={}/{}µs",
+                snap.frames,
+                snap.stale_frames,
+                snap.decode_to_submit_p50_us,
+                snap.decode_to_submit_p99_us,
+                snap.submit_to_present_p50_us,
+                snap.submit_to_present_p99_us,
+            );
+        }
         // 记下这一帧：补丁块到了拿它重画
         self.last_frame = Some(LastFrame { srvs: srvs.clone() });
-        Ok(Timestamp(rc_win32core::host_time_us() as u32))
+        Ok(Timestamp(present_done_us))
     }
 
     fn resize(&mut self, size: (u32, u32)) -> Result<()> {

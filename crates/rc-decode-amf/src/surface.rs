@@ -85,7 +85,8 @@ pub(crate) fn copy_output_to_ring(
         ));
     }
 
-    // 2. 读取 `TextureArrayIndex` 属性（缺失默认 slice 0；存在时必须为合法非负且不越界）
+    // 2. 读取 `TextureArrayIndex` 属性（仅 `ArraySize == 1` 缺失时默认 slice 0；
+    //    `ArraySize > 1` 缺失、负值或越界均在下方 `resolve_subresource` fail-fast 报错）
     let raw_array_index = read_texture_array_index(&surface);
 
     // 3. 获取 plane 0（借用指针，绝不调用 Release）并读取几何信息与原生 `ID3D11Texture2D*`

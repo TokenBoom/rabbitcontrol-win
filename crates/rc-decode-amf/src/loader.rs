@@ -426,9 +426,11 @@ pub(crate) struct AmfOwnedComponent {
 /// `var` 必须是由 AMF `GetProperty` 刚填充且尚未清理过的有效 `AMFVariantStruct`。
 pub(crate) unsafe fn clear_variant(var: &mut AMFVariantStruct) {
     if var.var_type == AMF_VARIANT_INTERFACE {
+        // SAFETY: `AMF_VARIANT_INTERFACE` 载荷起始指针宽度字节为 AMF 增引用后的 `AMFInterface*`；
+        // 使用 `read_unaligned` 直接读取指针以保留 provenance。
         let ptr =
-            usize::from_le_bytes(var.payload[0..8].try_into().unwrap_or([0; 8])) as *mut AMFObject;
-        // SAFETY: `AMF_VARIANT_INTERFACE` 载荷为 AMF 增引用后的 `AMFInterface*`。
+            unsafe { std::ptr::read_unaligned(var.payload.as_ptr().cast::<*mut AMFObject>()) };
+        // SAFETY: `ptr` 为 AMF 增引用后的 `AMFInterface*`（为空时 `amf_release` 安全空操作）。
         unsafe { amf_release(ptr) };
     } else if matches!(var.var_type, AMF_VARIANT_STRING | AMF_VARIANT_WSTRING) {
         tracing::debug!(

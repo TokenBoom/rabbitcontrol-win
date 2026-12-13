@@ -2,6 +2,13 @@
 //!
 //! NV12 单纹理走原路径；NVDEC 的分平面对（Y=`R8_UNORM`、UV=`R8G8_UNORM`）经
 //! `rc_d3d11::planar_uv_of`（读 Y 纹理私有数据）取同伴后各建一张视图，着色器不变（仍是 `[y_srv, uv_srv]`）。
+//!
+//! # R-d 扩展预留（4:4:4 / P010，本期不启用）
+//!
+//! 后续扩展 4:4:4（`Y444` 三平面）或 10-bit 4:2:0（`DXGI_FORMAT_P010` → `R16_UNORM` / `R16G16_UNORM`）
+//! 时，统一在本模块的 [`SrvPlan`] / [`classify`] 与 SRV 构建函数处新增分支，并同步扩展像素着色器采样路径
+//! 及 `rabbitcontrol-core` 媒体线协议/能力协商；本期保持仅支持 8-bit 4:2:0（NV12 与 R8/R8G8 分平面对），
+//! 其余格式继续在 [`SrvPlan::Unsupported`] 处 fail-fast 拒绝。
 
 use std::time::{Duration, Instant};
 

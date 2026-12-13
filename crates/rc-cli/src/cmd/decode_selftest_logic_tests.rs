@@ -92,6 +92,7 @@ fn sample_report() -> FullReport {
         min_psnr: 30.0,
         min_psnr_uv: 25.0,
         encoder: "nvenc \"x\"".into(),
+        no_readback: false,
         backends: vec![
             BackendReport {
                 name: "nvdec".into(),
@@ -244,4 +245,133 @@ fn json_has_uv_and_drained_and_table_marks_skip() {
     let t = r.to_table();
     assert!(t.contains("PSNR-UV 平均") && t.contains("跳过"));
     assert!(t.contains("跳过：不可用"));
+    // 默认读回模式不输出 gpu_ready 行与字段
+    assert!(!t.contains("gpu_ready"));
+    assert!(!j.contains("gpu_ready_us"));
+    assert!(!j.contains("no_readback"));
+}
+
+fn no_readback_ok_report() -> BackendReport {
+    BackendReport {
+        name: "vpl".into(),
+        inputs: 300,
+        outputs: 300,
+        first_immediate: true,
+        decode_us: Percentiles {
+            p50: 400,
+            p95: 700,
+            p99: 900,
+            max: 1200,
+        },
+        gpu_ready_us: Some(Percentiles {
+            p50: 450,
+            p95: 800,
+            p99: 1050,
+            max: 1400,
+        }),
+        psnr_min: f64::INFINITY,
+        psnr_avg: f64::NAN,
+        uv_psnr_min: f64::INFINITY,
+        uv_psnr_avg: f64::NAN,
+        outputs_after_resize: 150,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn no_readback_skips_psnr_gate_but_enforces_structural_invariants() {
+    let rules = EvalRules {
+        min_psnr: 30.0,
+        min_psnr_uv: 25.0,
+        expect_resize: true,
+        strict_latency: true,
+        no_readback: true,
+    };
+
+    // 1. 合法纯测速报告：PSNR 为 +inf/NaN 仍应通过
+    let mut ok = no_readback_ok_report();
+    evaluate_report(&mut ok, &rules);
+    assert!(ok.passed(), "unexpected failures: {:?}", ok.failures);
+
+    // 同样的报告在默认读回模式下必须因缺 PSNR 失败
+    let mut readback_missing_psnr = no_readback_ok_report();
+    evaluate_report(
+        &mut readback_missing_psnr,
+        &EvalRules {
+            no_readback: false,
+            ..rules
+        },
+    );
+    assert!(!readback_missing_psnr.passed());
+    assert!(readback_missing_psnr
+        .failures
+        .iter()
+        .any(|f| f.contains("PSNR-Y")));
+
+    // 2. 丢帧必须失败
+    let mut dropped = no_readback_ok_report();
+    dropped.outputs = 299;
+    evaluate_report(&mut dropped, &rules);
+    assert!(!dropped.passed());
+    assert!(dropped.failures.iter().any(|f| f.contains("丢弃 1 帧")));
+
+    // 3. 顺序错必须失败
+    let mut order_err = no_readback_ok_report();
+    order_err.order_errors = 1;
+    evaluate_report(&mut order_err, &rules);
+    assert!(!order_err.passed());
+
+    // 4. 尺寸错必须失败
+    let mut size_err = no_readback_ok_report();
+    size_err.size_errors = 1;
+    evaluate_report(&mut size_err, &rules);
+    assert!(!size_err.passed());
+
+    // 5. SRV 校验失败必须失败（即使 failures 尚未预先写入）
+    let mut srv_err = no_readback_ok_report();
+    srv_err.srv_errors = 1;
+    assert!(!srv_err.passed());
+    evaluate_report(&mut srv_err, &rules);
+    assert!(!srv_err.passed());
+    assert!(srv_err.failures.iter().any(|f| f.contains("SRV")));
+
+    // 6. resize 未恢复必须失败
+    let mut no_resize_out = no_readback_ok_report();
+    no_resize_out.outputs_after_resize = 0;
+    evaluate_report(&mut no_resize_out, &rules);
+    assert!(!no_resize_out.passed());
+    assert!(no_resize_out.failures.iter().any(|f| f.contains("resize")));
+
+    // 7. strict_latency 要求首帧立即产出
+    let mut delayed = no_readback_ok_report();
+    delayed.first_immediate = false;
+    evaluate_report(&mut delayed, &rules);
+    assert!(!delayed.passed());
+}
+
+#[test]
+fn no_readback_table_and_json_include_gpu_ready_percentiles() {
+    let report = FullReport {
+        codec: "hevc".into(),
+        size: (1920, 1080),
+        frames: 300,
+        resize: Some((1280, 720)),
+        min_psnr: 30.0,
+        min_psnr_uv: 25.0,
+        encoder: "nvenc".into(),
+        no_readback: true,
+        backends: vec![no_readback_ok_report()],
+    };
+    let table = report.to_table();
+    assert!(table.contains("gpu_ready µs p50"));
+    assert!(table.contains("gpu_ready µs p95"));
+    assert!(table.contains("gpu_ready µs p99"));
+    assert!(table.contains("450") && table.contains("800") && table.contains("1050"));
+
+    let json = report.to_json();
+    assert!(json.contains("\"no_readback\":true"));
+    assert!(json.contains("\"gpu_ready_us\":{\"p50\":450,\"p95\":800,\"p99\":1050,\"max\":1400}"));
+    assert!(json.contains("\"psnr_y_min\":null"));
+    assert!(json.contains("\"psnr_y_avg\":null"));
+    assert_eq!(json.matches('{').count(), json.matches('}').count());
 }

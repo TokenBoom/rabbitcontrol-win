@@ -5,6 +5,7 @@ mod capture_probe;
 mod conv_bench;
 mod decode_selftest;
 mod decode_selftest_backends;
+mod decode_selftest_gpu;
 mod decode_selftest_logic;
 mod dump_bitstream;
 mod hw_loop;
@@ -144,6 +145,9 @@ pub enum Command {
         /// 第 1 个输入未立即产出输出时按失败处理（默认只报告）。
         #[arg(long, default_value_t = false)]
         strict_latency: bool,
+        /// 纯测速模式：跳过 CPU staging 回读与 PSNR，改用 D3D11 Event Query 测量公平 GPU 就绪耗时。
+        #[arg(long, default_value_t = false)]
+        no_readback: bool,
     },
     /// 导出编码码流并执行全量跨端（macOS VideoToolbox M1–M7）兼容性审查。
     DumpBitstream {
@@ -287,6 +291,7 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             resize,
             encoder,
             strict_latency,
+            no_readback,
         } => decode_selftest::run(decode_selftest::SelftestOpts {
             codec,
             size,
@@ -298,6 +303,7 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             resize,
             encoder,
             strict_latency,
+            no_readback,
         }),
         Command::DumpBitstream {
             codec,
