@@ -170,9 +170,12 @@ fn probe_windows(codec: Codec, luid: u64) -> Result<VplCaps, VplDecError> {
     }
 
     // 用真实 `MFXVideoDECODE_Query` 二次确认：描述声明支持但 Query 拒绝，视为不支持。
+    // 注意：oneVPL 运行时在 `MFXVideoDECODE_Query(session, in, out)` 内部按 `out->mfx.CodecId`
+    // 分发编解码器（`libmfxsw_decode.cpp: switch (out->mfx.CodecId)`），若 `out` 保持零初始化
+    // 会恒返回 `MFX_ERR_UNSUPPORTED`，因此 `output` 必须以 `input` 初始化。
     let mut input = mfxVideoParamDec::probe_params(codec_id, 1920, 1088);
     input.mfx.FrameInfo.CropH = 1080;
-    let mut output = mfxVideoParamDec::default();
+    let mut output = input;
     // SAFETY: `sess.session()` 为有效会话；`input` / `output` 为局部有效的解码视图参数。
     let st = unsafe { (l.decode_query)(sess.session(), &mut input, &mut output) };
     match check("MFXVideoDECODE_Query", st) {
