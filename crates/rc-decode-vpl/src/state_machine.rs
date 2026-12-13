@@ -9,15 +9,22 @@
 //! - 校验 `mfxBitstream` 偏移/长度边界（[`bitstream_bounds_ok`]）并计算偶数对齐的可见输出尺寸
 //!   （[`visible_size`]）。
 
+use std::time::Duration;
+
+use rc_decode_sync::output_queue::{OutputQueue, SyncGate, Verdict};
+
 use crate::abi_dec::*;
 use crate::error::{classify_decode_status, is_device_fatal_status, DecodeStatusClass};
 
 /// 单次 `decode()` 内 `DecodeFrameAsync` 非 busy 迭代上限（防止畸形码流无限循环）。
 pub const MAX_DECODE_ITERS: u32 = 32;
 
-/// 单次 `decode()` 内 `MFX_WRN_DEVICE_BUSY` / `MFX_WRN_ALLOC_TIMEOUT_EXPIRED` 的有界重试上限
-/// （每次重试仅 `std::thread::yield_now()`，严禁睡眠轮询）。
-pub const MAX_BUSY_RETRIES: u32 = 200;
+/// 单次 `decode()` 内 `MFX_WRN_DEVICE_BUSY` / `MFX_WRN_ALLOC_TIMEOUT_EXPIRED` 的有界重试次数上限
+/// （每次重试仅 `std::thread::yield_now()`，严禁睡眠轮询；同时受 [`MAX_BUSY_WAIT`] 时长上限约束）。
+pub const MAX_BUSY_RETRIES: u32 = 2000;
+
+/// 单次 `decode()` 内 `MFX_WRN_DEVICE_BUSY` 累计重试时长上限（与 [`MAX_BUSY_RETRIES`] 双重兜底）。
+pub const MAX_BUSY_WAIT: Duration = Duration::from_millis(5);
 
 /// 单次 `decode()` 内响应 `MFX_ERR_INCOMPATIBLE_VIDEO_PARAM` 重建解码器的上限。
 pub const MAX_REINITS_PER_PACKET: u32 = 2;
@@ -88,18 +95,25 @@ impl DecodeLoopState {
         self.reinits
     }
 
-    /// 根据本次 `DecodeFrameAsync` 返回码与是否产出了 `(surface_out, syncp)` 决定下一步动作。
-    pub fn on_decode_status(&mut self, status: mfxStatus, has_output: bool) -> StepDecision {
+    /// 根据本次 `DecodeFrameAsync` 返回码、是否产出了 `(surface_out, syncp)` 以及本次包内累计
+    /// busy 等待时长 `busy_elapsed` 决定下一步动作。
+    pub fn on_decode_status(
+        &mut self,
+        status: mfxStatus,
+        has_output: bool,
+        busy_elapsed: Duration,
+    ) -> StepDecision {
         if is_device_fatal_status(status) {
             return StepDecision::DeviceFatal(status);
         }
 
-        // `MFX_WRN_DEVICE_BUSY` 与 `MFX_WRN_ALLOC_TIMEOUT_EXPIRED` 走独立有界重试预算，
-        // 避免几十次正常 busy yield 耗尽 `MAX_DECODE_ITERS`。
+        // `MFX_WRN_DEVICE_BUSY` 与 `MFX_WRN_ALLOC_TIMEOUT_EXPIRED` 走独立有界重试预算
+        // （次数上限 MAX_BUSY_RETRIES 与时长上限 MAX_BUSY_WAIT 双重兜底），避免正常 busy yield
+        // 耗尽 `MAX_DECODE_ITERS`，也避免多核下 200 次 yield 仅 ~0.2ms 就误判超时。
         if matches!(status, MFX_WRN_DEVICE_BUSY | MFX_WRN_ALLOC_TIMEOUT_EXPIRED) {
-            if self.busy_retries >= MAX_BUSY_RETRIES {
+            if self.busy_retries >= MAX_BUSY_RETRIES || busy_elapsed >= MAX_BUSY_WAIT {
                 return StepDecision::StreamFail {
-                    reason: "MFX_WRN_DEVICE_BUSY 重试超限",
+                    reason: "MFX_WRN_DEVICE_BUSY 重试次数或时长超限",
                     status,
                 };
             }
@@ -192,6 +206,19 @@ pub const fn classify_sync_status(status: mfxStatus) -> SyncDecision {
         s if is_device_fatal_status(s) => SyncDecision::DeviceFatal(s),
         s => SyncDecision::Error(s),
     }
+}
+
+/// `DecodeHeader` 返回 `MFX_ERR_MORE_DATA`（`!initialized`）时的收口决策。
+///
+/// 因 `VplDecoder` 不做跨包 bitstream 缓存，在 `!initialized` 时无法靠后续 P 帧补全序列头；
+/// 无论处于初始路径还是 `ReinitFromBitstream` 路径，都必须强制维持不变量
+/// **`!initialized => waiting_keyframe == true`** 并同步返回 [`Verdict::NeedKeyframe`]
+/// （满足 `rc-decode` 的 `NeedKeyframe` 与 `needs_keyframe()` 双置位契约，同时杜绝
+/// `initialized=false && waiting_keyframe=false` 放行后续 P 帧造成永久黑屏死锁）。
+pub fn on_header_more_data<T>(gate: &mut SyncGate, out: &mut OutputQueue<T>) -> Verdict<T> {
+    gate.fail(out);
+    debug_assert!(gate.waiting_keyframe());
+    Verdict::NeedKeyframe
 }
 
 /// 校验 `mfxBitstream` 的 `DataOffset + DataLength <= MaxLength`（防止异常驱动越界写回）。

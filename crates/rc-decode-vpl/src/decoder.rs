@@ -17,6 +17,7 @@
 
 use std::ptr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rc_d3d11::{SharedDevice, TextureRing};
 use rc_decode::{DecodeOutput, DecodedFrame, Decoder};
@@ -32,8 +33,8 @@ use crate::error::{check, is_device_fatal_status, status_name, VplDecError};
 use crate::loader::{self, open_d3d11_session_for_codec, VplDecLib, VplSession};
 use crate::probe::{codec_to_mfx, probe_vpl, VplCaps};
 use crate::state_machine::{
-    bitstream_bounds_ok, classify_sync_status, DecodeLoopState, StepDecision, SyncDecision,
-    SYNC_TIMEOUT_MS,
+    bitstream_bounds_ok, classify_sync_status, on_header_more_data, DecodeLoopState, StepDecision,
+    SyncDecision, SYNC_TIMEOUT_MS,
 };
 use crate::surface::{copy_surface_to_ring, CopySurfaceError, OwnedSurface};
 use crate::VplDecoderConfig;
@@ -80,7 +81,6 @@ pub struct VplDecoder {
     ring: Option<TextureRing>,
     gate: SyncGate,
     cnt: VplCounters,
-    warned_array_tex: bool,
 }
 
 // SAFETY: `VplDecoder` 同一时刻只由单一线程经 `&mut self` 访问或 `Drop`（符合 `rc_decode::Decoder: Send`
@@ -98,15 +98,9 @@ impl VplDecoder {
 
     /// 在指定 D3D11 设备上创建 oneVPL 硬件解码器（按设备 LUID 选卡，校验能力并绑定 D3D11 句柄）。
     pub fn new_on(cfg: VplDecoderConfig, shared: Arc<SharedDevice>) -> Result<Self> {
+        // `loader::lib()` 已强制校验 `MFXMemory_GetSurfaceForDecode` 等 2.x 符号，
+        // 与 `is_available()` / `probe_vpl()` 共用同一套门禁。
         let lib = loader::lib().map_err(Error::from)?;
-        // 内部分配路径要求 oneVPL 2.x 运行时导出 `MFXMemory_GetSurfaceForDecode`；
-        // 缺失说明不是完整的 2.x 内部分配运行时，返回 Unsupported 让工厂降级 MF。
-        if lib.memory_get_surface_for_decode.is_none() {
-            return Err(VplDecError::Unsupported(
-                "oneVPL 运行时缺少 MFXMemory_GetSurfaceForDecode（不支持 2.x 内部分配）".into(),
-            )
-            .into());
-        }
 
         let luid = shared.adapter_info().luid;
         let caps = probe_vpl(cfg.codec, luid).map_err(Error::from)?;
@@ -162,7 +156,6 @@ impl VplDecoder {
             ring: Some(TextureRing::new(shared)),
             gate: SyncGate::new(),
             cnt: VplCounters::default(),
-            warned_array_tex: false,
         })
     }
 
@@ -197,6 +190,41 @@ impl VplDecoder {
 
     fn fail_state(&mut self) {
         self.gate.fail(&mut self.out);
+    }
+
+    /// 若解码器已初始化则调用 `MFXVideoDECODE_Reset` 复位内部状态（供错误恢复与 `flush` 共用）。
+    ///
+    /// - `Reset` 返回设备致命错误：立刻 `close_decoder()` 并返回 `Err(...)`；
+    /// - `Reset` 返回非致命错误：记录警告并 `close_decoder()`，留待下次 IDR 重新 `DecodeHeader` + `Init`；
+    /// - 未初始化时无操作返回 `Ok(())`。
+    fn reset_or_close_decoder(&mut self) -> Result<()> {
+        if !self.initialized {
+            return Ok(());
+        }
+        if let Some(sess) = &self.session {
+            let mut par = self.video_param;
+            // SAFETY: 会话已初始化，`par` 为当前生效的 `mfxVideoParamDec`。
+            let st = unsafe { (self.lib.decode_reset)(sess.session(), &mut par) };
+            if let Err(e) = check("MFXVideoDECODE_Reset", st) {
+                self.close_decoder();
+                if is_device_fatal_status(st) {
+                    return Err(e.into());
+                }
+                tracing::warn!(
+                    "oneVPL：MFXVideoDECODE_Reset 失败（{e}），已关闭解码器留待重新 DecodeHeader"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// 可恢复错误/超时统一收口：清空输出队列、置 `waiting_keyframe = true`、复位已初始化的
+    /// oneVPL 解码器，并返回 `Ok(DecodeOutput::NeedKeyframe)`（若 Reset 触发设备致命错误则返回 `Err`）。
+    fn reset_and_fail_state(&mut self) -> Result<DecodeOutput> {
+        self.fail_state();
+        self.reset_or_close_decoder()?;
+        self.maybe_log_diag();
+        Ok(DecodeOutput::NeedKeyframe)
     }
 
     fn maybe_log_diag(&self) {
@@ -251,8 +279,17 @@ impl VplDecoder {
             });
         }
 
-        // 校验解码头声明的格式与尺寸在当前 8bit 4:2:0 / 硬件上限范围内。
+        // 校验解码头声明的格式与尺寸在当前 8bit 4:2:0 NV12 / 硬件上限范围内。
         let fi = param.mfx.FrameInfo;
+        if fi.FourCC != 0 && fi.FourCC != MFX_FOURCC_NV12 {
+            return Err(InitError::Fatal(
+                VplDecError::Unsupported(format!(
+                    "仅支持 NV12 输出：DecodeHeader 返回 FourCC=0x{:08x}",
+                    fi.FourCC
+                ))
+                .into(),
+            ));
+        }
         if fi.ChromaFormat != 0 && fi.ChromaFormat != MFX_CHROMAFORMAT_YUV420 {
             return Err(InitError::Fatal(
                 VplDecError::Unsupported(format!(
@@ -301,6 +338,27 @@ impl VplDecoder {
                 InitError::Stream(e.to_string())
             });
         }
+        // Init 已成功建立内部解码器，先置位以确保后续拒绝路径必定 `close_decoder()` 不泄漏。
+        self.initialized = true;
+        if st_init == MFX_WRN_PARTIAL_ACCELERATION {
+            self.close_decoder();
+            return Err(InitError::Fatal(
+                VplDecError::Unsupported(
+                    "MFXVideoDECODE_Init 返回 MFX_WRN_PARTIAL_ACCELERATION，拒绝半软解".into(),
+                )
+                .into(),
+            ));
+        }
+        if param.mfx.FrameInfo.FourCC != 0 && param.mfx.FrameInfo.FourCC != MFX_FOURCC_NV12 {
+            self.close_decoder();
+            return Err(InitError::Fatal(
+                VplDecError::Unsupported(format!(
+                    "MFXVideoDECODE_Init 协商出非 NV12 格式：FourCC=0x{:08x}",
+                    param.mfx.FrameInfo.FourCC
+                ))
+                .into(),
+            ));
+        }
         if st_init > MFX_ERR_NONE {
             tracing::warn!(
                 "oneVPL：MFXVideoDECODE_Init 返回警告 {} ({st_init})",
@@ -308,7 +366,6 @@ impl VplDecoder {
             );
         }
 
-        self.initialized = true;
         self.video_param = param;
         tracing::info!(
             "oneVPL：解码器已初始化 {:?} coded={}x{} crop={}x{} DecodedOrder={}",
@@ -360,7 +417,7 @@ impl VplDecoder {
             .ring
             .as_mut()
             .ok_or_else(|| CopySurfaceError::Fatal(Error::Decoder("oneVPL 纹理环已释放".into())))?;
-        let copy_res = copy_surface_to_ring(&surface, ring, &mut self.warned_array_tex);
+        let copy_res = copy_surface_to_ring(&surface, ring);
         // 无论拷贝成功或失败，此处立刻释放 `surface`（归还内部表面池）。
         drop(surface);
 
@@ -373,6 +430,7 @@ impl VplDecoder {
                     height,
                 });
                 if evicted > 0 {
+                    self.gate.note_orphans(evicted);
                     tracing::debug!("oneVPL：输出队列溢出，丢弃 {evicted} 张最旧画面");
                 }
                 Ok(())
@@ -399,7 +457,6 @@ impl Decoder for VplDecoder {
             tracing::warn!("oneVPL：decode 入口发现 {orphans} 个孤儿输出，已丢弃");
         }
 
-        let was_waiting = self.gate.waiting_keyframe();
         match self.gate.admit(kind == FrameKind::Idr, data.is_empty()) {
             Admit::Feed => {}
             Admit::SkipNeedKeyframe => return Ok(DecodeOutput::NeedKeyframe),
@@ -427,12 +484,10 @@ impl Decoder for VplDecoder {
             match self.init_from_bitstream(&mut bs) {
                 Ok(InitOutcome::Ready) => {}
                 Ok(InitOutcome::NeedMoreData) => {
-                    // 尚未解出过序列头且原本在等关键帧时，保持 waiting_keyframe，同时本包返回 Nothing。
-                    if was_waiting {
-                        self.fail_state();
-                    }
+                    // 维持不变量 `!initialized => waiting_keyframe == true`，并满足 NeedKeyframe 双置位契约。
+                    let _ = on_header_more_data(&mut self.gate, &mut self.out);
                     self.maybe_log_diag();
-                    return Ok(DecodeOutput::Nothing);
+                    return Ok(DecodeOutput::NeedKeyframe);
                 }
                 Err(InitError::Fatal(e)) => {
                     self.fail_state();
@@ -440,10 +495,8 @@ impl Decoder for VplDecoder {
                     return Err(e);
                 }
                 Err(InitError::Stream(msg)) => {
-                    self.fail_state();
                     tracing::warn!("oneVPL：DecodeHeader/Init 码流错误，等待关键帧：{msg}");
-                    self.maybe_log_diag();
-                    return Ok(DecodeOutput::NeedKeyframe);
+                    return self.reset_and_fail_state();
                 }
             }
         }
@@ -451,6 +504,7 @@ impl Decoder for VplDecoder {
         let sess = self.raw_session()?;
         let mut loop_state = DecodeLoopState::new();
         let mut continue_on_empty = false;
+        let mut busy_started: Option<Instant> = None;
 
         loop {
             if bs.DataLength == 0 && !continue_on_empty {
@@ -479,22 +533,27 @@ impl Decoder for VplDecoder {
 
             if !bitstream_bounds_ok(bs.DataOffset, bs.DataLength, bs.MaxLength) {
                 drop(out_surface);
-                self.fail_state();
-                tracing::warn!("oneVPL：DecodeFrameAsync 写回非法 bitstream 偏移，等待关键帧");
-                self.maybe_log_diag();
-                return Ok(DecodeOutput::NeedKeyframe);
+                tracing::warn!(
+                    "oneVPL：DecodeFrameAsync 写回非法 bitstream 偏移，复位并等待关键帧"
+                );
+                return self.reset_and_fail_state();
             }
 
+            let busy_elapsed = if matches!(st, MFX_WRN_DEVICE_BUSY | MFX_WRN_ALLOC_TIMEOUT_EXPIRED)
+            {
+                busy_started.get_or_insert_with(Instant::now).elapsed()
+            } else {
+                Duration::ZERO
+            };
+
             let has_output = out_surface.is_some() && !syncp.is_null();
-            match loop_state.on_decode_status(st, has_output) {
+            match loop_state.on_decode_status(st, has_output, busy_elapsed) {
                 StepDecision::SyncAndCopy { param_changed } => {
                     if param_changed {
                         self.cnt.params_changed += 1;
                     }
                     let Some(surface) = out_surface else {
-                        self.fail_state();
-                        self.maybe_log_diag();
-                        return Ok(DecodeOutput::NeedKeyframe);
+                        return self.reset_and_fail_state();
                     };
                     if let Err(err) = self.sync_and_copy(sess, syncp, surface) {
                         match err {
@@ -505,10 +564,8 @@ impl Decoder for VplDecoder {
                                 return Err(e);
                             }
                             CopySurfaceError::Stream(msg) => {
-                                self.fail_state();
-                                tracing::warn!("oneVPL：同步/拷贝失败，等待关键帧：{msg}");
-                                self.maybe_log_diag();
-                                return Ok(DecodeOutput::NeedKeyframe);
+                                tracing::warn!("oneVPL：同步/拷贝失败，复位并等待关键帧：{msg}");
+                                return self.reset_and_fail_state();
                             }
                         }
                     }
@@ -539,19 +596,23 @@ impl Decoder for VplDecoder {
                     self.close_decoder();
                     match self.init_from_bitstream(&mut bs) {
                         Ok(InitOutcome::Ready) => {}
-                        Ok(InitOutcome::NeedMoreData) => break,
+                        Ok(InitOutcome::NeedMoreData) => {
+                            // `close_decoder()` 已置 `initialized = false`，必须同步置
+                            // `waiting_keyframe = true` 并返回 `NeedKeyframe`，杜绝后续放行 P 帧死锁。
+                            let _ = on_header_more_data(&mut self.gate, &mut self.out);
+                            self.maybe_log_diag();
+                            return Ok(DecodeOutput::NeedKeyframe);
+                        }
                         Err(InitError::Fatal(e)) => {
                             self.fail_state();
                             self.maybe_log_diag();
                             return Err(e);
                         }
                         Err(InitError::Stream(msg)) => {
-                            self.fail_state();
                             tracing::warn!(
                                 "oneVPL：INCOMPATIBLE_VIDEO_PARAM 重建失败，等待关键帧：{msg}"
                             );
-                            self.maybe_log_diag();
-                            return Ok(DecodeOutput::NeedKeyframe);
+                            return self.reset_and_fail_state();
                         }
                     }
                 }
@@ -568,13 +629,11 @@ impl Decoder for VplDecoder {
                 }
                 StepDecision::StreamFail { reason, status } => {
                     drop(out_surface);
-                    self.fail_state();
                     tracing::warn!(
-                        "oneVPL：{reason}（{} / {status}），等待关键帧",
+                        "oneVPL：{reason}（{} / {status}），复位并等待关键帧",
                         status_name(status)
                     );
-                    self.maybe_log_diag();
-                    return Ok(DecodeOutput::NeedKeyframe);
+                    return self.reset_and_fail_state();
                 }
             }
         }
@@ -603,24 +662,7 @@ impl Decoder for VplDecoder {
 
     fn flush(&mut self) -> Result<()> {
         self.gate.flush(&mut self.out);
-        if self.initialized {
-            if let Some(sess) = &self.session {
-                let mut par = self.video_param;
-                // SAFETY: 会话已初始化，`par` 为当前生效的 `mfxVideoParamDec`。
-                let st = unsafe { (self.lib.decode_reset)(sess.session(), &mut par) };
-                if let Err(e) = check("MFXVideoDECODE_Reset", st) {
-                    if is_device_fatal_status(st) {
-                        self.close_decoder();
-                        return Err(e.into());
-                    }
-                    tracing::warn!(
-                        "oneVPL：flush 时 Reset 失败（{e}），关闭解码器留待重新 DecodeHeader"
-                    );
-                    self.close_decoder();
-                }
-            }
-        }
-        Ok(())
+        self.reset_or_close_decoder()
     }
 }
 

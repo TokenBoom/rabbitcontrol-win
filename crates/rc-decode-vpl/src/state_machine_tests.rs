@@ -1,17 +1,19 @@
+use rc_decode_sync::output_queue::Admit;
+
 use super::*;
 
 #[test]
 fn ok_with_and_without_output() {
     let mut s = DecodeLoopState::new();
     assert_eq!(
-        s.on_decode_status(MFX_ERR_NONE, true),
+        s.on_decode_status(MFX_ERR_NONE, true, Duration::ZERO),
         StepDecision::SyncAndCopy {
             param_changed: false
         }
     );
     assert_eq!(s.iters(), 1);
     assert!(matches!(
-        s.on_decode_status(MFX_ERR_NONE, false),
+        s.on_decode_status(MFX_ERR_NONE, false, Duration::ZERO),
         StepDecision::StreamFail {
             status: MFX_ERR_NONE,
             ..
@@ -23,15 +25,15 @@ fn ok_with_and_without_output() {
 fn more_data_and_more_surface_and_realloc() {
     let mut s = DecodeLoopState::new();
     assert_eq!(
-        s.on_decode_status(MFX_ERR_MORE_SURFACE, false),
+        s.on_decode_status(MFX_ERR_MORE_SURFACE, false, Duration::ZERO),
         StepDecision::RetryMoreSurface
     );
     assert_eq!(
-        s.on_decode_status(MFX_ERR_REALLOC_SURFACE, false),
+        s.on_decode_status(MFX_ERR_REALLOC_SURFACE, false, Duration::ZERO),
         StepDecision::RetryMoreSurface
     );
     assert_eq!(
-        s.on_decode_status(MFX_ERR_MORE_DATA, false),
+        s.on_decode_status(MFX_ERR_MORE_DATA, false, Duration::ZERO),
         StepDecision::NeedMoreData
     );
     assert_eq!(s.iters(), 3);
@@ -41,11 +43,11 @@ fn more_data_and_more_surface_and_realloc() {
 fn param_changed_handles_with_and_without_output() {
     let mut s = DecodeLoopState::new();
     assert_eq!(
-        s.on_decode_status(MFX_WRN_VIDEO_PARAM_CHANGED, false),
+        s.on_decode_status(MFX_WRN_VIDEO_PARAM_CHANGED, false, Duration::ZERO),
         StepDecision::ContinueParamChanged
     );
     assert_eq!(
-        s.on_decode_status(MFX_WRN_VIDEO_PARAM_CHANGED, true),
+        s.on_decode_status(MFX_WRN_VIDEO_PARAM_CHANGED, true, Duration::ZERO),
         StepDecision::SyncAndCopy {
             param_changed: true
         }
@@ -53,7 +55,7 @@ fn param_changed_handles_with_and_without_output() {
 }
 
 #[test]
-fn busy_retries_are_bounded_and_independent_of_decode_iters() {
+fn busy_retries_are_bounded_by_count_and_independent_of_decode_iters() {
     let mut s = DecodeLoopState::new();
     for i in 0..MAX_BUSY_RETRIES {
         let status = if i % 2 == 0 {
@@ -62,31 +64,31 @@ fn busy_retries_are_bounded_and_independent_of_decode_iters() {
             MFX_WRN_ALLOC_TIMEOUT_EXPIRED
         };
         assert_eq!(
-            s.on_decode_status(status, false),
+            s.on_decode_status(status, false, Duration::from_millis(1)),
             StepDecision::YieldRetryBusy
         );
     }
     assert_eq!(s.busy_retries(), MAX_BUSY_RETRIES);
     // Busy retries must not consume the decode iteration budget.
     assert_eq!(s.iters(), 0);
-    // Next busy exceeds budget and fails as stream error.
+    // Next busy exceeds count budget and fails as stream error.
     assert!(matches!(
-        s.on_decode_status(MFX_WRN_DEVICE_BUSY, false),
+        s.on_decode_status(MFX_WRN_DEVICE_BUSY, false, Duration::from_millis(1)),
         StepDecision::StreamFail {
             status: MFX_WRN_DEVICE_BUSY,
             ..
         }
     ));
-    // A normal success after 200 busy retries (if we hadn't hit 201) still works.
+    // A normal success after busy retries within budget still works.
     let mut s2 = DecodeLoopState::new();
-    for _ in 0..50 {
+    for _ in 0..500 {
         assert_eq!(
-            s2.on_decode_status(MFX_WRN_DEVICE_BUSY, false),
+            s2.on_decode_status(MFX_WRN_DEVICE_BUSY, false, Duration::from_millis(2)),
             StepDecision::YieldRetryBusy
         );
     }
     assert_eq!(
-        s2.on_decode_status(MFX_ERR_NONE, true),
+        s2.on_decode_status(MFX_ERR_NONE, true, Duration::ZERO),
         StepDecision::SyncAndCopy {
             param_changed: false
         }
@@ -94,16 +96,82 @@ fn busy_retries_are_bounded_and_independent_of_decode_iters() {
 }
 
 #[test]
+fn busy_retries_are_bounded_by_elapsed_time() {
+    let mut s = DecodeLoopState::new();
+    // 远未达到次数上限，但累计时长到达 MAX_BUSY_WAIT（5ms）时立即止损。
+    assert_eq!(
+        s.on_decode_status(MFX_WRN_DEVICE_BUSY, false, Duration::from_millis(4)),
+        StepDecision::YieldRetryBusy
+    );
+    assert_eq!(s.busy_retries(), 1);
+    assert!(matches!(
+        s.on_decode_status(MFX_WRN_DEVICE_BUSY, false, MAX_BUSY_WAIT),
+        StepDecision::StreamFail {
+            status: MFX_WRN_DEVICE_BUSY,
+            ..
+        }
+    ));
+    assert!(matches!(
+        s.on_decode_status(
+            MFX_WRN_ALLOC_TIMEOUT_EXPIRED,
+            false,
+            MAX_BUSY_WAIT + Duration::from_millis(1)
+        ),
+        StepDecision::StreamFail {
+            status: MFX_WRN_ALLOC_TIMEOUT_EXPIRED,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn header_more_data_enforces_waiting_keyframe_and_need_keyframe_invariant() {
+    // 场景 1：初始状态（未初始化），IDR 被准入后清除了 waiting_keyframe，随后 DecodeHeader 报 MORE_DATA。
+    let mut gate = SyncGate::new();
+    let mut out: OutputQueue<u32> = OutputQueue::new();
+    assert_eq!(gate.admit(true, false), Admit::Feed);
+    assert!(!gate.waiting_keyframe());
+    assert_eq!(
+        on_header_more_data(&mut gate, &mut out),
+        Verdict::NeedKeyframe
+    );
+    assert!(
+        gate.waiting_keyframe(),
+        "!initialized 时必须保持 waiting_keyframe == true"
+    );
+    assert!(out.is_empty());
+    // 后续 P 帧必须被拒绝（防止未初始化状态下喂 P 帧导致永久黑屏）。
+    assert_eq!(gate.admit(false, false), Admit::SkipNeedKeyframe);
+    // 只有新 IDR 才会被重新放行。
+    assert_eq!(gate.admit(true, false), Admit::Feed);
+
+    // 场景 2：会话中途 ReinitFromBitstream（先 close_decoder，队列里可能已有旧输出），
+    // DecodeHeader 返回 MORE_DATA 同样必须清空队列、置 waiting_keyframe 并返回 NeedKeyframe。
+    let mut gate2 = SyncGate::new();
+    let mut out2: OutputQueue<u32> = OutputQueue::new();
+    assert_eq!(gate2.admit(true, false), Admit::Feed);
+    out2.push(42);
+    assert_eq!(
+        on_header_more_data(&mut gate2, &mut out2),
+        Verdict::NeedKeyframe
+    );
+    assert!(gate2.waiting_keyframe());
+    assert!(out2.is_empty());
+    assert_eq!(gate2.dropped_total(), 1);
+    assert_eq!(gate2.admit(false, false), Admit::SkipNeedKeyframe);
+}
+
+#[test]
 fn decode_iters_are_bounded() {
     let mut s = DecodeLoopState::new();
     for _ in 0..MAX_DECODE_ITERS {
         assert_eq!(
-            s.on_decode_status(MFX_ERR_MORE_SURFACE, false),
+            s.on_decode_status(MFX_ERR_MORE_SURFACE, false, Duration::ZERO),
             StepDecision::RetryMoreSurface
         );
     }
     assert!(matches!(
-        s.on_decode_status(MFX_ERR_MORE_SURFACE, false),
+        s.on_decode_status(MFX_ERR_MORE_SURFACE, false, Duration::ZERO),
         StepDecision::StreamFail {
             status: MFX_ERR_MORE_SURFACE,
             ..
@@ -116,13 +184,13 @@ fn incompatible_video_param_reinits_are_bounded() {
     let mut s = DecodeLoopState::new();
     for _ in 0..MAX_REINITS_PER_PACKET {
         assert_eq!(
-            s.on_decode_status(MFX_ERR_INCOMPATIBLE_VIDEO_PARAM, false),
+            s.on_decode_status(MFX_ERR_INCOMPATIBLE_VIDEO_PARAM, false, Duration::ZERO),
             StepDecision::ReinitFromBitstream
         );
     }
     assert_eq!(s.reinits(), MAX_REINITS_PER_PACKET);
     assert!(matches!(
-        s.on_decode_status(MFX_ERR_INCOMPATIBLE_VIDEO_PARAM, false),
+        s.on_decode_status(MFX_ERR_INCOMPATIBLE_VIDEO_PARAM, false, Duration::ZERO),
         StepDecision::StreamFail {
             status: MFX_ERR_INCOMPATIBLE_VIDEO_PARAM,
             ..
@@ -134,11 +202,11 @@ fn incompatible_video_param_reinits_are_bounded() {
 fn device_fatal_overrides_budgets() {
     let mut s = DecodeLoopState::new();
     for _ in 0..MAX_DECODE_ITERS {
-        let _ = s.on_decode_status(MFX_ERR_MORE_SURFACE, false);
+        let _ = s.on_decode_status(MFX_ERR_MORE_SURFACE, false, Duration::ZERO);
     }
     for fatal in [MFX_ERR_DEVICE_LOST, MFX_ERR_DEVICE_FAILED, MFX_ERR_GPU_HANG] {
         assert_eq!(
-            s.on_decode_status(fatal, false),
+            s.on_decode_status(fatal, false, Duration::ZERO),
             StepDecision::DeviceFatal(fatal)
         );
     }

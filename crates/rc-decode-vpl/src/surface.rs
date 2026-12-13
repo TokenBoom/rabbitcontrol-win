@@ -39,6 +39,7 @@ use rc_d3d11::TextureRing;
 use rc_types::Error;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
 use crate::abi_dec::*;
 use crate::error::{check, is_device_fatal_status, status_name, VplDecError};
@@ -132,7 +133,6 @@ pub(crate) enum CopySurfaceError {
 pub(crate) fn copy_surface_to_ring(
     surface: &OwnedSurface,
     ring: &mut TextureRing,
-    warned_array_tex: &mut bool,
 ) -> Result<(ID3D11Texture2D, u32, u32), CopySurfaceError> {
     let (resource, res_type) = surface.native_handle().map_err(|e| match e {
         VplDecError::Vpl { status, .. } if is_device_fatal_status(status) => {
@@ -165,14 +165,35 @@ pub(crate) fn copy_surface_to_ring(
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     // SAFETY: `texture` 为有效借用的 `ID3D11Texture2D`。
     unsafe { texture.GetDesc(&mut desc) };
-    if desc.ArraySize > 1 && !*warned_array_tex {
-        *warned_array_tex = true;
+    if desc.ArraySize != 1 {
         tracing::warn!(
             array_size = desc.ArraySize,
             width = desc.Width,
             height = desc.Height,
-            "oneVPL：GetNativeHandle 返回了 ArraySize > 1 的纹理，当前固定按 subresource=0 拷贝"
+            "oneVPL：GetNativeHandle 返回了纹理数组（ArraySize != 1），fail-fast 拒绝硬拷 slice 0"
         );
+        return Err(CopySurfaceError::Fatal(
+            VplDecError::Unsupported(format!(
+                "oneVPL 返回了 ArraySize={} 的纹理数组，当前内部分配路径无法安全定位子资源索引",
+                desc.ArraySize
+            ))
+            .into(),
+        ));
+    }
+    if desc.Format != DXGI_FORMAT_NV12 {
+        tracing::warn!(
+            format = desc.Format.0,
+            width = desc.Width,
+            height = desc.Height,
+            "oneVPL：GetNativeHandle 返回非 NV12 格式纹理，拒绝静默拷贝"
+        );
+        return Err(CopySurfaceError::Fatal(
+            VplDecError::Unsupported(format!(
+                "oneVPL 输出纹理格式为 {:?}，仅支持 DXGI_FORMAT_NV12",
+                desc.Format
+            ))
+            .into(),
+        ));
     }
 
     let info = surface.frame_info();

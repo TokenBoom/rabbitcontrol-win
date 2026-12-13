@@ -27,10 +27,13 @@ use crate::probe::{
 
 /// 候选 DLL 列表（名称沿用编码侧顺序）。
 ///
-/// 注意：`bind_symbols` 强制要求 oneVPL 2.x dispatcher 导出符号（`MFXLoad` / `MFXCreateConfig` /
-/// `MFXSetConfigFilterProperty` / `MFXEnumImplementations` / `MFXCreateSession` 等）；只有导出这些
-/// dispatcher 符号的库（如 `libvpl.dll` 或自带 2.x dispatcher 导出的运行时）才会绑定成功，
+/// 注意：`bind_symbols` 强制要求 oneVPL 2.x dispatcher 与内部分配导出符号（`MFXLoad` /
+/// `MFXCreateConfig` / `MFXSetConfigFilterProperty` / `MFXEnumImplementations` /
+/// `MFXCreateSession` / `MFXMemory_GetSurfaceForDecode` 等）；只有导出完整 2.x 符号的库
+/// （如 `libvpl.dll` 或自带 2.x dispatcher 导出的运行时）才会绑定成功，
 /// 其余仅含旧版 Media SDK 导出的库会在 `bind_symbols` 返回 `None` 后立刻 `FreeLibrary` 并跳过。
+/// 由此 `is_available()`、`probe_vpl()` 与 `VplDecoder::new_on()` 共用同一套 2.x 门禁，
+/// 杜绝“probe 报支持但构造报缺失内部分配符号”的不一致。
 const CANDIDATES: &[&str] = &[
     "libvpl.dll",
     "libmfx-gen.dll",
@@ -72,9 +75,9 @@ pub struct VplDecLib {
     pub decode_get_video_param: FnMfxVideoDecodeGetVideoParam,
     /// `MFXVideoDECODE_DecodeFrameAsync`。
     pub decode_frame_async: FnMfxVideoDecodeDecodeFrameAsync,
-    /// `MFXMemory_GetSurfaceForDecode`（oneVPL 2.x 内部分配工作表面；旧 Media SDK 运行时无此符号，
-    /// 故可选——D3b 缺失时应判该运行时不适用于内部分配路径）。
-    pub memory_get_surface_for_decode: Option<FnMfxMemoryGetSurfaceForDecode>,
+    /// `MFXMemory_GetSurfaceForDecode`（oneVPL 2.x 内部分配门禁必需符号；旧 Media SDK 运行时无此符号，
+    /// 纳入必需绑定项以保证 `is_available` / `probe_vpl` / `VplDecoder::new_on` 门禁一致）。
+    pub memory_get_surface_for_decode: FnMfxMemoryGetSurfaceForDecode,
 }
 
 // SAFETY: DLL 在进程内常驻不卸载，`HMODULE` 仅作保活句柄；其余字段是只读函数指针。
@@ -147,7 +150,7 @@ impl VplDecLib {
                 decode_close: load_sym(h, c"MFXVideoDECODE_Close")?,
                 decode_get_video_param: load_sym(h, c"MFXVideoDECODE_GetVideoParam")?,
                 decode_frame_async: load_sym(h, c"MFXVideoDECODE_DecodeFrameAsync")?,
-                memory_get_surface_for_decode: load_sym(h, c"MFXMemory_GetSurfaceForDecode"),
+                memory_get_surface_for_decode: load_sym(h, c"MFXMemory_GetSurfaceForDecode")?,
             })
         }
     }
