@@ -2,6 +2,9 @@
 //!
 //! 计数器只在 decode 线程上被改写（回调与 `decode()` 同线程），故用普通整数即可。
 
+use rc_decode_sync::output_queue::{Admit, OutputQueue, SyncGate, Verdict};
+use rc_types::{Error, Result};
+
 /// 回调/包级计数。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Counters {
@@ -150,6 +153,57 @@ pub struct Pending {
     pub progressive: bool,
     /// 场序（仅场图有意义）。
     pub top_field_first: bool,
+}
+
+/// 先校验包长上限（`<= u32::MAX`），再经 [`SyncGate::admit`] 准入。
+///
+/// 与 VPL / AMF 一致：若遇到超过 4 GiB 的非法包，在 `admit` 之前直接报错，
+/// 绝不提前清除 `waiting_keyframe`。
+pub fn admit_payload(gate: &mut SyncGate, is_idr: bool, data_len: usize) -> Result<(u32, Admit)> {
+    let payload_size =
+        u32::try_from(data_len).map_err(|_| Error::InvalidFrame("码流包超过 4 GiB".into()))?;
+    let admit = gate.admit(is_idr, data_len == 0);
+    Ok((payload_size, admit))
+}
+
+/// 记录 `PictureDecode` 回调刚解出的待显画面。
+///
+/// 在 [`DisplayMode::DecodeOrder`] 模式下，若同一包内多次触发 `PictureDecode` 导致覆写了
+/// 本包先前尚未展示的画面，返回 `true`（调用方计入丢帧数）。
+pub fn record_pending(slot: &mut Option<Pending>, mode: DisplayMode, next: Pending) -> bool {
+    let overwritten = slot.replace(next).is_some();
+    mode == DisplayMode::DecodeOrder && overwritten
+}
+
+/// 将回调阶段累计的丢弃数（输出队列溢出 / `DecodeOrder` 待显覆写）归零并合并进 [`SyncGate`]。
+pub fn flush_cb_drops(gate: &mut SyncGate, dropped_in_cb: &mut u64) {
+    let n = std::mem::take(dropped_in_cb);
+    if n > 0 {
+        gate.note_orphans(usize::try_from(n).unwrap_or(usize::MAX));
+    }
+}
+
+/// `cuvidParseVideoData` 正常返回后的同步收口决策。
+///
+/// 1. 先把 `dropped_in_cb` 合并进 `gate` 并归零；
+/// 2. 若 parser 尚未建出 `CUvideodecoder`（`!decoder_initialized`，例如收到不完整/损坏的首个 IDR），
+///    强制维持不变量 **`!initialized => waiting_keyframe == true`** 与 `NeedKeyframe` 双置位契约：
+///    调用 `gate.fail(out)` 清队列、置等待关键帧，返回 `(Verdict::NeedKeyframe, cleared)`，
+///    彻底杜绝后续 P 帧被放行而永久黑屏；
+/// 3. 否则交由 `gate.finish(out)` 产出唯一裁决。
+pub fn finalize_parse_output<T>(
+    gate: &mut SyncGate,
+    out: &mut OutputQueue<T>,
+    decoder_initialized: bool,
+    dropped_in_cb: &mut u64,
+) -> (Verdict<T>, usize) {
+    flush_cb_drops(gate, dropped_in_cb);
+    if !decoder_initialized {
+        let cleared = gate.fail(out);
+        debug_assert!(gate.waiting_keyframe());
+        return (Verdict::NeedKeyframe, cleared);
+    }
+    gate.finish(out)
 }
 
 #[cfg(test)]

@@ -38,8 +38,9 @@ fn contract_state_without_gpu_stream() {
         d.decode(&[], FrameKind::Idr, Timestamp(0)).unwrap(),
         DecodeOutput::NeedKeyframe
     ));
-    // 垃圾 IDR：不 panic，不留孤儿输出
+    // 垃圾 IDR：不 panic，不留孤儿输出，且未建出解码器时必须保持等关键帧
     let _ = d.decode(&[1, 2, 3, 4, 5, 6, 7, 8], FrameKind::Idr, Timestamp(0));
+    assert!(d.needs_keyframe(), "未建出解码器的垃圾 IDR 后仍须等关键帧");
     d.flush().unwrap();
     assert!(d.needs_keyframe(), "flush 后必须等关键帧");
 }

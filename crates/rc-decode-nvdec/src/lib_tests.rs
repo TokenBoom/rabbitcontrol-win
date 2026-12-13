@@ -154,3 +154,126 @@ fn device_fatal_codes_are_split_from_stream_errors() {
         assert!(!crate::is_device_fatal(stream), "{stream}");
     }
 }
+
+#[test]
+fn oversized_payload_rejected_before_clearing_waiting_keyframe() {
+    use rc_decode_sync::output_queue::{Admit, SyncGate};
+
+    let mut gate = SyncGate::new();
+    assert!(gate.waiting_keyframe());
+
+    // 64 位平台上测试 > u32::MAX 的巨包：报错且不得提前清掉 waiting_keyframe。
+    if let Ok(oversized) = usize::try_from(u64::from(u32::MAX) + 1) {
+        let err = crate::diag::admit_payload(&mut gate, true, oversized).unwrap_err();
+        assert!(matches!(err, rc_types::Error::InvalidFrame(_)));
+        assert!(
+            gate.waiting_keyframe(),
+            "巨包报错不得提前清除 waiting_keyframe"
+        );
+    }
+
+    // 等关键帧期间 P 帧仍被拒收，正常 IDR 才放行。
+    assert_eq!(
+        crate::diag::admit_payload(&mut gate, false, 64).unwrap(),
+        (64, Admit::SkipNeedKeyframe)
+    );
+    assert_eq!(
+        crate::diag::admit_payload(&mut gate, true, 128).unwrap(),
+        (128, Admit::Feed)
+    );
+    assert!(!gate.waiting_keyframe());
+}
+
+#[test]
+fn uninitialized_decoder_enforces_waiting_keyframe_and_need_keyframe() {
+    use rc_decode_sync::output_queue::{Admit, OutputQueue, SyncGate, Verdict};
+
+    // 场景 1：首个不完整/损坏的 IDR 通过 admit（waiting_keyframe 暂时被清），但 parser 未建出 decoder。
+    let mut gate = SyncGate::new();
+    let mut out: OutputQueue<u32> = OutputQueue::new();
+    let mut dropped_in_cb = 0u64;
+
+    assert_eq!(
+        crate::diag::admit_payload(&mut gate, true, 16).unwrap(),
+        (16, Admit::Feed)
+    );
+    assert!(!gate.waiting_keyframe());
+
+    let (verdict, cleared) =
+        crate::diag::finalize_parse_output(&mut gate, &mut out, false, &mut dropped_in_cb);
+    assert_eq!(verdict, Verdict::NeedKeyframe);
+    assert_eq!(cleared, 0);
+    assert!(
+        gate.waiting_keyframe(),
+        "!initialized 必须置回 waiting_keyframe == true"
+    );
+    // 后续 P 帧必须被拦截，杜绝未初始化状态下放行 P 帧导致永久黑屏。
+    assert_eq!(
+        crate::diag::admit_payload(&mut gate, false, 32).unwrap(),
+        (32, Admit::SkipNeedKeyframe)
+    );
+    // 只有新 IDR 才重新放行。
+    assert_eq!(
+        crate::diag::admit_payload(&mut gate, true, 64).unwrap(),
+        (64, Admit::Feed)
+    );
+
+    // 场景 2：未初始化路径同时伴随队列残留与回调丢弃计数，均须清空并计入 dropped_total。
+    out.push(99);
+    dropped_in_cb = 2;
+    let (verdict2, cleared2) =
+        crate::diag::finalize_parse_output(&mut gate, &mut out, false, &mut dropped_in_cb);
+    assert_eq!(verdict2, Verdict::NeedKeyframe);
+    assert_eq!(cleared2, 1);
+    assert!(out.is_empty());
+    assert_eq!(dropped_in_cb, 0);
+    assert!(gate.waiting_keyframe());
+    assert_eq!(gate.dropped_total(), 3);
+}
+
+#[test]
+fn callback_drops_and_decode_order_overwrite_are_counted_in_gate() {
+    use crate::diag::{admit_payload, finalize_parse_output, record_pending, DisplayMode, Pending};
+    use rc_decode_sync::output_queue::{Admit, OutputQueue, SyncGate, Verdict};
+
+    let p = |idx| Pending {
+        picture_index: idx,
+        progressive: true,
+        top_field_first: true,
+    };
+
+    // DecodeOrder 下单包两次 PictureDecode 覆写前一张：应计 1 次丢弃。
+    let mut slot = None;
+    let mut dropped_in_cb = 0u64;
+    assert!(!record_pending(&mut slot, DisplayMode::DecodeOrder, p(0)));
+    if record_pending(&mut slot, DisplayMode::DecodeOrder, p(1)) {
+        dropped_in_cb += 1;
+    }
+    assert_eq!(slot, Some(p(1)));
+    assert_eq!(dropped_in_cb, 1);
+
+    // Parser 模式下 pending 不参与显示，覆写不计丢弃。
+    let mut parser_slot = None;
+    assert!(!record_pending(&mut parser_slot, DisplayMode::Parser, p(0)));
+    assert!(!record_pending(&mut parser_slot, DisplayMode::Parser, p(1)));
+
+    // 输出队列溢出（容量 4，推入 6 张 → 挤出 2 张）+ 覆写 1 张 + finish 丢弃队列旧帧 3 张 = 6 张。
+    let mut gate = SyncGate::new();
+    assert_eq!(
+        admit_payload(&mut gate, true, 64).unwrap(),
+        (64, Admit::Feed)
+    );
+    let mut out: OutputQueue<u32> = OutputQueue::new();
+    for frame_id in 0..6u32 {
+        dropped_in_cb += out.push(frame_id) as u64;
+    }
+    assert_eq!(dropped_in_cb, 3); // 1 overwrite + 2 evicted
+
+    let (verdict, dropped_finish) =
+        finalize_parse_output(&mut gate, &mut out, true, &mut dropped_in_cb);
+    assert_eq!(verdict, Verdict::Frame(5));
+    assert_eq!(dropped_finish, 3);
+    assert_eq!(dropped_in_cb, 0);
+    assert_eq!(gate.dropped_total(), 6);
+    assert!(!gate.waiting_keyframe());
+}

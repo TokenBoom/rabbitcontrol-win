@@ -57,10 +57,17 @@ impl TextureRing {
             .first()
             .is_none_or(|texture| Self::texture_size(texture) != (width, height));
         if size_changed {
-            if !self.ring.is_empty() {
+            let had_old = !self.ring.is_empty();
+            if had_old {
                 if let Some(hook) = self.before_rebuild.as_mut() {
                     hook(&self.ring);
                 }
+                // 先释放旧环并递增世代号再创建新环（对齐 `PlanarTextureRing`）：
+                // 1. 若新环创建失败，不残留已被钩子处理过的旧纹理；
+                // 2. 在 A→B→A 跳帧场景下通知渲染器按世代清 `srv_cache`。
+                self.ring.clear();
+                self.next = 0;
+                crate::bump_decoder_epoch();
             }
             self.ring = (0..TEXTURE_RING_LEN)
                 .map(|_| self.shared.create_nv12_texture(width, height))

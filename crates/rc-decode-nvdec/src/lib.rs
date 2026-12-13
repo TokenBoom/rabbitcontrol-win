@@ -9,7 +9,7 @@
 //! D2b 增加 `decoder`（仅 Windows）：[`NvdecDecoder`] 实现 `rc_decode::Decoder`（同步后端，暂未接入工厂），
 //! 以及与平台无关的纯逻辑 `rc_decode_sync::output_queue`（一进一出状态机）与 [`interop`]（CUDA→D3D11 拷贝规划）。
 //!
-//! unsafe 仅出现在 `abi` / `loader` / `probe` / `decoder` 模块内（局部 `allow`），其余为安全 Rust。
+//! unsafe 仅出现在 `abi` / `loader` / `probe` / `decoder` / `callbacks` / `cuda_util` / `frame_copy` 模块内（局部 `allow`），其余为安全 Rust。
 
 #![deny(unsafe_code)]
 
@@ -23,6 +23,8 @@ pub mod keyed_handles;
 pub mod loader;
 mod probe;
 
+#[cfg(target_os = "windows")]
+mod callbacks;
 #[cfg(target_os = "windows")]
 mod cuda_util;
 #[cfg(target_os = "windows")]
