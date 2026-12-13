@@ -359,6 +359,7 @@ mod names_test;
 mod pages;
 #[cfg(debug_assertions)]
 mod preview;
+mod session_geometry;
 #[cfg(test)]
 mod types_test;
 mod window_mode;

@@ -28,6 +28,7 @@
 #![allow(unsafe_code)] // FFI 边界
 
 pub mod hud;
+pub mod panel;
 mod planar_srv;
 pub mod stage_timing;
 

@@ -18,12 +18,11 @@ use rc_input::InputEvent;
 use windows::core::Interface;
 use windows::core::HSTRING;
 use windows::System::VirtualKey;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::UI::Xaml::Controls::Control;
 use windows::UI::Xaml::Controls::Primitives::ToggleButton;
 use windows::UI::Xaml::Controls::{PasswordBox, SwapChainPanel, TextBox};
 use windows::UI::Xaml::Media::Animation::Storyboard;
-use windows::UI::Xaml::{Controls::TextBlock, FocusState, FrameworkElement, UIElement};
+use windows::UI::Xaml::{Controls::TextBlock, FocusState, UIElement};
 
 use rc_client_core::session_bridge::SessionCommand;
 
@@ -31,41 +30,18 @@ use crate::biz::session as sess;
 use crate::biz::session::SessionView;
 
 impl App {
-    pub(crate) fn stage_size(&self) -> (f64, f64) {
-        self.find_opt::<SwapChainPanel>("SessionPanel")
-            .and_then(|panel| panel.cast::<UIElement>().ok())
-            .and_then(|e| e.cast::<FrameworkElement>().ok())
-            .and_then(|element| {
-                let w = element.ActualWidth().ok()?;
-                let h = element.ActualHeight().ok()?;
-                Some((w, h))
-            })
-            .unwrap_or((0.0, 0.0))
+    /// 从 `SessionPanel` 一次性读取当前可见且校验通过的面板几何（物理像素 + 合成比例 + 逆矩阵）。
+    pub(crate) fn stage_panel_geometry(&self) -> Option<rc_render_win::panel::PanelGeometry> {
+        let panel = self.find_opt::<SwapChainPanel>("SessionPanel")?;
+        super::super::session_geometry::sample_panel_geometry(&panel)
     }
 
-    /// 舞台当前的物理像素尺寸 `(宽, 高)`；面板还没布局出尺寸时为 `None`。
-    ///
-    /// 渲染器的 letterbox 按交换链物理像素算，输入映射按舞台的逻辑尺寸（DIP）算——两者
-    /// 宽高比必须一致，否则黑边比例对不上、远端指针落点偏移。
+    /// 舞台当前的物理像素尺寸 `(宽, 高)`；面板隐藏或尚未布局出合法尺寸时为 `None`。
     pub(crate) fn stage_physical_size(&self) -> Option<(u32, u32)> {
         if let Some(imm) = self.immersive_window.as_ref() {
             return Some(imm.physical_size());
         }
-        let (w, h) = self.stage_size();
-        if w <= 0.0 || h <= 0.0 {
-            return None;
-        }
-        // 舞台在会话窗口里：缩放系数按会话窗口的 DPI 算（与 SizeChanged 的口径一致），
-        // 主窗口和会话窗口可能落在缩放不同的显示器上
-        let hwnd = self
-            .session_host
-            .as_ref()
-            .map(|host| host.hwnd())
-            .unwrap_or(self.hwnd);
-        let scale = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
-        let phys_w = (w * scale).round().max(1.0) as u32;
-        let phys_h = (h * scale).round().max(1.0) as u32;
-        Some((phys_w, phys_h))
+        self.stage_panel_geometry().map(|geom| geom.physical_size)
     }
 
     /// 把舞台此刻的物理像素尺寸补发给会话（`SessionCommand::StageRect`）。
@@ -121,6 +97,59 @@ impl App {
                 }
             }
         }
+        // 松开事件绝不因几何暂缺、切换观看模式或进入沉浸模式被丢弃：若本键曾按下则先成对释放，
+        // 且失效路径不补发可能错位的 MouseMove（§3.6 / §4.2）。
+        if let SessionPointerEvent::Button {
+            x,
+            y,
+            button,
+            pressed: false,
+        } = event
+        {
+            let was_pressed = self.pressed_buttons.contains(&button);
+            let panel_controlling = self.immersive_window.is_none()
+                && matches!(self.session_view, SessionView::Negotiated { .. })
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|active| !active.watch_only);
+            if panel_controlling {
+                if let Some(geom) = self.stage_panel_geometry() {
+                    if let Some(active) = self.session.as_ref() {
+                        if let Some((nx, ny)) =
+                            super::super::session_geometry::normalize_pointer_with_geometry(
+                                x,
+                                y,
+                                geom,
+                                active.video,
+                            )
+                        {
+                            active
+                                .handle
+                                .send_input(InputEvent::MouseMove { x: nx, y: ny });
+                        }
+                    }
+                }
+            }
+            if was_pressed || panel_controlling {
+                self.pressed_buttons.retain(|b| *b != button);
+                if let Some(active) = self.session.as_ref() {
+                    active.handle.send_input(InputEvent::MouseButton {
+                        button: match button {
+                            0 => rc_input::MouseButton::Left,
+                            1 => rc_input::MouseButton::Right,
+                            _ => rc_input::MouseButton::Middle,
+                        },
+                        pressed: false,
+                    });
+                }
+            }
+            return Ok(());
+        }
+        // 独立沉浸全屏活跃时，面板事件不得进入沉浸输入处理（§4.2）。
+        if self.immersive_window.is_some() {
+            return Ok(());
+        }
         // 直接字段访问：session 借用与 pressed_* 修改字段不相交。
         let Some(active) = self.session.as_ref() else {
             return Ok(());
@@ -130,29 +159,37 @@ impl App {
         }
         let handle = &active.handle;
         let video = active.video;
-        let stage = self.stage_size();
-        if stage.0 <= 0.0 || stage.1 <= 0.0 {
-            return Ok(());
-        }
         match event {
             SessionPointerEvent::Move { x, y } => {
-                let (nx, ny) = sess::normalize_in_video(x, y, stage.0, stage.1, video);
-                handle.send_input(InputEvent::MouseMove { x: nx, y: ny });
+                if let Some(geom) = self.stage_panel_geometry() {
+                    if let Some((nx, ny)) =
+                        super::super::session_geometry::normalize_pointer_with_geometry(
+                            x, y, geom, video,
+                        )
+                    {
+                        handle.send_input(InputEvent::MouseMove { x: nx, y: ny });
+                    }
+                }
             }
             SessionPointerEvent::Button {
                 x,
                 y,
                 button,
-                pressed,
+                pressed: true,
             } => {
-                let (nx, ny) = sess::normalize_in_video(x, y, stage.0, stage.1, video);
+                let Some(geom) = self.stage_panel_geometry() else {
+                    return Ok(());
+                };
+                let Some((nx, ny)) =
+                    super::super::session_geometry::normalize_pointer_with_geometry(
+                        x, y, geom, video,
+                    )
+                else {
+                    return Ok(());
+                };
                 handle.send_input(InputEvent::MouseMove { x: nx, y: ny });
-                if pressed {
-                    if !self.pressed_buttons.contains(&button) {
-                        self.pressed_buttons.push(button);
-                    }
-                } else {
-                    self.pressed_buttons.retain(|b| *b != button);
+                if !self.pressed_buttons.contains(&button) {
+                    self.pressed_buttons.push(button);
                 }
                 handle.send_input(InputEvent::MouseButton {
                     button: match button {
@@ -160,14 +197,16 @@ impl App {
                         1 => rc_input::MouseButton::Right,
                         _ => rc_input::MouseButton::Middle,
                     },
-                    pressed,
+                    pressed: true,
                 });
             }
             SessionPointerEvent::Wheel { delta } => {
                 // 经 core 的会话级累加器：按行上报，精密触控板的小增量攒够一行才发（见 `wheel_event`）
                 handle.send_ui_input(&sess::wheel_event(delta), video);
             }
-            SessionPointerEvent::ReleaseButtons | SessionPointerEvent::ReleaseAll => {
+            SessionPointerEvent::Button { pressed: false, .. }
+            | SessionPointerEvent::ReleaseButtons
+            | SessionPointerEvent::ReleaseAll => {
                 unreachable!("已在入口处理")
             }
         }
@@ -576,7 +615,7 @@ impl App {
                     self.forward_immersive_button(x, y, button, pressed, logical);
                 }
                 ImmersiveEvent::Wheel { delta } => {
-                    self.on_session_pointer(SessionPointerEvent::Wheel { delta })?;
+                    self.forward_immersive_wheel(delta);
                 }
                 ImmersiveEvent::Key { vk, pressed } => {
                     self.on_session_key(SessionKeyEvent {
@@ -616,6 +655,18 @@ impl App {
             self.sync_quality_menu()?;
         }
         Ok(())
+    }
+
+    fn forward_immersive_wheel(&self, delta: i32) {
+        let Some(active) = self.session.as_ref() else {
+            return;
+        };
+        if !matches!(self.session_view, SessionView::Negotiated { .. }) || active.watch_only {
+            return;
+        }
+        active
+            .handle
+            .send_ui_input(&sess::wheel_event(delta), active.video);
     }
 
     fn forward_immersive_move(&self, x: f64, y: f64, stage: (f64, f64)) {
