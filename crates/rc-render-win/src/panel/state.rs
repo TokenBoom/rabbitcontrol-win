@@ -10,11 +10,11 @@
 //!    `applied_matrix`；仅当同表面且同版本的 UI `SetSwapChain` 成功回执到达时才推进 `bound_epoch`，
 //!    旧回执（含失败旧回执）与当前在途重绑互不踩踏。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::geometry::{InverseScaleMatrix, PanelGeometry, MAX_SURFACE_DIM};
-use crate::RenderControl;
+use crate::{RenderControl, SurfaceTarget};
 
 /// 呈现目标类别（用于区分 XAML 组合面板与独立全屏 HWND）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,12 +160,22 @@ struct PanelStateInner {
     released_hwnd_gens: Vec<u64>,
 }
 
+struct UiWakerSlot(Mutex<Option<Arc<dyn Fn() + Send + Sync>>>);
+
+impl std::fmt::Debug for UiWakerSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UiWakerSlot(..)")
+    }
+}
+
 /// 每条 XAML 组合交换链独占的跨线程共享状态（UI 与渲染器共用，彻底隔离单应用镜像与离屏诊断）。
 #[derive(Debug)]
 pub struct PanelSurfaceState {
     surface_gen: u64,
     chain_raw: usize,
     control: Arc<RenderControl>,
+    waker: UiWakerSlot,
+    pending_wake: AtomicBool,
     inner: Mutex<PanelStateInner>,
 }
 
@@ -183,6 +193,8 @@ impl PanelSurfaceState {
             surface_gen,
             chain_raw,
             control: Arc::new(RenderControl::default()),
+            waker: UiWakerSlot(Mutex::new(None)),
+            pending_wake: AtomicBool::new(false),
             inner: Mutex::new(PanelStateInner {
                 desired: None,
                 committed: None,
@@ -198,6 +210,47 @@ impl PanelSurfaceState {
                 released_hwnd_gens: Vec::new(),
             }),
         })
+    }
+
+    /// 注册/清除 UI 线程无锁唤醒回调（渲染端在锁外通知重绑、HWND 释放与首帧提交）。
+    pub fn set_ui_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.waker.0.lock().unwrap_or_else(|e| e.into_inner()) = waker;
+    }
+
+    /// 锁外触发 UI 唤醒回调（先复制 `Arc` 并释放槽锁，绝不持锁发消息）。
+    pub fn wake_ui(&self) {
+        let cb = self
+            .waker
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    /// 若此前有延迟登记的 UI 唤醒需求，则原子取走并在所有外部锁之外触发一次唤醒。
+    pub fn flush_ui_wake(&self) {
+        if self.pending_wake.swap(false, Ordering::AcqRel) {
+            self.wake_ui();
+        }
+    }
+
+    /// 投递本表面的目标切换请求；若覆盖了尚未被渲染端接管的旧 `Hwnd` 请求，立即补发其释放确认（§5.4）。
+    pub fn request_retarget(&self, target: SurfaceTarget) {
+        if let Some(SurfaceTarget::Hwnd { target_gen, .. }) = self.control.request_retarget(target)
+        {
+            self.mark_hwnd_released(target_gen);
+        }
+    }
+
+    /// 清空本表面尚未消费的目标切换请求；若清掉了未接管的 `Hwnd` 请求，立即补发其释放确认（§5.4）。
+    pub fn clear_pending_retarget(&self) {
+        if let Some(SurfaceTarget::Hwnd { target_gen, .. }) = self.control.clear_pending_retarget()
+        {
+            self.mark_hwnd_released(target_gen);
+        }
     }
 
     /// 本表面的全局唯一单调代次。
@@ -266,15 +319,26 @@ impl PanelSurfaceState {
             .applied_matrix = matrix;
     }
 
+    /// 仅更新状态并标记待唤醒（供持有 `SharedDevice::lock_render()` 的渲染端使用，释锁后调 [`Self::flush_ui_wake`]）。
+    pub(crate) fn record_buffer_resized_deferred(&self, actual_size: (u32, u32)) -> u64 {
+        let epoch = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.actual_buffer_size = actual_size;
+            inner.applied_matrix = None;
+            inner.buffer_epoch = inner.buffer_epoch.wrapping_add(1).max(1);
+            inner.rebind_phase = RebindPhase::Pending;
+            inner.buffer_epoch
+        };
+        self.pending_wake.store(true, Ordering::Release);
+        epoch
+    }
+
     /// 实际 `ResizeBuffers` 成功后立刻调用：推进 `buffer_epoch`、作废已应用的矩阵缓存并标为待重绑
-    /// （即使后续建 RTV 或设矩阵失败也保留差额，并强制重设逆矩阵）。
+    /// （即使后续建 RTV 或设矩阵失败也保留差额，并强制重设逆矩阵）。锁释放后立即唤醒 UI。
     pub fn record_buffer_resized(&self, actual_size: (u32, u32)) -> u64 {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.actual_buffer_size = actual_size;
-        inner.applied_matrix = None;
-        inner.buffer_epoch = inner.buffer_epoch.wrapping_add(1).max(1);
-        inner.rebind_phase = RebindPhase::Pending;
-        inner.buffer_epoch
+        let epoch = self.record_buffer_resized_deferred(actual_size);
+        self.flush_ui_wake();
+        epoch
     }
 
     /// 查询当前实际缓冲代次与 UI 已确认绑定代次 `(buffer_epoch, bound_epoch)`。
@@ -363,11 +427,8 @@ impl PanelSurfaceState {
         }
     }
 
-    /// 记录一次实际 `Present` 成功的快照。
-    ///
-    /// 面板目标必须校验尺寸/比例合法且 `bound_epoch == buffer_epoch == snapshot.buffer_epoch`；
-    /// 拒绝旧 `(window_gen, target_gen, version, stream_gen)` 倒灌，且绝不清除致命设备故障。
-    pub fn record_committed(&self, snapshot: CommittedPanelSnapshot) -> bool {
+    /// 仅记录提交快照并标记待唤醒（供持有 `SharedDevice::lock_render()` 的渲染端使用，释锁后调 [`Self::flush_ui_wake`]）。
+    pub(crate) fn record_committed_deferred(&self, snapshot: CommittedPanelSnapshot) -> bool {
         if snapshot.surface_gen != self.surface_gen
             || snapshot.video_size.0 == 0
             || snapshot.video_size.1 == 0
@@ -381,38 +442,53 @@ impl PanelSurfaceState {
         if snapshot.target_kind == RenderTargetKind::Panel && snapshot.panel_geometry().is_none() {
             return false;
         }
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.failure.is_some_and(|f| f.fatal) {
-            return false;
-        }
-        if snapshot.target_kind == RenderTargetKind::Panel
-            && (inner.buffer_epoch != inner.bound_epoch
-                || snapshot.buffer_epoch != inner.buffer_epoch)
         {
-            return false;
-        }
-        if let Some(prev) = inner.committed {
-            let new_key = (
-                snapshot.window_gen,
-                snapshot.target_gen,
-                snapshot.version,
-                snapshot.stream_gen,
-            );
-            let prev_key = (
-                prev.window_gen,
-                prev.target_gen,
-                prev.version,
-                prev.stream_gen,
-            );
-            if new_key < prev_key {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.failure.is_some_and(|f| f.fatal) {
                 return false;
             }
+            if snapshot.target_kind == RenderTargetKind::Panel
+                && (inner.buffer_epoch != inner.bound_epoch
+                    || snapshot.buffer_epoch != inner.buffer_epoch)
+            {
+                return false;
+            }
+            if let Some(prev) = inner.committed {
+                let new_key = (
+                    snapshot.window_gen,
+                    snapshot.target_gen,
+                    snapshot.version,
+                    snapshot.stream_gen,
+                );
+                let prev_key = (
+                    prev.window_gen,
+                    prev.target_gen,
+                    prev.version,
+                    prev.stream_gen,
+                );
+                if new_key < prev_key {
+                    return false;
+                }
+            }
+            inner.committed = Some(snapshot);
+            if inner.failure.is_some_and(|f| !f.fatal) {
+                inner.failure = None;
+            }
         }
-        inner.committed = Some(snapshot);
-        if inner.failure.is_some_and(|f| !f.fatal) {
-            inner.failure = None;
-        }
+        self.pending_wake.store(true, Ordering::Release);
         true
+    }
+
+    /// 记录一次实际 `Present` 成功的快照。
+    ///
+    /// 面板目标必须校验尺寸/比例合法且 `bound_epoch == buffer_epoch == snapshot.buffer_epoch`；
+    /// 拒绝旧 `(window_gen, target_gen, version, stream_gen)` 倒灌，且绝不清除致命设备故障。
+    pub fn record_committed(&self, snapshot: CommittedPanelSnapshot) -> bool {
+        let ok = self.record_committed_deferred(snapshot);
+        if ok {
+            self.flush_ui_wake();
+        }
+        ok
     }
 
     /// 记录最近一次表面恢复/渲染失败状态。
@@ -487,15 +563,30 @@ impl PanelSurfaceState {
         }
     }
 
-    /// 渲染端释放某个沉浸全屏 HWND 目标的最后一个交换链引用后登记已释放代次（§5.4）。
-    pub fn mark_hwnd_released(&self, target_gen: u64) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !inner.released_hwnd_gens.contains(&target_gen) {
-            if inner.released_hwnd_gens.len() >= 16 {
-                inner.released_hwnd_gens.remove(0);
+    /// 查询当前是否仍有活跃或排队中的后台缓冲持有者。
+    pub fn has_any_holder(&self) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.active_holder.is_some() || inner.pending_successor.is_some()
+    }
+
+    /// 仅登记 HWND 已释放代次并标记待唤醒（供持有 `SharedDevice::lock_render()` 的渲染端使用，释锁后调 [`Self::flush_ui_wake`]）。
+    pub(crate) fn mark_hwnd_released_deferred(&self, target_gen: u64) {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !inner.released_hwnd_gens.contains(&target_gen) {
+                if inner.released_hwnd_gens.len() >= 16 {
+                    inner.released_hwnd_gens.remove(0);
+                }
+                inner.released_hwnd_gens.push(target_gen);
             }
-            inner.released_hwnd_gens.push(target_gen);
         }
+        self.pending_wake.store(true, Ordering::Release);
+    }
+
+    /// 渲染端释放某个沉浸全屏 HWND 目标的最后一个交换链引用后登记已释放代次并唤醒 UI（§5.4）。
+    pub fn mark_hwnd_released(&self, target_gen: u64) {
+        self.mark_hwnd_released_deferred(target_gen);
+        self.flush_ui_wake();
     }
 
     /// 查询某代独立全屏 HWND 是否已收到渲染端释放确认。
@@ -546,6 +637,24 @@ pub fn lookup_panel_surface(chain_raw: usize) -> Option<Arc<PanelSurfaceState>> 
         .iter()
         .find(|e| e.chain_raw == chain_raw)
         .and_then(|e| e.state.upgrade())
+}
+
+static REGISTRATION_MISSING_CHAIN: AtomicUsize = AtomicUsize::new(0);
+
+/// 记录受管桌面面板查表失败事件，供 UI 及时获知初始化失败而不被 fake 回退掩盖（§5.1 / §5.3）。
+pub fn record_registration_missing(chain_raw: usize) {
+    let val = if chain_raw == 0 {
+        usize::MAX
+    } else {
+        chain_raw
+    };
+    REGISTRATION_MISSING_CHAIN.store(val, Ordering::Release);
+}
+
+/// 取出并清除最近一次受管面板查表失败记录。
+pub fn take_registration_missing() -> Option<usize> {
+    let val = REGISTRATION_MISSING_CHAIN.swap(0, Ordering::AcqRel);
+    (val != 0).then_some(val)
 }
 
 /// 按 `(chain_raw, surface_gen)` 精确注销表面条目：旧守卫析构绝不能删除地址复用后的新条目。

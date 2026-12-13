@@ -29,6 +29,7 @@
 
 pub mod hud;
 pub mod panel;
+mod panel_resize;
 mod planar_srv;
 pub mod stage_timing;
 
@@ -363,6 +364,8 @@ pub enum SurfaceTarget {
         width: u32,
         /// 物理像素高。
         height: u32,
+        /// 本次独立全屏目标代次（释放最后一个交换链引用后回执 UI 销毁 HWND）。
+        target_gen: u64,
     },
 }
 
@@ -374,18 +377,20 @@ pub struct RenderControl {
 }
 
 impl RenderControl {
-    /// 请求切换呈现表面；渲染线程将在下一帧或重画前安全执行切换。
-    pub fn request_retarget(&self, target: SurfaceTarget) {
-        if let Ok(mut slot) = self.pending_target.lock() {
-            *slot = Some(target);
-        }
+    /// 请求切换呈现表面；若覆盖了尚未被渲染端消费的旧请求则返回被取代项，便于补发取消确认。
+    pub fn request_retarget(&self, target: SurfaceTarget) -> Option<SurfaceTarget> {
+        self.pending_target
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(target))
     }
 
-    /// 清除尚未消费的切换请求，避免旧请求串入新会话。
-    pub fn clear_pending_retarget(&self) {
-        if let Ok(mut slot) = self.pending_target.lock() {
-            *slot = None;
-        }
+    /// 清除尚未消费的切换请求，返回被清除项以避免旧请求串入新会话或遗漏未接管确认。
+    pub fn clear_pending_retarget(&self) -> Option<SurfaceTarget> {
+        self.pending_target
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     /// 取走挂起的表面切换请求。
@@ -447,15 +452,15 @@ const SRV_CACHE_CAP: usize = 8;
 
 /// Windows D3D11 渲染器。
 pub struct RendererWin {
-    shared: Arc<SharedDevice>,
-    swapchain: IDXGISwapChain1,
-    swapchain_flags: DXGI_SWAP_CHAIN_FLAG,
-    tearing_enabled: bool,
-    waitable: Option<HANDLE>,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
+    pub(crate) shared: Arc<SharedDevice>,
+    pub(crate) swapchain: Option<IDXGISwapChain1>,
+    pub(crate) swapchain_flags: DXGI_SWAP_CHAIN_FLAG,
+    pub(crate) tearing_enabled: bool,
+    pub(crate) waitable: Option<HANDLE>,
+    pub(crate) device: ID3D11Device,
+    pub(crate) context: ID3D11DeviceContext,
     /// 后台缓冲的渲染目标视图；`resize` 期间（ResizeBuffers 前后）短暂为 `None`。
-    rtv: Option<ID3D11RenderTargetView>,
+    pub(crate) rtv: Option<ID3D11RenderTargetView>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     /// 带静止补丁叠加层的像素着色器。
@@ -464,20 +469,20 @@ pub struct RendererWin {
     blend_state: Option<ID3D11BlendState>,
     raster_state: Option<ID3D11RasterizerState>,
     vsync: bool,
-    video_size: (u32, u32),
-    swap_size: (u32, u32),
+    pub(crate) video_size: (u32, u32),
+    pub(crate) swap_size: (u32, u32),
     /// NV12 纹理裸指针到双平面着色器视图的缓存，避免每帧重复创建 COM 对象。
-    srv_cache: Vec<(usize, [ID3D11ShaderResourceView; 2])>,
+    pub(crate) srv_cache: Vec<(usize, [ID3D11ShaderResourceView; 2])>,
     /// 本实例已见到的解码器世代；变化时清 `srv_cache`（释放旧环纹理的强引用）。
     epoch: planar_srv::EpochTracker,
     /// 过期帧 warn 限频。
     stale_warn: planar_srv::WarnLimiter,
     #[allow(dead_code)] // 保活上一帧 SRV，防 GPU 引用悬垂
-    prev_srvs: Option<[ID3D11ShaderResourceView; 2]>,
-    /// 上一帧（成功呈现之后记下）：补丁块到了要用它重画。
-    last_frame: Option<LastFrame>,
+    pub(crate) prev_srvs: Option<[ID3D11ShaderResourceView; 2]>,
+    /// 上一帧（有效帧进入即记下）：补丁块、静屏调整与重绑恢复时拿它重画。
+    pub(crate) last_frame: Option<LastFrame>,
     /// 叠加层；新的动态帧到达后保留显存对象以便下次惰性清零复用。
-    still: Option<StillLayer>,
+    pub(crate) still: Option<StillLayer>,
     /// 1×1 的全透明纹理：没有叠加层时占着第三个槽。
     blank: ID3D11ShaderResourceView,
     /// 渲染层无锁诊断计数器（core v0.2.26：1 秒帧级对账调试日志）。
@@ -489,6 +494,8 @@ pub struct RendererWin {
     stage_timing: stage_timing::StageTimingTracker,
     control: Arc<RenderControl>,
     hud_overlay: HudOverlay,
+    /// 受管桌面面板的共享状态与唯一持有者运行时（仅 `from_registered_panel` 设置）。
+    pub(crate) managed: Option<panel_resize::ManagedPanelRuntime>,
     /// 单抽头的像素着色器（不带足迹滤波），供实测用例与它对照。
     #[cfg(test)]
     ps_single_tap: ID3D11PixelShader,
@@ -499,8 +506,25 @@ pub struct RendererWin {
 
 impl Drop for RendererWin {
     fn drop(&mut self) {
-        if let Some(handle) = self.waitable.take() {
-            let _ = unsafe { CloseHandle(handle) };
+        let wake_state = {
+            let shared = Arc::clone(&self.shared);
+            let _guard = shared.lock_render();
+            if self.managed.is_some() {
+                self.deactivate_and_release_managed_locked();
+                self.managed.as_ref().map(|m| Arc::clone(&m.state))
+            } else {
+                unsafe { self.context.OMSetRenderTargets(None, None) };
+                self.rtv = None;
+                if let Some(handle) = self.waitable.take() {
+                    let _ = unsafe { CloseHandle(handle) };
+                }
+                self.swapchain = None;
+                None
+            }
+        };
+        // 严格在释放 SharedDevice::lock_render() 后再唤醒 UI，绝不持锁发消息
+        if let Some(state) = wake_state {
+            state.flush_ui_wake();
         }
     }
 }
@@ -516,35 +540,42 @@ impl RendererWin {
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
         let device = shared.device();
 
-        let outcome = match swapchain_raw {
+        let (outcome, control) = match swapchain_raw {
             Some(ptr) => {
                 let raw = ptr as *mut core::ffi::c_void;
                 let swapchain = unsafe { IDXGISwapChain1::from_raw_borrowed(&raw) }
                     .ok_or_else(|| Error::InvalidConfig("交换链指针无效".into()))?
                     .clone();
-                inspect_external_swapchain(swapchain)
+                (
+                    inspect_external_swapchain(swapchain),
+                    active_render_control(),
+                )
             }
-            None => create_composition_swapchain(&device, 640, 360)?,
+            // 自建离屏诊断链使用独立私有 RenderControl，绝不抢占桌面会话的目标切换
+            None => (
+                create_composition_swapchain(&device, 640, 360)?,
+                Arc::new(RenderControl::default()),
+            ),
         };
 
-        Self::from_outcome(shared, outcome)
+        Self::from_outcome(shared, outcome, control)
     }
 
-    /// 为指定原生 Win32 窗口创建关联的 HWND 交换链与渲染器。
+    /// 为指定原生 Win32 窗口创建关联的 HWND 交换链与渲染器（单应用镜像使用私有控制句柄，绝不与桌面会话互串）。
     pub fn from_hwnd(hwnd: usize, width: u32, height: u32) -> Result<Self> {
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
         let device = shared.device();
         let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
         let outcome = create_hwnd_swapchain(&device, hwnd, width.max(1), height.max(1))?;
-        Self::from_outcome(shared, outcome)
+        Self::from_outcome(shared, outcome, Arc::new(RenderControl::default()))
     }
 
-    fn from_outcome(shared: Arc<SharedDevice>, outcome: SwapchainOutcome) -> Result<Self> {
+    pub(crate) fn new_skeleton(
+        shared: Arc<SharedDevice>,
+        control: Arc<RenderControl>,
+    ) -> Result<Self> {
         let device = shared.device();
         let context = shared.context();
-
-        let swap_size = swapchain_size_of(&outcome.swapchain);
-        let rtv = Some(create_backbuffer_rtv(&device, &outcome.swapchain)?);
         let vs = compile_vs(&device)?;
         let ps = compile_ps(&device, PS_NV12_SRC)?;
         let ps_still = compile_ps(&device, PS_NV12_STILL_SRC)?;
@@ -555,15 +586,15 @@ impl RendererWin {
         let (blend_state, raster_state) = create_render_states(&device);
         let vsync = matches!(PerfFlags::from_env().present_mode, PresentModePref::Vsync);
 
-        let r = Self {
+        Ok(Self {
             shared,
-            swapchain: outcome.swapchain,
-            swapchain_flags: outcome.flags,
-            tearing_enabled: outcome.tearing,
-            waitable: outcome.waitable,
-            device: device.clone(),
+            swapchain: None,
+            swapchain_flags: DXGI_SWAP_CHAIN_FLAG(0),
+            tearing_enabled: false,
+            waitable: None,
+            device,
             context,
-            rtv,
+            rtv: None,
             vs,
             ps,
             ps_still,
@@ -572,7 +603,7 @@ impl RendererWin {
             raster_state,
             vsync,
             video_size: (0, 0),
-            swap_size,
+            swap_size: (0, 0),
             srv_cache: Vec::with_capacity(SRV_CACHE_CAP),
             epoch: planar_srv::EpochTracker::new(rc_d3d11::decoder_epoch()),
             stale_warn: planar_srv::WarnLimiter::new(std::time::Duration::from_secs(1)),
@@ -583,13 +614,30 @@ impl RendererWin {
             diag: Arc::new(RenderDiagCounters::default()),
             stale_frames: std::sync::atomic::AtomicU64::new(0),
             stage_timing: stage_timing::StageTimingTracker::new(),
-            control: active_render_control(),
+            control,
             hud_overlay: HudOverlay::new(),
+            managed: None,
             #[cfg(test)]
             ps_single_tap,
             #[cfg(test)]
             force_single_tap: false,
-        };
+        })
+    }
+
+    fn from_outcome(
+        shared: Arc<SharedDevice>,
+        outcome: SwapchainOutcome,
+        control: Arc<RenderControl>,
+    ) -> Result<Self> {
+        let mut r = Self::new_skeleton(shared, control)?;
+        let swap_size = swapchain_size_of(&outcome.swapchain);
+        let rtv = create_backbuffer_rtv(&r.device, &outcome.swapchain)?;
+        r.swap_size = swap_size;
+        r.rtv = Some(rtv);
+        r.swapchain = Some(outcome.swapchain);
+        r.swapchain_flags = outcome.flags;
+        r.tearing_enabled = outcome.tearing;
+        r.waitable = outcome.waitable;
         {
             let _guard = r.shared.lock_render();
             r.setup_states();
@@ -597,60 +645,29 @@ impl RendererWin {
         Ok(r)
     }
 
-    /// 热切换呈现目标（可在 `Panel` 与独立 `HWND` 间无缝切换且复用当前设备与最后一帧）。
-    pub fn retarget(&mut self, target: SurfaceTarget) -> Result<()> {
-        let shared = Arc::clone(&self.shared);
-        let _render_guard = shared.lock_render();
-        self.retarget_locked(target)
+    /// 在 `SharedDevice::lock_render()` 保护下执行闭包，释锁后再于锁外触发待发 UI 唤醒。
+    fn with_render_lock<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let out = {
+            let shared = Arc::clone(&self.shared);
+            let _render_guard = shared.lock_render();
+            f(self)
+        };
+        if let Some(m) = self.managed.as_ref() {
+            m.state.flush_ui_wake();
+        }
+        out
     }
 
-    fn retarget_locked(&mut self, target: SurfaceTarget) -> Result<()> {
-        // 切换交换链前必须释放后台缓冲与上下文绑定，避免 DXGI 拒绝重建。
-        unsafe { self.context.OMSetRenderTargets(None, None) };
-        self.rtv = None;
-        if let Some(handle) = self.waitable.take() {
-            let _ = unsafe { CloseHandle(handle) };
-        }
-
-        let outcome = match target {
-            SurfaceTarget::Panel(ptr) => {
-                let raw = ptr as *mut core::ffi::c_void;
-                let swapchain = unsafe { IDXGISwapChain1::from_raw_borrowed(&raw) }
-                    .ok_or_else(|| Error::InvalidConfig("目标面板交换链指针无效".into()))?
-                    .clone();
-                inspect_external_swapchain(swapchain)
-            }
-            SurfaceTarget::Hwnd {
-                hwnd,
-                width,
-                height,
-            } => {
-                let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
-                create_hwnd_swapchain(&self.device, hwnd, width.max(1), height.max(1))?
-            }
-        };
-
-        self.swap_size = swapchain_size_of(&outcome.swapchain);
-        self.rtv = Some(create_backbuffer_rtv(&self.device, &outcome.swapchain)?);
-        self.swapchain = outcome.swapchain;
-        self.swapchain_flags = outcome.flags;
-        self.tearing_enabled = outcome.tearing;
-        self.waitable = outcome.waitable;
-        tracing::info!(
-            "[render] 呈现目标已切换：size={}x{} tearing={} waitable={}",
-            self.swap_size.0,
-            self.swap_size.1,
-            self.tearing_enabled,
-            self.waitable.is_some()
-        );
-        Ok(())
+    /// 热切换呈现目标（可在 `Panel` 与独立 `HWND` 间无缝切换且复用当前设备与最后一帧）。
+    pub fn retarget(&mut self, target: SurfaceTarget) -> Result<()> {
+        self.with_render_lock(|this| this.retarget_checked_locked(target))
     }
 
     fn apply_pending_retarget(&mut self) {
         let Some(target) = self.control.take_pending_retarget() else {
             return;
         };
-        if let Err(err) = self.retarget_locked(target) {
+        if let Err(err) = self.retarget_checked_locked(target) {
             tracing::warn!("[render] 热切换呈现目标失败：{err}");
         }
     }
@@ -661,7 +678,7 @@ impl RendererWin {
         self.force_single_tap = true;
     }
 
-    fn setup_states(&self) {
+    pub(crate) fn setup_states(&self) {
         unsafe {
             if let Some(b) = self.blend_state.as_ref() {
                 self.context
@@ -836,32 +853,31 @@ impl RendererWin {
         }
     }
 
-    /// 画一笔并呈现。
-    fn composite(
+    /// 画一笔并呈现，精确区分已提交、等待句柄超时未画与失败（§5.2.4）。
+    pub(crate) fn composite_inner(
         &mut self,
         srvs: &[ID3D11ShaderResourceView; 3],
         with_still: bool,
         clear: bool,
         nonblocking_wait: bool,
-    ) -> Result<()> {
-        let Some(rtv) = self.rtv.as_ref().cloned() else {
+    ) -> panel_resize::CompositeOutcome {
+        let (Some(rtv), Some(swapchain)) = (self.rtv.as_ref().cloned(), self.swapchain.clone())
+        else {
             self.diag.no_drawable_drops.fetch_add(1, Ordering::Relaxed);
-            return Err(Error::InvalidFrame(
-                "渲染目标未就绪（交换链正在调整尺寸）".into(),
-            ));
+            return panel_resize::CompositeOutcome::Failed(windows::Win32::Foundation::E_FAIL.0);
         };
         if let Some(handle) = self.waitable {
             let timeout_ms = if nonblocking_wait { 1 } else { 8 };
             let wait = unsafe { WaitForSingleObjectEx(handle, timeout_ms, false) };
             if wait == WAIT_TIMEOUT {
                 self.diag.no_drawable_drops.fetch_add(1, Ordering::Relaxed);
-                return Ok(());
+                return panel_resize::CompositeOutcome::WaitTimeout;
             }
         }
         self.draw(&rtv, srvs, with_still, clear);
         self.hud_overlay.draw_onto_backbuffer(
             &self.device,
-            &self.swapchain,
+            &swapchain,
             self.swap_size,
             &self.control.hud,
         );
@@ -872,24 +888,23 @@ impl RendererWin {
             (if self.vsync { 1u32 } else { 0u32 }, DXGI_PRESENT(0))
         };
         // SAFETY: 交换链有效
-        let present_result = unsafe { self.swapchain.Present(interval, flags) };
+        let present_result = unsafe { swapchain.Present(interval, flags) };
         if present_result.is_err() {
             self.diag.no_drawable_drops.fetch_add(1, Ordering::Relaxed);
             let err = windows::core::Error::from_hresult(present_result);
             tracing::warn!("[render] Present 失败：{err}");
-            return Err(Error::InvalidFrame(format!("Present 失败：{err}")));
+            return panel_resize::CompositeOutcome::Failed(present_result.0);
         }
         self.diag
             .presented_drawables
             .fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        panel_resize::CompositeOutcome::Presented
     }
 
-    /// 用保留的上一帧重画一遍（带上现在的叠加层）并呈现。屏幕静止时没有新帧，补丁块
-    /// 叠上去之后全靠这一下才看得见。
-    fn redraw(&mut self) -> Result<()> {
+    /// 用保留的上一帧重画一遍（带上现在的叠加层）并呈现；`clear=true` 用于尺寸/矩阵变更后的新后台缓冲。
+    pub(crate) fn redraw_with_clear(&mut self, clear: bool) -> panel_resize::CompositeOutcome {
         let Some(last) = self.last_frame.as_ref() else {
-            return Err(Error::InvalidFrame("还没有画面，没法叠补丁".into()));
+            return panel_resize::CompositeOutcome::Failed(windows::Win32::Foundation::E_FAIL.0);
         };
         let srvs = [
             last.srvs[0].clone(),
@@ -899,7 +914,42 @@ impl RendererWin {
                 .unwrap_or_else(|| self.blank.clone()),
         ];
         let with_still = self.active_still().is_some();
-        self.composite(&srvs, with_still, false, false)
+        self.composite_inner(&srvs, with_still, clear, false)
+    }
+
+    fn redraw(&mut self) -> Result<()> {
+        if self.last_frame.is_none() {
+            return Err(Error::InvalidFrame("还没有画面，没法叠补丁".into()));
+        }
+        if let Some(m) = self.managed.as_ref() {
+            if m.target_kind == panel::RenderTargetKind::Panel
+                && (m.state.needs_rebind() || m.state.failure().is_some_and(|f| f.fatal))
+            {
+                return Ok(());
+            }
+        }
+        match self.redraw_with_clear(false) {
+            panel_resize::CompositeOutcome::Presented
+            | panel_resize::CompositeOutcome::WaitTimeout => Ok(()),
+            panel_resize::CompositeOutcome::Failed(hr) => {
+                if panel_resize::is_fatal_dxgi_hresult(hr) {
+                    if let Some(m) = self.managed.as_mut() {
+                        let fail = panel::SurfaceFailure {
+                            stage: panel::RecoveryStage::DeviceLost,
+                            hresult: hr,
+                            fatal: true,
+                        };
+                        m.state.record_failure(fail);
+                        m.log_failure_if_changed(fail);
+                    }
+                    self.last_frame = None;
+                }
+                Err(Error::InvalidFrame(format!(
+                    "Present 失败：0x{:08X}",
+                    hr as u32
+                )))
+            }
+        }
     }
 
     /// 叠加层还没有、或者尺寸和视频对不上：按视频尺寸建一张。
@@ -918,7 +968,10 @@ impl RendererWin {
     /// Present 失败（设备丢失之类）之后重建后台缓冲的视图。
     fn recover_after_present_failure(&mut self) {
         self.rtv = None;
-        match create_backbuffer_rtv(&self.device, &self.swapchain) {
+        let Some(chain) = self.swapchain.as_ref() else {
+            return;
+        };
+        match create_backbuffer_rtv(&self.device, chain) {
             Ok(rtv) => self.rtv = Some(rtv),
             Err(err) => tracing::warn!("[render] 重建后台缓冲视图失败：{err}"),
         }
@@ -1368,106 +1421,138 @@ impl Renderer for RendererWin {
                 frame.texture
             )));
         };
-        let shared = Arc::clone(&self.shared);
-        let _render_guard = shared.lock_render();
-        self.apply_pending_retarget();
-        // 每次绘制确保混合与光栅状态未被其他窗口渲染器覆盖
-        self.setup_states();
-        // 只借用、不接管引用计数：纹理由解码器的纹理环持有。之前这里把指针 transmute 成
-        // COM 对象再 Drop，等于每帧多 Release 一次，解码器的纹理被提前销毁。
-        let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }
-            .ok_or_else(|| Error::InvalidFrame("解码帧纹理指针为空".into()))?;
+        self.with_render_lock(|this| {
+            let holder_active = this.ensure_managed_holder_active_locked()?;
+            // 只借用、不接管引用计数：纹理由解码器的纹理环持有。之前这里把指针 transmute 成
+            // COM 对象再 Drop，等于每帧多 Release 一次，解码器的纹理被提前销毁。
+            let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }
+                .ok_or_else(|| Error::InvalidFrame("解码帧纹理指针为空".into()))?;
 
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { texture.GetDesc(&mut desc) };
-        let new_size = (desc.Width, desc.Height);
-        // 先清缓存、再取视图：世代变化或尺寸变化时旧指针可能复用，必须保证拿到的是新缓存。
-        // 清缓存只是丢缓存，本帧若因此 Stale 也不影响状态，所以可以在提交状态之前做。
-        let epoch_changed = self.epoch.changed(rc_d3d11::decoder_epoch());
-        let size_changed = self.video_size != new_size;
-        if planar_srv::needs_cache_clear(epoch_changed, size_changed) {
-            self.srv_cache.clear();
-        }
-        // 先解析视图（可能 Stale / Unsupported），成功后才提交 video_size / still 状态
-        let Some(srvs) = self.get_or_create_srvs(raw as usize, texture, desc.Format)? else {
-            // 过期帧：不画、不动 video_size / still / last_frame，屏幕沿用上一帧
-            self.stale_frames.fetch_add(1, Ordering::Relaxed);
-            return Ok(Timestamp(rc_win32core::host_time_us() as u32));
-        };
-        if size_changed {
-            self.still = None;
-            self.video_size = new_size;
-        } else if let Some(layer) = self.still.as_mut() {
-            // 仅失活并标记惰性清零，复用已分配的叠加层显存
-            if layer.active {
-                layer.active = false;
-                layer.needs_clear = true;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            let new_size = (desc.Width, desc.Height);
+            // 先清缓存、再取视图：世代变化或尺寸变化时旧指针可能复用，必须保证拿到的是新缓存。
+            // 注意：DECODER_EPOCH 为全进程世代，仅清 srv_cache，绝不借此作废 last_frame（R04）。
+            let epoch_changed = this.epoch.changed(rc_d3d11::decoder_epoch());
+            let size_changed = this.video_size != new_size;
+            if planar_srv::needs_cache_clear(epoch_changed, size_changed) {
+                this.srv_cache.clear();
             }
-        }
-        let blank = self.blank.clone();
-        let submit_us = rc_win32core::host_time_us() as u32;
-        let composite = self.composite(
-            &[srvs[0].clone(), srvs[1].clone(), blank],
-            false,
-            true,
-            !cfg!(test),
-        );
-        if let Err(err) = composite {
-            // Present 失败后后台缓冲的视图可能已经失效：重建，下一个帧才画得出来
-            self.recover_after_present_failure();
-            self.last_frame = None;
-            return Err(err);
-        }
-        let present_done_us = rc_win32core::host_time_us() as u32;
-        if self
-            .stage_timing
-            .record(frame.decode_done_ts.0, submit_us, present_done_us)
-        {
-            let snap = self.stage_timing.snapshot(self.stale_frames());
-            tracing::debug!(
-                "[render-timing] frames={} stale={} decode->submit p50/p99={}/{}µs submit->present p50/p99={}/{}µs",
-                snap.frames,
-                snap.stale_frames,
-                snap.decode_to_submit_p50_us,
-                snap.decode_to_submit_p99_us,
-                snap.submit_to_present_p50_us,
-                snap.submit_to_present_p99_us,
-            );
-        }
-        // 记下这一帧：补丁块到了拿它重画
-        self.last_frame = Some(LastFrame { srvs: srvs.clone() });
-        Ok(Timestamp(present_done_us))
+            // 先解析视图（可能 Stale / Unsupported），成功后才提交 video_size / still 状态
+            let Some(srvs) = this.get_or_create_srvs(raw as usize, texture, desc.Format)? else {
+                // 过期帧：不画、不动 video_size / still / last_frame，屏幕沿用上一帧
+                this.stale_frames.fetch_add(1, Ordering::Relaxed);
+                return Ok(Timestamp(rc_win32core::host_time_us() as u32));
+            };
+            if size_changed {
+                this.still = None;
+                this.video_size = new_size;
+                if let Some(m) = this.managed.as_mut() {
+                    m.stream_gen = m.stream_gen.wrapping_add(1).max(1);
+                }
+            } else if let Some(layer) = this.still.as_mut() {
+                // 仅失活并标记惰性清零，复用已分配的叠加层显存
+                if layer.active {
+                    layer.active = false;
+                    layer.needs_clear = true;
+                }
+            }
+            // 只要帧有效就立即记入 last_frame：重绑在途或等待旧持有者释清期间到达的唯一帧也不会丢失（R04/R05）
+            this.last_frame = Some(LastFrame { srvs: srvs.clone() });
+            if !holder_active {
+                return Ok(Timestamp(rc_win32core::host_time_us() as u32));
+            }
+
+            this.apply_pending_retarget();
+            if this.managed.is_some()
+                && this.sync_managed_panel_locked(false)?
+                    == panel_resize::PanelSyncStatus::WaitingForRebind
+            {
+                return Ok(Timestamp(rc_win32core::host_time_us() as u32));
+            }
+            // 每次绘制确保混合与光栅状态未被其他窗口渲染器覆盖
+            this.setup_states();
+            let blank = this.blank.clone();
+            let submit_us = rc_win32core::host_time_us() as u32;
+            match this.composite_inner(
+                &[srvs[0].clone(), srvs[1].clone(), blank],
+                false,
+                true,
+                !cfg!(test),
+            ) {
+                panel_resize::CompositeOutcome::Presented => {
+                    let present_done_us = rc_win32core::host_time_us() as u32;
+                    if this
+                        .stage_timing
+                        .record(frame.decode_done_ts.0, submit_us, present_done_us)
+                    {
+                        let snap = this.stage_timing.snapshot(this.stale_frames());
+                        tracing::debug!(
+                            "[render-timing] frames={} stale={} decode->submit p50/p99={}/{}µs submit->present p50/p99={}/{}µs",
+                            snap.frames,
+                            snap.stale_frames,
+                            snap.decode_to_submit_p50_us,
+                            snap.decode_to_submit_p99_us,
+                            snap.submit_to_present_p50_us,
+                            snap.submit_to_present_p99_us,
+                        );
+                    }
+                    this.record_present_committed_locked();
+                    Ok(Timestamp(present_done_us))
+                }
+                panel_resize::CompositeOutcome::WaitTimeout => {
+                    // 等待句柄超时：绝不伪造已提交快照，也不清空有效 last_frame
+                    Ok(Timestamp(rc_win32core::host_time_us() as u32))
+                }
+                panel_resize::CompositeOutcome::Failed(hr) => {
+                    let fatal = panel_resize::is_fatal_dxgi_hresult(hr);
+                    if let Some(m) = this.managed.as_mut() {
+                        let fail = panel::SurfaceFailure {
+                            stage: if fatal {
+                                panel::RecoveryStage::DeviceLost
+                            } else {
+                                panel::RecoveryStage::Present
+                            },
+                            hresult: hr,
+                            fatal,
+                        };
+                        m.state.record_failure(fail);
+                        m.log_failure_if_changed(fail);
+                    }
+                    if fatal {
+                        this.last_frame = None;
+                    } else {
+                        // 非致命失败重建 RTV 并保留 last_frame 以便恢复后立即重画（R04）
+                        this.recover_after_present_failure();
+                    }
+                    Err(Error::InvalidFrame(format!(
+                        "Present 失败：0x{:08X}",
+                        hr as u32
+                    )))
+                }
+            }
+        })
     }
 
     fn resize(&mut self, size: (u32, u32)) -> Result<()> {
         if size.0 == 0 || size.1 == 0 {
             return Err(Error::InvalidConfig("resize 尺寸非法".into()));
         }
-        let shared = Arc::clone(&self.shared);
-        let _render_guard = shared.lock_render();
-        self.apply_pending_retarget();
-        // ResizeBuffers 要求后台缓冲的所有引用都释放，包括上下文上的绑定
-        unsafe { self.context.OMSetRenderTargets(None, None) };
-        self.rtv = None;
-        self.swap_size = size;
-        unsafe {
-            self.swapchain.ResizeBuffers(
-                0,
-                size.0,
-                size.1,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                self.swapchain_flags,
-            )
-        }
-        .map_err(mfw)?;
-        self.rtv = Some(create_backbuffer_rtv(&self.device, &self.swapchain)?);
-        // ResizeBuffers 之后后台缓冲是空的：手上有上一帧就先画回去，别黑一下等下一帧
-        if self.last_frame.is_some() {
-            if let Err(err) = self.redraw() {
-                tracing::debug!("[render] 调整尺寸后重画上一帧失败：{err}");
+        self.with_render_lock(|this| {
+            if !this.ensure_managed_holder_active_locked()? {
+                return Ok(());
             }
-        }
-        Ok(())
+            this.apply_pending_retarget();
+            if this
+                .managed
+                .as_ref()
+                .is_some_and(|m| m.target_kind == panel::RenderTargetKind::Panel)
+            {
+                let _ = this.sync_managed_panel_locked(true)?;
+                return Ok(());
+            }
+            this.resize_non_panel_locked(size)
+        })
     }
 
     fn set_vsync(&mut self, on: bool) {
@@ -1482,94 +1567,103 @@ impl Renderer for RendererWin {
         if self.last_frame.is_none() {
             return Err(Error::InvalidFrame("还没有画面，叠不了补丁".into()));
         }
-        let shared = Arc::clone(&self.shared);
-        let _render_guard = shared.lock_render();
-        self.setup_states();
-        let size = self.video_size;
-        validate_still_tile(patch, size)?;
-        self.ensure_still_layer()?;
-        let Some(layer) = self.still.as_mut() else {
-            return Err(Error::InvalidFrame("叠加层没建起来".into()));
-        };
-        if layer.needs_clear {
-            // 复用旧纹理前清零透明通道，避免上一批静止补丁残留
-            unsafe { self.context.ClearRenderTargetView(&layer.rtv, &[0.0; 4]) };
-            layer.needs_clear = false;
-        }
-        let rect = patch.rect;
-        let pixels = tile_pixels_for_layer(patch);
-        let resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
-            layer.texture.clone().cast().map_err(mfw)?;
-        // SAFETY: UpdateSubresource 按行读 `width × 4` 字节、共 `height` 行，正好是 pixels 的长度；
-        // 框在矩形内（已经校验过）
-        unsafe {
-            self.context.UpdateSubresource(
-                &resource,
-                0,
-                Some(&D3D11_BOX {
-                    left: rect.x,
-                    top: rect.y,
-                    front: 0,
-                    right: rect.x + rect.width,
-                    bottom: rect.y + rect.height,
-                    back: 1,
-                }),
-                pixels.as_ptr().cast(),
-                rect.width * 4,
-                0,
-            )
-        };
-        layer.active = true;
-        // 屏幕静止时没有新帧：立刻用上一帧重画，补丁才看得见
-        self.redraw()
+        self.with_render_lock(|this| {
+            if !this.ensure_managed_holder_active_locked()? {
+                return Ok(());
+            }
+            this.setup_states();
+            let size = this.video_size;
+            validate_still_tile(patch, size)?;
+            this.ensure_still_layer()?;
+            let Some(layer) = this.still.as_mut() else {
+                return Err(Error::InvalidFrame("叠加层没建起来".into()));
+            };
+            if layer.needs_clear {
+                // 复用旧纹理前清零透明通道，避免上一批静止补丁残留
+                unsafe { this.context.ClearRenderTargetView(&layer.rtv, &[0.0; 4]) };
+                layer.needs_clear = false;
+            }
+            let rect = patch.rect;
+            let pixels = tile_pixels_for_layer(patch);
+            let resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+                layer.texture.clone().cast().map_err(mfw)?;
+            // SAFETY: UpdateSubresource 按行读 `width × 4` 字节、共 `height` 行，正好是 pixels 的长度；
+            // 框在矩形内（已经校验过）
+            unsafe {
+                this.context.UpdateSubresource(
+                    &resource,
+                    0,
+                    Some(&D3D11_BOX {
+                        left: rect.x,
+                        top: rect.y,
+                        front: 0,
+                        right: rect.x + rect.width,
+                        bottom: rect.y + rect.height,
+                        back: 1,
+                    }),
+                    pixels.as_ptr().cast(),
+                    rect.width * 4,
+                    0,
+                )
+            };
+            layer.active = true;
+            // 屏幕静止时没有新帧：立刻用上一帧重画，补丁才看得见
+            this.redraw()
+        })
     }
 
     fn invalidate_still_tiles(&mut self, dirty_rects: &[Rect]) {
-        let shared = Arc::clone(&self.shared);
-        let _render_guard = shared.lock_render();
-        let Some(layer) = self.still.as_mut().filter(|layer| layer.active) else {
-            return;
-        };
-        if dirty_rects.is_empty() {
-            return;
-        }
-        let rects: Vec<RECT> = dirty_rects
-            .iter()
-            .map(|rect| RECT {
-                left: rect.x as i32,
-                top: rect.y as i32,
-                right: (rect.x + rect.width) as i32,
-                bottom: (rect.y + rect.height) as i32,
-            })
-            .collect();
-        let Ok(context) = self.context.cast::<ID3D11DeviceContext1>() else {
-            return;
-        };
-        // SAFETY: 视图有效，颜色数组和矩形列表在调用期间存活。对着渲染目标视图清——
-        // 对着色器资源视图清不掉（见 StillLayer::rtv）
-        unsafe {
-            context.ClearView(&layer.rtv, &[0.0; 4], Some(&rects));
-        }
-        let _ = self.redraw();
+        self.with_render_lock(|this| {
+            if !this.ensure_managed_holder_active_locked().unwrap_or(false) {
+                return;
+            }
+            let Some(layer) = this.still.as_mut().filter(|layer| layer.active) else {
+                return;
+            };
+            if dirty_rects.is_empty() {
+                return;
+            }
+            let rects: Vec<RECT> = dirty_rects
+                .iter()
+                .map(|rect| RECT {
+                    left: rect.x as i32,
+                    top: rect.y as i32,
+                    right: (rect.x + rect.width) as i32,
+                    bottom: (rect.y + rect.height) as i32,
+                })
+                .collect();
+            let Ok(context) = this.context.cast::<ID3D11DeviceContext1>() else {
+                return;
+            };
+            // SAFETY: 视图有效，颜色数组和矩形列表在调用期间存活。对着渲染目标视图清——
+            // 对着色器资源视图清不掉（见 StillLayer::rtv）
+            unsafe {
+                context.ClearView(&layer.rtv, &[0.0; 4], Some(&rects));
+            }
+            let _ = this.redraw();
+        });
     }
 
     fn clear_still_tiles(&mut self) {
-        let shared = Arc::clone(&self.shared);
-        let _render_guard = shared.lock_render();
-        let cleared = match self.still.as_mut() {
-            Some(layer) if layer.active => {
-                layer.active = false;
-                layer.needs_clear = true;
-                true
+        self.with_render_lock(|this| {
+            if !this.ensure_managed_holder_active_locked().unwrap_or(false) {
+                return;
             }
-            _ => false,
-        };
-        if cleared {
-            // 画面上还贴着补丁（比如用户关了开关、而屏幕没动）：重画一遍把它们抹掉
-            if let Err(err) = self.redraw() {
-                tracing::debug!("[render] 清掉叠加层后重画失败：{err}");
+            let cleared = match this.still.as_mut() {
+                Some(layer) if layer.active => {
+                    layer.active = false;
+                    layer.needs_clear = true;
+                    true
+                }
+                _ => false,
+            };
+            if cleared {
+                // 画面上还贴着补丁（比如用户关了开关、而屏幕没动）：重画一遍把它们抹掉
+                if let Err(err) = this.redraw() {
+                    tracing::debug!("[render] 清掉叠加层后重画失败：{err}");
+                }
             }
-        }
+        });
     }
 
     fn diag_counters(&self) -> Option<Arc<RenderDiagCounters>> {
@@ -1607,7 +1701,14 @@ impl D3d11Renderer {
         })
     }
 
-    /// 从预分配表面创建（领养交换链）。
+    /// 从已注册的受管桌面面板表面创建（`rc-platform-win` 专用；查表失败报错不回退）。
+    pub fn from_registered_panel(raw: usize, _cfg: D3d11RendererConfig) -> Result<Self> {
+        Ok(Self {
+            inner: RendererWin::from_registered_panel(raw)?,
+        })
+    }
+
+    /// 从预分配表面创建（外部兼容入口，领养交换链）。
     pub fn from_raw_panel(raw: usize, _cfg: D3d11RendererConfig) -> Result<Self> {
         Ok(Self {
             inner: RendererWin::new(Some(raw))?,

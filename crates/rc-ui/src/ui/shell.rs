@@ -1,9 +1,6 @@
 use std::{
     ptr,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use windows::{
@@ -41,6 +38,10 @@ static CLOSE_BLOCKED: AtomicBool = AtomicBool::new(false);
 static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
 /// 是否由用户或托盘触发「整应用强制退出」。
 static FORCE_EXIT: AtomicBool = AtomicBool::new(false);
+/// 当前存在活跃或正在退役的独立全屏 HWND：关窗/退出需先异步确认交换链释放再 `PostQuitMessage`（§5.4.3）。
+static IMMERSIVE_EXIT_GUARD: AtomicBool = AtomicBool::new(false);
+/// 消息循环仍在运行且收到了退出请求，等待 App 启动异步退役并收尾。
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// 开 / 关「关窗拦截」（客户端安全锁定用）。
 pub fn set_close_guard(on: bool) {
@@ -63,6 +64,24 @@ pub fn request_force_exit(hwnd: HWND) {
 /// 查询当前消息循环是否以「整应用强制退出」方式结束（用于同步退出后台代理）。
 pub fn is_force_exit() -> bool {
     FORCE_EXIT.load(Ordering::SeqCst)
+}
+
+/// 标记当前是否存在活跃或退役中的独立全屏 HWND，用于协调普通关窗/托盘退出的异步退役窗口。
+pub fn set_immersive_exit_guard(active: bool) {
+    IMMERSIVE_EXIT_GUARD.store(active, Ordering::SeqCst);
+}
+
+/// 取出并清除待处理的异步退出请求标记。
+pub fn take_quit_requested() -> bool {
+    QUIT_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// 完成异步退役（或超时转异常收尾）后真正结束主消息循环。
+pub fn complete_quit() {
+    IMMERSIVE_EXIT_GUARD.store(false, Ordering::SeqCst);
+    unsafe {
+        PostQuitMessage(0);
+    }
 }
 
 /// 取出并清除「刚才有人想关窗但被拦下了」标记。
@@ -249,7 +268,6 @@ pub struct Shell {
     window: Window,
     hwnd: HWND,
     drag_gen: u64,
-    events_tx: mpsc::Sender<()>,
 }
 
 impl Shell {
@@ -258,7 +276,6 @@ impl Shell {
         let manager = WindowsXamlManager::InitializeForCurrentThread()?;
         let source = DesktopWindowXamlSource::new()?;
         let native: IDesktopWindowXamlSourceNative2 = source.cast()?;
-        let (events_tx, _) = mpsc::channel();
         unsafe {
             native.AttachToWindow(window.0)?;
             let island = native.WindowHandle()?;
@@ -276,7 +293,6 @@ impl Shell {
             window,
             hwnd,
             drag_gen,
-            events_tx,
         })
     }
 
@@ -291,12 +307,9 @@ impl Shell {
         self.hwnd
     }
 
-    /// 跨线程 UI 通知句柄（Clone 便宜；XAML 对象不可经此传递）。
+    /// 跨线程 UI 通知句柄（Clone 便宜，无锁 `Send + Sync`；XAML 对象不可经此传递）。
     pub fn notifier(&self) -> ShellNotifier {
-        ShellNotifier {
-            tx: self.events_tx.clone(),
-            hwnd: self.hwnd,
-        }
+        ShellNotifier { hwnd: self.hwnd }
     }
 
     pub fn show_and_run(&self, mut on_event: impl FnMut() -> Result<()>) -> Result<()> {
@@ -353,17 +366,15 @@ impl Drop for Shell {
     }
 }
 
-/// 跨线程 UI 通知句柄。
-#[derive(Clone)]
+/// 跨线程 UI 通知句柄（仅封装 `HWND(isize)`，天然 `Send + Sync`）。
+#[derive(Clone, Copy)]
 pub struct ShellNotifier {
-    tx: mpsc::Sender<()>,
     hwnd: HWND,
 }
 
 impl ShellNotifier {
     /// 唤醒 UI 线程排空事件队列。
     pub fn notify(&self) {
-        let _ = self.tx.send(());
         unsafe {
             let _ = PostMessageW(self.hwnd, UI_EVENT, None, None);
         }
@@ -647,7 +658,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_CLOSE => {
             if FORCE_EXIT.load(Ordering::SeqCst) {
-                PostQuitMessage(0);
+                if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
+                    QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                    PostMessageW(hwnd, UI_EVENT, None, None);
+                } else {
+                    PostQuitMessage(0);
+                }
             } else if CLOSE_GUARD.load(Ordering::SeqCst) {
                 // 客户端安全锁定中：不隐藏/退出，唤醒 App 去弹解锁框
                 CLOSE_BLOCKED.store(true, Ordering::SeqCst);
@@ -657,12 +673,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let _ = ShowWindow(hwnd, SW_HIDE);
             } else {
                 FORCE_EXIT.store(true, Ordering::SeqCst);
-                PostQuitMessage(0);
+                if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
+                    QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                    PostMessageW(hwnd, UI_EVENT, None, None);
+                } else {
+                    PostQuitMessage(0);
+                }
             }
         }
         _ if msg == rc_appcore::agent_ipc::GUI_QUIT_MSG => {
             FORCE_EXIT.store(true, Ordering::SeqCst);
-            PostQuitMessage(0);
+            if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
+                QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                PostMessageW(hwnd, UI_EVENT, None, None);
+            } else {
+                PostQuitMessage(0);
+            }
         }
         _ => return DefWindowProcW(hwnd, msg, w, l),
     }

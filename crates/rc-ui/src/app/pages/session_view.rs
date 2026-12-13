@@ -309,9 +309,13 @@ impl App {
                     )
                 },
             )?;
+        let notifier = self.events.notifier;
+        ui_handle
+            .state()
+            .set_ui_waker(Some(std::sync::Arc::new(move || notifier.notify())));
+        ui_handle.state().clear_pending_retarget();
         self.session_panel_raw = Some(ui_handle.chain_raw());
         self.ui_panel_surface = Some(ui_handle);
-        rc_render_win::active_render_control().clear_pending_retarget();
         self.sync_pointer_context();
         Ok(surface)
     }
@@ -325,57 +329,68 @@ impl App {
     /// 全屏切换后同步顶栏显隐、沉浸窗口与舞台交换链尺寸。
     pub(crate) fn sync_fullscreen_chrome(&mut self) {
         let use_immersive = rc_appcore::perf_flags::PerfFlags::from_env().immersive_hwnd
-            && self.session_panel_raw.is_some();
+            && self.session_panel_raw.is_some()
+            && !self.is_immersive_blocked_by_stuck_retire();
         if use_immersive {
+            if self.defer_fullscreen_if_retiring(self.fullscreen) {
+                return;
+            }
             if self.fullscreen {
-                if self.immersive_window.is_none() {
-                    if let Some(host_hwnd) = self.session_host.as_ref().map(|h| h.hwnd()) {
-                        match crate::ui::immersive_window::ImmersiveWindow::open_on_monitor(
-                            host_hwnd,
-                        ) {
-                            Ok(imm) => {
-                                self.release_pressed_input();
-                                self.stage_sync
-                                    .switch_target(rc_render_win::panel::RenderTargetKind::Hwnd);
-                                let (w, h) = imm.physical_size();
-                                let hwnd_raw = imm.hwnd_raw();
-                                self.immersive_window = Some(imm);
-                                let ctrl = rc_render_win::active_render_control();
+                if self.immersive_window.is_some() {
+                    return;
+                }
+                if let Some(host_hwnd) = self.session_host.as_ref().map(|h| h.hwnd()) {
+                    let target_gen = self.begin_immersive_target_gen();
+                    match crate::ui::immersive_window::ImmersiveWindow::open_on_monitor(
+                        host_hwnd, target_gen,
+                    ) {
+                        Ok(imm) => {
+                            self.release_pressed_input();
+                            let (w, h) = imm.physical_size();
+                            let hwnd_raw = imm.hwnd_raw();
+                            self.immersive_window = Some(imm);
+                            self.sync_immersive_exit_guard();
+                            if let Some(ui_handle) = self.ui_panel_surface.as_ref() {
+                                let state = ui_handle.state();
+                                let ctrl = state.control();
                                 ctrl.hud().set_visible(true);
                                 ctrl.hud().set_show_perf_bar(true);
                                 ctrl.hud().show_exit_hint(std::time::Duration::from_secs(4));
                                 self.sync_immersive_hud();
-                                ctrl.request_retarget(rc_render_win::SurfaceTarget::Hwnd {
+                                state.request_retarget(rc_render_win::SurfaceTarget::Hwnd {
                                     hwnd: hwnd_raw,
                                     width: w,
                                     height: h,
+                                    target_gen,
                                 });
-                                crate::ui::title_drag::cancel_for_hwnd(host_hwnd.0);
-                                unsafe {
-                                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                                        host_hwnd,
-                                        windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                                    );
-                                }
-                                self.sync_stage_rect();
-                                return;
                             }
-                            Err(err) => {
-                                tracing::warn!("[ui] 创建沉浸全屏窗口失败，回退窗口全屏：{err}");
+                            crate::ui::title_drag::cancel_for_hwnd(host_hwnd.0);
+                            unsafe {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                                    host_hwnd,
+                                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                                );
                             }
+                            self.sync_stage_rect();
+                            return;
+                        }
+                        Err(err) => {
+                            self.stage_sync
+                                .switch_target(rc_render_win::panel::RenderTargetKind::Panel);
+                            tracing::warn!("[ui] 创建沉浸全屏窗口失败，回退窗口全屏：{err}");
                         }
                     }
                 }
-            } else {
+            } else if self.immersive_window.is_some() {
                 self.leave_immersive_fullscreen();
                 return;
             }
         }
 
         if let Some(host) = self.session_host.as_ref() {
-            // 非沉浸路径沿用原窗口去边框铺满行为。
+            // 非沉浸路径使用幂等 set_fullscreen，避免状态失步或独立全屏回退后无法退出。
             crate::ui::title_drag::cancel_for_hwnd(host.hwnd().0);
-            let actual = host.toggle_fullscreen();
+            let actual = host.set_fullscreen(self.fullscreen);
             self.fullscreen = actual;
         }
         let _ = self.set_visible("SessionTopBar", !self.fullscreen);
@@ -396,19 +411,9 @@ impl App {
 
     pub(crate) fn leave_immersive_fullscreen(&mut self) {
         self.release_pressed_input();
-        if let Some(imm) = self.immersive_window.take() {
-            imm.close();
-        }
         self.stage_sync
             .switch_target(rc_render_win::panel::RenderTargetKind::Panel);
-        if let Some(ui_handle) = self.ui_panel_surface.as_ref() {
-            let _ = ui_handle.state().redrive_pending_rebind();
-        }
-        let ctrl = rc_render_win::active_render_control();
-        ctrl.hud().set_visible(false);
-        if let Some(raw) = self.session_panel_raw {
-            ctrl.request_retarget(rc_render_win::SurfaceTarget::Panel(raw));
-        }
+        self.start_retiring_active_immersive(true);
         if let Some(host) = self.session_host.as_ref() {
             host.show();
         }
@@ -417,6 +422,20 @@ impl App {
         self.fullscreen_exit_hide_until = None;
         let _ = self.set_visible("SessionExitFullscreenBtn", false);
         self.sync_stage_rect();
+        // 静屏退出兜底：若刚恢复宿主窗口时面板尚未排版出有效几何，仍用现存实际缓冲尺寸唤醒渲染端消费 Panel 切回
+        if self.retiring_immersive.is_some() {
+            if let (Some(active), Some(ui_handle)) =
+                (self.session.as_ref(), self.ui_panel_surface.as_ref())
+            {
+                let (w, h) = ui_handle.state().actual_buffer_size();
+                if w > 0 && h > 0 && !active.tools_only && active.handle.is_running() {
+                    active.handle.send(SessionCommand::StageRect {
+                        width: w,
+                        height: h,
+                    });
+                }
+            }
+        }
         self.focus_stage_keyboard();
     }
 
@@ -424,7 +443,9 @@ impl App {
         if self.immersive_window.is_none() {
             return;
         }
-        let ctrl = rc_render_win::active_render_control();
+        let Some(ctrl) = self.current_panel_render_control() else {
+            return;
+        };
         let hud = ctrl.hud();
         let model = sess::build_network_popover_model(
             &self.session_view,
@@ -497,9 +518,10 @@ impl App {
                     } else {
                         "已解除相对鼠标锁定"
                     };
-                    rc_render_win::active_render_control()
-                        .hud()
-                        .show_toast(msg, std::time::Duration::from_secs(3));
+                    if let Some(ctrl) = self.current_panel_render_control() {
+                        ctrl.hud()
+                            .show_toast(msg, std::time::Duration::from_secs(3));
+                    }
                 }
                 ImmersiveEvent::FocusLost => {
                     self.release_pressed_input();
@@ -736,17 +758,19 @@ impl App {
         if let Some(mut subs) = self.panel_pointer_subs.take() {
             subs.revoke();
         }
-        if let Some(imm) = self.immersive_window.take() {
-            imm.close();
-        }
-        if self.ui_panel_surface.take().is_some() {
+        // 先发起独立全屏两阶段退役（停止输入、隐藏并由 `retiring_immersive` 跟踪交换链释放，§5.4.3）
+        self.start_retiring_active_immersive(false);
+        if let Some(ui_handle) = self.ui_panel_surface.take() {
+            ui_handle.state().control().hud().set_visible(false);
+            ui_handle.state().clear_pending_retarget();
+            // 若没有正在退役中的全屏窗口依赖该 surface_state 的唤醒器，则清除唤醒器
+            if self.retiring_immersive.is_none() {
+                ui_handle.state().set_ui_waker(None);
+            }
             if let Some(panel) = self.find_opt::<SwapChainPanel>("SessionPanel") {
                 crate::media::graphics::unbind_panel_swapchain(&panel);
             }
         }
-        let ctrl = rc_render_win::active_render_control();
-        ctrl.hud().set_visible(false);
-        ctrl.clear_pending_retarget();
         self.session_panel_raw = None;
         self.stage_sync.detach_window();
         self.sync_pointer_context();
@@ -767,6 +791,8 @@ impl App {
         }
         self.stage_sync.clear_session();
         self.sync_pointer_context();
+        // 消息循环已结束：不等待消息/渲染锁/定时器，幂等收尾独立全屏窗口后再关闭会话宿主（§5.4.3）
+        self.finalize_immersive_after_pump_exit();
         self.close_session_windows();
         // 先撤掉系统网络变化监听：它的回调还挂着往事件通道发消息，得赶在界面框架收尾之前
         self.net_monitor.take();
@@ -1031,6 +1057,10 @@ impl App {
             prev_cancel.store(true, Ordering::Relaxed);
         }
         self.release_pressed_input();
+        if self.immersive_window.is_some() {
+            self.fullscreen = false;
+            self.leave_immersive_fullscreen();
+        }
         if let Some(prev) = self.session.take() {
             sess::disconnect(&prev.handle);
         }
@@ -1266,6 +1296,8 @@ impl App {
         }
         self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
         let lock_on_exit = apply_lock_on_exit && self.prefs.lock().unwrap().lock_on_exit;
+        // §5.4.3：关会话时先启动独立全屏两阶段退役再断开会话，确保渲染器析构回执能由 retiring_immersive 接住
+        self.start_retiring_active_immersive(false);
         if let Some(active) = self.session.take() {
             // 仅观看的会话没有控制权，不锁定远端屏幕（与 macOS 一致）
             if lock_on_exit && !active.watch_only {

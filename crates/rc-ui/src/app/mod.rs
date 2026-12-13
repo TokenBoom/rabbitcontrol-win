@@ -192,6 +192,10 @@ pub struct App {
     session_host: Option<crate::ui::session_window::SessionWindow>,
     /// 全屏独立顶层 HWND 沉浸窗口（绕过 XAML 合成层以触发 Independent Flip）。
     immersive_window: Option<crate::ui::immersive_window::ImmersiveWindow>,
+    /// 已停用输入与隐藏、正等待渲染端确认释放最后交换链引用的退役独立全屏窗口（§5.4）。
+    retiring_immersive: Option<session_geometry::immersive::RetiringImmersive>,
+    /// 独立全屏两阶段退役与异步退出协调器。
+    immersive_coord: session_geometry::immersive::ImmersiveCoordinator,
     /// 会话窗口面板的原始交换链 COM 指针，用于退出沉浸全屏时切回。
     session_panel_raw: Option<usize>,
     /// UI 线程持有的当前桌面会话受管表面句柄（用于重绑 `SetSwapChain` 与读取已提交几何）。
@@ -425,7 +429,7 @@ impl App {
         // 系统网络变化监听：切网后信令快重连、活跃会话快速复探（macOS v0.2.26 对齐）
         let events_for_net = Events {
             tx: tx.clone(),
-            notifier: notifier.clone(),
+            notifier,
         };
         let net_monitor = rc_win32core::net_monitor::NetworkChangeMonitor::spawn(move || {
             events_for_net.send(Event::NetworkChanged);
@@ -519,6 +523,8 @@ impl App {
             session_preempted: false,
             session_host: None,
             immersive_window: None,
+            retiring_immersive: None,
+            immersive_coord: session_geometry::immersive::ImmersiveCoordinator::default(),
             session_panel_raw: None,
             ui_panel_surface: None,
             stage_sync,
@@ -1360,7 +1366,10 @@ impl App {
         if crate::ui::shell::take_close_blocked() && self.client_lock.locked {
             self.explain_lock()?;
         }
+        self.handle_pending_quit_request();
+        self.poll_immersive_retirement()?;
         self.pump_immersive_window()?;
+        self.poll_session_stage_sync();
         while let Ok(event) = self.inbox.try_recv() {
             match event {
                 // 轻量开关类操作在忙碌时也照常生效：它们的控件此刻并未禁用，拦下来只会让

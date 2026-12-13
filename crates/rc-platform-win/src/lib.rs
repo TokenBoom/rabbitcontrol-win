@@ -565,8 +565,10 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
             cursor_compositing: true,
         };
         let renderer = match preallocated {
-            Some(surface) => rc_render_win::D3d11Renderer::from_raw_panel(surface.raw_ptr(), cfg)
-                .map_err(|e| e.to_string())?,
+            Some(surface) => {
+                rc_render_win::D3d11Renderer::from_registered_panel(surface.raw_ptr(), cfg)
+                    .map_err(|e| e.to_string())?
+            }
             None => rc_render_win::D3d11Renderer::new(cfg).map_err(|e| e.to_string())?,
         };
         let layer_addr = renderer.surface_ptr();

@@ -2,6 +2,7 @@
 //!
 //! 本模块严禁把 0 尺寸钳制为 1，也严禁使用主窗口 DPI 覆盖 `SwapChainPanel` 自身合成比例。
 
+pub(crate) mod immersive;
 pub(crate) mod sync;
 
 use rc_render_win::panel::{PanelGeometry, PanelSample};

@@ -371,6 +371,23 @@ impl SessionWindow {
         }
     }
 
+    /// 查询宿主会话窗口当前是否处于原窗无边框全屏态。
+    pub fn is_fullscreen(&self) -> bool {
+        unsafe {
+            let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+            let frame_bits = WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
+            (style & frame_bits) == 0
+        }
+    }
+
+    /// 幂等设置原窗无边框全屏态（`want` 与当前一致时无操作，避免状态不同步时反向翻转）。
+    pub fn set_fullscreen(&self, want: bool) -> bool {
+        if self.is_fullscreen() == want {
+            return want;
+        }
+        self.toggle_fullscreen()
+    }
+
     /// 切换全屏（去掉边框铺满当前显示器 ↔ 还原）。返回切换后是否处于全屏。
     pub fn toggle_fullscreen(&self) -> bool {
         unsafe {

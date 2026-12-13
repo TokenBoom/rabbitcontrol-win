@@ -18,7 +18,8 @@ pub use retry::{
     STAGE_RETRY_FINAL_GRACE_MS,
 };
 pub use state::{
-    lookup_panel_surface, register_panel_surface, unregister_panel_surface, CommittedPanelSnapshot,
+    lookup_panel_surface, record_registration_missing, register_panel_surface,
+    take_registration_missing, unregister_panel_surface, CommittedPanelSnapshot,
     DesiredPanelConfig, PanelSurfaceState, RebindPhase, RecoveryStage, RenderTargetKind,
     SurfaceFailure,
 };
