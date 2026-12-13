@@ -551,7 +551,7 @@ fn finish_report(report: &mut BackendReport, opts: &SelftestOpts) {
 
 /// 解码纹理读回：经暂存纹理拷回 CPU，裁出画面区域，返回紧凑的 Y 与交错 UV。
 ///
-/// 两种来源：普通 NV12 纹理（MF / oneVPL），或 NVDEC 的 Y/UV 分平面纹理对
+/// 两种来源：普通 NV12 纹理（MF / oneVPL / AMF），或 NVDEC 的 Y/UV 分平面纹理对
 /// （`rc_d3d11::planar_uv_of(Y 指针)` 有值时，Y=R8、UV=R8G8 分别读取）。
 #[derive(Default)]
 struct Readback {

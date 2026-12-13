@@ -105,6 +105,8 @@ pub struct AMFRect {
 /// 补充 `AMF_VARIANT_TYPE`（`core/Variant.h:55-79`）。
 pub const AMF_VARIANT_DOUBLE: i32 = 3; // Variant.h:61
 pub const AMF_VARIANT_RECT: i32 = 4; // Variant.h:63
+pub const AMF_VARIANT_STRING: i32 = 10; // Variant.h:70
+pub const AMF_VARIANT_WSTRING: i32 = 11; // Variant.h:71
 pub const AMF_VARIANT_INTERFACE: i32 = 12; // Variant.h:72
 
 // ---------------------------------------------------------------------------
@@ -684,50 +686,45 @@ pub unsafe fn amf_release(obj: *mut AMFObject) {
 
 /// 调用 `AMFComponent::GetCaps`。
 /// # Safety
-/// `comp` 必须为有效 `AMFComponent*`，`out_caps` 为有效输出槽。
+/// `comp` 为有效 `AMFComponent*`，`out_caps` 为有效输出槽。
 #[inline]
 pub unsafe fn amf_comp_get_caps(comp: *mut AMFObject, out_caps: *mut *mut AMFObject) -> AMF_RESULT {
-    // SAFETY: `comp` 为 `AMFComponent*`，槽 26 为 `GetCaps`。
     let f: FnCompGetCaps = unsafe { vtbl_fn(comp, VTBL_COMP_GET_CAPS) };
     unsafe { f(comp, out_caps) }
 }
 
 /// 调用 `AMFComponent::Flush`。
 /// # Safety
-/// `comp` 必须为有效 `AMFComponent*`。
+/// `comp` 为有效 `AMFComponent*`。
 #[inline]
 pub unsafe fn amf_comp_flush(comp: *mut AMFObject) -> AMF_RESULT {
-    // SAFETY: `comp` 为 `AMFComponent*`，槽 21 为 `Flush`。
     let f: FnCompNoArg = unsafe { vtbl_fn(comp, VTBL_COMP_FLUSH) };
     unsafe { f(comp) }
 }
 
 /// 调用 `AMFComponent::Drain`。
 /// # Safety
-/// `comp` 必须为有效 `AMFComponent*`。
+/// `comp` 为有效 `AMFComponent*`。
 #[inline]
 pub unsafe fn amf_comp_drain(comp: *mut AMFObject) -> AMF_RESULT {
-    // SAFETY: `comp` 为 `AMFComponent*`，槽 20 为 `Drain`。
     let f: FnCompNoArg = unsafe { vtbl_fn(comp, VTBL_COMP_DRAIN) };
     unsafe { f(comp) }
 }
 
 /// 调用 `AMFComponent::ReInit`。
 /// # Safety
-/// `comp` 必须为有效 `AMFComponent*`。
+/// `comp` 为有效 `AMFComponent*`。
 #[inline]
 pub unsafe fn amf_comp_reinit(comp: *mut AMFObject, width: i32, height: i32) -> AMF_RESULT {
-    // SAFETY: `comp` 为 `AMFComponent*`，槽 18 为 `ReInit`。
     let f: FnCompReInit = unsafe { vtbl_fn(comp, VTBL_COMP_REINIT) };
     unsafe { f(comp, width, height) }
 }
 
 /// 调用 `AMFComponent::Terminate`。
 /// # Safety
-/// `comp` 必须为有效 `AMFComponent*`。
+/// `comp` 为有效 `AMFComponent*`。
 #[inline]
 pub unsafe fn amf_comp_terminate(comp: *mut AMFObject) -> AMF_RESULT {
-    // SAFETY: `comp` 为 `AMFComponent*`，槽 19 为 `Terminate`。
     let f: FnCompNoArg = unsafe { vtbl_fn(comp, VTBL_COMP_TERMINATE) };
     unsafe { f(comp) }
 }
@@ -794,6 +791,7 @@ const _: () = {
     assert_vtbl_slots!(AMFContextVtblLayout, 55,
         terminate => VTBL_CONTEXT_TERMINATE, init_dx11 => VTBL_CONTEXT_INIT_DX11,
         get_dx11_device => VTBL_CONTEXT_GET_DX11_DEVICE,
+        lock_dx11 => VTBL_CONTEXT_LOCK_DX11, unlock_dx11 => VTBL_CONTEXT_UNLOCK_DX11,
         alloc_buffer => VTBL_CONTEXT_ALLOC_BUFFER, alloc_surface => VTBL_CONTEXT_ALLOC_SURFACE,
         create_surface_from_dx11_native => VTBL_CONTEXT_CREATE_SURFACE_FROM_DX11_NATIVE);
 };

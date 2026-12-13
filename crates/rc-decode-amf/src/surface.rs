@@ -10,7 +10,8 @@
 //!    `ID3D11Texture2D::from_raw_borrowed` 借用，绝不接管 COM 所有权；
 //! 4. 解码器默认使用 `Texture2DArray` DPB 池（`AMF_VIDEO_DECODER_SURFACE_COPY = false`），当前帧所在
 //!    slice 经 `AMFSurface::GetProperty(L"TextureArrayIndex", &var)` 读取（见 `SwapChainDXGIDecode.cpp:388-390`）；
-//!    属性缺失时默认 slice 0，任何越界（`slice >= desc.ArraySize`）立即报错拒绝；
+//!    仅单张纹理（`ArraySize == 1`）允许缺省为 slice 0，`ArraySize > 1` 缺失该属性或越界一律 fail-fast
+//!    上报 `Fatal(Unsupported)` 让工厂降级 MF；
 //! 5. 拷贝时通过 `AMFContext::LockDX11()` / `UnlockDX11()`（对齐官方 `AMFContext::AMFDX11Locker`）保护共享
 //!    `ID3D11DeviceContext`，并以 `D3D11_BOX`（来自 `AMFPlane::GetOffsetX/Y/Width/Height`，对齐
 //!    `VideoPresenterDX11.cpp:210-240`）执行 `CopySubresourceRegion`，兼容任意非零偏移与子资源 slice。
@@ -29,7 +30,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
 use crate::abi_dec::*;
 use crate::error::{is_device_fatal_code, status_name, AmfDecError};
-use crate::loader::{AmfContextGuard, AmfPtr};
+use crate::loader::{self, AmfContextGuard, AmfPtr};
 use crate::state_machine::{resolve_subresource, visible_crop_box};
 
 /// 表面提取与拷环错误分级。
@@ -141,8 +142,10 @@ pub(crate) fn copy_output_to_ring(
         ));
     }
 
+    // 纹理数组缺 `TextureArrayIndex` 或子资源越界一律 fail-fast（Fatal/Unsupported），
+    // 让上层明确降级 MF，避免在错误 slice 上反复 `NeedKeyframe` 死循环。
     let subresource = resolve_subresource(raw_array_index, desc.ArraySize, desc.MipLevels)
-        .map_err(CopySurfaceError::Stream)?;
+        .map_err(|msg| CopySurfaceError::Fatal(AmfDecError::Unsupported(msg).into()))?;
     let crop = visible_crop_box(
         offset_x,
         offset_y,
@@ -196,8 +199,11 @@ pub(crate) fn copy_output_to_ring(
         );
     }
 
-    // 显式立即解锁并释放 AMF 表面与数据对象，绝不跨越本帧持有解码池表面。
+    // 显式立即解锁并释放全部 COM 资源借用/转换引用，再释放 AMF 表面与数据对象，
+    // 确保归还 `AMFSurface` 至解码池时不再持有任何额外 COM 引用。
     drop(dx_lock);
+    drop(src_res);
+    drop(dst_res);
     drop(surface);
     drop(data);
 
@@ -233,20 +239,6 @@ fn query_surface(data: &AmfPtr) -> Result<AmfPtr, CopySurfaceError> {
 }
 
 fn read_texture_array_index(surface: &AmfPtr) -> Option<i64> {
-    let mut var = AMFVariantStruct::default();
-    // SAFETY: `surface.as_raw()` 为有效 `AMFSurface*`（继承 `AMFPropertyStorage`，槽 4 为 `GetProperty`）；
-    // `AMF_SURFACE_TEXTURE_ARRAY_INDEX_W` 为静态 NUL 结尾 UTF-16 串。
-    let st = unsafe {
-        let get_prop: FnGetProperty = vtbl_fn(surface.as_raw(), VTBL_PROP_GET_PROPERTY);
-        get_prop(
-            surface.as_raw(),
-            AMF_SURFACE_TEXTURE_ARRAY_INDEX_W.as_ptr(),
-            &mut var,
-        )
-    };
-    if st == AMF_OK {
-        var.as_i64()
-    } else {
-        None
-    }
+    // SAFETY: `surface.as_raw()` 为有效 `AMFSurface*`（继承 `AMFPropertyStorage`），内部读完即清理 Variant。
+    unsafe { loader::get_i64_property(surface.as_raw(), AMF_SURFACE_TEXTURE_ARRAY_INDEX_W) }
 }

@@ -274,18 +274,10 @@ mod win {
             (va, fmts, mems)
         };
 
-        // 可选读取硬件解码实例数（`AMFCaps` 继承 `AMFPropertyStorage`，槽 4 为 `GetProperty`）。
-        // SAFETY: `caps.as_raw()` 为有效 `AMFCaps*`；属性名静态 NUL 结尾；`var` 为有效输出槽。
+        // 可选读取硬件解码实例数（经 `loader::get_i64_property` 读完即清理 Variant 防泄漏）。
+        // SAFETY: `caps.as_raw()` 为有效 `AMFCaps*`（继承 `AMFPropertyStorage`）。
         let num_hw_instances = unsafe {
-            let get_prop: FnGetProperty = vtbl_fn(caps.as_raw(), VTBL_PROP_GET_PROPERTY);
-            let mut var = AMFVariantStruct::default();
-            (get_prop(
-                caps.as_raw(),
-                AMF_VIDEO_DECODER_CAP_NUM_OF_HW_INSTANCES_W.as_ptr(),
-                &mut var,
-            ) == AMF_OK)
-                .then(|| var.as_i64())
-                .flatten()
+            loader::get_i64_property(caps.as_raw(), AMF_VIDEO_DECODER_CAP_NUM_OF_HW_INSTANCES_W)
         };
 
         RawAmfOutputCaps {

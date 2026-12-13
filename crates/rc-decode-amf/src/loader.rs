@@ -198,11 +198,12 @@ impl AmfDecLib {
         })
     }
 
-    /// 调用 `AMFFactory::CreateComponent`，返回无借用生命周期的组件 RAII 守卫（供结构体同时持有
-    /// `comp` 与 `ctx` 时使用）。
+    /// 调用 `AMFFactory::CreateComponent`，返回无借用生命周期的组件 RAII 守卫（仅 crate 内部使用，
+    /// 供 `AmfDecoder` 与 [`AmfContextGuard`] 共存）。
     ///
-    /// 调用方**必须**保证在释放 `ctx`（`AmfContextGuard`）之前先 Drop 返回的 [`AmfOwnedComponent`]。
-    pub fn create_decoder_component_owned(
+    /// 内部不变量：持有者**必须**保证在所属 [`AmfContextGuard`] Drop 之前先 Drop 返回的
+    /// [`AmfOwnedComponent`]（`AmfDecoder` 通过字段顺序与显式 `Drop` 双重锁定），严禁向 crate 外部公开。
+    pub(crate) fn create_decoder_component_owned(
         &self,
         ctx: &AmfContextGuard,
         codec: Codec,
@@ -408,23 +409,84 @@ impl Drop for AmfComponentGuard<'_> {
     }
 }
 
-/// 无借用生命周期参数的 `AMFComponent` RAII 守卫（用于解码器结构体与 [`AmfContextGuard`] 共存）。
+/// 无借用生命周期参数的 `AMFComponent` RAII 守卫（仅 crate 内部使用，供 `AmfDecoder` 与
+/// [`AmfContextGuard`] 共存；不向外部公开，避免安全 Rust 代码反序 Drop 触发 UB）。
 ///
 /// 持有者必须保证在所属 [`AmfContextGuard`] Drop 之前释放本守卫；Drop 时依次调用
 /// `Terminate()` 与 `Release()`（对齐官方 `SimpleDecoder.cpp:252-257`）。
-pub struct AmfOwnedComponent {
+pub(crate) struct AmfOwnedComponent {
     raw: *mut AMFObject,
 }
 
-impl AmfOwnedComponent {
-    /// 原始 `AMFComponent*`。
-    #[inline]
-    pub fn as_raw(&self) -> *mut AMFObject {
-        self.raw
+/// 清理 `AMFPropertyStorage::GetProperty` 写回的 `AMFVariantStruct`：
+/// 若运行时返回了 `AMF_VARIANT_INTERFACE`，立刻调用 `AMFInterface::Release()` 防引用计数泄漏，
+/// 并归零 `var` 避免悬空指针；若意外遇到堆分配字符串类型则记录 debug 日志。
+///
+/// # Safety
+/// `var` 必须是由 AMF `GetProperty` 刚填充且尚未清理过的有效 `AMFVariantStruct`。
+pub(crate) unsafe fn clear_variant(var: &mut AMFVariantStruct) {
+    if var.var_type == AMF_VARIANT_INTERFACE {
+        let ptr =
+            usize::from_le_bytes(var.payload[0..8].try_into().unwrap_or([0; 8])) as *mut AMFObject;
+        // SAFETY: `AMF_VARIANT_INTERFACE` 载荷为 AMF 增引用后的 `AMFInterface*`。
+        unsafe { amf_release(ptr) };
+    } else if matches!(var.var_type, AMF_VARIANT_STRING | AMF_VARIANT_WSTRING) {
+        tracing::debug!(
+            var_type = var.var_type,
+            "AMF GetProperty 返回了非预期的字符串 Variant（无法跨 DLL 释放 CRT 堆）"
+        );
     }
+    *var = AMFVariantStruct::default();
+}
 
+/// 从任意 `AMFPropertyStorage` 派生对象读取 `i64` 属性，并在返回前清理 `AMFVariantStruct` 防泄漏。
+///
+/// # Safety
+/// `obj` 必须为有效的 `AMFPropertyStorage` 派生对象指针；`name_w` 为静态 NUL 结尾 UTF-16 串。
+pub(crate) unsafe fn get_i64_property(obj: *mut AMFObject, name_w: &'static [u16]) -> Option<i64> {
+    let mut var = AMFVariantStruct::default();
+    // SAFETY: `obj` 有效，槽 4 为 `GetProperty`，`var` 为有效输出槽。
+    let st = unsafe {
+        let f: FnGetProperty = vtbl_fn(obj, VTBL_PROP_GET_PROPERTY);
+        f(obj, name_w.as_ptr(), &mut var)
+    };
+    let val = if st == AMF_OK { var.as_i64() } else { None };
+    // SAFETY: `var` 刚由 `GetProperty` 写入（若失败仍为 `AMF_VARIANT_EMPTY` 无操作）。
+    unsafe { clear_variant(&mut var) };
+    val
+}
+
+/// 从任意 `AMFPropertyStorage` 派生对象读取 `AMFSize` 属性，并在返回前清理 `AMFVariantStruct` 防泄漏。
+///
+/// # Safety
+/// `obj` 必须为有效的 `AMFPropertyStorage` 派生对象指针；`name_w` 为静态 NUL 结尾 UTF-16 串。
+pub(crate) unsafe fn get_size_property(
+    obj: *mut AMFObject,
+    name_w: &'static [u16],
+) -> Option<AMFSize> {
+    let mut var = AMFVariantStruct::default();
+    // SAFETY: `obj` 有效，槽 4 为 `GetProperty`，`var` 为有效输出槽。
+    let st = unsafe {
+        let f: FnGetProperty = vtbl_fn(obj, VTBL_PROP_GET_PROPERTY);
+        f(obj, name_w.as_ptr(), &mut var)
+    };
+    let val = if st == AMF_OK {
+        variant_as_size(&var)
+    } else {
+        None
+    };
+    // SAFETY: `var` 刚由 `GetProperty` 写入（若失败仍为 `AMF_VARIANT_EMPTY` 无操作）。
+    unsafe { clear_variant(&mut var) };
+    val
+}
+
+impl AmfOwnedComponent {
     /// 设置组件属性（`AMFPropertyStorage::SetProperty`）。
-    pub fn set_property(&self, name_w: &'static [u16], value: AMFVariantStruct) -> AMF_RESULT {
+    pub(crate) fn set_property(
+        &self,
+        name_w: &'static [u16],
+        value: AMFVariantStruct,
+    ) -> AMF_RESULT {
         // SAFETY: `self.raw` 为有效 `AMFComponent*`（继承 `AMFPropertyStorage`），`name_w` 静态 NUL 结尾。
         unsafe {
             let f: FnSetProperty = vtbl_fn(self.raw, VTBL_PROP_SET_PROPERTY);
@@ -432,19 +494,60 @@ impl AmfOwnedComponent {
         }
     }
 
-    /// 读取组件属性（`AMFPropertyStorage::GetProperty`）。
-    pub fn get_property(&self, name_w: &'static [u16]) -> Result<AMFVariantStruct, AMF_RESULT> {
-        let mut var = AMFVariantStruct::default();
-        // SAFETY: `self.raw` 有效，`name_w` 静态 NUL 结尾，`var` 为有效输出槽。
-        let st = unsafe {
-            let f: FnGetProperty = vtbl_fn(self.raw, VTBL_PROP_GET_PROPERTY);
-            f(self.raw, name_w.as_ptr(), &mut var)
-        };
-        if st == AMF_OK {
-            Ok(var)
-        } else {
-            Err(st)
+    /// 读取组件 `AMFSize` 属性（内部自动清理 `AMFVariantStruct`，不暴露易泄漏裸 Variant）。
+    pub(crate) fn get_size_property(&self, name_w: &'static [u16]) -> Option<AMFSize> {
+        // SAFETY: `self.raw` 为有效 `AMFComponent*`（继承 `AMFPropertyStorage`）。
+        unsafe { get_size_property(self.raw, name_w) }
+    }
+
+    /// 在 `AMFComponent::Init` 之前配置低延迟重排、best-effort `LowLatencyDecode` 与解码序时间戳属性。
+    pub(crate) fn apply_decoder_properties(
+        &self,
+        tuning: crate::diag::AmfTuning,
+    ) -> Result<(), AmfDecError> {
+        let st_reorder = self.set_property(
+            AMF_VIDEO_DECODER_REORDER_MODE_W,
+            AMFVariantStruct::from_i64(tuning.reorder_mode()),
+        );
+        if st_reorder != AMF_OK {
+            if crate::error::is_device_fatal_code(st_reorder) {
+                return Err(AmfDecError::Amf {
+                    call: "SetProperty(ReorderMode)",
+                    code: st_reorder,
+                });
+            }
+            tracing::debug!(
+                code = st_reorder,
+                name = status_name(st_reorder),
+                "AMF：设置 AMF_VIDEO_DECODER_REORDER_MODE 返回非 OK，继续初始化"
+            );
         }
+
+        // `LowLatencyDecode`（`VideoDecoderUVD.h:114`）：部分旧驱动或非 H.264 组件可能返回
+        // `AMF_NOT_FOUND` / `AMF_NOT_SUPPORTED`，best-effort 记 debug 日志不致命。
+        let st_ll = self.set_property(
+            AMF_VIDEO_DECODER_LOW_LATENCY_W,
+            AMFVariantStruct::from_bool(tuning.low_latency),
+        );
+        if st_ll != AMF_OK {
+            if crate::error::is_device_fatal_code(st_ll) {
+                return Err(AmfDecError::Amf {
+                    call: "SetProperty(LowLatencyDecode)",
+                    code: st_ll,
+                });
+            }
+            tracing::debug!(
+                code = st_ll,
+                name = status_name(st_ll),
+                "AMF：LowLatencyDecode 属性未生效（部分驱动/编码不支持），忽略"
+            );
+        }
+
+        let st_ts = self.set_property(
+            AMF_TIMESTAMP_MODE_W,
+            AMFVariantStruct::from_i64(AMF_TS_DECODE),
+        );
+        check("SetProperty(TimestampMode)", st_ts)
     }
 
     /// 调用 `AMFComponent::Init(format, width, height)`。

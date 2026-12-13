@@ -31,6 +31,7 @@ fn submit_ok_res_updated_and_need_more_input() {
 
 #[test]
 fn submit_input_full_and_no_free_surfaces_are_bounded_by_count_and_time() {
+    assert_eq!(MAX_SUBMIT_RETRIES, 250_000);
     let mut s = AmfLoopState::new(false);
     for i in 0..MAX_SUBMIT_RETRIES {
         let code = if i % 2 == 0 {
@@ -89,6 +90,7 @@ fn submit_repeat_submits_null_and_is_bounded() {
 
 #[test]
 fn query_repeat_is_bounded_by_count_and_wall_clock_and_distinguishes_need_more_input() {
+    assert_eq!(MAX_QUERY_RETRIES, 500_000);
     let mut s = AmfLoopState::new(false);
     for _ in 0..MAX_QUERY_RETRIES {
         assert_eq!(
@@ -407,10 +409,13 @@ fn visible_crop_box_handles_offsets_clamping_and_even_alignment() {
 
 #[test]
 fn resolve_subresource_validates_array_bounds_and_mip_levels() {
-    assert_eq!(resolve_subresource(None, 1, 1).unwrap(), 0);
-    assert_eq!(resolve_subresource(None, 16, 1).unwrap(), 0);
-    assert_eq!(resolve_subresource(Some(5), 16, 1).unwrap(), 5);
-    assert_eq!(resolve_subresource(Some(3), 8, 2).unwrap(), 6);
+    // 仅单张纹理（ArraySize == 1）允许缺省 TextureArrayIndex 返回 0
+    assert_eq!(resolve_subresource(None, 1, 1), Ok(0));
+    // 纹理数组（ArraySize > 1）缺少 TextureArrayIndex 必须 fail-fast 报错
+    assert!(resolve_subresource(None, 16, 1).is_err());
+    assert!(resolve_subresource(None, 2, 1).is_err());
+    assert_eq!(resolve_subresource(Some(5), 16, 1), Ok(5));
+    assert_eq!(resolve_subresource(Some(3), 8, 2), Ok(6));
     assert!(resolve_subresource(Some(16), 16, 1).is_err());
     assert!(resolve_subresource(Some(17), 16, 1).is_err());
     assert!(resolve_subresource(Some(-1), 16, 1).is_err());
@@ -420,13 +425,18 @@ fn resolve_subresource_validates_array_bounds_and_mip_levels() {
 
 #[test]
 fn resolve_reinit_size_validates_caps_and_allows_adaptive_zero() {
-    assert_eq!(resolve_reinit_size(None, 4096, 2160).unwrap(), (0, 0));
+    assert_eq!(
+        resolve_reinit_size(None, 64, 64, 4096, 2160).unwrap(),
+        (0, 0)
+    );
     assert_eq!(
         resolve_reinit_size(
             Some(AMFSize {
                 width: 0,
                 height: 0
             }),
+            64,
+            64,
             4096,
             2160
         )
@@ -439,17 +449,60 @@ fn resolve_reinit_size_validates_caps_and_allows_adaptive_zero() {
                 width: 1280,
                 height: 720
             }),
+            64,
+            64,
             4096,
             2160
         )
         .unwrap(),
         (1280, 720)
     );
+    // 低于 min_width 或 min_height 均拒绝
+    assert!(resolve_reinit_size(
+        Some(AMFSize {
+            width: 32,
+            height: 720
+        }),
+        64,
+        64,
+        4096,
+        2160
+    )
+    .is_err());
+    assert!(resolve_reinit_size(
+        Some(AMFSize {
+            width: 1280,
+            height: 32
+        }),
+        64,
+        64,
+        4096,
+        2160
+    )
+    .is_err());
+    // min == 0 表示无下限约束，不拒收小尺寸
+    assert_eq!(
+        resolve_reinit_size(
+            Some(AMFSize {
+                width: 32,
+                height: 32
+            }),
+            0,
+            0,
+            4096,
+            2160
+        )
+        .unwrap(),
+        (32, 32)
+    );
+    // 超出 max_width / max_height 拒绝
     assert!(resolve_reinit_size(
         Some(AMFSize {
             width: 7680,
             height: 4320
         }),
+        64,
+        64,
         4096,
         2160
     )

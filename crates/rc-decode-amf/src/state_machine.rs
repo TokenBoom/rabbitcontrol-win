@@ -22,16 +22,18 @@ pub const NORMAL_FRAME_TIMEOUT: Duration = Duration::from_millis(50);
 /// 关键帧（IDR）单包同步等待的墙钟超时上限（首帧或大码量 IDR 允许略宽裕）。
 pub const IDR_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// 单包内 `AMF_INPUT_FULL` / `AMF_DECODER_NO_FREE_SURFACES` 重试次数上限（与超时双重兜底）。
-pub const MAX_SUBMIT_RETRIES: u32 = 4096;
+/// 单包内 `AMF_INPUT_FULL` / `AMF_DECODER_NO_FREE_SURFACES` 重试次数熔断保险丝
+/// （仅防单调时钟异常时无限循环；正常场景由 50 ms / 100 ms 墙钟超时裁决，避免高速 CPU 提前误超时）。
+pub const MAX_SUBMIT_RETRIES: u32 = 250_000;
 
 /// 单包内 `SubmitInput` 返回 `AMF_REPEAT`（单缓冲含多帧，需传 `NULL` 续交）的次数上限。
 ///
 /// 官方依据：`SimpleDecoder.cpp:207-210`、`AMF_Video_Decode_API.md:328`。
 pub const MAX_REPEAT_SUBMISSIONS_PER_PACKET: u32 = 8;
 
-/// 单包内 `QueryOutput` 返回 `AMF_REPEAT`（或 `AMF_OK + NULL`）的轮询重试次数上限（与超时双重兜底）。
-pub const MAX_QUERY_RETRIES: u32 = 8192;
+/// 单包内 `QueryOutput` 返回 `AMF_REPEAT`（或 `AMF_OK + NULL`）的轮询次数熔断保险丝
+/// （仅防单调时钟异常时无限循环；正常场景由 50 ms / 100 ms 墙钟超时裁决）。
+pub const MAX_QUERY_RETRIES: u32 = 500_000;
 
 /// 单包内响应 `AMF_RESOLUTION_CHANGED` 触发重建（`Flush + ReInit`）的次数上限。
 pub const MAX_RES_CHANGES_PER_PACKET: u32 = 2;
@@ -418,7 +420,8 @@ pub fn visible_crop_box(
 /// 校验并计算 `ID3D11DeviceContext::CopySubresourceRegion` 的源子资源索引
 /// （`D3D11CalcSubresource(0, slice, mip_levels) = slice * mip_levels`）。
 ///
-/// - `raw_array_index == None`（`AMFSurface` 未带 `TextureArrayIndex` 属性）默认取 `slice = 0`；
+/// - 仅在单张纹理（`array_size == 1`）时允许缺失 `TextureArrayIndex` 属性并返回 `Ok(0)`；
+/// - 当 `array_size > 1` 且 `raw_array_index == None` 时直接 fail-fast 报错（拒绝盲拷 slice 0 导致花屏/错帧）；
 /// - 负值或 `slice >= array_size` 一律报错拒绝，绝不越界拷贝。
 pub fn resolve_subresource(
     raw_array_index: Option<i64>,
@@ -431,7 +434,12 @@ pub fn resolve_subresource(
         ));
     }
     let slice = match raw_array_index {
-        None => 0u32,
+        None if array_size == 1 => 0u32,
+        None => {
+            return Err(format!(
+                "AMF 纹理数组（ArraySize={array_size}）缺少 TextureArrayIndex 属性，拒绝盲拷 slice 0"
+            ));
+        }
         Some(idx) => u32::try_from(idx)
             .map_err(|_| format!("AMF TextureArrayIndex 非法（负值或溢出）：{idx}"))?,
     };
@@ -445,12 +453,15 @@ pub fn resolve_subresource(
         .ok_or_else(|| format!("AMF 子资源索引溢出：slice={slice} mip_levels={mip_levels}"))
 }
 
-/// 计算 `AMF_RESOLUTION_CHANGED` 后的 `ReInit(w, h)` 目标尺寸并校验能力上限。
+/// 计算 `AMF_RESOLUTION_CHANGED` 后的 `ReInit(w, h)` 目标尺寸并校验硬件能力上下限。
 ///
-/// - 若组件暴露了合法正尺寸 `AMF_VIDEO_DECODER_CURRENT_SIZE`，校验不超过 `(max_width, max_height)`；
+/// - 若组件暴露了合法正尺寸 `AMF_VIDEO_DECODER_CURRENT_SIZE`，校验不超过 `(max_width, max_height)`，
+///   且当 `min_width > 0` / `min_height > 0` 时不低于最小宽高下限；
 /// - 若属性缺失或返回 `(0, 0)`，返回 `Ok((0, 0))` 由 `ReInit(0, 0)` 按后续码流自适应。
 pub fn resolve_reinit_size(
     current_size: Option<AMFSize>,
+    min_width: u32,
+    min_height: u32,
     max_width: u32,
     max_height: u32,
 ) -> Result<(i32, i32), String> {
@@ -462,9 +473,13 @@ pub fn resolve_reinit_size(
     }
     let w = sz.width as u32;
     let h = sz.height as u32;
-    if w > max_width || h > max_height {
+    if w > max_width
+        || h > max_height
+        || (min_width > 0 && w < min_width)
+        || (min_height > 0 && h < min_height)
+    {
         return Err(format!(
-            "码流新分辨率 {w}x{h} 超出 AMF 硬件解码能力上限 {max_width}x{max_height}"
+            "码流新分辨率 {w}x{h} 超出 AMF 硬件解码能力范围 {min_width}x{min_height}..={max_width}x{max_height}"
         ));
     }
     Ok((sz.width, sz.height))

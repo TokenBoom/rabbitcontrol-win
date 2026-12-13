@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use rc_d3d11::{SharedDevice, TextureRing};
 use rc_decode::{DecodeOutput, DecodedFrame, Decoder};
-use rc_decode_sync::output_queue::{Admit, OutputQueue, SyncGate, Verdict};
+use rc_decode_sync::output_queue::{Admit, OutputQueue, SyncGate, Verdict, OUTPUT_QUEUE_CAP};
 use rc_encode::Codec;
 use rc_types::{Error, FrameKind, Result, Timestamp};
 use windows::core::Interface;
@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 use crate::abi_dec::*;
 use crate::diag::{log_due, AmfCounters, AmfTuning, LogDue};
-use crate::error::{check, is_device_fatal_code, status_name, AmfDecError};
+use crate::error::{is_device_fatal_code, status_name, AmfDecError};
 use crate::loader::{self, AmfContextGuard, AmfOwnedComponent, AmfPtr};
 use crate::probe::{probe_amf_decode, AmfDecodeCaps};
 use crate::state_machine::{
@@ -58,10 +58,22 @@ enum ReinitOutcome {
 
 /// 背压抽帧结果。
 enum DrainOutcome {
-    Continue,
+    /// 成功抽出一帧并拷入输出队列。
+    GotFrame,
+    /// 当前无更多就绪输出（`AMF_REPEAT` / `AMF_NEED_MORE_INPUT` / `AMF_OK + NULL`）。
+    Empty,
     ReinitAndResubmit,
     Fatal(Error),
     Stream(String),
+}
+
+/// 无阻塞睡眠轮询的轻量自旋退避：先短批次 `spin_loop` 降低对 AMF 内部互斥锁的紧循环争抢，再让出时间片。
+#[inline]
+fn backoff_yield() {
+    for _ in 0..48 {
+        std::hint::spin_loop();
+    }
+    std::thread::yield_now();
 }
 
 /// AMD AMF 同步硬件解码器（`rc_decode::Decoder`）。
@@ -144,7 +156,7 @@ impl AmfDecoder {
 
         let tuning = AmfTuning::from_env();
         tracing::info!("AMF 调参：{tuning:?}");
-        apply_decoder_properties(&comp, tuning).map_err(Error::from)?;
+        comp.apply_decoder_properties(tuning).map_err(Error::from)?;
 
         comp.init(
             AMF_SURFACE_NV12,
@@ -266,7 +278,7 @@ impl AmfDecoder {
         let Some(comp) = self.comp.as_ref() else {
             return ReinitOutcome::Fatal(Error::Decoder("AMF 解码组件已释放".into()));
         };
-        if let Err(e) = apply_decoder_properties(comp, self.tuning) {
+        if let Err(e) = comp.apply_decoder_properties(self.tuning) {
             return if e.is_device_fatal() {
                 ReinitOutcome::Fatal(e.into())
             } else {
@@ -284,15 +296,20 @@ impl AmfDecoder {
     }
 
     /// 响应 `AMF_RESOLUTION_CHANGED`：
-    /// 1. 依 `AMF_API_Reference.md:4372` 先 `Flush()` 清空旧分辨率在途帧并清空 `OutputQueue`；
-    /// 2. 读取 `AMF_VIDEO_DECODER_CURRENT_SIZE` 校验能力上限，调用 `AMFComponent::ReInit(w, h)`；
-    /// 3. 若 `ReInit(w, h)` 失败且非设备致命错，依次尝试 `ReInit(0, 0)` 与 `Terminate + 重新设属性 + Init`
-    ///    （对齐 `core/Result.h:91` 注释），保持 `!initialized => waiting_keyframe` 不变量。
+    /// 1. 在 `Flush()` 之前优先读取 `AMF_VIDEO_DECODER_CURRENT_SIZE`（避免部分驱动 `Flush` 后清零尺寸），
+    ///    若缺失/非正则在 `Flush()` 后补读一次；
+    /// 2. 依 `AMF_API_Reference.md:4372` 先 `Flush()` 清空旧分辨率在途帧并清空 `OutputQueue`；
+    /// 3. 校验能力上下限后调用 `AMFComponent::ReInit(w, h)`，失败依次尝试 `ReInit(0, 0)` 与
+    ///    `Terminate + 重新设属性 + Init`（对齐 `core/Result.h:91`），保持 `!initialized => waiting_keyframe`。
     fn reinit_for_resolution_change(&mut self) -> ReinitOutcome {
         let Some(comp) = self.comp.as_ref() else {
             return ReinitOutcome::Fatal(Error::Decoder("AMF 解码组件已释放".into()));
         };
         let fatal = |call, code| ReinitOutcome::Fatal(AmfDecError::Amf { call, code }.into());
+
+        let pre_size = comp
+            .get_size_property(AMF_VIDEO_DECODER_CURRENT_SIZE_W)
+            .filter(|s| s.width > 0 && s.height > 0);
 
         let st_flush = comp.flush();
         if st_flush != AMF_OK && is_device_fatal_code(st_flush) {
@@ -301,15 +318,18 @@ impl AmfDecoder {
         let dropped = self.out.clear();
         self.gate.note_orphans(dropped);
 
-        let cur_size = comp
-            .get_property(AMF_VIDEO_DECODER_CURRENT_SIZE_W)
-            .ok()
-            .and_then(|v| variant_as_size(&v));
-        let (target_w, target_h) =
-            match resolve_reinit_size(cur_size, self.caps.max_width, self.caps.max_height) {
-                Ok(sz) => sz,
-                Err(msg) => return ReinitOutcome::Fatal(AmfDecError::Unsupported(msg).into()),
-            };
+        let cur_size =
+            pre_size.or_else(|| comp.get_size_property(AMF_VIDEO_DECODER_CURRENT_SIZE_W));
+        let (target_w, target_h) = match resolve_reinit_size(
+            cur_size,
+            self.caps.min_width,
+            self.caps.min_height,
+            self.caps.max_width,
+            self.caps.max_height,
+        ) {
+            Ok(sz) => sz,
+            Err(msg) => return ReinitOutcome::Fatal(AmfDecError::Unsupported(msg).into()),
+        };
 
         for (w, h, label) in [
             (target_w, target_h, "AMFComponent::ReInit"),
@@ -334,7 +354,7 @@ impl AmfDecoder {
         if st_term != AMF_OK && is_device_fatal_code(st_term) {
             return fatal("AMFComponent::Terminate", st_term);
         }
-        if let Err(e) = apply_decoder_properties(comp, self.tuning) {
+        if let Err(e) = comp.apply_decoder_properties(self.tuning) {
             return if e.is_device_fatal() {
                 ReinitOutcome::Fatal(e.into())
             } else {
@@ -401,17 +421,17 @@ impl AmfDecoder {
                     self.cnt.res_changes += 1;
                 }
                 let Some(data) = data_opt else {
-                    return DrainOutcome::Continue;
+                    return DrainOutcome::Empty;
                 };
                 match self.accept_output(data) {
-                    Ok(()) => DrainOutcome::Continue,
+                    Ok(()) => DrainOutcome::GotFrame,
                     Err(CopySurfaceError::Fatal(e)) => DrainOutcome::Fatal(e),
                     Err(CopySurfaceError::Stream(msg)) => DrainOutcome::Stream(msg),
                 }
             }
             DrainQueryDecision::NoOutputYet => {
                 drop(data_opt);
-                DrainOutcome::Continue
+                DrainOutcome::Empty
             }
             DrainQueryDecision::ReinitAndResubmit => {
                 self.cnt.res_changes += 1;
@@ -464,7 +484,7 @@ impl AmfDecoder {
         stage: &'static str,
     ) -> std::result::Result<bool, Result<DecodeOutput>> {
         match self.try_drain_one_output(loop_state) {
-            DrainOutcome::Continue => Ok(false),
+            DrainOutcome::GotFrame | DrainOutcome::Empty => Ok(false),
             DrainOutcome::ReinitAndResubmit => {
                 self.handle_reinit(stage)?;
                 Ok(true)
@@ -476,57 +496,30 @@ impl AmfDecoder {
             }
         }
     }
-}
 
-/// 在 `AMFComponent::Init` 之前配置低延迟与解码序时间戳属性。
-fn apply_decoder_properties(
-    comp: &AmfOwnedComponent,
-    tuning: AmfTuning,
-) -> std::result::Result<(), AmfDecError> {
-    let st_reorder = comp.set_property(
-        AMF_VIDEO_DECODER_REORDER_MODE_W,
-        AMFVariantStruct::from_i64(tuning.reorder_mode()),
-    );
-    if st_reorder != AMF_OK {
-        if is_device_fatal_code(st_reorder) {
-            return Err(AmfDecError::Amf {
-                call: "SetProperty(ReorderMode)",
-                code: st_reorder,
-            });
+    /// 单缓冲触发 `AMF_REPEAT`（多帧包）时，拿到首张输出后做一次有界非阻塞抽空（最多 `OUTPUT_QUEUE_CAP` 次），
+    /// 避免剩余帧滞留到下一次 `decode()` 导致错位 1 帧；后续由 `SyncGate::finish` 仅交出最新帧并计数丢弃。
+    fn drain_multi_frame_tail(
+        &mut self,
+        loop_state: &mut AmfLoopState,
+    ) -> std::result::Result<bool, Result<DecodeOutput>> {
+        for _ in 0..OUTPUT_QUEUE_CAP {
+            match self.try_drain_one_output(loop_state) {
+                DrainOutcome::GotFrame => {}
+                DrainOutcome::Empty => break,
+                DrainOutcome::ReinitAndResubmit => {
+                    self.handle_reinit("多帧尾抽空")?;
+                    return Ok(true);
+                }
+                DrainOutcome::Fatal(e) => return Err(self.fail_fatal(e)),
+                DrainOutcome::Stream(msg) => {
+                    tracing::warn!("AMF：多帧尾抽空失败，复位等待关键帧：{msg}");
+                    return Err(self.reset_and_fail_state());
+                }
+            }
         }
-        tracing::debug!(
-            code = st_reorder,
-            name = status_name(st_reorder),
-            "AMF：设置 AMF_VIDEO_DECODER_REORDER_MODE 返回非 OK，继续初始化"
-        );
+        Ok(false)
     }
-
-    // `LowLatencyDecode`（`VideoDecoderUVD.h:114`）：部分旧驱动或非 H.264 组件可能返回
-    // `AMF_NOT_FOUND` / `AMF_NOT_SUPPORTED`，best-effort 记 debug 日志不致命。
-    let st_ll = comp.set_property(
-        AMF_VIDEO_DECODER_LOW_LATENCY_W,
-        AMFVariantStruct::from_bool(tuning.low_latency),
-    );
-    if st_ll != AMF_OK {
-        if is_device_fatal_code(st_ll) {
-            return Err(AmfDecError::Amf {
-                call: "SetProperty(LowLatencyDecode)",
-                code: st_ll,
-            });
-        }
-        tracing::debug!(
-            code = st_ll,
-            name = status_name(st_ll),
-            "AMF：LowLatencyDecode 属性未生效（部分驱动/编码不支持），忽略"
-        );
-    }
-
-    let st_ts = comp.set_property(
-        AMF_TIMESTAMP_MODE_W,
-        AMFVariantStruct::from_i64(AMF_TS_DECODE),
-    );
-    check("SetProperty(TimestampMode)", st_ts)?;
-    Ok(())
 }
 
 impl Decoder for AmfDecoder {
@@ -600,7 +593,7 @@ impl Decoder for AmfDecoder {
                         self.cnt.input_full_retries += 1;
                         match self.handle_drain_step(&mut loop_state, "背压") {
                             Ok(true) => continue 'packet,
-                            Ok(false) => std::thread::yield_now(),
+                            Ok(false) => backoff_yield(),
                             Err(res) => return res,
                         }
                     }
@@ -609,7 +602,7 @@ impl Decoder for AmfDecoder {
                             Ok(true) => continue 'packet,
                             Ok(false) => {
                                 submit_null = true;
-                                std::thread::yield_now();
+                                backoff_yield();
                             }
                             Err(res) => return res,
                         }
@@ -666,7 +659,16 @@ impl Decoder for AmfDecoder {
                             return self.reset_and_fail_state();
                         };
                         match self.accept_output(out_data) {
-                            Ok(()) => break 'packet,
+                            Ok(()) => {
+                                if loop_state.repeat_submits() > 0 {
+                                    match self.drain_multi_frame_tail(&mut loop_state) {
+                                        Ok(true) => continue 'packet,
+                                        Ok(false) => {}
+                                        Err(res) => return res,
+                                    }
+                                }
+                                break 'packet;
+                            }
                             Err(CopySurfaceError::Fatal(e)) => {
                                 tracing::warn!("AMF：表面提取/拷贝致命失败：{e}");
                                 return self.fail_fatal(e);
@@ -683,7 +685,7 @@ impl Decoder for AmfDecoder {
                         }
                         self.cnt.query_repeats += 1;
                         drop(data_opt);
-                        std::thread::yield_now();
+                        backoff_yield();
                     }
                     QueryDecision::NeedMoreInput => {
                         drop(data_opt);
