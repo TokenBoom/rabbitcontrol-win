@@ -60,3 +60,27 @@
 | 5.4 `IAudioClient3` 低延迟播放 | **已实施（开关 `RC_AUDIO_LOW_LATENCY`）** | 改造成本低、不支持时无缝回退标准共享流，不改写被控端 loopback 路径 |
 | 5.2 NVENC 直连（含 RFI） | **暂缓** | 1) 实测 MF 硬件编码 `p50 = 4.2 ms` 已足够低；2) 仓库未引入 NVIDIA 官方 `nvEncodeAPI.h` 头文件且缺少多代硬件驱动矩阵；3) 参考帧失效（RFI）需先扩展 `rabbitcontrol-core` 丢包帧号反馈协议 |
 | 5.3 D3D11VA 直连解码 | **不实施** | 实测 MF 硬件解码 `p50 = 0.3 ms`、`p95 = 0.7 ms`，完全不是管线瓶颈，无需引入数千行码流解析与 DPB 管理代码 |
+
+## 6. 原厂三厂 SDK 解码器与渲染器公平 A/B 基线（2026-12-13，`feat/win-native-decoders` @ `14716bd` / 终审修齐 `49c7b44`）
+
+测试机：`tUXSwrcZU7v2eL5q`（Intel UHD Graphics `0x8086:0x4688` 主屏共享设备 + NVIDIA GeForce RTX 3080 Ti Laptop GPU `0x10de:0x2460` 副卡，经 CI 产物部署，未在测试机编译）。码流由 `NVENC` 生成（闭合 GOP，1 I + 全 P，零 B 帧）。
+
+### 6.1 2560×1440 公平 GPU 就绪耗时（`rc-cli decode-selftest --backend all --size 2560x1440 --frames 600 --resize 1280x720 --no-readback --encoder nvenc`）
+
+`gpu_ready` = 从 `decode()` 开始到 `ID3D11Query(D3D11_QUERY_EVENT)` 确认纹理在 GPU 上可读的总耗时（消除 MF 软解异步 `UpdateSubresource` 的计时偏置）。首帧与 resize 后首帧均实测创建渲染器双 SRV（NV12 与 NVDEC 分平面 `SetPrivateDataInterface` `R8_UNORM + R8G8_UNORM`）。
+
+| 编码 | 后端 | 执行设备 / 形态 | 输入/输出/丢弃 | `decode` p50 / p99 | **`gpu_ready` p50 / p99** | 顺序/尺寸/SRV 错 | resize 后产出 |
+|---|---|---|---|---|---|---|---|
+| HEVC | NVDEC | RTX 3080 Ti 硬件（诊断设备） | 900/900/0 | 3.32 / 4.49 ms | **3.57 / 4.80 ms** | 0 / 0 / 0 | 300/300 |
+| HEVC | oneVPL | Intel UHD 770 硬件（生产共享设备） | 900/900/0 | 3.21 / 4.81 ms | **4.57 / 6.67 ms** | 0 / 0 / 0 | 300/300 |
+| HEVC | MF | HEVCVideoExtension 软件 | 900/900/0 | 0.25 / 0.60 ms | 3.39 / 5.52 ms | 0 / 0 / 0 | 300/300 |
+| H.264 | NVDEC | RTX 3080 Ti 硬件（诊断设备） | 900/900/0 | 4.10 / 5.51 ms | **4.35 / 5.90 ms** | 0 / 0 / 0 | 300/300 |
+| H.264 | oneVPL | Intel UHD 770 硬件（生产共享设备） | 900/900/0 | 3.23 / 4.64 ms | **4.82 / 6.67 ms** | 0 / 0 / 0 | 300/300 |
+| H.264 | MF | Microsoft H264 MFT 软件 | 900/900/0 | 0.26 / 0.74 ms | 3.07 / 4.54 ms | 0 / 0 / 0 | 300/300 |
+| HEVC/H.264 | AMF | 非 AMD 机自动跳过 | — | — | — | 跳过（退出码 0） | — |
+
+### 6.2 1920×1080 画质与渲染器双 SRV 回归（`--frames 150 --resize 1280x720`，完整回读 + PSNR）
+
+- **HEVC（225 帧）**：NVDEC / oneVPL / MF 三后端 PSNR 逐位一致——PSNR-Y 最小/平均 **`50.31 / 59.20 dB`**，PSNR-UV 最小/平均 **`53.38 / 58.59 dB`**，首帧均立即产出，顺序/尺寸/SRV 错全 `0`，resize 恢复 `75/75`。
+- **说明**：当前默认 `RC_DECODER=auto` 维持 100% 走 MF（零退化）；显式设 `RC_DECODER=native` 按适配器厂商启用 NVDEC / oneVPL（AMF 仅在 AMD 机 opt-in），失败均自动降级 MF。
+
