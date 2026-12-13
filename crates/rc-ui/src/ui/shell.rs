@@ -2,7 +2,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc,
     },
 };
 
@@ -21,8 +21,6 @@ use windows::{
         Controls::Primitives::ButtonBase,
         FrameworkElement,
         Hosting::{DesktopWindowXamlSource, WindowsXamlManager},
-        Input::PointerEventHandler,
-        UIElement,
     },
 };
 
@@ -250,6 +248,7 @@ pub struct Shell {
     manager: WindowsXamlManager,
     window: Window,
     hwnd: HWND,
+    drag_gen: u64,
     events_tx: mpsc::Sender<()>,
 }
 
@@ -269,12 +268,14 @@ impl Shell {
             SetTimer(window.0, TIMER_ID, TIMER_PERIOD_MS, None);
         }
         let hwnd = window.0;
+        let drag_gen = crate::ui::title_drag::next_window_gen();
         Ok(Self {
             native,
             source,
             manager,
             window,
             hwnd,
+            drag_gen,
             events_tx,
         })
     }
@@ -282,7 +283,7 @@ impl Shell {
     /// `content` 是真正显示的根；`names` 是按名字找标题栏拖动区与窗口按钮的范围
     /// （显示的根可以是一个把界面根包起来的外层容器）。
     pub fn set_content(&self, content: &FrameworkElement, names: &FrameworkElement) -> Result<()> {
-        attach_caption(names, self.hwnd)?;
+        attach_caption(names, self.hwnd, self.drag_gen)?;
         self.source.SetContent(content)
     }
 
@@ -342,6 +343,7 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
+        crate::ui::title_drag::unregister_window_gen(self.window.0 .0, self.drag_gen);
         unsafe {
             KillTimer(self.window.0, TIMER_ID);
             SetWindowLongPtrW(self.window.0, GWLP_USERDATA, 0);
@@ -368,15 +370,8 @@ impl ShellNotifier {
     }
 }
 
-#[derive(Clone, Copy)]
-struct DragState {
-    start_cursor: POINT,
-    start_window: (i32, i32),
-    last_pos: (i32, i32),
-}
-
 // 使用指针捕获与屏幕坐标直移替代系统模态移动循环，避免与 XAML Island 消息泵冲突导致卡顿或失效。
-fn attach_caption(root: &FrameworkElement, hwnd: HWND) -> Result<()> {
+fn attach_caption(root: &FrameworkElement, hwnd: HWND, drag_gen: u64) -> Result<()> {
     // 登录浮层覆盖标题栏时，顶部 40px 拖动条接管拖动。
     // 缺失元素只跳过不报错——拖动是增强功能，不应阻塞启动。
     for name in ["DragRegion", "LoginDragRegion"] {
@@ -384,7 +379,7 @@ fn attach_caption(root: &FrameworkElement, hwnd: HWND) -> Result<()> {
             tracing::warn!("[attach_caption] 拖动区 {name} 不存在，跳过");
             continue;
         }
-        bind_drag_region(root, name, hwnd)?;
+        crate::ui::title_drag::bind_drag_region(root, name, hwnd, drag_gen, false)?;
     }
     // 登录态沉浸式按钮（与标题栏共用系统命令）
     for (name, command) in [("LoginMinimize", SC_MINIMIZE), ("LoginClose", SC_CLOSE)] {
@@ -410,142 +405,6 @@ fn attach_caption(root: &FrameworkElement, hwnd: HWND) -> Result<()> {
         }))?;
     }
     Ok(())
-}
-
-/// 把一个元素做成拖动区：按住左键移动窗口（指针捕获 + 屏幕坐标直移）。返回这个元素，
-/// 调用方可以再往上挂双击之类的事件。
-///
-/// 用指针捕获与屏幕坐标直移，不用系统的模态移动循环，避免与 XAML Island 消息泵冲突导致卡顿或失效。
-/// 窗口最大化着的时候，拖动超过几像素会先还原成普通窗口再跟着指针走（指针在窗口宽度上的相对位置不变），
-/// 和系统标题栏的手感一致；主窗口不能最大化，走不到这一支。
-pub(crate) fn bind_drag_region(
-    root: &FrameworkElement,
-    name: &str,
-    hwnd: HWND,
-) -> Result<UIElement> {
-    let drag: UIElement = root.FindName(name)?.cast()?;
-    let drag_state: Arc<std::sync::Mutex<Option<DragState>>> =
-        Arc::new(std::sync::Mutex::new(None));
-
-    let press_drag = drag.clone();
-    let press_state = drag_state.clone();
-    drag.PointerPressed(PointerEventHandler::new(move |_, args| {
-        if let Some(args) = args {
-            let point = args.GetCurrentPoint(None)?;
-            if point.Properties()?.IsLeftButtonPressed()? {
-                args.SetHandled(true)?;
-                let mut start_cursor = POINT::default();
-                let mut rect = RECT::default();
-                let ok = unsafe {
-                    GetCursorPos(&mut start_cursor).as_bool()
-                        && GetWindowRect(hwnd, &mut rect).as_bool()
-                };
-                if ok {
-                    let pointer = args.Pointer()?;
-                    let _ = press_drag.CapturePointer(&pointer);
-                    *press_state.lock().unwrap() = Some(DragState {
-                        start_cursor,
-                        start_window: (rect.left, rect.top),
-                        last_pos: (rect.left, rect.top),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }))?;
-
-    let move_drag = drag.clone();
-    let move_state = drag_state.clone();
-    drag.PointerMoved(PointerEventHandler::new(move |_, args| {
-        let mut guard = move_state.lock().unwrap();
-        let Some(state) = *guard else {
-            return Ok(());
-        };
-        if let Some(args) = args {
-            let point = args.GetCurrentPoint(None)?;
-            if !point.Properties()?.IsLeftButtonPressed()? {
-                *guard = None;
-                let _ = move_drag.ReleasePointerCaptures();
-                return Ok(());
-            }
-            let mut cur = POINT::default();
-            if !unsafe { GetCursorPos(&mut cur).as_bool() } {
-                return Ok(());
-            }
-            unsafe {
-                // 最大化的窗口：等指针真的挪开了再还原（单击 / 双击标题栏不该把窗口拽下来）
-                if IsZoomed(hwnd).as_bool()
-                    && (cur.x - state.start_cursor.x).abs() + (cur.y - state.start_cursor.y).abs()
-                        > 4
-                {
-                    let mut rect = RECT::default();
-                    if GetWindowRect(hwnd, &mut rect).as_bool() && rect.right > rect.left {
-                        // 指针在窗口宽度上的相对位置、离窗口顶部的距离：还原后保持不变
-                        let ratio =
-                            f64::from(cur.x - rect.left) / f64::from(rect.right - rect.left);
-                        let offset_y = cur.y - rect.top;
-                        ShowWindow(hwnd, SW_RESTORE);
-                        if GetWindowRect(hwnd, &mut rect).as_bool() {
-                            let new_x =
-                                cur.x - (f64::from(rect.right - rect.left) * ratio).round() as i32;
-                            let new_y = cur.y - offset_y;
-                            SetWindowPos(
-                                hwnd,
-                                None,
-                                new_x,
-                                new_y,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                            *guard = Some(DragState {
-                                start_cursor: cur,
-                                start_window: (new_x, new_y),
-                                last_pos: (new_x, new_y),
-                            });
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-            let new_x = state.start_window.0 + (cur.x - state.start_cursor.x);
-            let new_y = state.start_window.1 + (cur.y - state.start_cursor.y);
-            if (new_x, new_y) != state.last_pos {
-                unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        None,
-                        new_x,
-                        new_y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-                *guard = Some(DragState {
-                    last_pos: (new_x, new_y),
-                    ..state
-                });
-            }
-            args.SetHandled(true)?;
-        }
-        Ok(())
-    }))?;
-
-    let release_drag = drag.clone();
-    let release_state = drag_state.clone();
-    drag.PointerReleased(PointerEventHandler::new(move |_, _| {
-        *release_state.lock().unwrap() = None;
-        let _ = release_drag.ReleasePointerCaptures();
-        Ok(())
-    }))?;
-
-    let lost_state = drag_state;
-    drag.PointerCaptureLost(PointerEventHandler::new(move |_, _| {
-        *lost_state.lock().unwrap() = None;
-        Ok(())
-    }))?;
-    Ok(drag)
 }
 
 struct Window(HWND);
@@ -768,12 +627,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             resize_to_design(hwnd, GetDpiForWindow(hwnd));
             PostMessageW(hwnd, UI_EVENT, None, None);
         }
-        // 回到前台：记一笔并唤醒 App（它按冷却时间决定要不要刷新设备列表）
+        // 回到前台：记一笔并唤醒 App（它按冷却时间决定要不要刷新设备列表）；
+        // 失活时统一取消本窗口进行中的标题栏拖动，避免焦点切走后状态残留。
         WM_ACTIVATE => {
-            if w.0 & 0xffff != 0 {
+            if (w.0 & 0xffff) as u32 == WA_INACTIVE {
+                crate::ui::title_drag::cancel_for_hwnd(hwnd.0);
+            } else {
                 FOREGROUND_GAINED.store(true, Ordering::SeqCst);
             }
             PostMessageW(hwnd, UI_EVENT, None, None);
+        }
+        WM_DESTROY => {
+            crate::ui::title_drag::unregister_hwnd(hwnd.0);
         }
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION if w.0 != 0 => {
@@ -788,6 +653,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 CLOSE_BLOCKED.store(true, Ordering::SeqCst);
                 PostMessageW(hwnd, UI_EVENT, None, None);
             } else if CLOSE_TO_TRAY.load(Ordering::SeqCst) && crate::ensure_tray_agent_running() {
+                crate::ui::title_drag::cancel_for_hwnd(hwnd.0);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             } else {
                 FORCE_EXIT.store(true, Ordering::SeqCst);

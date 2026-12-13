@@ -257,6 +257,7 @@ impl App {
                 self.label("LocalIdText", &server_config::format_device_id(&id)),
             )?;
         }
+        crate::ui::title_drag::cancel_for_hwnd(self.hwnd.0);
         ctx("隐藏登录浮层", self.set_visible("LoginOverlay", false))?;
         ctx("显示主界面", self.set_visible("MainShell", true))?;
         ctx("记录 DPI", self.apply_scale())?;
@@ -357,6 +358,7 @@ impl App {
         let _ = self.close_modal();
         let _ = self.set_title_bar_visible(false);
         self.set_visible("MainShell", false)?;
+        crate::ui::title_drag::cancel_for_hwnd(self.hwnd.0);
         self.set_visible("LoginOverlay", true)?;
         self.set_visible("ServerSettingsView", false)?;
         self.set_visible("PasswordChangeView", false)?;

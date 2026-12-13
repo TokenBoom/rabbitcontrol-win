@@ -10,6 +10,7 @@ pub mod icons;
 pub mod immersive_window;
 pub mod session_window;
 pub mod shell;
+pub mod title_drag;
 pub mod widgets;
 
 pub use shell::{Shell, ShellNotifier, DESIGN_HEIGHT, DESIGN_WIDTH};

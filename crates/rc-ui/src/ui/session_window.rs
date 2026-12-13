@@ -105,6 +105,7 @@ fn wake_main(reason: usize) {
 /// 会话窗口宿主。
 pub struct SessionWindow {
     hwnd: HWND,
+    drag_gen: u64,
     _source: DesktopWindowXamlSource,
     /// 会话 UI 根（FindName 的第二查找根）。
     pub root: FrameworkElement,
@@ -230,8 +231,10 @@ impl SessionWindow {
             source
                 .SetContent(&root)
                 .ctx(|| "会话窗口：装载 XAML".to_string())?;
+            let drag_gen = super::title_drag::next_window_gen();
             Ok(Self {
                 hwnd,
+                drag_gen,
                 _source: source,
                 root,
             })
@@ -333,22 +336,8 @@ impl SessionWindow {
 
     /// 把界面里的一个元素当成标题栏：按住拖动、双击最大化 / 还原。
     pub fn bind_title_bar(&self, root: &FrameworkElement, name: &str) -> Result<()> {
-        let bar = crate::ui::shell::bind_drag_region(root, name, self.hwnd)?;
-        let hwnd = self.hwnd;
-        bar.DoubleTapped(windows::UI::Xaml::Input::DoubleTappedEventHandler::new(
-            move |_, _| {
-                unsafe {
-                    let command = if IsZoomed(hwnd).as_bool() {
-                        SC_RESTORE
-                    } else {
-                        SC_MAXIMIZE
-                    };
-                    PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(command as usize), None);
-                }
-                Ok(())
-            },
-        ))?;
-        Ok(())
+        let bar = super::title_drag::bind_drag_region(root, name, self.hwnd, self.drag_gen, true)?;
+        super::title_drag::bind_title_bar_double_tap(&bar, self.hwnd, self.drag_gen)
     }
 
     /// 显示并前置。
@@ -371,6 +360,7 @@ impl SessionWindow {
 
     /// 销毁窗口（会话状态清理由调用方负责）。
     pub fn close(&self) {
+        super::title_drag::unregister_window_gen(self.hwnd.0, self.drag_gen);
         unsafe {
             DestroyWindow(self.hwnd);
         }
@@ -559,6 +549,9 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             DefWindowProcW(hwnd, msg, w, l)
         }
         WM_ACTIVATE => {
+            if (w.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                super::title_drag::cancel_for_hwnd(hwnd.0);
+            }
             super::cursor::refresh();
             DefWindowProcW(hwnd, msg, w, l)
         }
@@ -572,6 +565,7 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             }
         }
         WM_DESTROY => {
+            super::title_drag::unregister_hwnd(hwnd.0);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             // 远端光标形状不再有人用：光标回系统默认，句柄全销毁
             super::cursor::reset();

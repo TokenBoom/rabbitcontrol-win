@@ -452,6 +452,7 @@ impl App {
                                     width: w,
                                     height: h,
                                 });
+                                crate::ui::title_drag::cancel_for_hwnd(host.hwnd().0);
                                 unsafe {
                                     let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
                                         host.hwnd(),
@@ -475,6 +476,7 @@ impl App {
 
         if let Some(host) = self.session_host.as_ref() {
             // 非沉浸路径沿用原窗口去边框铺满行为。
+            crate::ui::title_drag::cancel_for_hwnd(host.hwnd().0);
             let actual = host.toggle_fullscreen();
             self.fullscreen = actual;
         }

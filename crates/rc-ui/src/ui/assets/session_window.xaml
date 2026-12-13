@@ -69,8 +69,8 @@
 
   <!-- ===== 顶部状态条 = 标题栏：状态点 + 设备名 + S2安全盾 + 显示器选项卡/+虚拟屏 + 网络信号/计时器 + 工具/静音/S3控制中心/全屏/断开 + 窗口按钮 ===== -->
   <Border x:Name="SessionTopBar" Height="40" Background="{ThemeResource DarkChromeBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="0,0,0,1">
-    <Grid x:Name="SessionDragRegion" Margin="12,0,0,0">
-      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+    <Grid x:Name="SessionDragRegion" Background="Transparent">
+      <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="12,0,0,0">
         <Ellipse x:Name="SessionDot" Width="8" Height="8" Fill="{ThemeResource DarkPendingBrush}" VerticalAlignment="Center"/>
         <TextBlock x:Name="SessionStatus" Text="正在连接…" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"
                    VerticalAlignment="Center" MaxWidth="240" TextTrimming="CharacterEllipsis"/>
