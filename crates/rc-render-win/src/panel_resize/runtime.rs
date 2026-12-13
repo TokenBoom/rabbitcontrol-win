@@ -1,13 +1,4 @@
-//! 受管 XAML 面板的尺寸调整、逆矩阵应用、持有者移交、呈现确认与故障恢复驱动（S4）。
-//!
-//! # 设计约束
-//!
-//! 1. **热路径零退化**：稳定帧不重复调 `SetMatrixTransform`、不重复建 RTV、不重复向 UI 发唤醒消息。
-//! 2. **矩阵隔离**：逆矩阵 API 仅作用于 `RenderTargetKind::Panel`，绝不对独立全屏 `Hwnd` 交换链调用。
-//! 3. **失败不伪造状态**：`ResizeBuffers` 失败前绝不改写实际尺寸；失败后重查真实尺寸并尽量恢复 RTV；
-//!    `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET` 标为致命并立刻停止重试。
-//! 4. **唯一持有者与释放顺序**：同链重建渲染器时，旧实例在 `SharedDevice::lock_render()` 下释清 RTV、
-//!    等待句柄、OM 绑定与交换链引用后才归还持有权；独立 HWND 释放完最后一个交换链引用后才通知 UI 销毁。
+//! `RendererWin` 受管面板运行时、唯一持有者移交、热切换与真实 DXGI/D3D11 适配层。
 
 #![allow(unsafe_code)]
 
@@ -17,14 +8,15 @@ use std::sync::Arc;
 use rc_types::{Error, Result};
 use windows::core::Interface;
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Graphics::Dxgi::{
-    IDXGISwapChain1, IDXGISwapChain2, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_MATRIX_3X2_F,
-};
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
 
 use crate::panel::{
-    lookup_panel_surface, record_registration_missing, CommittedPanelSnapshot, InverseScaleMatrix,
-    PanelSurfaceState, RecoveryStage, RenderTargetKind, SurfaceFailure,
+    lookup_panel_surface, record_registration_missing, CommittedPanelSnapshot, DesiredPanelConfig,
+    InverseScaleMatrix, PanelSurfaceState, RecoveryStage, RenderTargetKind, SurfaceFailure,
+};
+use crate::panel_resize::{
+    apply_swapchain_matrix, is_fatal_dxgi_hresult, is_snapshot_committed, sync_panel_target,
+    CompositeOutcome, HolderStatus, PanelSyncStatus, SwapchainOps,
 };
 use crate::{
     create_backbuffer_rtv, create_hwnd_swapchain, inspect_external_swapchain, mfw,
@@ -32,261 +24,6 @@ use crate::{
 };
 
 static NEXT_RENDERER_ID: AtomicU64 = AtomicU64::new(1);
-
-/// 内部绘制提交结果：显式区分已呈现、等待句柄超时未画、以及失败（保持外部 `Renderer` 签名不变，§5.2.4）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CompositeOutcome {
-    /// 后台缓冲已实际提交 `Present` 并返回成功。
-    Presented,
-    /// 等待帧延迟句柄超时，本拍未绘制也未提交。
-    WaitTimeout,
-    /// 目标缺失或 `Present` 返回错误 HRESULT。
-    Failed(i32),
-}
-
-/// 受管面板单轮同步结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PanelSyncStatus {
-    /// 缓冲、RTV、逆矩阵与 UI 重绑均已对齐，可继续呈现或等待首帧。
-    Ready,
-    /// 已用保留帧清黑边重画并实际 `Present` 确认提交。
-    RedrawnAndCommitted,
-    /// 等待 UI 线程完成 `SetSwapChain` 重绑对齐（`buffer_epoch != bound_epoch` 或在途中）。
-    WaitingForRebind,
-    /// 静态重画遇到等待句柄超时，未提交确认，留待下一次唤醒重试。
-    WaitTimeout,
-}
-
-/// 判定 HRESULT 是否属于不可原地恢复的 DXGI 设备丢失/重置错误。
-pub(crate) fn is_fatal_dxgi_hresult(hr: i32) -> bool {
-    hr == DXGI_ERROR_DEVICE_REMOVED.0 || hr == DXGI_ERROR_DEVICE_RESET.0
-}
-
-/// 为 XAML 组合交换链应用逆缩放矩阵（仅允许对 `Panel` 目标调用，禁止用于 `Hwnd`）。
-pub(crate) fn apply_swapchain_matrix(
-    chain: &IDXGISwapChain1,
-    matrix: InverseScaleMatrix,
-) -> std::result::Result<(), i32> {
-    let sc2: IDXGISwapChain2 = chain.cast().map_err(|e| e.code().0)?;
-    let dxgi_matrix = DXGI_MATRIX_3X2_F {
-        _11: matrix.m11,
-        _12: 0.0,
-        _21: 0.0,
-        _22: matrix.m22,
-        _31: 0.0,
-        _32: 0.0,
-    };
-    unsafe { sc2.SetMatrixTransform(&dxgi_matrix) }.map_err(|e| e.code().0)
-}
-
-/// 面向 G10 故障注入测试的最小交换链操作抽象（生产路径零堆分配栈上适配，测试路径可精确注入各阶段错误）。
-pub(crate) trait SwapchainOps {
-    /// 释放后台缓冲绑定与 RTV 后调用 `ResizeBuffers`，成功返回查询到的真实物理尺寸。
-    fn resize_buffers(&mut self, width: u32, height: u32) -> std::result::Result<(u32, u32), i32>;
-    /// 查询交换链当前实际物理像素尺寸。
-    fn query_actual_size(&self) -> (u32, u32);
-    /// 将渲染器缓存尺寸同步为交换链真实尺寸（用于 `ResizeBuffers` 失败后的现实校准）。
-    fn sync_cached_size(&mut self, actual: (u32, u32));
-    /// 当前是否持有有效后台缓冲 RTV。
-    fn has_rtv(&self) -> bool;
-    /// 为当前后台缓冲创建 RTV。
-    fn create_rtv(&mut self) -> std::result::Result<(), i32>;
-    /// `Present` 非致命失败后重建 RTV（不销毁 `last_frame`）。
-    fn recover_rtv_after_present_failure(&mut self) -> std::result::Result<(), i32>;
-    /// 调用 `IDXGISwapChain2::SetMatrixTransform` 应用逆缩放矩阵。
-    fn set_matrix(&mut self, matrix: InverseScaleMatrix) -> std::result::Result<(), i32>;
-    /// 是否有可复用的最新有效视频帧。
-    fn has_last_frame(&self) -> bool;
-    /// 当前有效视频流尺寸。
-    fn video_size(&self) -> (u32, u32);
-    /// 恢复本渲染器 GPU 状态后用最新保留帧重画并显式清理黑边（`clear = true`）。
-    fn redraw_last_frame_clear(&mut self) -> CompositeOutcome;
-}
-
-/// 受管面板的核心同步状态机（可在无真实 GPU 时由外置替身全覆盖 G10 所有失败注入点）。
-pub(crate) fn sync_panel_target(
-    state: &PanelSurfaceState,
-    renderer_id: u64,
-    stream_gen: u64,
-    allow_redraw: bool,
-    ops: &mut dyn SwapchainOps,
-) -> std::result::Result<PanelSyncStatus, SurfaceFailure> {
-    if let Some(fail) = state.failure().filter(|f| f.fatal) {
-        return Err(fail);
-    }
-    let desired = state.desired();
-    let mut actual_size = ops.query_actual_size();
-    let (target_size, target_matrix) = match desired {
-        Some(d) => (d.geometry.physical_size, Some(d.geometry.matrix)),
-        None => (actual_size, None),
-    };
-
-    // 1. 仅在实际物理像素尺寸变更时调用 ResizeBuffers；UI 重绑在途时绝不并发调整
-    if target_size.0 > 0 && target_size.1 > 0 && actual_size != target_size {
-        if state.is_rebind_in_flight() {
-            return Ok(PanelSyncStatus::WaitingForRebind);
-        }
-        match ops.resize_buffers(target_size.0, target_size.1) {
-            Ok(real_size) => {
-                actual_size = real_size;
-                ops.sync_cached_size(real_size);
-                state.record_buffer_resized_deferred(real_size);
-            }
-            Err(hr) => {
-                let fatal = is_fatal_dxgi_hresult(hr);
-                let real_size = ops.query_actual_size();
-                ops.sync_cached_size(real_size);
-                let fail = SurfaceFailure {
-                    stage: if fatal {
-                        RecoveryStage::DeviceLost
-                    } else {
-                        RecoveryStage::ResizeBuffers
-                    },
-                    hresult: hr,
-                    fatal,
-                };
-                state.record_failure(fail);
-                if !fatal {
-                    let _ = ops.create_rtv();
-                }
-                return Err(fail);
-            }
-        }
-    }
-
-    // 2. 补建缺失的 RTV（如上次 ResizeBuffers 成功但建 RTV 失败，本轮仅重试该阶段）
-    if !ops.has_rtv() {
-        if let Err(hr) = ops.create_rtv() {
-            let fatal = is_fatal_dxgi_hresult(hr);
-            let fail = SurfaceFailure {
-                stage: if fatal {
-                    RecoveryStage::DeviceLost
-                } else {
-                    RecoveryStage::CreateRtv
-                },
-                hresult: hr,
-                fatal,
-            };
-            state.record_failure(fail);
-            return Err(fail);
-        }
-    }
-
-    // 3. 应用逆缩放矩阵（仅当矩阵缺失或与期望不同；同物理尺寸仅比例变化跳过 ResizeBuffers）
-    if let Some(want_m) = target_matrix {
-        let already_applied = state.applied_matrix().is_some_and(|m| m.bits_eq(want_m));
-        if !already_applied {
-            if let Err(hr) = ops.set_matrix(want_m) {
-                state.set_applied_matrix(None);
-                let fatal = is_fatal_dxgi_hresult(hr);
-                let fail = SurfaceFailure {
-                    stage: if fatal {
-                        RecoveryStage::DeviceLost
-                    } else {
-                        RecoveryStage::SetMatrix
-                    },
-                    hresult: hr,
-                    fatal,
-                };
-                state.record_failure(fail);
-                return Err(fail);
-            }
-            state.set_applied_matrix(Some(want_m));
-        }
-    }
-
-    // 4. 若仍存在未闭环的 UI SetSwapChain 重绑差额（含仅比例变化前遗留差额），先等 UI 对齐
-    if state.needs_rebind() {
-        return Ok(PanelSyncStatus::WaitingForRebind);
-    }
-
-    // 5. 静态重画与提交确认（仅当存在可复用帧、版本未提交且允许重画时执行，避免稳态冗余重画）
-    let Some(d) = desired else {
-        state.clear_recoverable_failure();
-        return Ok(PanelSyncStatus::Ready);
-    };
-    let (buf_epoch, _) = state.rebind_epochs();
-    let video = ops.video_size();
-    let already_committed = is_snapshot_committed(
-        state.committed(),
-        d,
-        renderer_id,
-        stream_gen,
-        actual_size,
-        video,
-        buf_epoch,
-    );
-    if already_committed {
-        state.clear_recoverable_failure();
-        return Ok(PanelSyncStatus::Ready);
-    }
-    if !allow_redraw || !ops.has_last_frame() || video.0 == 0 || video.1 == 0 {
-        state.clear_recoverable_failure();
-        return Ok(PanelSyncStatus::Ready);
-    }
-
-    match ops.redraw_last_frame_clear() {
-        CompositeOutcome::Presented => {
-            state.record_committed_deferred(CommittedPanelSnapshot {
-                surface_gen: state.surface_gen(),
-                window_gen: d.window_gen,
-                target_gen: d.target_gen,
-                version: d.version,
-                renderer_id,
-                target_kind: RenderTargetKind::Panel,
-                stream_gen,
-                physical_size: actual_size,
-                scale_x: d.geometry.scale_x,
-                scale_y: d.geometry.scale_y,
-                video_size: video,
-                buffer_epoch: buf_epoch,
-            });
-            Ok(PanelSyncStatus::RedrawnAndCommitted)
-        }
-        CompositeOutcome::WaitTimeout => Ok(PanelSyncStatus::WaitTimeout),
-        CompositeOutcome::Failed(hr) => {
-            let fatal = is_fatal_dxgi_hresult(hr);
-            let fail = SurfaceFailure {
-                stage: if fatal {
-                    RecoveryStage::DeviceLost
-                } else {
-                    RecoveryStage::Present
-                },
-                hresult: hr,
-                fatal,
-            };
-            state.record_failure(fail);
-            if !fatal {
-                let _ = ops.recover_rtv_after_present_failure();
-            }
-            Err(fail)
-        }
-    }
-}
-
-fn is_snapshot_committed(
-    committed: Option<CommittedPanelSnapshot>,
-    d: crate::panel::DesiredPanelConfig,
-    renderer_id: u64,
-    stream_gen: u64,
-    actual_size: (u32, u32),
-    video: (u32, u32),
-    buf_epoch: u64,
-) -> bool {
-    committed.is_some_and(|c| {
-        c.window_gen == d.window_gen
-            && c.target_gen == d.target_gen
-            && c.version == d.version
-            && c.renderer_id == renderer_id
-            && c.target_kind == RenderTargetKind::Panel
-            && c.stream_gen == stream_gen
-            && c.physical_size == actual_size
-            && c.scale_x.to_bits() == d.geometry.scale_x.to_bits()
-            && c.scale_y.to_bits() == d.geometry.scale_y.to_bits()
-            && c.video_size == video
-            && c.buffer_epoch == buf_epoch
-    })
-}
 
 /// 单个受管面板渲染器实例持有的跨线程表面协调状态。
 pub(crate) struct ManagedPanelRuntime {
@@ -521,34 +258,31 @@ impl RendererWin {
         }
     }
 
-    /// 在 `SharedDevice::lock_render()` 保护下检查当前受管实例的持有者状态：
-    /// - 返回 `Ok(true)`：本实例为当前唯一活跃持有者且已完成初始化，可访问交换链；
-    /// - 返回 `Ok(false)`：本实例已被接替（已清理）或仍在等待旧持有者释清，严禁碰交换链。
-    pub(crate) fn ensure_managed_holder_active_locked(&mut self) -> Result<bool> {
+    pub(crate) fn ensure_managed_holder_active_locked(&mut self) -> Result<HolderStatus> {
         let Some((state, holder_id, initialized)) = self
             .managed
             .as_ref()
             .map(|m| (Arc::clone(&m.state), m.holder_id, m.holder_initialized))
         else {
-            return Ok(true);
+            return Ok(HolderStatus::Active);
         };
         if state.is_superseded(holder_id) {
             self.deactivate_and_release_managed_locked();
-            return Ok(false);
+            return Ok(HolderStatus::Superseded);
         }
         if !state.is_active_holder(holder_id) {
-            return Ok(false);
+            return Ok(HolderStatus::PendingSuccessor);
         }
         if !initialized {
             self.activate_panel_holder_locked()?;
         }
-        Ok(true)
+        Ok(HolderStatus::Active)
     }
 
-    /// 受管与非受管统一热切换入口：
-    /// 调整前失败时保留原有效目标（§5.3）；从 HWND 退出时先释清旧 HWND 交换链再通知 UI（§5.4）。
     pub(crate) fn retarget_checked_locked(&mut self, target: SurfaceTarget) -> Result<()> {
-        if self.managed.is_some() && !self.ensure_managed_holder_active_locked()? {
+        if self.managed.is_some()
+            && self.ensure_managed_holder_active_locked()? != HolderStatus::Active
+        {
             if let SurfaceTarget::Hwnd { target_gen, .. } = target {
                 if let Some(m) = self.managed.as_ref() {
                     m.state.mark_hwnd_released_deferred(target_gen);
@@ -684,10 +418,16 @@ impl RendererWin {
                 m.target_kind,
             )
         }) else {
-            return Ok(PanelSyncStatus::Ready);
+            return Ok(PanelSyncStatus::Ready {
+                desired: None,
+                buf_epoch: 0,
+            });
         };
         if target_kind != RenderTargetKind::Panel {
-            return Ok(PanelSyncStatus::Ready);
+            return Ok(PanelSyncStatus::Ready {
+                desired: None,
+                buf_epoch: 0,
+            });
         }
         let mut ops = RealPanelOps { renderer: self };
         match sync_panel_target(&state, renderer_id, stream_gen, allow_redraw, &mut ops) {
@@ -746,22 +486,28 @@ impl RendererWin {
         Ok(())
     }
 
-    /// 帧实际 `Present` 成功后（仅当内容/几何/流代次变化时）向共享状态写入确认快照，避免稳态每帧唤醒 UI。
-    pub(crate) fn record_present_committed_locked(&mut self) {
+    /// 仅提交 `Present` 前已生效的 `synced_desired` 与 `synced_buf_epoch`，绝不重读并发新 `desired()`（B1）。
+    pub(crate) fn record_present_committed_locked(
+        &mut self,
+        synced_desired: Option<DesiredPanelConfig>,
+        synced_buf_epoch: u64,
+    ) {
         let Some(m) = self.managed.as_ref() else {
+            return;
+        };
+        let Some(d) = synced_desired else {
             return;
         };
         if m.target_kind != RenderTargetKind::Panel
             || self.video_size.0 == 0
             || self.video_size.1 == 0
+            || self.swap_size != d.geometry.physical_size
+            || !m
+                .state
+                .applied_matrix()
+                .is_some_and(|am| am.bits_eq(d.geometry.matrix))
+            || m.state.rebind_epochs() != (synced_buf_epoch, synced_buf_epoch)
         {
-            return;
-        }
-        let Some(d) = m.state.desired() else {
-            return;
-        };
-        let (buf_epoch, bound_epoch) = m.state.rebind_epochs();
-        if buf_epoch != bound_epoch {
             return;
         }
         if is_snapshot_committed(
@@ -771,7 +517,7 @@ impl RendererWin {
             m.stream_gen,
             self.swap_size,
             self.video_size,
-            buf_epoch,
+            synced_buf_epoch,
         ) {
             return;
         }
@@ -787,11 +533,7 @@ impl RendererWin {
             scale_x: d.geometry.scale_x,
             scale_y: d.geometry.scale_y,
             video_size: self.video_size,
-            buffer_epoch: buf_epoch,
+            buffer_epoch: synced_buf_epoch,
         });
     }
 }
-
-#[cfg(test)]
-#[path = "panel_resize_tests.rs"]
-mod tests;

@@ -153,6 +153,8 @@ struct PanelStateInner {
     buffer_epoch: u64,
     bound_epoch: u64,
     rebind_phase: RebindPhase,
+    /// 渲染端是否正在执行 `ResizeBuffers`（与 `RebindPhase::InFlight` 互斥，杜绝 TOCTOU 并发 `SetSwapChain`）。
+    resizing: bool,
     failure: Option<SurfaceFailure>,
     next_holder_id: u64,
     active_holder: Option<u64>,
@@ -203,6 +205,7 @@ impl PanelSurfaceState {
                 buffer_epoch: 1,
                 bound_epoch: 1,
                 rebind_phase: RebindPhase::Idle,
+                resizing: false,
                 failure: None,
                 next_holder_id: 0,
                 active_holder: None,
@@ -366,10 +369,35 @@ impl PanelSurfaceState {
         matches!(self.rebind_phase(), RebindPhase::InFlight { .. })
     }
 
+    /// 原子申请执行 `ResizeBuffers` 互斥权：若 UI 正在 `SetSwapChain` 或已有调整在途则拒绝（B2）。
+    pub(crate) fn try_begin_buffer_resize(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.resizing || matches!(inner.rebind_phase, RebindPhase::InFlight { .. }) {
+            return false;
+        }
+        inner.resizing = true;
+        true
+    }
+
+    /// 结束 `ResizeBuffers` 互斥权；若仍存在待重绑差额则登记延迟唤醒，让因互斥退让的 UI 立即重试重绑。
+    pub(crate) fn finish_buffer_resize_deferred(&self) {
+        let needs_wake = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.resizing = false;
+            inner.buffer_epoch != inner.bound_epoch
+        };
+        if needs_wake {
+            self.pending_wake.store(true, Ordering::Release);
+        }
+    }
+
     /// UI 线程领取待重绑的缓冲代次：从 `Pending`/`Idle` 短转换到 `InFlight { epoch }`。
-    /// 若差额已消除或同一代次已在重绑中，返回 `None`（合并通知）。
+    /// 若差额已消除、渲染端正在 `ResizeBuffers`、或同一代次已在重绑中，返回 `None`。
     pub fn begin_ui_rebind(&self) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.resizing {
+            return None;
+        }
         if inner.buffer_epoch == inner.bound_epoch {
             inner.rebind_phase = RebindPhase::Idle;
             return None;
@@ -454,16 +482,19 @@ impl PanelSurfaceState {
                 return false;
             }
             if let Some(prev) = inner.committed {
+                // 包含 renderer_id：同链重建新渲染器（R05）stream_gen 重置为 1/2 时不被旧实例高 stream_gen 永久拒收（B3）
                 let new_key = (
                     snapshot.window_gen,
                     snapshot.target_gen,
                     snapshot.version,
+                    snapshot.renderer_id,
                     snapshot.stream_gen,
                 );
                 let prev_key = (
                     prev.window_gen,
                     prev.target_gen,
                     prev.version,
+                    prev.renderer_id,
                     prev.stream_gen,
                 );
                 if new_key < prev_key {

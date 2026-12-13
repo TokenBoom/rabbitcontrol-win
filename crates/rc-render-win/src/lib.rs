@@ -921,13 +921,25 @@ impl RendererWin {
         if self.last_frame.is_none() {
             return Err(Error::InvalidFrame("还没有画面，没法叠补丁".into()));
         }
+        // §5.2.2 / B4：禁止在无效 RTV、待重绑、故障恢复中或半更新矩阵/尺寸上提交静止补丁重画
+        if self.rtv.is_none() {
+            return Ok(());
+        }
         if let Some(m) = self.managed.as_ref() {
-            if m.target_kind == panel::RenderTargetKind::Panel
-                && (m.state.needs_rebind() || m.state.failure().is_some_and(|f| f.fatal))
-            {
-                return Ok(());
+            if m.target_kind == panel::RenderTargetKind::Panel {
+                let geom_aligned = m.state.desired().is_none_or(|d| {
+                    d.geometry.physical_size == self.swap_size
+                        && m.state
+                            .applied_matrix()
+                            .is_some_and(|am| am.bits_eq(d.geometry.matrix))
+                });
+                if m.state.needs_rebind() || m.state.failure().is_some() || !geom_aligned {
+                    return Ok(());
+                }
             }
         }
+        // 隔离共享设备上下文状态，防止单应用镜像等窗口覆盖混合/光栅状态（§5.2.2）
+        self.setup_states();
         match self.redraw_with_clear(false) {
             panel_resize::CompositeOutcome::Presented
             | panel_resize::CompositeOutcome::WaitTimeout => Ok(()),
@@ -1422,7 +1434,10 @@ impl Renderer for RendererWin {
             )));
         };
         self.with_render_lock(|this| {
-            let holder_active = this.ensure_managed_holder_active_locked()?;
+            let holder = this.ensure_managed_holder_active_locked()?;
+            if holder == panel_resize::HolderStatus::Superseded {
+                return Ok(Timestamp(rc_win32core::host_time_us() as u32));
+            }
             // 只借用、不接管引用计数：纹理由解码器的纹理环持有。之前这里把指针 transmute 成
             // COM 对象再 Drop，等于每帧多 Release 一次，解码器的纹理被提前销毁。
             let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }
@@ -1459,17 +1474,21 @@ impl Renderer for RendererWin {
             }
             // 只要帧有效就立即记入 last_frame：重绑在途或等待旧持有者释清期间到达的唯一帧也不会丢失（R04/R05）
             this.last_frame = Some(LastFrame { srvs: srvs.clone() });
-            if !holder_active {
+            if holder != panel_resize::HolderStatus::Active {
                 return Ok(Timestamp(rc_win32core::host_time_us() as u32));
             }
 
             this.apply_pending_retarget();
-            if this.managed.is_some()
-                && this.sync_managed_panel_locked(false)?
-                    == panel_resize::PanelSyncStatus::WaitingForRebind
-            {
-                return Ok(Timestamp(rc_win32core::host_time_us() as u32));
-            }
+            let (synced_desired, synced_buf_epoch) = if this.managed.is_some() {
+                match this.sync_managed_panel_locked(false)? {
+                    panel_resize::PanelSyncStatus::Ready { desired, buf_epoch } => {
+                        (desired, buf_epoch)
+                    }
+                    _ => return Ok(Timestamp(rc_win32core::host_time_us() as u32)),
+                }
+            } else {
+                (None, 0)
+            };
             // 每次绘制确保混合与光栅状态未被其他窗口渲染器覆盖
             this.setup_states();
             let blank = this.blank.clone();
@@ -1497,7 +1516,7 @@ impl Renderer for RendererWin {
                             snap.submit_to_present_p99_us,
                         );
                     }
-                    this.record_present_committed_locked();
+                    this.record_present_committed_locked(synced_desired, synced_buf_epoch);
                     Ok(Timestamp(present_done_us))
                 }
                 panel_resize::CompositeOutcome::WaitTimeout => {
@@ -1539,7 +1558,7 @@ impl Renderer for RendererWin {
             return Err(Error::InvalidConfig("resize 尺寸非法".into()));
         }
         self.with_render_lock(|this| {
-            if !this.ensure_managed_holder_active_locked()? {
+            if this.ensure_managed_holder_active_locked()? != panel_resize::HolderStatus::Active {
                 return Ok(());
             }
             this.apply_pending_retarget();
@@ -1568,7 +1587,7 @@ impl Renderer for RendererWin {
             return Err(Error::InvalidFrame("还没有画面，叠不了补丁".into()));
         }
         self.with_render_lock(|this| {
-            if !this.ensure_managed_holder_active_locked()? {
+            if this.ensure_managed_holder_active_locked()? != panel_resize::HolderStatus::Active {
                 return Ok(());
             }
             this.setup_states();
@@ -1614,7 +1633,9 @@ impl Renderer for RendererWin {
 
     fn invalidate_still_tiles(&mut self, dirty_rects: &[Rect]) {
         self.with_render_lock(|this| {
-            if !this.ensure_managed_holder_active_locked().unwrap_or(false) {
+            if this.ensure_managed_holder_active_locked().ok()
+                != Some(panel_resize::HolderStatus::Active)
+            {
                 return;
             }
             let Some(layer) = this.still.as_mut().filter(|layer| layer.active) else {
@@ -1646,7 +1667,9 @@ impl Renderer for RendererWin {
 
     fn clear_still_tiles(&mut self) {
         self.with_render_lock(|this| {
-            if !this.ensure_managed_holder_active_locked().unwrap_or(false) {
+            if this.ensure_managed_holder_active_locked().ok()
+                != Some(panel_resize::HolderStatus::Active)
+            {
                 return;
             }
             let cleared = match this.still.as_mut() {

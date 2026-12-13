@@ -201,11 +201,14 @@ fn physical_resize_waits_for_ui_rebind_then_redraws_and_commits_without_extra_re
         RenderTargetKind::Panel
     );
 
-    // 稳态重复调用：零 ResizeBuffers、零 CreateRtv、零 SetMatrixTransform、零重画
-    assert_eq!(
+    // 稳态重复调用：零 ResizeBuffers、零 CreateRtv、零 SetMatrixTransform、零重画，返回精确 Ready 快照（B1）
+    assert!(matches!(
         sync_panel_target(&state2, 1, 1, true, &mut ops2).unwrap(),
-        PanelSyncStatus::Ready
-    );
+        PanelSyncStatus::Ready {
+            desired: Some(d),
+            buf_epoch: 2,
+        } if d.version == 2
+    ));
     assert_eq!(ops2.resize_calls, 1);
     assert_eq!(ops2.create_rtv_calls, 1);
     assert_eq!(ops2.matrix_calls.len(), 1);
@@ -357,4 +360,55 @@ fn unconsumed_hwnd_retarget_displacement_marks_hwnd_released() {
     assert!(!state.is_hwnd_released(10));
     state.clear_pending_retarget();
     assert!(state.is_hwnd_released(10));
+}
+
+#[test]
+fn b2_buffer_resize_and_ui_rebind_are_mutually_exclusive_and_b3_renderer_replacement_commits() {
+    let g1 = geom(800.0, 480.0, 1.25);
+    let state = PanelSurfaceState::new(0x7006, g1.physical_size, Some(g1.matrix));
+    // 推进到待重绑态：buffer_epoch=2, bound_epoch=1
+    state.record_buffer_resized(g1.physical_size);
+
+    // B2：渲染端占用 resizing 互斥期间，UI begin_ui_rebind 必须返回 None；释放后立即允许重绑并置待唤醒
+    assert!(state.try_begin_buffer_resize());
+    assert!(!state.try_begin_buffer_resize());
+    assert_eq!(state.begin_ui_rebind(), None);
+    state.finish_buffer_resize_deferred();
+    let ep = state
+        .begin_ui_rebind()
+        .expect("释放 resizing 后应可开始重绑");
+    assert!(
+        !state.try_begin_buffer_resize(),
+        "InFlight 期间严禁并发 ResizeBuffers"
+    );
+    assert!(state.complete_ui_rebind(state.surface_gen(), ep, true));
+
+    // B3：旧渲染器 renderer_id=1 以 stream_gen=3 提交后，新渲染器 renderer_id=2 以较低 stream_gen=2 仍可提交
+    let snap_r1 = crate::panel::CommittedPanelSnapshot {
+        surface_gen: state.surface_gen(),
+        window_gen: 2,
+        target_gen: 1,
+        version: 3,
+        renderer_id: 1,
+        target_kind: RenderTargetKind::Panel,
+        stream_gen: 3,
+        physical_size: g1.physical_size,
+        scale_x: 1.25,
+        scale_y: 1.25,
+        video_size: (2560, 1440),
+        buffer_epoch: ep,
+    };
+    assert!(state.record_committed(snap_r1));
+    let snap_r2 = crate::panel::CommittedPanelSnapshot {
+        renderer_id: 2,
+        stream_gen: 2,
+        video_size: (1920, 1080),
+        ..snap_r1
+    };
+    assert!(
+        state.record_committed(snap_r2),
+        "同链新渲染器 renderer_id=2 不得被旧渲染器更高 stream_gen 永久拒收"
+    );
+    assert_eq!(state.committed().unwrap().renderer_id, 2);
+    assert_eq!(state.committed().unwrap().video_size, (1920, 1080));
 }

@@ -214,6 +214,26 @@ impl crate::app::App {
             }
         }
 
+        // B6：若当前活跃的独立沉浸 HWND 在渲染线程被拒绝/创建失败（已标记 released），
+        // 立刻退出独立全屏并恢复原面板窗口可见性与输入（§5.3），绝不让用户停在黑屏弹窗上
+        let active_hwnd_rejected = self.immersive_window.as_ref().and_then(|imm| {
+            let tgen = imm.target_gen();
+            self.ui_panel_surface
+                .as_ref()
+                .is_some_and(|h| h.state().is_hwnd_released(tgen))
+                .then_some(tgen)
+        });
+        if let Some(tgen) = active_hwnd_rejected {
+            tracing::warn!(
+                "[render-ui] 独立全屏 HWND (target_gen={tgen}) 渲染目标切换失败，已自动恢复原窗口"
+            );
+            self.fullscreen = false;
+            self.leave_immersive_fullscreen();
+            let _ = self.sync_session_window_buttons();
+            let _ = self.sync_quality_menu();
+            let _ = self.show_session_toast("独立全屏初始化失败，已恢复普通窗口");
+        }
+
         let Some(ret) = self.retiring_immersive.as_mut() else {
             if self.immersive_coord.is_quitting() {
                 self.immersive_coord.pending_quit_deadline = None;
