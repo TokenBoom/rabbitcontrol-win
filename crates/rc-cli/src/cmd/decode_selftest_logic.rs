@@ -114,6 +114,8 @@ pub fn mean(sum: f64, n: u32) -> f64 {
 pub const VENDOR_NVIDIA: u32 = 0x10DE;
 /// PCI Vendor ID：Intel。
 pub const VENDOR_INTEL: u32 = 0x8086;
+/// PCI Vendor ID：AMD。
+pub const VENDOR_AMD: u32 = 0x1002;
 
 /// 纯逻辑侧的后端选择模式（与 CLI `BackendArg` 一一对应，不依赖 clap）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,18 +124,20 @@ pub enum BackendSelection {
     Nvdec,
     /// 只测 Intel oneVPL。
     Vpl,
+    /// 只测 AMD AMF。
+    Amf,
     /// 只测 Media Foundation。
     Mf,
-    /// 主共享设备对应的原厂解码器 + Media Foundation（Intel 主设备选 `vpl+mf`，其余选 `nvdec+mf`）。
+    /// 主共享设备对应的原厂解码器 + Media Foundation（NVIDIA→nvdec+mf / Intel→vpl+mf / AMD→amf+mf / 其余→nvdec+mf）。
     Both,
-    /// 依次测试全部后端（`nvdec`、`vpl`、`mf`）。
+    /// 依次测试全部后端（`nvdec`、`vpl`、`amf`、`mf`）。
     All,
 }
 
 /// 按选择模式与主共享设备厂商 ID 解析待测解码后端列表（保持执行顺序）。
 ///
-/// - `Both`：主设备为 Intel（`0x8086`）时返回 `["vpl", "mf"]`，其余返回 `["nvdec", "mf"]`；
-/// - `All`：返回 `["nvdec", "vpl", "mf"]`。
+/// - `Both`：按主设备厂商选原厂 + `mf`（`0x10DE`→nvdec、`0x8086`→vpl、`0x1002`→amf，其它→nvdec）；
+/// - `All`：返回 `["nvdec", "vpl", "amf", "mf"]`。
 pub fn select_backend_names(
     selection: BackendSelection,
     primary_vendor_id: u32,
@@ -141,15 +145,15 @@ pub fn select_backend_names(
     match selection {
         BackendSelection::Nvdec => &["nvdec"],
         BackendSelection::Vpl => &["vpl"],
+        BackendSelection::Amf => &["amf"],
         BackendSelection::Mf => &["mf"],
-        BackendSelection::Both => {
-            if primary_vendor_id == VENDOR_INTEL {
-                &["vpl", "mf"]
-            } else {
-                &["nvdec", "mf"]
-            }
-        }
-        BackendSelection::All => &["nvdec", "vpl", "mf"],
+        BackendSelection::Both => match primary_vendor_id {
+            VENDOR_NVIDIA => &["nvdec", "mf"],
+            VENDOR_INTEL => &["vpl", "mf"],
+            VENDOR_AMD => &["amf", "mf"],
+            _ => &["nvdec", "mf"],
+        },
+        BackendSelection::All => &["nvdec", "vpl", "amf", "mf"],
     }
 }
 
@@ -158,7 +162,10 @@ pub fn select_backend_names(
 pub fn is_explicit_single_backend(selection: BackendSelection) -> bool {
     matches!(
         selection,
-        BackendSelection::Nvdec | BackendSelection::Vpl | BackendSelection::Mf
+        BackendSelection::Nvdec
+            | BackendSelection::Vpl
+            | BackendSelection::Amf
+            | BackendSelection::Mf
     )
 }
 
@@ -178,6 +185,12 @@ pub fn nvdec_failure_is_fatal(adapter_vendor_id: u32, nvdec_available: bool) -> 
 /// 只有“确实没有 Intel / 运行时不可用”才算跳过。
 pub fn vpl_failure_is_fatal(adapter_vendor_id: u32, vpl_available: bool) -> bool {
     adapter_vendor_id == VENDOR_INTEL && vpl_available
+}
+
+/// AMD AMF 创建失败是否应按真故障处理：适配器是 AMD 且 AMF 运行时可用。
+/// 只有“确实没有 AMD / 运行时不可用”才算跳过。
+pub fn amf_failure_is_fatal(adapter_vendor_id: u32, amf_available: bool) -> bool {
+    adapter_vendor_id == VENDOR_AMD && amf_available
 }
 
 /// 在候选 `(输入序号, PSNR)` 里挑最接近的输入序号。
@@ -226,7 +239,7 @@ pub fn percentiles(samples: &mut [u64]) -> Percentiles {
 /// 单个解码后端的自检结果。
 #[derive(Debug, Clone, Default)]
 pub struct BackendReport {
-    /// 后端名（`nvdec` / `vpl` / `mf`）。
+    /// 后端名（`nvdec` / `vpl` / `amf` / `mf`）。
     pub name: String,
     /// 解码器自述（MF 的 MFT 名等）。
     pub detail: String,

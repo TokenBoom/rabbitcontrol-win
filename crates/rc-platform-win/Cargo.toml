@@ -27,6 +27,7 @@ rc-encode-mf = { path = "../rc-encode-mf" }
 rc-decode-mf = { path = "../rc-decode-mf" }
 rc-decode-nvdec = { path = "../rc-decode-nvdec" }
 rc-decode-vpl = { path = "../rc-decode-vpl" }
+rc-decode-amf = { path = "../rc-decode-amf" }
 rc-render-win = { path = "../rc-render-win" }
 rc-input-win = { path = "../rc-input-win" }
 rc-audio-win = { path = "../rc-audio-win" }

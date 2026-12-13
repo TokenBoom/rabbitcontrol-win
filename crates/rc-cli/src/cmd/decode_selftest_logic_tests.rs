@@ -153,18 +153,31 @@ fn vpl_failure_fatal_only_with_intel_and_available() {
 }
 
 #[test]
+fn amf_failure_fatal_only_with_amd_and_available() {
+    assert!(amf_failure_is_fatal(0x1002, true));
+    assert!(!amf_failure_is_fatal(0x1002, false));
+    assert!(!amf_failure_is_fatal(0x10DE, true));
+    assert!(!amf_failure_is_fatal(0x8086, true));
+    assert!(!amf_failure_is_fatal(0, false));
+}
+
+#[test]
 fn select_backend_names_by_mode_and_vendor() {
     use BackendSelection::*;
     for vendor in [0x8086, 0x10DE, 0x1002, 0] {
         assert_eq!(select_backend_names(Nvdec, vendor), &["nvdec"]);
         assert_eq!(select_backend_names(Vpl, vendor), &["vpl"]);
+        assert_eq!(select_backend_names(Amf, vendor), &["amf"]);
         assert_eq!(select_backend_names(Mf, vendor), &["mf"]);
-        assert_eq!(select_backend_names(All, vendor), &["nvdec", "vpl", "mf"]);
+        assert_eq!(
+            select_backend_names(All, vendor),
+            &["nvdec", "vpl", "amf", "mf"]
+        );
     }
-    // Both：Intel 主共享设备选 vpl+mf，非 Intel 保持 nvdec+mf。
-    assert_eq!(select_backend_names(Both, 0x8086), &["vpl", "mf"]);
+    // Both：按主设备厂商选原厂 + mf（NVIDIA→nvdec、Intel→vpl、AMD→amf，其它→nvdec）。
     assert_eq!(select_backend_names(Both, 0x10DE), &["nvdec", "mf"]);
-    assert_eq!(select_backend_names(Both, 0x1002), &["nvdec", "mf"]);
+    assert_eq!(select_backend_names(Both, 0x8086), &["vpl", "mf"]);
+    assert_eq!(select_backend_names(Both, 0x1002), &["amf", "mf"]);
     assert_eq!(select_backend_names(Both, 0), &["nvdec", "mf"]);
 }
 
@@ -173,6 +186,7 @@ fn explicit_single_backend_classification() {
     use BackendSelection::*;
     assert!(is_explicit_single_backend(Nvdec));
     assert!(is_explicit_single_backend(Vpl));
+    assert!(is_explicit_single_backend(Amf));
     assert!(is_explicit_single_backend(Mf));
     assert!(!is_explicit_single_backend(Both));
     assert!(!is_explicit_single_backend(All));

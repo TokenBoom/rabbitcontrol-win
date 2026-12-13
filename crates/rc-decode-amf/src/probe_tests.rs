@@ -106,4 +106,19 @@ fn default_caps_marks_not_supported_and_vendor_check() {
     assert!(!is_amd_vendor(0x10DE)); // NVIDIA
     assert!(!is_amd_vendor(0x8086)); // Intel
     assert!(!is_amd_vendor(0));
+
+    for code in [
+        AMF_DECODER_NOT_PRESENT,
+        AMF_CODEC_NOT_SUPPORTED,
+        AMF_NOT_SUPPORTED,
+        AMF_NOT_IMPLEMENTED,
+    ] {
+        assert!(
+            is_codec_unsupported_code(code),
+            "code {code} 应归类为不支持"
+        );
+    }
+    assert!(!is_codec_unsupported_code(AMF_NO_DEVICE));
+    assert!(!is_codec_unsupported_code(AMF_DIRECTX_FAILED));
+    assert!(!is_codec_unsupported_code(AMF_FAIL));
 }

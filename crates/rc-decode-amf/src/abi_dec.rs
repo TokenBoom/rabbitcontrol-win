@@ -62,9 +62,10 @@ pub use rc_encode_amf::abi::{
     IID_AMF_BUFFER, VTBL_BUFFER_GET_NATIVE, VTBL_BUFFER_GET_SIZE, VTBL_COMP_DRAIN, VTBL_COMP_FLUSH,
     VTBL_COMP_INIT, VTBL_COMP_QUERY_OUTPUT, VTBL_COMP_REINIT, VTBL_COMP_SUBMIT_INPUT,
     VTBL_COMP_TERMINATE, VTBL_CONTEXT_CREATE_SURFACE_FROM_DX11_NATIVE, VTBL_CONTEXT_INIT_DX11,
-    VTBL_CONTEXT_TERMINATE, VTBL_DATA_CONVERT, VTBL_DATA_GET_MEMORY_TYPE, VTBL_DATA_SET_PTS,
-    VTBL_FACTORY_CREATE_COMPONENT, VTBL_FACTORY_CREATE_CONTEXT, VTBL_IFACE_ACQUIRE,
-    VTBL_IFACE_QUERY_INTERFACE, VTBL_IFACE_RELEASE, VTBL_PROP_GET_PROPERTY, VTBL_PROP_SET_PROPERTY,
+    VTBL_CONTEXT_TERMINATE, VTBL_DATA_CONVERT, VTBL_DATA_GET_MEMORY_TYPE, VTBL_DATA_GET_PTS,
+    VTBL_DATA_SET_PTS, VTBL_FACTORY_CREATE_COMPONENT, VTBL_FACTORY_CREATE_CONTEXT,
+    VTBL_IFACE_ACQUIRE, VTBL_IFACE_QUERY_INTERFACE, VTBL_IFACE_RELEASE, VTBL_PROP_GET_PROPERTY,
+    VTBL_PROP_SET_PROPERTY,
 };
 
 // ---------------------------------------------------------------------------
@@ -392,6 +393,19 @@ pub const VTBL_IOCAPS_IS_INTERLACED_SUPPORTED: usize = 10; // offset 80 (Compone
 // ---------------------------------------------------------------------------
 
 pub type FnAcquire = unsafe extern "system" fn(this: *mut AMFObject) -> i32;
+pub type FnContextLock = unsafe extern "system" fn(this: *mut AMFObject) -> AMF_RESULT;
+
+/// 从 `AMFVariantStruct` 读取 `AMF_VARIANT_SIZE`（不修改 `rc-encode-amf`）。
+#[inline]
+pub fn variant_as_size(var: &AMFVariantStruct) -> Option<AMFSize> {
+    if var.var_type == AMF_VARIANT_SIZE {
+        let width = i32::from_le_bytes(var.payload[0..4].try_into().ok()?);
+        let height = i32::from_le_bytes(var.payload[4..8].try_into().ok()?);
+        Some(AMFSize { width, height })
+    } else {
+        None
+    }
+}
 
 pub type FnContextAllocBuffer = unsafe extern "system" fn(
     this: *mut AMFObject,
@@ -749,7 +763,8 @@ const _: () = {
     assert_vtbl_slots!(AMFDataVtblBase, 23,
         get_memory_type => VTBL_DATA_GET_MEMORY_TYPE,
         get_data_type => VTBL_DATA_GET_DATA_TYPE,
-        set_pts => VTBL_DATA_SET_PTS);
+        set_pts => VTBL_DATA_SET_PTS,
+        get_pts => VTBL_DATA_GET_PTS);
     assert_vtbl_slots!(AMFSurfaceVtblLayout, 33,
         get_format => VTBL_SURFACE_GET_FORMAT, get_planes_count => VTBL_SURFACE_GET_PLANES_COUNT,
         get_plane_at => VTBL_SURFACE_GET_PLANE_AT, get_plane => VTBL_SURFACE_GET_PLANE,

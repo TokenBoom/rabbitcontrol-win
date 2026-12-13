@@ -117,9 +117,9 @@ fn load_amf() -> Result<AmfDecLib, String> {
     let mut factory: *mut AMFObject = std::ptr::null_mut();
     // SAFETY: `factory` 为有效输出槽；`AMFInit` 使用 `extern "C"`。
     let mut st_init = unsafe { init(req_ver, &mut factory) };
-    if (st_init != AMF_OK || factory.is_null()) && req_ver != AMF_FULL_VERSION_1_4_24 {
+    if (st_init != AMF_OK || factory.is_null()) && req_ver > AMF_FULL_VERSION_1_4_24 {
         factory = std::ptr::null_mut();
-        // SAFETY: 同上，回退请求 1.4.24 接口版本以兼容旧驱动。
+        // SAFETY: 同上，仅当首次请求高于 1.4.24 失败时回退请求 1.4.24，避免 1.4.20..1.4.24 被升版覆盖原始错误码。
         st_init = unsafe { init(AMF_FULL_VERSION_1_4_24, &mut factory) };
     }
     if st_init != AMF_OK || factory.is_null() {
@@ -196,6 +196,32 @@ impl AmfDecLib {
             raw: comp,
             _ctx: PhantomData,
         })
+    }
+
+    /// 调用 `AMFFactory::CreateComponent`，返回无借用生命周期的组件 RAII 守卫（供结构体同时持有
+    /// `comp` 与 `ctx` 时使用）。
+    ///
+    /// 调用方**必须**保证在释放 `ctx`（`AmfContextGuard`）之前先 Drop 返回的 [`AmfOwnedComponent`]。
+    pub fn create_decoder_component_owned(
+        &self,
+        ctx: &AmfContextGuard,
+        codec: Codec,
+    ) -> Result<AmfOwnedComponent, AmfDecError> {
+        let comp_id = decoder_component_id_w(codec);
+        let mut comp: *mut AMFObject = std::ptr::null_mut();
+        // SAFETY: `self.factory` 与 `ctx.as_raw()` 均有效；`comp_id` 为静态 NUL 结尾 UTF-16 串。
+        let st = unsafe {
+            let f: FnFactoryCreateComponent = vtbl_fn(self.factory, VTBL_FACTORY_CREATE_COMPONENT);
+            f(self.factory, ctx.as_raw(), comp_id.as_ptr(), &mut comp)
+        };
+        check("AMFFactory::CreateComponent", st)?;
+        if comp.is_null() {
+            return Err(AmfDecError::Amf {
+                call: "AMFFactory::CreateComponent",
+                code: AMF_INVALID_POINTER,
+            });
+        }
+        Ok(AmfOwnedComponent { raw: comp })
     }
 }
 
@@ -283,6 +309,48 @@ impl AmfContextGuard {
         };
         check("AMFContext::InitDX11", st)
     }
+
+    /// 分配宿主内存 `AMFBuffer`（`AMFContext::AllocBuffer(AMF_MEMORY_HOST, size, &mut buf)`）。
+    pub fn alloc_host_buffer(&self, size: usize) -> Result<AmfPtr, AmfDecError> {
+        let mut buf: *mut AMFObject = std::ptr::null_mut();
+        // SAFETY: `self.raw` 为有效 `AMFContext*`，槽 43 为 `AllocBuffer`。
+        let st = unsafe {
+            let f: FnContextAllocBuffer = vtbl_fn(self.raw, VTBL_CONTEXT_ALLOC_BUFFER);
+            f(self.raw, AMF_MEMORY_HOST, size, &mut buf)
+        };
+        check("AMFContext::AllocBuffer", st)?;
+        // SAFETY: `AllocBuffer` 返回 `AMF_OK` 时交付一个新增引用的 `AMFBuffer*`。
+        unsafe { AmfPtr::from_raw(buf) }.ok_or(AmfDecError::Amf {
+            call: "AMFContext::AllocBuffer",
+            code: AMF_INVALID_POINTER,
+        })
+    }
+
+    /// 获取 AMF DX11 设备互斥锁（对齐官方 `AMFContext::AMFDX11Locker`，Drop 时自动 `UnlockDX11`）。
+    pub fn lock_dx11(&self) -> Result<AmfDx11Lock<'_>, AmfDecError> {
+        // SAFETY: `self.raw` 为有效且已 `InitDX11` 的 `AMFContext*`，槽 20 为 `LockDX11`。
+        let st = unsafe {
+            let f: FnContextLock = vtbl_fn(self.raw, VTBL_CONTEXT_LOCK_DX11);
+            f(self.raw)
+        };
+        check("AMFContext::LockDX11", st)?;
+        Ok(AmfDx11Lock { ctx: self })
+    }
+}
+
+/// `AMFContext::LockDX11` / `UnlockDX11` 的 RAII 锁守卫（对齐官方 `AMFContext::AMFDX11Locker`）。
+pub struct AmfDx11Lock<'a> {
+    ctx: &'a AmfContextGuard,
+}
+
+impl Drop for AmfDx11Lock<'_> {
+    fn drop(&mut self) {
+        // SAFETY: 构造时已成功 `LockDX11`，`ctx` 在 `'a` 期间有效；槽 21 为 `UnlockDX11`。
+        unsafe {
+            let f: FnContextLock = vtbl_fn(self.ctx.as_raw(), VTBL_CONTEXT_UNLOCK_DX11);
+            let _ = f(self.ctx.as_raw());
+        }
+    }
 }
 
 impl Drop for AmfContextGuard {
@@ -331,6 +399,115 @@ impl Drop for AmfComponentGuard<'_> {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             // SAFETY: `self.raw` 为有效 `AMFComponent*`，且 `'a` 保证所属 `AMFContext` 仍存活。
+            unsafe {
+                let _ = amf_comp_terminate(self.raw);
+                amf_release(self.raw);
+            }
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// 无借用生命周期参数的 `AMFComponent` RAII 守卫（用于解码器结构体与 [`AmfContextGuard`] 共存）。
+///
+/// 持有者必须保证在所属 [`AmfContextGuard`] Drop 之前释放本守卫；Drop 时依次调用
+/// `Terminate()` 与 `Release()`（对齐官方 `SimpleDecoder.cpp:252-257`）。
+pub struct AmfOwnedComponent {
+    raw: *mut AMFObject,
+}
+
+impl AmfOwnedComponent {
+    /// 原始 `AMFComponent*`。
+    #[inline]
+    pub fn as_raw(&self) -> *mut AMFObject {
+        self.raw
+    }
+
+    /// 设置组件属性（`AMFPropertyStorage::SetProperty`）。
+    pub fn set_property(&self, name_w: &'static [u16], value: AMFVariantStruct) -> AMF_RESULT {
+        // SAFETY: `self.raw` 为有效 `AMFComponent*`（继承 `AMFPropertyStorage`），`name_w` 静态 NUL 结尾。
+        unsafe {
+            let f: FnSetProperty = vtbl_fn(self.raw, VTBL_PROP_SET_PROPERTY);
+            f(self.raw, name_w.as_ptr(), value)
+        }
+    }
+
+    /// 读取组件属性（`AMFPropertyStorage::GetProperty`）。
+    pub fn get_property(&self, name_w: &'static [u16]) -> Result<AMFVariantStruct, AMF_RESULT> {
+        let mut var = AMFVariantStruct::default();
+        // SAFETY: `self.raw` 有效，`name_w` 静态 NUL 结尾，`var` 为有效输出槽。
+        let st = unsafe {
+            let f: FnGetProperty = vtbl_fn(self.raw, VTBL_PROP_GET_PROPERTY);
+            f(self.raw, name_w.as_ptr(), &mut var)
+        };
+        if st == AMF_OK {
+            Ok(var)
+        } else {
+            Err(st)
+        }
+    }
+
+    /// 调用 `AMFComponent::Init(format, width, height)`。
+    pub fn init(
+        &self,
+        format: AMF_SURFACE_FORMAT,
+        width: i32,
+        height: i32,
+    ) -> Result<(), AmfDecError> {
+        // SAFETY: `self.raw` 为有效 `AMFComponent*`，槽 17 为 `Init`。
+        let st = unsafe {
+            let f: FnCompInit = vtbl_fn(self.raw, VTBL_COMP_INIT);
+            f(self.raw, format, width, height)
+        };
+        check("AMFComponent::Init", st)
+    }
+
+    /// 调用 `AMFComponent::ReInit(width, height)`。
+    pub fn reinit(&self, width: i32, height: i32) -> AMF_RESULT {
+        // SAFETY: `self.raw` 为有效 `AMFComponent*`。
+        unsafe { amf_comp_reinit(self.raw, width, height) }
+    }
+
+    /// 调用 `AMFComponent::Terminate()`。
+    pub fn terminate(&self) -> AMF_RESULT {
+        // SAFETY: `self.raw` 为有效 `AMFComponent*`。
+        unsafe { amf_comp_terminate(self.raw) }
+    }
+
+    /// 调用 `AMFComponent::Flush()`。
+    pub fn flush(&self) -> AMF_RESULT {
+        // SAFETY: `self.raw` 为有效 `AMFComponent*`。
+        unsafe { amf_comp_flush(self.raw) }
+    }
+
+    /// 调用 `AMFComponent::SubmitInput(data)`（`data` 为 `None` 时传 `NULL`，用于 `AMF_REPEAT` 续交）。
+    pub fn submit_input(&self, data: Option<&AmfPtr>) -> AMF_RESULT {
+        let ptr = data.map_or(std::ptr::null_mut(), AmfPtr::as_raw);
+        // SAFETY: `self.raw` 为有效 `AMFComponent*`；`ptr` 非空时为存活 `AMFData*`。
+        unsafe {
+            let f: FnCompSubmitInput = vtbl_fn(self.raw, VTBL_COMP_SUBMIT_INPUT);
+            f(self.raw, ptr)
+        }
+    }
+
+    /// 调用 `AMFComponent::QueryOutput(&mut out)`，立刻用 [`AmfPtr`] 接管任何非空输出。
+    pub fn query_output(&self) -> (AMF_RESULT, Option<AmfPtr>) {
+        let mut out: *mut AMFObject = std::ptr::null_mut();
+        // SAFETY: `self.raw` 为有效 `AMFComponent*`；`out` 为有效输出槽。
+        let st = unsafe {
+            let f: FnCompQueryOutput = vtbl_fn(self.raw, VTBL_COMP_QUERY_OUTPUT);
+            f(self.raw, &mut out)
+        };
+        // SAFETY: `QueryOutput` 返回非空 `out` 时交付一次引用计数，由 `AmfPtr` 立即接管。
+        let ptr = unsafe { AmfPtr::from_raw(out) };
+        (st, ptr)
+    }
+}
+
+impl Drop for AmfOwnedComponent {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: 持有方保证所属 `AMFContext` 仍存活，先 `Terminate` 再 `Release`。
             unsafe {
                 let _ = amf_comp_terminate(self.raw);
                 amf_release(self.raw);

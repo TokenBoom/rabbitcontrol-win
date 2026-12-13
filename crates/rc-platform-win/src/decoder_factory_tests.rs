@@ -138,12 +138,56 @@ fn reentrant_no_shared_state() {
 }
 
 #[test]
-fn unimplemented_backends_skipped() {
-    // 仅 Amf 未实装；Nvdec / Vpl 取决于本机是否装有对应驱动/运行时，不在此断言。
-    let routed = route_candidates(0x1002, rc_encode::Codec::H264, DecoderPreference::Native);
-    assert_eq!(select_available(&routed, implemented), vec![MfHardware]);
-    assert!(!implemented(Amf));
+fn unavailable_backends_skipped() {
+    // MF 恒可用；各原厂后端可用性取决于本机是否装有对应驱动/运行时。
     assert!(implemented(MfHardware));
+    let routed = route_candidates(0x1002, rc_encode::Codec::H264, DecoderPreference::Native);
+    assert_eq!(routed, vec![Amf, MfHardware]);
+    assert_eq!(
+        select_available(&routed, |k| k == MfHardware),
+        vec![MfHardware]
+    );
+}
+
+#[test]
+fn amd_native_routes_amf_and_falls_back_to_mf() {
+    for codec in CODECS {
+        // 红线：Auto 即使在 AMD 适配器上也不得纳入 AMF。
+        assert_eq!(
+            route_candidates(0x1002, codec, DecoderPreference::Auto),
+            vec![MfHardware]
+        );
+
+        let routed = route_candidates(0x1002, codec, DecoderPreference::Native);
+        assert_eq!(routed, vec![Amf, MfHardware]);
+
+        // AMF 可用时保持 [Amf, MfHardware] 顺序；创建成功返回标签 "amf" 且不调用 MF。
+        let avail = select_available(&routed, |k| matches!(k, Amf | MfHardware));
+        assert_eq!(avail, vec![Amf, MfHardware]);
+        let mut tried = Vec::new();
+        let ok = try_candidates(&avail, |k| {
+            tried.push(k);
+            Ok(77u32)
+        });
+        assert_eq!(ok.unwrap(), (77, "amf"));
+        assert_eq!(tried, vec![Amf]);
+
+        // AMF 创建失败（如运行时探测不支持 / 尺寸超限 / 初始化失败）降级到 MF。
+        let mut fallback_tried = Vec::new();
+        let fb = try_candidates(&avail, |k| {
+            fallback_tried.push(k);
+            match k {
+                Amf => Err(dec_err("amf unsupported")),
+                _ => Ok(88u32),
+            }
+        });
+        assert_eq!(fb.unwrap(), (88, "mediafoundation"));
+        assert_eq!(fallback_tried, vec![Amf, MfHardware]);
+
+        // AMF 运行时不可用时跳过 Amf，仅剩 MF。
+        let without_amf = select_available(&routed, |k| k == MfHardware);
+        assert_eq!(without_amf, vec![MfHardware]);
+    }
 }
 
 #[test]

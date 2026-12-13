@@ -1,10 +1,12 @@
 //! 解码器工厂：按渲染适配器 VendorId 与用户偏好路由解码后端（方案 §3.1）。
 //!
-//! 已实装：Media Foundation（兜底）、NVIDIA NVDEC（`rc-decode-nvdec`）与 Intel oneVPL
-//! （`rc-decode-vpl`），原厂后端均需 `Native` 偏好才启用；AMF 由后续任务卡实装，工厂遇到未实现后端直接跳过。
+//! 已实装：Media Foundation（兜底）、NVIDIA NVDEC（`rc-decode-nvdec`）、Intel oneVPL
+//! （`rc-decode-vpl`）与 AMD AMF（`rc-decode-amf`），原厂后端均需 `Native` 偏好才启用。
 //!
-//! **默认策略**：在 A/B 数据证明原厂解码更优之前，`DecoderPreference::Auto` 只选 MF（行为不变），
+//! **默认策略与红线**：在 A/B 数据证明原厂解码更优之前，`DecoderPreference::Auto` 只选 MF（行为不变），
 //! `Native` 才启用原厂后端。偏好来自环境变量 `RC_DECODER=auto|native|mf`（见 [`preference_from_env`]）。
+//! **AMF 无 AMD 实机验证前，即使未来 D5 打开 `Auto` 也不得将 AMF 放入 `Auto` 默认路径，
+//! 仅限 `RC_DECODER=native` 显式开启。**
 //!
 //! **能力探测一致性（方案 §3.1）**：`media_caps` 目前以 MF 为准上报解码能力，Auto 默认 MF 时一致。
 //! 启用 Auto→原厂之前必须把原厂能力并入 `probe_decode`，并保证所选后端能力上限 ≥ 上报 caps。
@@ -28,8 +30,7 @@ pub(crate) enum DecoderBackendKind {
     Nvdec,
     /// Intel oneVPL / QuickSync。
     Vpl,
-    /// AMD AMF（后续任务卡实装）。
-    #[allow(dead_code)]
+    /// AMD AMF（无 AMD 实机验证前仅限 `RC_DECODER=native` 显式开启，D5 亦不得纳入 `Auto`）。
     Amf,
     /// Media Foundation（硬件优先，软件兜底，由 MFT 枚举决定）。
     MfHardware,
@@ -94,7 +95,9 @@ pub(crate) fn route_candidates(
     pref: DecoderPreference,
 ) -> Vec<DecoderBackendKind> {
     let mut out = Vec::with_capacity(2);
-    // TODO(D5): 原厂能力并入 probe_decode 后，Auto 才可改为 `pref != Mf`。
+    // TODO(D5): 原厂能力并入 probe_decode 后，Auto 才可按实机验证结果逐步打开 NVDEC / oneVPL；
+    // 重要红线：AMF 无 AMD 实机验证前，即使未来 D5 打开 Auto 也不得将 AMF 放入 Auto 默认路径，
+    // 仅限 `RC_DECODER=native` 显式开启。
     if pref == DecoderPreference::Native {
         match vendor_id {
             VENDOR_NVIDIA => out.push(DecoderBackendKind::Nvdec),
@@ -107,13 +110,13 @@ pub(crate) fn route_candidates(
     out
 }
 
-/// 该后端当前是否已实装且本机可用。AMF 尚未实现。
+/// 该后端当前是否已实装且本机可用。
 fn implemented(kind: DecoderBackendKind) -> bool {
     match kind {
         DecoderBackendKind::MfHardware => true,
         DecoderBackendKind::Nvdec => rc_decode_nvdec::is_available(),
         DecoderBackendKind::Vpl => rc_decode_vpl::is_available(),
-        DecoderBackendKind::Amf => false,
+        DecoderBackendKind::Amf => rc_decode_amf::is_available(),
     }
 }
 
@@ -128,7 +131,7 @@ pub(crate) fn select_available(
         .filter(|k| {
             let ok = is_implemented(*k);
             if !ok {
-                tracing::debug!(backend = k.name(), "解码后端尚未实装，跳过");
+                tracing::debug!(backend = k.name(), "解码后端不可用或尚未实装，跳过");
             }
             ok
         })
@@ -179,6 +182,20 @@ fn create_vpl(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
     Ok(Box::new(dec))
 }
 
+fn create_amf(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
+    // probe 判定 unsupported（非 AMD 适配器 / codec 不支持 / 声明尺寸超限）也经 `Error` 返回，
+    // 由调用方 warn 并降级到 MF。
+    let dec = rc_decode_amf::AmfDecoder::new(rc_decode_amf::AmfDecoderConfig {
+        codec: cfg.codec,
+        frame_size: cfg.resolution.to_even(),
+        max_resolution: Resolution::new(
+            cfg.resolution.width.max(4096),
+            cfg.resolution.height.max(4096),
+        ),
+    })?;
+    Ok(Box::new(dec))
+}
+
 /// 按候选顺序依次尝试 `create`，首个成功者胜出；失败 warn 后降级到下一个。纯逻辑，便于测试。
 pub(crate) fn try_candidates<T>(
     candidates: &[DecoderBackendKind],
@@ -213,8 +230,7 @@ pub(crate) fn create_decoder_via_factory(
         DecoderBackendKind::MfHardware => create_mf(cfg),
         DecoderBackendKind::Nvdec => create_nvdec(cfg),
         DecoderBackendKind::Vpl => create_vpl(cfg),
-        // implemented() 为 false，不会走到；保持穷尽匹配。
-        DecoderBackendKind::Amf => Err(Error::Decoder("后端未实装".into())),
+        DecoderBackendKind::Amf => create_amf(cfg),
     })
 }
 

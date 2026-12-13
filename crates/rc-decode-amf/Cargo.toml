@@ -1,6 +1,6 @@
 [package]
 name = "rc-decode-amf"
-description = "RabbitControl Windows native AMD AMF hardware decoder: ABI, dynamic loader and capability probe"
+description = "RabbitControl Windows native AMD AMF hardware decoder: ABI, dynamic loader, capability probe and sync Decoder"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,8 +12,12 @@ rc-encode.workspace = true
 rc-types.workspace = true
 # 复用编码侧已核对的公共 AMF ABI（`rc_encode_amf::abi`，`pub` 且跨平台可编译）。
 rc-encode-amf = { path = "../rc-encode-amf" }
+rc-decode-sync = { path = "../rc-decode-sync" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+rc-capture.workspace = true
+rc-decode.workspace = true
 rc-d3d11 = { path = "../rc-d3d11" }
+rc-win32core = { path = "../rc-win32core" }
 tracing.workspace = true
 windows.workspace = true

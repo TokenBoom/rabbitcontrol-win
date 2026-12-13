@@ -81,6 +81,14 @@ pub const fn is_hw_accel(accel_type: AMF_ACCELERATION_TYPE) -> bool {
     matches!(accel_type, AMF_ACCEL_HARDWARE | AMF_ACCEL_GPU)
 }
 
+/// `CreateComponent` / `GetCaps` 返回码是否表示该 GPU/运行时不支持该编码组件（软拒绝而非设备致命错误）。
+pub const fn is_codec_unsupported_code(code: AMF_RESULT) -> bool {
+    matches!(
+        code,
+        AMF_DECODER_NOT_PRESENT | AMF_CODEC_NOT_SUPPORTED | AMF_NOT_SUPPORTED | AMF_NOT_IMPLEMENTED
+    )
+}
+
 /// 纯逻辑判定 AMF 解码器输出能力是否满足 D3D11 + NV12 硬件解码要求。
 ///
 /// 判定条件（须全部满足，否则返回 `AmfDecodeCaps::default()`）：
@@ -143,7 +151,10 @@ pub fn probe_amf_decode(codec: Codec) -> Result<AmfDecodeCaps, AmfDecError> {
 mod win {
     use windows::core::Interface;
 
-    use super::{eval_amf_caps, is_amd_vendor, is_hw_accel, AmfDecodeCaps, RawAmfOutputCaps};
+    use super::{
+        eval_amf_caps, is_amd_vendor, is_codec_unsupported_code, is_hw_accel, AmfDecodeCaps,
+        RawAmfOutputCaps,
+    };
     use crate::abi_dec::*;
     use crate::error::{check, AmfDecError};
     use crate::loader::{self, AmfPtr};
@@ -155,10 +166,7 @@ mod win {
     fn is_codec_unsupported(err: &AmfDecError) -> bool {
         matches!(
             err,
-            AmfDecError::Amf {
-                code: AMF_DECODER_NOT_PRESENT | AMF_CODEC_NOT_SUPPORTED | AMF_NOT_SUPPORTED,
-                ..
-            }
+            AmfDecError::Amf { code, .. } if is_codec_unsupported_code(*code)
         )
     }
 

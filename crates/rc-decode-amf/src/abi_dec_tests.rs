@@ -30,6 +30,11 @@ fn struct_sizes_and_offsets_match_clang_x64() {
     assert_eq!(size_of::<AMFVariantStruct>(), 24);
     assert_eq!(align_of::<AMFVariantStruct>(), 8);
     assert_eq!(size_of::<amf_bool>(), 1);
+
+    let sz_var = AMFVariantStruct::from_size(2560, 1440);
+    let sz = variant_as_size(&sz_var).expect("AMF_VARIANT_SIZE 应能解码");
+    assert_eq!((sz.width, sz.height), (2560, 1440));
+    assert!(variant_as_size(&AMFVariantStruct::from_i64(42)).is_none());
 }
 
 #[test]
@@ -78,6 +83,8 @@ fn vtable_slot_offsets_match_official_headers() {
     );
     assert_eq!(VTBL_DATA_GET_MEMORY_TYPE * 8, 104);
     assert_eq!(VTBL_DATA_GET_DATA_TYPE * 8, 136);
+    assert_eq!(VTBL_DATA_SET_PTS * 8, 152);
+    assert_eq!(VTBL_DATA_GET_PTS * 8, 160);
     assert_eq!(VTBL_SURFACE_GET_FORMAT * 8, 184);
     assert_eq!(VTBL_SURFACE_GET_PLANES_COUNT * 8, 192);
     assert_eq!(VTBL_SURFACE_GET_PLANE_AT * 8, 200);
@@ -268,6 +275,13 @@ fn component_ids_and_property_wide_strings_are_nul_terminated_and_exact() {
             AMF_VIDEO_DECODER_CAP_NUM_OF_HW_INSTANCES_W,
             "NumOfHwDecoderInstances",
         ),
+        (
+            AMF_VIDEO_DECODER_COLOR_TRANSFER_CHARACTERISTIC_W,
+            "ColorTransferChar",
+        ),
+        (AMF_VIDEO_DECODER_COLOR_PRIMARIES_W, "ColorPrimaries"),
+        (AMF_VIDEO_DECODER_COLOR_MATRIX_COEFF_W, "ColorMatrixCoeff"),
+        (AMF_VIDEO_DECODER_COLOR_RANGE_W, "ColorRange"),
         (
             AMF_VIDEO_DECODER_OUTPUT_TRANSFER_CHARACTERISTIC_W,
             "OutColorTransferChar",

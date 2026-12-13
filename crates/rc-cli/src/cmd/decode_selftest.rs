@@ -1,10 +1,11 @@
-//! `decode-selftest` 子命令：真机解码自检与 NVDEC / oneVPL / MF A-B 对照。
+//! `decode-selftest` 子命令：真机解码自检与 NVDEC / oneVPL / AMF / MF A-B 对照。
 //!
 //! ```text
-//! rc-cli decode-selftest                                   # hevc 1080p 300 帧；both 按主设备自动选 vpl+mf (Intel) 或 nvdec+mf
+//! rc-cli decode-selftest                                   # hevc 1080p 300 帧；both 按主设备厂商选 nvdec/vpl/amf + mf
 //! rc-cli decode-selftest --codec hevc --backend vpl        # 只测 Intel oneVPL
+//! rc-cli decode-selftest --codec hevc --backend amf        # 只测 AMD AMF
 //! rc-cli decode-selftest --codec h264 --backend nvdec --json out.json
-//! rc-cli decode-selftest --codec hevc --backend all        # 依次测 nvdec / vpl / mf 并输出对照表
+//! rc-cli decode-selftest --codec hevc --backend all        # 依次测 nvdec / vpl / amf / mf 并输出对照表
 //! rc-cli decode-selftest --resize 1280x720                 # 中途换分辨率（重新送 IDR）
 //! RUST_LOG=info rc-cli decode-selftest --backend nvdec     # 能看到 NVDEC 的 CUarray 形状日志
 //! ```
@@ -49,11 +50,13 @@ pub enum BackendArg {
     Nvdec,
     /// 只测 Intel oneVPL / QuickSync。
     Vpl,
+    /// 只测 AMD AMF。
+    Amf,
     /// 只测 Media Foundation。
     Mf,
-    /// 测主共享设备对应的原厂解码器 + MF（Intel 主设备跑 vpl+mf，其余跑 nvdec+mf）。
+    /// 测主共享设备对应的原厂解码器 + MF（NVIDIA→nvdec+mf / Intel→vpl+mf / AMD→amf+mf / 其余→nvdec+mf）。
     Both,
-    /// 全部测试（nvdec、vpl、mf）并输出对照表；缺失对应厂商的后端记为跳过。
+    /// 全部测试（nvdec、vpl、amf、mf）并输出对照表；缺失对应厂商的后端记为跳过。
     All,
 }
 
@@ -62,6 +65,7 @@ impl BackendArg {
         match self {
             Self::Nvdec => BackendSelection::Nvdec,
             Self::Vpl => BackendSelection::Vpl,
+            Self::Amf => BackendSelection::Amf,
             Self::Mf => BackendSelection::Mf,
             Self::Both => BackendSelection::Both,
             Self::All => BackendSelection::All,
