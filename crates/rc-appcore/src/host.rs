@@ -25,10 +25,16 @@ pub struct StartedHost {
     pub handle: HostHandle,
     /// 当前访问密码（交给被控服务的那个；临时码在每次会话结束后由 core 轮换）。
     pub password: String,
-    /// 启动时配置的是否允许他人远程协助。
+    /// 启动时配置的是否允许他人远程协助（生效值）。
     pub allow_remote_assist: bool,
+    /// 用户期望的「允许他人远程协助」配置（登录前受限模式下若尚未设置固定密码会暂缓生效，补设固定密码后自动恢复）。
+    pub requested_allow_remote_assist: bool,
     /// 启动时是否要求密码校验。
     pub requires_password: bool,
+    /// 启动时是否处于登录前受限模式。
+    pub prelogin_mode: bool,
+    /// 登录前受限模式钉死的受保护下载目录（禁止热更新重置为 `None`）。
+    pub prelogin_file_transfer_dir: Option<std::path::PathBuf>,
 }
 
 /// 被控运行时状态（持有方为 `None` 时表示未启用）。
@@ -48,10 +54,16 @@ pub struct HostRuntime {
     controllers: Vec<ActiveControllerSession>,
     /// 实际绑定的监听端口。
     listen_port: Option<u16>,
-    /// 是否允许他人远程协助。
+    /// 是否允许他人远程协助（生效值）。
     allow_remote_assist: bool,
+    /// 用户期望的「允许他人远程协助」配置（与 `prelogin_mode` + `requires_password` 组合计算生效值）。
+    requested_allow_remote_assist: bool,
     /// 当前验证模式是否需要密码。
     requires_password: bool,
+    /// 当前运行实例是否锁定在登录前受限模式（热更新也绝不放开临时码/无密码审批/用户下载目录）。
+    prelogin_mode: bool,
+    /// 登录前受限模式钉死的受保护下载目录。
+    prelogin_file_transfer_dir: Option<std::path::PathBuf>,
 }
 
 /// 启动被控服务的可调项（都来自用户设置；主界面与后台进程共用同一份偏好）。
@@ -67,6 +79,8 @@ pub struct HostOptions {
     pub file_transfer_dir: Option<std::path::PathBuf>,
     /// 信令客户端句柄（core v0.2.6+：中继 → P2P 复探用）。
     pub signal_client: Option<Arc<SignalClientHandle>>,
+    /// 登录前受限模式（对齐 macOS `LoginWindow`：禁随机临时码、禁无密码审批、禁剪贴板/音频/窗口模式、强求 `owner_verifier`）。
+    pub prelogin_mode: bool,
 }
 
 /// 被控端验证模式（与 `AppPrefs::custom_host_password` 及 macOS 三档对齐）。
@@ -112,6 +126,21 @@ impl HostRuntime {
         &self.controllers
     }
 
+    /// 实际绑定的监听端口（未就绪返回 `None`）。
+    pub fn listen_port(&self) -> Option<u16> {
+        self.listen_port
+    }
+
+    /// 当前生效的「允许他人远程协助」开关。
+    pub fn allow_remote_assist(&self) -> bool {
+        self.allow_remote_assist
+    }
+
+    /// 当前验证模式是否需要密码。
+    pub fn requires_password(&self) -> bool {
+        self.requires_password
+    }
+
     /// 断开正在控制本机的远端：`session_id` 为 `None` 断开全部，否则只断开该会话。
     ///
     /// 返回 `true` 表示名单里有匹配的会话、已触发断开。会话真正结束仍以
@@ -136,39 +165,59 @@ impl HostRuntime {
             allow_remote_assist,
             file_transfer_dir,
             signal_client,
+            prelogin_mode,
         } = options;
         let mtls_config = build_mtls(manager)?;
         let owner_verifier = build_owner_verifier(manager);
-        let (core_password, auto_rotate_password, temp_code) =
-            resolve_host_password_config(password);
+        if prelogin_mode && owner_verifier.is_none() {
+            return Err(
+                "登录前模式缺少 OwnerTicket 验签公钥或设备绑定，已拒绝启动被控".to_string(),
+            );
+        }
+        let (core_password, auto_rotate_password, temp_code, effective_allow_assist) =
+            if prelogin_mode {
+                let custom_pw = match parse_host_password_mode(password.as_deref()) {
+                    HostPasswordMode::Custom(pw) => Some(pw),
+                    HostPasswordMode::TempCode | HostPasswordMode::ApprovalOnly => None,
+                };
+                let assist = allow_remote_assist && custom_pw.is_some();
+                (custom_pw, false, String::new(), assist)
+            } else {
+                let (pw, rotate, code) = resolve_host_password_config(password);
+                (pw, rotate, code, allow_remote_assist)
+            };
         let requires_password = core_password.is_some();
+        let prelogin_dir = prelogin_mode.then(|| file_transfer_dir.clone()).flatten();
         let handle = HostHandle::spawn(UiHostConfig {
             listen_addr: default_host_listen_addr(),
             password: core_password,
             approval_timeout_us: DEFAULT_AUTH_TIMEOUT_US,
             prefer_hardware: true,
-            require_approval: true,
+            require_approval: !prelogin_mode,
             auto_accept_with_password: true,
-            // 仅临时验证码模式在每次远控结束后自动轮换
+            // 仅非登录前临时验证码模式在每次远控结束后自动轮换
             auto_rotate_password,
-            clipboard_enabled: true,
-            audio_enabled: true,
+            clipboard_enabled: !prelogin_mode,
+            audio_enabled: !prelogin_mode,
             allow_owner_control: true,
-            allow_remote_assist,
+            allow_remote_assist: effective_allow_assist,
             allow_assist_file_transfer: allow_file_transfer,
             owner_verifier,
             mtls_config: Some(mtls_config),
             // 全路径强制 mTLS 1.3
             accept_mtls_lan: true,
-            forbid_passwordless_auto_approve: false,
+            forbid_passwordless_auto_approve: prelogin_mode,
             file_transfer_dir,
             signal_client,
         })?;
         Ok(StartedHost {
             handle,
             password: temp_code,
-            allow_remote_assist,
+            allow_remote_assist: effective_allow_assist,
+            requested_allow_remote_assist: allow_remote_assist,
             requires_password,
+            prelogin_mode,
+            prelogin_file_transfer_dir: prelogin_dir,
         })
     }
 
@@ -182,9 +231,38 @@ impl HostRuntime {
         }
     }
 
+    fn recompute_effective_allow_remote_assist(&mut self) {
+        let effective = if self.prelogin_mode {
+            self.requested_allow_remote_assist && self.requires_password
+        } else {
+            self.requested_allow_remote_assist
+        };
+        if self.allow_remote_assist != effective {
+            self.allow_remote_assist = effective;
+            if let Some(handle) = self.handle.as_ref() {
+                handle.set_allow_remote_assist(effective);
+            }
+        }
+    }
+
     /// 切换被控验证模式：`None` 换新的临时码、`Some("")` 设为无密码（仅机主审批）、
     /// 非空串设为自定义固定密码。对下一次新握手生效。
+    ///
+    /// 登录前受限模式下严格禁止生成临时码或开启自动轮换，仅放行非空固定自定义密码。
     pub fn set_password_mode(&mut self, password: Option<String>) {
+        if self.prelogin_mode {
+            let custom_pw = match parse_host_password_mode(password.as_deref()) {
+                HostPasswordMode::Custom(pw) => Some(pw),
+                HostPasswordMode::TempCode | HostPasswordMode::ApprovalOnly => None,
+            };
+            self.requires_password = custom_pw.is_some();
+            if let Some(handle) = self.handle.as_ref() {
+                handle.set_password_mode(custom_pw, false);
+            }
+            self.temp_code.clear();
+            self.recompute_effective_allow_remote_assist();
+            return;
+        }
         let Some(handle) = self.handle.as_ref() else {
             return;
         };
@@ -194,11 +272,17 @@ impl HostRuntime {
         self.temp_code = temp_code;
     }
 
-    /// 实时切换「允许他人远程协助」门控（被控服务未运行时什么都不做）。
+    /// 实时切换「允许他人远程协助」门控（被控服务未运行时什么都不做；登录前须有固定密码才放行）。
     pub fn set_allow_remote_assist(&mut self, allow: bool) {
-        self.allow_remote_assist = allow;
+        self.requested_allow_remote_assist = allow;
+        let effective = if self.prelogin_mode {
+            allow && self.requires_password
+        } else {
+            allow
+        };
+        self.allow_remote_assist = effective;
         if let Some(handle) = self.handle.as_ref() {
-            handle.set_allow_remote_assist(allow);
+            handle.set_allow_remote_assist(effective);
         }
     }
 
@@ -209,8 +293,14 @@ impl HostRuntime {
         }
     }
 
-    /// 实时更新远端文件传输接收目录。
+    /// 实时更新远端文件传输接收目录（登录前受限模式永久钉死受保护目录，拒绝覆写为 `None` 或用户目录）。
     pub fn set_file_transfer_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        if self.prelogin_mode {
+            if let Some(handle) = self.handle.as_ref() {
+                handle.set_file_transfer_dir(self.prelogin_file_transfer_dir.clone());
+            }
+            return;
+        }
         if let Some(handle) = self.handle.as_ref() {
             handle.set_file_transfer_dir(dir);
         }
@@ -245,7 +335,10 @@ impl HostRuntime {
     pub fn install(&mut self, started: StartedHost) {
         self.temp_code = started.password;
         self.allow_remote_assist = started.allow_remote_assist;
+        self.requested_allow_remote_assist = started.requested_allow_remote_assist;
         self.requires_password = started.requires_password;
+        self.prelogin_mode = started.prelogin_mode;
+        self.prelogin_file_transfer_dir = started.prelogin_file_transfer_dir;
         let actual = started.handle.listen_addr();
         self.listen_port = (actual.port() != 0).then_some(actual.port());
         self.display_addr = Some(format_display_addr(actual));
@@ -310,7 +403,12 @@ impl HostRuntime {
                 self.connected_peer = controllers.first().map(controller_label);
             }
             HostUpdate::Stopped => {
+                // 清空已失效句柄与会话状态，使上层 `host.handle.is_none()` 自动重启恢复逻辑真正生效
+                self.handle = None;
                 self.session_active = false;
+                self.connected_peer = None;
+                self.controllers.clear();
+                self.temp_code.clear();
                 self.listen_port = None;
                 self.display_addr = None;
             }
@@ -349,7 +447,10 @@ impl HostRuntime {
         self.display_addr = None;
         self.listen_port = None;
         self.allow_remote_assist = false;
+        self.requested_allow_remote_assist = false;
         self.requires_password = false;
+        self.prelogin_mode = false;
+        self.prelogin_file_transfer_dir = None;
     }
 }
 

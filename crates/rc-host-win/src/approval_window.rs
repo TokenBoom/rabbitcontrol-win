@@ -53,6 +53,7 @@ const COLOR_PRIMARY_HOVER: u32 = 0xE6_5B_2A; // #2A5BE6
 const COLOR_TEXT_ON_PRIMARY: u32 = 0xFF_FF_FF; // #FFFFFF
 const COLOR_SECONDARY_BORDER: u32 = 0xD9_C8_BB; // #BBC8D9
 const COLOR_SECONDARY_HOVER: u32 = 0xFB_F8_F6; // #F6F8FB
+const COLOR_DISABLED_FILL: u32 = 0xEA_E2_DC; // #DCE2EA
 
 // 逻辑尺寸（96 DPI 下的像素）
 const WIN_W: i32 = 372;
@@ -77,10 +78,20 @@ pub struct Prompt {
     pub peer: String,
     /// 请求方是否已通过密码验证。
     pub password_verified: bool,
+    /// 控制端请求分辨率（如有）。
+    pub requested_res: Option<String>,
+    /// 控制端请求帧率（如有）。
+    pub requested_fps: Option<u32>,
+    /// 客户端当前是否处于安全锁定态（锁定时禁止对无密码请求一键放行）。
+    pub client_locked: bool,
     /// 自动拒绝时刻。
     pub deadline: Instant,
     /// 审批代次（结果交回时带回）。
     pub generation: u64,
+}
+
+fn allow_blocked(prompt: &Prompt) -> bool {
+    prompt.client_locked && !prompt.password_verified
 }
 
 struct UiState {
@@ -155,13 +166,13 @@ pub fn hide() {
     UI.lock().unwrap_or_else(|e| e.into_inner()).prompt = None;
 }
 
-/// 取当前待审批的代次（没有待审批请求时为 `None`）。
-fn pending_generation() -> Option<u64> {
+/// 取当前待审批的 `(generation, allow_blocked)`（没有待审批请求时为 `None`）。
+fn pending_info() -> Option<(u64, bool)> {
     UI.lock()
         .unwrap_or_else(|e| e.into_inner())
         .prompt
         .as_ref()
-        .map(|p| p.generation)
+        .map(|p| (p.generation, allow_blocked(p)))
 }
 
 /// 把审批结果打包进窗口消息参数：`wParam` 是否放行，`lParam` 审批代次。
@@ -366,9 +377,12 @@ fn hit_test(hwnd: HWND, x: i32, y: i32) -> Option<Button> {
 }
 
 fn submit(button: Button) {
-    let Some(generation) = pending_generation() else {
+    let Some((generation, blocked)) = pending_info() else {
         return;
     };
+    if button == Button::Allow && blocked {
+        return;
+    }
     let agent = HWND(AGENT_WINDOW.load(Ordering::SeqCst) as *mut core::ffi::c_void);
     if agent.0.is_null() {
         return;
@@ -414,26 +428,38 @@ fn paint(hwnd: HWND) {
     let mut paint_struct = PAINTSTRUCT::default();
     let hdc = unsafe { BeginPaint(hwnd, &mut paint_struct) };
     let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let (peer, detail, hover) = {
+    let (peer, detail, hover, allow_disabled) = {
         let ui = UI.lock().unwrap_or_else(|e| e.into_inner());
         let peer = ui
             .prompt
             .as_ref()
             .map(|p| p.peer.clone())
             .unwrap_or_default();
+        let allow_disabled = ui.prompt.as_ref().is_some_and(allow_blocked);
         let detail = ui.prompt.as_ref().map_or_else(String::new, |p| {
-            let how = if p.password_verified {
-                "密码已验证"
+            let mut parts = Vec::new();
+            match (p.requested_res.as_deref(), p.requested_fps) {
+                (Some(res), Some(fps)) => parts.push(format!("{res}@{fps}fps")),
+                (Some(res), None) => parts.push(res.to_string()),
+                (None, Some(fps)) => parts.push(format!("{fps}fps")),
+                (None, None) => {}
+            }
+            parts.push(if p.password_verified {
+                "密码已验证".to_string()
             } else {
-                "未验证密码"
-            };
+                "未验证密码".to_string()
+            });
             let remaining = p
                 .deadline
                 .saturating_duration_since(Instant::now())
                 .as_secs();
-            format!("{how} · {remaining} 秒后自动拒绝")
+            parts.push(format!("{remaining} 秒后自动拒绝"));
+            if allow_blocked(p) {
+                parts.push("安全锁定中，请先在主界面解锁".to_string());
+            }
+            parts.join(" · ")
         });
-        (peer, detail, ui.hover)
+        (peer, detail, ui.hover, allow_disabled)
     };
     let client = RECT {
         left: 0,
@@ -500,18 +526,20 @@ fn paint(hwnd: HWND) {
         (COLOR_CARD, Some(COLOR_SECONDARY_BORDER), COLOR_TEXT)
     };
     paint_button(hdc, deny, "拒绝", fill, border, label_color, button_font);
-    let fill = if hover == Some(Button::Allow) {
-        COLOR_PRIMARY_HOVER
+    let (allow_fill, allow_label_color) = if allow_disabled {
+        (COLOR_DISABLED_FILL, COLOR_TEXT_SECONDARY)
+    } else if hover == Some(Button::Allow) {
+        (COLOR_PRIMARY_HOVER, COLOR_TEXT_ON_PRIMARY)
     } else {
-        COLOR_PRIMARY
+        (COLOR_PRIMARY, COLOR_TEXT_ON_PRIMARY)
     };
     paint_button(
         hdc,
         allow,
         "允许",
-        fill,
+        allow_fill,
         None,
-        COLOR_TEXT_ON_PRIMARY,
+        allow_label_color,
         button_font,
     );
     unsafe {

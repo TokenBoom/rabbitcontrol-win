@@ -14,6 +14,7 @@
 
 pub mod capture;
 pub mod input;
+pub mod prelogin_gate;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,7 @@ use crate::supervisor::{helper_mutex_name, helper_stop_event_name};
 
 use self::capture::{CaptureReply, HelperCaptureDispatcher};
 use self::input::HelperInputDispatcher;
+use self::prelogin_gate::PreloginGate;
 
 /// 首帧握手超时（毫秒）：已连入但长时间不发首条指令的空闲连接直接断开。
 const FIRST_FRAME_TIMEOUT_MS: u32 = 5_000;
@@ -63,6 +65,7 @@ impl Drop for OwnedMutex {
 struct HelperShared {
     session_id: u32,
     stop_event: Arc<OwnedEvent>,
+    prelogin_gate: Arc<PreloginGate>,
     capture: Arc<HelperCaptureDispatcher>,
     input: Arc<HelperInputDispatcher>,
     active_capture_cancel: Mutex<Option<(u64, Arc<OwnedEvent>)>>,
@@ -74,15 +77,21 @@ pub fn run_desktop_helper(session_id: u32) -> Result<(), String> {
     if session_id == 0 {
         return Err("desktop-helper 不能运行在 Session 0".to_string());
     }
-    let logs_dir = ensure_programdata_logs_dir();
-    let log_cfg = LogConfig {
-        enabled: true,
-        level: LogLevel::Info,
-        retention_days: DEFAULT_RETENTION_DAYS,
-    };
-    let kind = format!("helper-s{session_id}");
-    if let Err(err) = rc_appcore::app_log::init_in_dir(&logs_dir, &kind, &log_cfg) {
-        eprintln!("[desktop-helper] 日志初始化失败：{err}");
+    match ensure_programdata_logs_dir() {
+        Ok(logs_dir) => {
+            let log_cfg = LogConfig {
+                enabled: true,
+                level: LogLevel::Info,
+                retention_days: DEFAULT_RETENTION_DAYS,
+            };
+            let kind = format!("helper-s{session_id}");
+            if let Err(err) = rc_appcore::app_log::init_in_dir(&logs_dir, &kind, &log_cfg) {
+                eprintln!("[desktop-helper] 日志初始化失败：{err}");
+            }
+        }
+        Err(err) => {
+            eprintln!("[desktop-helper] 受保护日志目录校验失败（fail-closed 跳过文件日志）：{err}");
+        }
     }
     tracing::info!(
         "[desktop-helper] 启动（session={session_id}，pid={}）",
@@ -114,9 +123,12 @@ pub fn run_desktop_helper(session_id: u32) -> Result<(), String> {
         OwnedEvent::from_raw(stop_raw).ok_or_else(|| "CreateEventW 返回无效句柄".to_string())?,
     );
 
+    // 2.5 打开/创建登录前零泄露三重门禁（监听 Global\RabbitControlPreloginRevoked-s{S}）
+    let prelogin_gate = Arc::new(PreloginGate::open_or_create(session_id)?);
+
     // 3. 拉起唯一常驻无窗采集线程与输入线程
-    let capture = Arc::new(HelperCaptureDispatcher::start()?);
-    let input = Arc::new(HelperInputDispatcher::start()?);
+    let capture = Arc::new(HelperCaptureDispatcher::start(Arc::clone(&prelogin_gate))?);
+    let input = Arc::new(HelperInputDispatcher::start(Arc::clone(&prelogin_gate))?);
 
     let pipe_name = desktop_pipe_name(session_id);
     let mut server = ConcurrentPipeServer::create(
@@ -130,6 +142,7 @@ pub fn run_desktop_helper(session_id: u32) -> Result<(), String> {
     let shared = Arc::new(HelperShared {
         session_id,
         stop_event: Arc::clone(&stop_event),
+        prelogin_gate,
         capture,
         input,
         active_capture_cancel: Mutex::new(None),
@@ -193,9 +206,29 @@ fn handle_connection(conn: LengthPrefixedPipe, shared: Arc<HelperShared>) {
         }
     };
     let client = Arc::new(client);
+    // 登录前客户端在首帧前即完成吊销事件 + WTSQueryUserToken 实查：
+    // 防止登录后陈旧登录前连接抢占 active_capture_cancel 并打断已登录用户的采集会话。
+    if client.is_prelogin_client
+        && (shared.prelogin_gate.is_revoked_signaled()
+            || shared.prelogin_gate.has_logged_in_user_fresh())
+    {
+        tracing::info!(
+            "[desktop-helper] 登录前客户端(pid={})在建连阶段命中吊销或已登录态，立即拒绝连接",
+            client.pid
+        );
+        return;
+    }
 
     // 读取首帧以判定本连接是 Capture 会话还是 Input 会话
-    let first_raw = match conn.read_frame(FIRST_FRAME_TIMEOUT_MS, &[shared.stop_event.raw()]) {
+    let first_cancels = if client.is_prelogin_client {
+        vec![
+            shared.stop_event.raw(),
+            shared.prelogin_gate.revoked_event_raw(),
+        ]
+    } else {
+        vec![shared.stop_event.raw()]
+    };
+    let first_raw = match conn.read_frame(FIRST_FRAME_TIMEOUT_MS, &first_cancels) {
         Ok(raw) => raw,
         Err(PipeError::Cancelled | PipeError::BrokenPipe) => return,
         Err(err) => {
@@ -209,7 +242,7 @@ fn handle_connection(conn: LengthPrefixedPipe, shared: Arc<HelperShared>) {
             let _ = send_simple_response(
                 &conn,
                 &DesktopResponse::Error { message: err },
-                &[shared.stop_event.raw()],
+                &first_cancels,
             );
             return;
         }
@@ -222,7 +255,7 @@ fn handle_connection(conn: LengthPrefixedPipe, shared: Arc<HelperShared>) {
             run_capture_connection(conn, client, first_req, shared);
         }
         other => {
-            run_input_connection(conn, client.pid, other, shared);
+            run_input_connection(conn, client, other, shared);
         }
     }
 }
@@ -233,6 +266,17 @@ fn run_capture_connection(
     first_req: DesktopRequest,
     shared: Arc<HelperShared>,
 ) {
+    // 读完首帧后、抢占 active_capture_cancel 前再次核查登录前零泄露门禁（消除 5s 读帧窗口 TOCTOU）
+    if client.is_prelogin_client
+        && (shared.prelogin_gate.is_revoked_signaled()
+            || shared.prelogin_gate.has_logged_in_user_fresh())
+    {
+        tracing::info!(
+            "[desktop-helper] 登录前采集客户端(pid={})首帧后命中吊销/已登录态，拒绝抢占活跃采集会话",
+            client.pid
+        );
+        return;
+    }
     let Ok(conn_cancel) = OwnedEvent::new_manual_reset() else {
         return;
     };
@@ -250,9 +294,24 @@ fn run_capture_connection(
         }
     }
 
-    let cancel_handles = [shared.stop_event.raw(), conn_cancel.raw()];
+    let cancel_handles: Vec<HANDLE> = if client.is_prelogin_client {
+        vec![
+            shared.stop_event.raw(),
+            conn_cancel.raw(),
+            shared.prelogin_gate.revoked_event_raw(),
+        ]
+    } else {
+        vec![shared.stop_event.raw(), conn_cancel.raw()]
+    };
     let mut next_req = Some(first_req);
     while !shared.stop_event.is_signaled() && !conn_cancel.is_signaled() {
+        if client.is_prelogin_client && shared.prelogin_gate.is_revoked_signaled() {
+            tracing::info!(
+                "[desktop-helper] 登录前采集连接(pid={})收到吊销信号，立即断开",
+                client.pid
+            );
+            break;
+        }
         let req = match next_req.take() {
             Some(r) => r,
             None => match conn.read_frame(INFINITE, &cancel_handles) {
@@ -287,6 +346,14 @@ fn run_capture_connection(
                 if send_simple_response(&conn, &resp, &cancel_handles).is_err() {
                     break;
                 }
+            }
+            CaptureReply::Revoked(resp) => {
+                let _ = send_simple_response(&conn, &resp, &[shared.stop_event.raw()]);
+                tracing::info!(
+                    "[desktop-helper] 登录前采集连接(pid={})触发零泄露门禁，立即关闭管道",
+                    client.pid
+                );
+                break;
             }
             CaptureReply::WithRemoteHandles {
                 response,
@@ -353,13 +420,27 @@ fn run_capture_connection(
 
 fn run_input_connection(
     conn: LengthPrefixedPipe,
-    pid: u32,
+    client: Arc<AuthenticatedClient>,
     first_req: DesktopRequest,
     shared: Arc<HelperShared>,
 ) {
-    let cancel_handles = [shared.stop_event.raw()];
+    let cancel_handles: Vec<HANDLE> = if client.is_prelogin_client {
+        vec![
+            shared.stop_event.raw(),
+            shared.prelogin_gate.revoked_event_raw(),
+        ]
+    } else {
+        vec![shared.stop_event.raw()]
+    };
     let mut next_req = Some(first_req);
     while !shared.stop_event.is_signaled() {
+        if client.is_prelogin_client && shared.prelogin_gate.is_revoked_signaled() {
+            tracing::info!(
+                "[desktop-helper] 登录前输入连接(pid={})收到吊销信号，立即断开",
+                client.pid
+            );
+            break;
+        }
         let req = match next_req.take() {
             Some(r) => r,
             None => match conn.read_frame(INFINITE, &cancel_handles) {
@@ -376,13 +457,24 @@ fn run_input_connection(
                 },
                 Err(PipeError::Cancelled | PipeError::BrokenPipe) => break,
                 Err(err) => {
-                    tracing::debug!("[desktop-helper] 输入连接读取失败（pid={pid}）：{err}");
+                    tracing::debug!(
+                        "[desktop-helper] 输入连接读取失败（pid={}）：{err}",
+                        client.pid
+                    );
                     break;
                 }
             },
         };
 
-        let resp = shared.input.execute(req);
+        let (resp, should_close) = shared.input.execute(req, client.is_prelogin_client);
+        if should_close {
+            let _ = send_simple_response(&conn, &resp, &[shared.stop_event.raw()]);
+            tracing::info!(
+                "[desktop-helper] 登录前输入连接(pid={})触发零泄露门禁，拒绝注入并立即关闭管道",
+                client.pid
+            );
+            break;
+        }
         if send_simple_response(&conn, &resp, &cancel_handles).is_err() {
             break;
         }

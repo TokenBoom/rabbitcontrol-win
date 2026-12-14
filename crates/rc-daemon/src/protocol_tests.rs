@@ -40,6 +40,7 @@ fn caller(session_id: u32, sid: &[u8], elevated: bool, same_dir_allowed: bool) -
         is_admin: elevated,
         at_least_medium: true,
         same_dir_allowed,
+        same_dir_daemon: false,
     }
 }
 
@@ -122,4 +123,83 @@ fn response_frame_roundtrip() {
     let err = Response::err("boom");
     let frame = render_response(&err);
     assert!(frame.contains("\"error\":\"boom\""));
+}
+
+#[test]
+fn new_auth_ops_redact_debug_and_enforce_owner_and_same_dir() {
+    let pw_req = Request::ChangePassword {
+        current_password: "old-secret-password".to_string(),
+        new_password: "new-secret-password".to_string(),
+    };
+    let req_dbg = format!("{pw_req:?}");
+    assert_eq!(req_dbg, "Request(change-password)");
+    assert!(!req_dbg.contains("secret"));
+
+    let resp = Response::ok_json(r#"{"access_token":"top-secret-jwt"}"#.to_string());
+    let resp_dbg = format!("{resp:?}");
+    assert!(!resp_dbg.contains("top-secret-jwt"));
+
+    let console = (1u32, &b"S-1-5-21-a"[..]);
+    let owner = caller(1, b"S-1-5-21-a", false, true);
+    let other = caller(1, b"S-1-5-21-b", false, true);
+    let non_allowed = caller(1, b"S-1-5-21-a", false, false);
+    let mut system_agent = caller(1, b"S-1-5-18", true, true);
+    system_agent.is_system = true;
+
+    let ensure_req = Request::EnsureAccessToken {
+        failed_access_token: None,
+    };
+    assert!(authorize_with_owner(
+        &ensure_req,
+        Some(&owner),
+        Some(console),
+        Some(b"S-1-5-21-a")
+    )
+    .is_ok());
+    assert!(authorize_with_owner(
+        &ensure_req,
+        Some(&system_agent),
+        Some(console),
+        Some(b"S-1-5-21-a")
+    )
+    .is_ok());
+    assert!(authorize_with_owner(
+        &ensure_req,
+        Some(&other),
+        Some(console),
+        Some(b"S-1-5-21-a")
+    )
+    .is_err());
+    assert!(authorize_with_owner(
+        &ensure_req,
+        Some(&non_allowed),
+        Some(console),
+        Some(b"S-1-5-21-a")
+    )
+    .is_err());
+
+    // BeginHandoffToUser 仅放行活跃控制台上的 owner 本人
+    assert!(authorize_with_owner(
+        &Request::BeginHandoffToUser,
+        Some(&owner),
+        Some(console),
+        Some(b"S-1-5-21-a")
+    )
+    .is_ok());
+    let rdp_owner = caller(2, b"S-1-5-21-a", false, true);
+    assert!(authorize_with_owner(
+        &Request::BeginHandoffToUser,
+        Some(&rdp_owner),
+        Some(console),
+        Some(b"S-1-5-21-a")
+    )
+    .is_err());
+    // PrepareUserTakeover 放行同用户 RDP
+    assert!(authorize_with_owner(
+        &Request::PrepareUserTakeover,
+        Some(&rdp_owner),
+        Some(console),
+        Some(b"S-1-5-21-a")
+    )
+    .is_ok());
 }

@@ -54,12 +54,7 @@ impl App {
 
     /// 计算本机可用于局域网直连的地址展示串；被控未开启或无活跃私网 IPv4 时返回 `None`。
     pub(crate) fn local_lan_listen_addr(&self) -> Option<String> {
-        let handle = self.host_rt.handle.as_ref()?;
-        self.host_rt.display_addr.clone().or_else(|| {
-            Some(rc_client_core::host_bridge::format_display_addr(
-                handle.listen_addr(),
-            ))
-        })
+        self.effective_local_lan_addr()
     }
 
     /// 刷新 P2 本设备卡片的局域网直连地址提示行。

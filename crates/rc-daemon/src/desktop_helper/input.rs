@@ -9,7 +9,7 @@
 
 #![allow(unsafe_code)] // SendInput / GetSystemMetrics / GetKeyState FFI 边界
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -28,7 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use rc_appcore::desktop_ipc::{
     decode_input_events, DesktopRequest, DesktopResponse, HelperInputEvent,
 };
-use rc_win32core::desktop::InputDesktopGuard;
+use rc_win32core::desktop::{DesktopSwitch, InputDesktopGuard};
+
+use super::prelogin_gate::PreloginGate;
 
 /// Windows 滚轮单格单位（`WHEEL_DELTA`）。
 const WHEEL_DELTA: i32 = 120;
@@ -81,7 +83,8 @@ impl ScreenBounds {
 enum InputCmd {
     Request {
         request: DesktopRequest,
-        reply: mpsc::SyncSender<DesktopResponse>,
+        is_prelogin_client: bool,
+        reply: mpsc::SyncSender<(DesktopResponse, bool)>,
     },
     Shutdown,
 }
@@ -94,12 +97,12 @@ pub struct HelperInputDispatcher {
 
 impl HelperInputDispatcher {
     /// 启动唯一常驻无窗输入线程 `rc-helper-input`。
-    pub fn start() -> Result<Self, String> {
+    pub fn start(prelogin_gate: Arc<PreloginGate>) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<InputCmd>(INPUT_QUEUE_CAPACITY);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let worker = std::thread::Builder::new()
             .name("rc-helper-input".to_string())
-            .spawn(move || input_worker_loop(rx, init_tx))
+            .spawn(move || input_worker_loop(rx, init_tx, prelogin_gate))
             .map_err(|e| format!("启动 rc-helper-input 线程失败：{e}"))?;
         init_rx
             .recv()
@@ -110,23 +113,36 @@ impl HelperInputDispatcher {
         })
     }
 
-    /// 同步执行一条输入请求并等待回执。
-    pub fn execute(&self, request: DesktopRequest) -> DesktopResponse {
+    /// 同步执行一条输入请求并等待回执；返回值第二项为 `true` 表示触发登录前零泄露门禁需立即断连。
+    pub fn execute(
+        &self,
+        request: DesktopRequest,
+        is_prelogin_client: bool,
+    ) -> (DesktopResponse, bool) {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self
             .tx
             .send(InputCmd::Request {
                 request,
+                is_prelogin_client,
                 reply: reply_tx,
             })
             .is_err()
         {
-            return DesktopResponse::Error {
-                message: "输入工作线程已退出".to_string(),
-            };
+            return (
+                DesktopResponse::Error {
+                    message: "输入工作线程已退出".to_string(),
+                },
+                true,
+            );
         }
-        reply_rx.recv().unwrap_or_else(|_| DesktopResponse::Error {
-            message: "输入工作线程未返回响应".to_string(),
+        reply_rx.recv().unwrap_or_else(|_| {
+            (
+                DesktopResponse::Error {
+                    message: "输入工作线程未返回响应".to_string(),
+                },
+                true,
+            )
         })
     }
 }
@@ -140,7 +156,11 @@ impl Drop for HelperInputDispatcher {
     }
 }
 
-fn input_worker_loop(rx: mpsc::Receiver<InputCmd>, init_tx: mpsc::SyncSender<Result<(), String>>) {
+fn input_worker_loop(
+    rx: mpsc::Receiver<InputCmd>,
+    init_tx: mpsc::SyncSender<Result<(), String>>,
+    prelogin_gate: Arc<PreloginGate>,
+) {
     let mut desktop_guard = match InputDesktopGuard::new() {
         Ok(guard) => {
             let _ = init_tx.send(Ok(()));
@@ -156,11 +176,40 @@ fn input_worker_loop(rx: mpsc::Receiver<InputCmd>, init_tx: mpsc::SyncSender<Res
     while let Ok(cmd) = rx.recv() {
         match cmd {
             InputCmd::Shutdown => break,
-            InputCmd::Request { request, reply } => {
+            InputCmd::Request {
+                request,
+                is_prelogin_client,
+                reply,
+            } => {
                 // 每次执行输入前切到当前活动输入桌面（锁屏 Winlogon / UAC / Default）
-                let _ = desktop_guard.attach_input_desktop();
+                let switch_res = desktop_guard.attach_input_desktop();
+                if is_prelogin_client {
+                    let switched = match &switch_res {
+                        Ok(DesktopSwitch::Switched { .. }) => true,
+                        Ok(DesktopSwitch::Unchanged { .. }) => false,
+                        Err(err) => {
+                            let _ = reply.send((
+                                DesktopResponse::Error {
+                                    message: format!("登录前输入桌面不可用：{err}"),
+                                },
+                                true,
+                            ));
+                            continue;
+                        }
+                    };
+                    if let Err(reason) = prelogin_gate.check_allowed(&desktop_guard, switched) {
+                        // 严禁向已登录 Default 桌面注入任何输入或修饰键抬起事件
+                        let _ = reply.send((
+                            DesktopResponse::Error {
+                                message: reason.to_string(),
+                            },
+                            true,
+                        ));
+                        continue;
+                    }
+                }
                 let resp = handle_input_request(&mut bounds, request);
-                let _ = reply.send(resp);
+                let _ = reply.send((resp, false));
             }
         }
     }

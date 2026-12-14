@@ -21,6 +21,7 @@ use rc_client_core::signal_client::{
 };
 
 use crate::auth_text;
+use crate::daemon_ipc::{self, DaemonAuthError};
 
 /// 单次 `poll` 排空得到的事件集合。
 #[derive(Debug, Default)]
@@ -42,6 +43,7 @@ struct Inner {
     lan: Option<Arc<LanDiscoveryHandle>>,
     lan_advertising: Option<(u16, bool)>,
     lan_device_id: Option<String>,
+    token_hooks: Option<(TokenProvider, TokenRefresher)>,
 }
 
 /// 信令运行时句柄。
@@ -76,9 +78,51 @@ impl SignalRuntime {
                 lan: None,
                 lan_advertising: None,
                 lan_device_id: None,
+                token_hooks: None,
             }),
             generation: AtomicU64::new(0),
         }
+    }
+
+    /// 设置/清除自定义令牌提供器与刷新器（用于服务纳管态 / 登录前代理走 `rc-daemon` 单点托管）。
+    pub fn set_token_hooks(&self, hooks: Option<(TokenProvider, TokenRefresher)>) {
+        self.inner.lock().expect("信令运行时锁").token_hooks = hooks;
+    }
+
+    /// 构造基于 `rc-daemon` 单点托管的 `(TokenProvider, TokenRefresher)`。
+    ///
+    /// - 每次成功取回 `SanitizedAuthSession` 时自动注入 `manager` 内存态（`refresh_token=""`）供 mTLS / `OwnerTicket` 读取；
+    /// - `HandoffInProgress` / `Stopping` / `Network` 统一返回瞬态错误文案（绝不误触 Core 重登归类）；
+    /// - `ReloginRequired` 回调 `on_relogin` 通知宿主状态机。
+    pub fn build_daemon_token_hooks(
+        manager: Arc<AuthSessionManager>,
+        on_relogin: Arc<dyn Fn(String) + Send + Sync>,
+        on_meta: Arc<dyn Fn(Option<String>, u64) + Send + Sync>,
+    ) -> (TokenProvider, TokenRefresher) {
+        let fetch = Arc::new(move |failed: Option<&str>| -> Result<String, String> {
+            match daemon_ipc::ensure_access_token(failed) {
+                Ok(sanitized) => {
+                    let token = sanitized.access_token.clone();
+                    let serial = sanitized.cert_serial_hex.clone();
+                    let epoch = sanitized.auth_epoch;
+                    // 仅在仍处于登录态时原地更新内存令牌，避免已退役信令线程在登出后复活会话
+                    let _ = manager.apply_external_session_if_logged_in(
+                        sanitized.into_memory_stored_session(),
+                    );
+                    on_meta(serial, epoch);
+                    Ok(token)
+                }
+                Err(DaemonAuthError::ReloginRequired(msg)) => {
+                    on_relogin(msg.clone());
+                    Err(msg)
+                }
+                Err(err) => Err(err.to_string()),
+            }
+        });
+        let f_prov = Arc::clone(&fetch);
+        let provider: TokenProvider = Arc::new(move || f_prov(None));
+        let refresher: TokenRefresher = Arc::new(move |stale| fetch(Some(stale)));
+        (provider, refresher)
     }
 
     /// 当前代数（后台回投事件时据此校验是否仍为最新）。
@@ -111,19 +155,25 @@ impl SignalRuntime {
         // 与 core 信令客户端判定「启用」的条件一致：不满足时信令本就不建连。
         let server_configured =
             cfg.enabled && !cfg.server_host.trim().is_empty() && cfg.signal_port != 0;
-        let manager = Arc::clone(&self.manager);
-
-        let token_provider: TokenProvider = Arc::new(move || {
-            manager
-                .ensure_valid_access_token()
-                .map_err(auth_text::format_auth_error)
-        });
-        let manager_refresh = Arc::clone(&self.manager);
-        let token_refresher: TokenRefresher = Arc::new(move |stale| {
-            manager_refresh
-                .refresh_after_unauthorized(stale)
-                .map_err(auth_text::format_auth_error)
-        });
+        let custom_hooks = self.inner.lock().expect("信令运行时锁").token_hooks.clone();
+        let (token_provider, token_refresher) = match custom_hooks {
+            Some(pair) => pair,
+            None => {
+                let manager = Arc::clone(&self.manager);
+                let provider: TokenProvider = Arc::new(move || {
+                    manager
+                        .ensure_valid_access_token()
+                        .map_err(auth_text::format_auth_error)
+                });
+                let manager_refresh = Arc::clone(&self.manager);
+                let refresher: TokenRefresher = Arc::new(move |stale| {
+                    manager_refresh
+                        .refresh_after_unauthorized(stale)
+                        .map_err(auth_text::format_auth_error)
+                });
+                (provider, refresher)
+            }
+        };
         let device_pubkey = Some(self.manager.cert_manager().device_pubkey_hex());
 
         // 此刻被控服务还没监听：默认端口被占用时 core 会回退到临时端口，把 9901 报出去等于给
@@ -309,11 +359,14 @@ impl SignalRuntime {
         timeout: Duration,
         takeover: bool,
     ) -> Result<ConnectGrant, String> {
-        let inner = self.inner.lock().expect("信令运行时锁");
-        match inner.signal.as_ref() {
-            Some(signal) => signal.request_connect_with_takeover(target_id, timeout, takeover),
-            None => Err("信令未运行，请先登录".into()),
-        }
+        let signal = self
+            .inner
+            .lock()
+            .expect("信令运行时锁")
+            .signal
+            .clone()
+            .ok_or_else(|| "信令未运行，请先登录".to_string())?;
+        signal.request_connect_with_takeover(target_id, timeout, takeover)
     }
 
     /// 携带连接路由模式发起连接凭据请求（`tcp_relay` 走纯中继分配）。
@@ -401,10 +454,13 @@ impl SignalRuntime {
         controller: Option<&str>,
         session: Option<&str>,
     ) -> Result<(), String> {
-        let inner = self.inner.lock().expect("信令运行时锁");
-        let Some(signal) = inner.signal.as_ref() else {
-            return Err("信令未运行，请先登录".into());
-        };
+        let signal = self
+            .inner
+            .lock()
+            .expect("信令运行时锁")
+            .signal
+            .clone()
+            .ok_or_else(|| "信令未运行，请先登录".to_string())?;
         // 失败只可能是本地原因（设备码格式、信令没连上），原因原样返回
         signal.force_disconnect_device(target_id, controller, session)
     }
@@ -414,10 +470,13 @@ impl SignalRuntime {
     /// 本机没有目标设备的 MAC 地址：唤醒包由同账号在线设备或服务端转发，
     /// 这里只负责拿回结果。成功返回提示文案，失败返回原因。
     pub fn request_wol(&self, target_id: &str, timeout: Duration) -> Result<String, String> {
-        let inner = self.inner.lock().expect("信令运行时锁");
-        let Some(signal) = inner.signal.as_ref() else {
-            return Err("信令未运行，请先登录".into());
-        };
+        let signal = self
+            .inner
+            .lock()
+            .expect("信令运行时锁")
+            .signal
+            .clone()
+            .ok_or_else(|| "信令未运行，请先登录".to_string())?;
         let ack = signal
             .request_wol(target_id, timeout)
             .map_err(|e| auth_text::ui_error_text(&e))?;

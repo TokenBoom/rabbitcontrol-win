@@ -1,26 +1,41 @@
-//! 与守护服务（`rc-daemon`）通信的客户端：探测、请求暂停 / 恢复拉起后台进程。
+//! 与守护服务（`rc-daemon`）通信的客户端：探测、暂停 / 恢复、凭据单点托管与两阶段交还。
 //!
 //! 协议是行分隔 JSON（`{"op":"..."}`），服务端实现在 `rc-daemon`。管道名与收发
 //! 逻辑只在这里定义一份，主界面、后台进程、注入代理都用它。
 
+#[path = "daemon_ipc_types.rs"]
+mod types;
+
+pub use types::{
+    device_key_sha256_prefix, prelogin_mutex_name, prelogin_pipe_name, prelogin_revoked_event_name,
+    BindingState, BindingStatus, ChangePasswordResult, DaemonAuthError, DaemonCertBundle,
+    DaemonManagedMarker, DaemonStatusInfo, EnrollBundle, EnrollMode, PreloginControlRequest,
+    PreloginControlResponse, PublicDeviceCert, SanitizedAuthSession, ServicePrefs,
+};
+
 use std::path::Path;
 
+use rc_client_core::auth_client::StoredAuthSession;
 use serde_json::Value;
 
-use crate::named_pipe::{round_trip, PipeError};
+use crate::named_pipe::{round_trip, PipeError, MAX_MESSAGE_FRAME_BYTES};
 
 /// 守护服务管道名。
 pub const PIPE_NAME: &str = r"\\.\pipe\rabbitcontrol-daemon";
-/// 单帧上限（字节），与服务端一致。
-pub const MAX_FRAME_BYTES: usize = 16 * 1024;
-/// 单次调用超时（毫秒）。
+/// 单帧上限（字节），支持 `ERROR_MORE_DATA` 续读至 `512 KiB`。
+pub const MAX_FRAME_BYTES: usize = MAX_MESSAGE_FRAME_BYTES;
+/// 控制类单次调用超时（毫秒）。
 const TIMEOUT_MS: u32 = 3_000;
 /// 握手/能力上报路径使用的快速存活探测超时（毫秒，防阻塞主机循环）。
 const FAST_PROBE_TIMEOUT_MS: u32 = 300;
 /// `send-sas` 专用超时（毫秒，短超时防输入线程长时间阻塞）。
 const SEND_SAS_TIMEOUT_MS: u32 = 1_500;
+/// 交接类（`prepare-user-takeover`）专用超时（毫秒）。
+const HANDOFF_TIMEOUT_MS: u32 = 5_000;
 /// `install-update` 专用超时（毫秒，覆盖隔离拷贝、流式 SHA-256 与 PE 版本校验耗时）。
 const INSTALL_UPDATE_TIMEOUT_MS: u32 = 15_000;
+/// 联网/认证类 IPC 专用超时（毫秒，覆盖单点 RT 刷新、续签证书、改密与远端登出往返）。
+pub const AUTH_NETWORK_TIMEOUT_MS: u32 = 25_000;
 
 /// 原样发一帧、收一帧（服务端会去掉结尾换行）。
 pub fn call(frame: &str, timeout_ms: u32) -> Result<String, PipeError> {
@@ -115,6 +130,149 @@ pub fn parse_install_update_reply(reply: &str) -> Result<(), String> {
         return Err(reason.to_string());
     }
     Err(format!("守护服务拒绝执行远程更新：{parsed}"))
+}
+
+fn parse_data_reply<T: serde::de::DeserializeOwned>(reply: &str) -> Result<T, DaemonAuthError> {
+    let parsed: Value = serde_json::from_str(reply)
+        .map_err(|err| DaemonAuthError::Other(format!("守护服务响应无法解析：{err}")))?;
+    let Some(map) = parsed.as_object() else {
+        return Err(DaemonAuthError::Other(
+            "守护服务返回了非对象响应".to_string(),
+        ));
+    };
+    if map.get("ok") == Some(&Value::Bool(true)) {
+        let raw = map
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| DaemonAuthError::Other("守护服务缺少 data 载荷".to_string()))?;
+        return serde_json::from_str::<T>(raw)
+            .map_err(|err| DaemonAuthError::Other(format!("守护服务载荷解析失败：{err}")));
+    }
+    let code = map.get("code").and_then(Value::as_str);
+    let msg = map
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("守护服务请求失败");
+    Err(DaemonAuthError::from_wire(code, msg))
+}
+
+fn call_typed<T: serde::de::DeserializeOwned>(
+    frame: &str,
+    timeout_ms: u32,
+) -> Result<T, DaemonAuthError> {
+    match call(frame, timeout_ms) {
+        Ok(reply) => parse_data_reply(&reply),
+        Err(PipeError::NotFound) => Err(DaemonAuthError::NotRunning),
+        Err(PipeError::TimedOut(what)) => {
+            Err(DaemonAuthError::Network(format!("守护服务{what}超时")))
+        }
+        Err(err) => Err(DaemonAuthError::Network(err.to_string())),
+    }
+}
+
+/// 查询守护服务运行状态（含监管模式与登录前就绪态）。
+pub fn status_info() -> Result<DaemonStatusInfo, DaemonAuthError> {
+    call_typed(r#"{"op":"status"}"#, TIMEOUT_MS)
+}
+
+/// 查询当前调用方视角的守护绑定状态（无敏感字段）。
+pub fn binding_status() -> Result<BindingStatus, DaemonAuthError> {
+    call_typed(r#"{"op":"binding-status"}"#, TIMEOUT_MS)
+}
+
+/// 将本机已登录账号、设备证书与白名单偏好原子纳管至守护服务。
+pub fn enroll_service_auth(bundle: &EnrollBundle) -> Result<SanitizedAuthSession, DaemonAuthError> {
+    let frame = serde_json::json!({
+        "op": "enroll-service-auth",
+        "bundle": bundle,
+    })
+    .to_string();
+    call_typed(&frame, AUTH_NETWORK_TIMEOUT_MS)
+}
+
+/// 向守护服务单点请求有效短期 `access_token`（`failed_access_token` 非空时触发 401 强刷）。
+pub fn ensure_access_token(
+    failed_access_token: Option<&str>,
+) -> Result<SanitizedAuthSession, DaemonAuthError> {
+    let frame = serde_json::json!({
+        "op": "ensure-access-token",
+        "failed_access_token": failed_access_token,
+    })
+    .to_string();
+    call_typed(&frame, AUTH_NETWORK_TIMEOUT_MS)
+}
+
+/// 从守护服务拉取当前公开设备证书、CA 与设备标识（绝不含私钥）。
+pub fn get_public_device_cert() -> Result<PublicDeviceCert, DaemonAuthError> {
+    call_typed(r#"{"op":"get-public-device-cert"}"#, TIMEOUT_MS)
+}
+
+/// 将 6 字段白名单偏好与 `host_enabled` 同步至守护服务（同步更新登录前代理与全局代理）。
+pub fn sync_service_prefs(prefs: &ServicePrefs, host_enabled: bool) -> Result<(), DaemonAuthError> {
+    let frame = serde_json::json!({
+        "op": "sync-service-prefs",
+        "prefs": prefs,
+        "host_enabled": host_enabled,
+    })
+    .to_string();
+    let _: Value = call_typed(&frame, TIMEOUT_MS)?;
+    Ok(())
+}
+
+/// 纳管态由守护服务单点执行修改密码并立即续签新设备证书。
+pub fn change_password(
+    current_password: &str,
+    new_password: &str,
+) -> Result<ChangePasswordResult, DaemonAuthError> {
+    let frame = serde_json::json!({
+        "op": "change-password",
+        "current_password": current_password,
+        "new_password": new_password,
+    })
+    .to_string();
+    call_typed(&frame, AUTH_NETWORK_TIMEOUT_MS)
+}
+
+/// 纳管态由守护服务权威刷新设备码（保持同一 TLS 私钥并签发新证）。
+pub fn refresh_device_id() -> Result<PublicDeviceCert, DaemonAuthError> {
+    call_typed(r#"{"op":"refresh-device-id"}"#, AUTH_NETWORK_TIMEOUT_MS)
+}
+
+/// 纳管态由守护服务权威手动续签设备证书。
+pub fn renew_device_cert() -> Result<PublicDeviceCert, DaemonAuthError> {
+    call_typed(r#"{"op":"renew-device-cert"}"#, AUTH_NETWORK_TIMEOUT_MS)
+}
+
+/// 撤销守护服务托管的账号与凭据（`expected_auth_epoch` 用于防止改密前旧踢线误杀新会话）。
+pub fn revoke_service_auth(
+    notify_remote: bool,
+    expected_auth_epoch: Option<u64>,
+) -> Result<(), DaemonAuthError> {
+    let frame = serde_json::json!({
+        "op": "revoke-service-auth",
+        "notify_remote": notify_remote,
+        "expected_auth_epoch": expected_auth_epoch,
+    })
+    .to_string();
+    let _: Value = call_typed(&frame, AUTH_NETWORK_TIMEOUT_MS)?;
+    Ok(())
+}
+
+/// 两阶段停服交还 Phase 1：开启 120s 冻结窗暂停全部远端刷新，返回当前活跃会话供用户态写盘暂存。
+pub fn begin_handoff_to_user() -> Result<StoredAuthSession, DaemonAuthError> {
+    call_typed(r#"{"op":"begin-handoff-to-user"}"#, AUTH_NETWORK_TIMEOUT_MS)
+}
+
+/// 两阶段停服交还回滚：UAC 取消或停服失败时解除冻结窗并恢复守护维护线程。
+pub fn abort_handoff_resume() -> Result<(), DaemonAuthError> {
+    let _: Value = call_typed(r#"{"op":"abort-handoff-resume"}"#, TIMEOUT_MS)?;
+    Ok(())
+}
+
+/// 请求守护服务确认登录前代理已彻底退出并催促用户态代理就绪。
+pub fn prepare_user_takeover() -> Result<(), DaemonAuthError> {
+    let _: Value = call_typed(r#"{"op":"prepare-user-takeover"}"#, HANDOFF_TIMEOUT_MS)?;
+    Ok(())
 }
 
 fn simple_op(op: &str) -> Result<(), String> {

@@ -152,6 +152,13 @@ impl App {
         crate::ui::shell::set_close_guard(false);
     }
 
+    /// 若当前处于锁定状态，延长开屏回填开关的回声静默窗（防止 `auto_lock_on_assist` 首帧触发后误弹解锁框）。
+    pub(crate) fn extend_lock_echo_window(&mut self) {
+        if self.client_lock.locked {
+            self.client_lock.silent_until = Some(self.tick + ECHO_WINDOW_TICKS);
+        }
+    }
+
     /// 「更多」菜单的「安全锁定」，也是锁定横幅上的「立即解锁」。
     pub(crate) fn on_open_security_lock(&mut self) -> Result<()> {
         if self.client_lock.locked {
@@ -195,10 +202,20 @@ impl App {
     }
 
     fn unlock_client(&mut self) -> Result<()> {
+        let manual_unlock_with_auto_start = !self.client_lock.auto_locked
+            && self
+                .client_lock
+                .account
+                .as_ref()
+                .is_some_and(|lock| lock.auto_lock_on_start);
         self.change_lock(|lock| lock.locked = false)?;
         self.client_lock.locked = false;
         self.client_lock.auto_locked = false;
         self.client_lock.attempts.reset();
+        if manual_unlock_with_auto_start {
+            // 开启了「启动时自动锁定」且本次会话用户已手动解锁：点 × 降级隐藏避免下次重开反复要求解锁
+            self.auto_lock_on_start_unlocked_this_session = true;
+        }
         self.apply_client_lock_ui()
     }
 
@@ -490,10 +507,11 @@ impl App {
                 .as_deref()
                 .is_some_and(|password| !password.is_empty())
         };
+        let temp_code = self.effective_host_temp_code().to_string();
         let (text, hint) = host_code_text(
             mode,
             password_set,
-            &self.host_rt.temp_code,
+            &temp_code,
             self.client_lock.host_code_revealed,
         );
         self.label("HostCode", &text)?;
@@ -501,7 +519,7 @@ impl App {
         // 只有临时验证码能看明文：自定义密码或无密码审批模式不展示明文切换眼睛
         self.set_visible(
             "AssistCodeEye",
-            mode == HostVerifyUiMode::TempCode && !self.host_rt.temp_code.is_empty(),
+            mode == HostVerifyUiMode::TempCode && !temp_code.is_empty(),
         )
     }
 

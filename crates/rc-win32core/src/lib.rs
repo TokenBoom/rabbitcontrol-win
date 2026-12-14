@@ -46,9 +46,11 @@ pub mod net;
 pub mod net_monitor;
 pub mod pe_version;
 pub mod power;
+pub mod prelogin;
 pub mod privacy_curtain;
 mod qos;
 pub mod sas;
+pub mod session_probe;
 pub mod sysinfo;
 pub mod thread;
 pub mod timer;
@@ -60,6 +62,7 @@ pub use power::{
     display_is_asleep, is_secure_desktop_or_locked, lock_workstation, register_wake_display_nudge,
     screen_is_locked, wake_display_if_asleep, PowerRequest, PowerThrottlingGuard,
 };
+pub use prelogin::{is_prelogin_mode, set_prelogin_mode};
 pub use qos::{promote_current_thread_audio, promote_current_thread_qos};
 pub use thread::{per_call_ms, thread_cpu_time, ThreadWork};
 pub use timer::{enable_high_res_timer, precise_wait_until, HighResTimerGuard};

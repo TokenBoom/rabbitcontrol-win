@@ -638,6 +638,9 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
     }
 
     fn current_system_username(&self) -> Option<String> {
+        if rc_win32core::is_prelogin_mode() {
+            return None;
+        }
         rc_win32core::auth_win::current_system_username()
     }
 
@@ -646,6 +649,9 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
         username: Option<&str>,
         password: &str,
     ) -> std::result::Result<bool, String> {
+        if rc_win32core::is_prelogin_mode() {
+            return Ok(false);
+        }
         rc_win32core::auth_win::verify_system_password(username, password)
     }
 
@@ -691,6 +697,10 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
 
     fn is_screen_locked(&self) -> bool {
         rc_win32core::screen_is_locked()
+    }
+
+    fn is_login_window_session(&self) -> bool {
+        rc_win32core::is_prelogin_mode()
     }
 
     fn create_main_display_injector(&self) -> Option<Box<dyn InputInjector>> {

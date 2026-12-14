@@ -2,12 +2,15 @@
 //!
 //! 本层不引用任何 windows 类型，全部可单测；对 UI 层暴露纯值接口。
 
+pub mod agent_proxy;
 pub mod auth;
 pub mod autostart;
+pub mod daemon_auth;
 pub mod file_transfer;
 pub mod history;
 pub mod local_prefs;
 pub mod proxy_cfg;
+pub mod reconnect;
 pub mod session;
 pub mod session_codec_choice;
 pub mod settings;

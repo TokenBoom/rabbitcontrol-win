@@ -374,9 +374,9 @@ pub(crate) enum Event {
     SaveServerFinished(std::result::Result<bool, String>),
     GateProbeFinished(std::result::Result<crate::biz::settings::ProbePreview, String>),
     AuthConfigFetched(std::result::Result<bool, String>),
-    DevicesFinished(std::result::Result<Vec<MyDeviceInfo>, String>),
+    DevicesFinished(std::result::Result<Vec<MyDeviceInfo>, String>, u64, u64),
     /// 静默刷新设备列表的结果（信令重新连上 / 回到前台时触发；不置忙碌，失败不打扰）。
-    DevicesRefreshed(std::result::Result<Vec<MyDeviceInfo>, String>),
+    DevicesRefreshed(std::result::Result<Vec<MyDeviceInfo>, String>, u64, u64),
     DeviceActionFinished(std::result::Result<(), String>),
     /// 「断开远程连接」请求发出去的结果（后台线程，附带本地递增序号用于抑制乱序晚到结果）。
     DeviceDisconnectFinished(String, u64, std::result::Result<(), String>),
@@ -387,7 +387,17 @@ pub(crate) enum Event {
     SessionKey(SessionKeyEvent),
     Terminal(TerminalEvent),
     HostStarted(std::result::Result<rc_appcore::host::StartedHost, String>),
-    AutoStartFinished(std::result::Result<bool, String>),
+    /// 启动期/登录态切换后探测到的守护服务状态（携带单调代次防乱序覆盖，不干扰 `busy` / `handoff_in_flight`）。
+    AutoStartProbed(u64, crate::biz::autostart::AutoStartResult),
+    AutoStartFinished(std::result::Result<crate::biz::autostart::AutoStartResult, (String, bool)>),
+    /// 代理模式后台 500ms 同步线程投递的精简快照或离线事件。
+    AgentSync(crate::biz::agent_proxy::AgentSyncUpdate),
+    /// 守护观察者或本地维护线程同步/续签了最新设备证书（附可选最新守护 `auth_epoch`）。
+    DaemonCertSynced(Option<u64>),
+    /// 代理模式下刷新 8 位临时验证码结果。
+    HostTempCodeRotated(std::result::Result<String, String>),
+    /// 代理模式下断开本机被控会话的异步结果。
+    LocalHostDisconnectFinished(u64, std::result::Result<(), String>),
     UpdateCheckFinished(std::result::Result<crate::biz::update_check::UpdateCheck, String>),
     /// 后台静默定期检查更新的结果（不改 busy 状态，失败静默退避重试）。
     SilentUpdateFinished(std::result::Result<crate::biz::update_check::UpdateCheck, String>),
@@ -397,8 +407,8 @@ pub(crate) enum Event {
     UpdateInstallFinished(std::result::Result<crate::biz::update_check::InstallOutcome, String>),
     /// 远程更新即将重启前通知 UI 线程向控制端发送 `ByeReason::SessionSwitching`。
     PrepareRemoteUpdateRestart,
-    /// 修改密码的结果（后台线程）。
-    PasswordChanged(std::result::Result<(), String>),
+    /// 修改密码的结果（后台线程；纳管态附带最新 `auth_epoch`）。
+    PasswordChanged(std::result::Result<Option<u64>, String>),
     /// 安全密钥的校验值算好了（后台线程：PBKDF2 要算一会儿）。
     LockKeyReady(std::result::Result<rc_appcore::client_lock::Verifier, String>),
     /// 解锁校验的结果（后台线程）：密钥对不对。

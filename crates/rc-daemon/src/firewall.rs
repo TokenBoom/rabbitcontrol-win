@@ -80,9 +80,15 @@ fn cleanup_stale() -> Result<(), String> {
     run("powershell", ["-NoProfile", "-Command", &script])
 }
 
-/// 为单个可执行路径添加允许规则（入/出，协议 any）。
+/// 为单个可执行路径添加允许规则（入/出，协议 any；先按同名删除旧规则，避免覆盖升级重复累积）。
 fn add_rules_for(image: &str) -> Result<(), String> {
     for dir in ["in", "out"] {
+        let rule_name = format!("name={RULE_PREFIX} {dir} {image}");
+        // 规则不存在时 netsh 返回非零属于正常情况，忽略即可
+        let _ = run(
+            "netsh",
+            ["advfirewall", "firewall", "delete", "rule", &rule_name],
+        );
         run(
             "netsh",
             [
@@ -90,7 +96,7 @@ fn add_rules_for(image: &str) -> Result<(), String> {
                 "firewall",
                 "add",
                 "rule",
-                &format!("name={RULE_PREFIX} {dir} {image}"),
+                &rule_name,
                 &format!("dir={dir}"),
                 "action=allow",
                 &format!("program={image}"),

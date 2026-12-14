@@ -963,14 +963,19 @@ impl App {
         self.label("PasswordChangeError", "")?;
         self.find::<windows::UI::Xaml::Controls::Control>("PasswordChangeSubmit")?
             .SetIsEnabled(false)?;
+        self.password_change_in_flight = true;
         let manager = self.auth.manager();
+        let server_path = self.auth.server_path();
+        let proxy_mode = self.proxy_mode;
         let events = self.sender();
         thread::spawn(move || {
-            let result = manager
-                .change_password(&current, &new)
-                .map(|_| ())
-                // 用户当场输入的凭据：401 要说成「当前密码不对」，而不是「未登录」
-                .map_err(rc_appcore::auth_text::format_credentials_error);
+            let result = crate::biz::auth::change_password_unified(
+                &manager,
+                &server_path,
+                &current,
+                &new,
+                proxy_mode,
+            );
             events.send(Event::PasswordChanged(result));
         });
         Ok(())
@@ -978,12 +983,26 @@ impl App {
 
     pub(crate) fn on_password_changed(
         &mut self,
-        result: std::result::Result<(), String>,
+        result: std::result::Result<Option<u64>, String>,
     ) -> Result<()> {
+        self.password_change_in_flight = false;
         self.find::<windows::UI::Xaml::Controls::Control>("PasswordChangeSubmit")?
             .SetIsEnabled(true)?;
         match result {
-            Ok(()) => {
+            Ok(new_epoch) => {
+                if let Some(epoch) = new_epoch {
+                    if self.daemon_managed_cached {
+                        self.known_auth_epoch = self.known_auth_epoch.max(epoch);
+                    }
+                }
+                // 3 秒宽限窗（60 × 50ms）：屏蔽便携/纳管模式下改密前旧信令晚到的 `password_changed` 自踢线
+                self.password_change_grace_until_tick = Some(self.tick + 60);
+                if !self.proxy_mode {
+                    let _ = self.host_rt.refresh_mtls(&self.auth.manager());
+                    // 独立回退模式下改密后旧信令连接可能已被服务端断开：用新令牌与新证书立即重建信令
+                    self.sync_signal_from_prefs();
+                }
+                let _ = self.refresh_cert_status();
                 self.close_modal()?;
                 self.show_toast("密码已修改")
             }
@@ -1169,6 +1188,7 @@ impl App {
         let asset_size = check.asset_size;
         let running_flag = Arc::clone(&self.chrome.update_running);
         let cancel_flag = Arc::clone(&self.chrome.update_cancel);
+        let proxy_mode = self.proxy_mode;
         let events = self.sender();
         let target_ver_bg = target_ver.clone();
 
@@ -1275,6 +1295,15 @@ impl App {
                     error: None,
                 }));
 
+                if is_setup_exe {
+                    if proxy_mode {
+                        // 启动安装程序前先通知常驻后台代理发送 ByeReason::SessionSwitching，供远端主控无缝重连
+                        crate::biz::agent_proxy::proxy_prepare_update_restart();
+                    } else {
+                        events.send(Event::PrepareRemoteUpdateRestart);
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                }
                 let res = update_check::install_verified_package(&dest_path, is_setup_exe);
                 if res.is_err() && is_setup_exe {
                     let _ = std::fs::remove_file(&dest_path);
@@ -1348,7 +1377,8 @@ impl App {
                 if self.chrome.modal == Some(Modal::Update) {
                     let _ = self.render_update_modal();
                 }
-                crate::ui::shell::request_force_exit(self.hwnd);
+                // 自更新安装程序已接管：走专用 UpdateExit 退出 rc-ui，绝不置位 FullExit 写 ManualStop=1
+                crate::ui::shell::request_update_exit(self.hwnd);
                 Ok(())
             }
             Ok(InstallOutcome::PortableReady(_path)) => {

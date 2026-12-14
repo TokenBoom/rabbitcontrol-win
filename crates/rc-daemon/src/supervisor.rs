@@ -1,84 +1,58 @@
-//! Session 0 事件驱动双子进程监管（`rc-host-agent.exe` 普通用户态 + Session N `desktop-helper` LocalSystem）。
+//! Session 0 事件驱动控制台状态机与双阶段子进程监管（登录前受限代理 ↔ 用户态常驻代理 + `desktop-helper`）。
 //!
-//! 关键并发与生命周期不变量：
-//! - 通过 `stop_event` + `wake_event` 内核 Event 实时响应 `STOP` / `SHUTDOWN` / `SESSIONCHANGE` /
-//!   `Standdown` / `Resume`，零 5 秒盲等；
-//! - `rc-host-agent.exe` 强制在 `CreateEnvironmentBlock` 成功时才启动，**绝不传 `None` 继承 `SYSTEM` 环境**，
-//!   并在快速用户切换时先回收旧会话进程；
-//! - `desktop-helper` 使用 `DuplicateTokenEx(TokenPrimary)` + `SetTokenInformation(TokenSessionId, S)` +
-//!   `CREATE_SUSPENDED` → `AssignProcessToJobObject(KILL_ON_JOB_CLOSE)` → `ResumeThread` 启动，
-//!   退出时通过 `SYSTEM+BA` 专用 DACL 的具名停止 Event 实现 `< 50 ms` 优雅停机；
-//! - 开机或 `WTS_CONSOLE_CONNECT` / `WTS_SESSION_LOGON` 后 30 秒内使用 500 ms 短重试，
-//!   稳态崩溃采用 `1 → 2 → 5 → 15 s` 退避（存活 `>= 30 s` 清零退避）。
+//! 并发与生命周期不变量：
+//! - 互斥槽位 `AgentSlot`（`PreLogin` / `User`）保证全机任一时刻至多存在一个受管 `rc-host-agent`；
+//! - `PreLogin → User` 交接严格执行：`SetEvent(PreloginRevoked)` → `begin_prelogin_stopping` →
+//!   `GracefulStop(session_switching)` → 等待退出（<= 2.5s，超时强杀 + Drop Job）→ 清零 `agent_backoff` 立即拉起用户代理；
+//! - 跨线程控制全部经有界 `SupervisorCmd` 通道 + `wake_event` 异步投递，`stop_event` 置位立即中止全部等待回执；
+//! - 本模块绝不触碰 `DaemonAuthService::op_lock`，仅调用微秒级 `prelogin_binding_snapshot()` 与无锁 `begin_prelogin_stopping()`，
+//!   彻底杜绝与控制管道线程的 AB-BA 死锁。
 
-#![allow(unsafe_code)] // Win32 进程 / 令牌 / JobObject / WTS FFI 边界
+#![allow(unsafe_code)]
+
+#[path = "supervisor_spawn.rs"]
+mod spawn;
+
+pub use spawn::{helper_mutex_name, helper_stop_event_name, AGENT_EXE};
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0};
-use windows::Win32::Security::{
-    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId,
-    TOKEN_ALL_ACCESS,
+use rc_appcore::daemon_ipc::PreloginControlRequest;
+use rc_appcore::named_pipe::OwnedEvent;
+use rc_win32core::session_probe::{
+    is_sid_logged_in_other_session, query_console_session_state, ConsoleSessionProbe,
 };
-use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
-use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
-use windows::Win32::System::Threading::{
-    CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
-    ResumeThread, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
-};
-
-use rc_appcore::named_pipe::{encode_wide, OwnedEvent, PipeSecurity};
 use rc_win32core::token::active_console_session_id;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::WaitForMultipleObjects;
 
-use crate::security::SYSTEM_ADMIN_ONLY_SDDL;
+use crate::auth_service::{DaemonAuthService, PreloginBindingSnapshot};
+use crate::auth_storage::SupervisorControl;
+use spawn::{
+    call_prelogin_control_pipe, process_is_alive, spawn_desktop_helper, spawn_prelogin_agent,
+    spawn_user_agent, stop_helper_gracefully, stop_prelogin_agent_gracefully,
+    stop_user_agent_gracefully, takeover_unmanaged_portable_agent, AgentSlot, HelperChild,
+};
 
 /// 稳态常规巡检周期（Event 唤醒为主，仅作兜底健康检查）。
 const STEADY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// 开机 / 会话登录连接后快速重试窗口时长。
 const FAST_RETRY_WINDOW: Duration = Duration::from_secs(30);
-/// 快速重试窗口内的重试间隔。
+/// 快速重试窗口与 `TransientUnknown` 态的重试间隔。
 const FAST_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// 子进程持续存活超过该阈值后，认为运行健康并清零崩溃退避阶梯。
 const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(30);
-/// 优雅停止 `desktop-helper` 的最长等待时间，超时后强杀。
-const HELPER_GRACEFUL_STOP_MS: u32 = 1_500;
 /// 稳态崩溃退避阶梯（秒）。
 const STEADY_BACKOFF_SECS: [u64; 4] = [1, 2, 5, 15];
-
-/// 与 `rc-daemon.exe` 同目录的普通用户后台被控进程名。
-pub const AGENT_EXE: &str = rc_appcore::agent_ipc::AGENT_EXE;
-
-/// 生成指定会话的 `desktop-helper` 具名停止 Event 路径（`SYSTEM+BA` DACL）。
-pub fn helper_stop_event_name(session_id: u32) -> String {
-    format!(r"Global\RabbitControlDesktopHelperStop-s{session_id}")
-}
-
-/// 生成指定会话的 `desktop-helper` 单实例具名互斥量路径（`SYSTEM+BA` DACL）。
-pub fn helper_mutex_name(session_id: u32) -> String {
-    format!(r"Global\RabbitControlDesktopHelper-s{session_id}")
-}
-
-/// 进程/Job 句柄 RAII。
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
+/// `SupervisorCmd` 有界通道容量。
+const CMD_CHANNEL_CAPACITY: usize = 16;
+/// `stop_prelogin` 同步等待监管线程完成的最大时长（覆盖前置命令 + 2.5s 优雅停机 + 1s 强杀回收）。
+const STOP_PRELOGIN_REPLY_TIMEOUT: Duration = Duration::from_millis(6_000);
+/// 向登录前代理发送配置/证书热通知的短超时（毫秒）。
+const NOTIFY_PRELOGIN_TIMEOUT_MS: u32 = 1_000;
 
 /// 子进程重启退避状态机（纯逻辑，独立单测覆盖）。
 #[derive(Debug, Clone)]
@@ -97,26 +71,22 @@ impl RestartBackoff {
         }
     }
 
-    /// 收到登录/连接/恢复提示：开启 30 秒快速重试窗口并立即允许重试。
     pub(crate) fn trigger_fast_window(&mut self, now: Instant) {
         self.fast_retry_until = now + FAST_RETRY_WINDOW;
         self.consecutive_failures = 0;
         self.next_retry_at = None;
     }
 
-    /// 当前时刻是否允许拉起子进程。
     pub(crate) fn can_spawn(&self, now: Instant) -> bool {
         self.next_retry_at.is_none_or(|t| now >= t)
     }
 
-    /// 距离下次允许拉起还需等待的时间（`None` 表示可立即尝试）。
     pub(crate) fn wait_duration(&self, now: Instant) -> Option<Duration> {
         self.next_retry_at
             .and_then(|t| t.checked_duration_since(now))
             .filter(|d| !d.is_zero())
     }
 
-    /// 子进程刚退出或拉起失败：按存活时长与快速窗口计算下次重试时刻。
     pub(crate) fn record_exit_or_failure(&mut self, now: Instant, ran_for: Option<Duration>) {
         if ran_for.is_some_and(|d| d >= HEALTHY_UPTIME_RESET) {
             self.consecutive_failures = 0;
@@ -133,33 +103,33 @@ impl RestartBackoff {
         self.next_retry_at = Some(now + delay);
     }
 
-    /// 拉起成功：清除等待时刻（连续失败次数待存活 `>= 30 s` 后清零）。
     pub(crate) fn record_spawned(&mut self) {
         self.next_retry_at = None;
     }
 }
 
-/// 受管的普通用户态 `rc-host-agent.exe` 子进程。
-struct AgentChild {
-    session_id: u32,
-    process: OwnedHandle,
-    started_at: Instant,
-}
-
-/// 受管的 Session N `LocalSystem` `rc-daemon.exe desktop-helper` 子进程。
-struct HelperChild {
-    session_id: u32,
-    process: OwnedHandle,
-    _job: OwnedHandle,
-    stop_event: OwnedEvent,
-    started_at: Instant,
+/// 发往监管线程的有界命令。
+pub enum SupervisorCmd {
+    /// 立即优雅停止登录前代理并等待其彻底退出（完成或停服时回执）。
+    StopPrelogin {
+        /// 是否向在途控制端发送 `ByeReason::SessionSwitching`。
+        session_switching: bool,
+        /// 完成回执（监管退出时自动丢弃解除调用方阻塞）。
+        reply: SyncSender<()>,
+    },
+    /// 催促监管立即巡检并清零退避拉起用户态代理。
+    EnsureUserAgent,
+    /// 通知运行中的登录前代理重载 `service-config/prefs.json`。
+    NotifyPreloginReloadConfig,
+    /// 通知运行中的登录前代理热刷设备证书 mTLS。
+    NotifyPreloginCertRenewed,
 }
 
 /// 跨线程监管唤醒控制（供 SCM `control_handler` 与 IPC `Standdown`/`Resume` 共享）。
 pub struct SupervisorSignals {
     /// 服务停机事件（置位后监管循环立即回收双子进程并退出）。
     pub stop_event: Arc<OwnedEvent>,
-    /// 立即巡检唤醒事件（`SESSIONCHANGE` / `Standdown` / `Resume` 时置位）。
+    /// 立即巡检唤醒事件（`SESSIONCHANGE` / `Standdown` / `Resume` / `SupervisorCmd` 时置位）。
     pub wake_event: Arc<OwnedEvent>,
     /// 是否处于用户主动「整体退出」挂起态。
     pub standdown: Arc<AtomicBool>,
@@ -180,9 +150,239 @@ impl SupervisorSignals {
     }
 }
 
+#[derive(Debug, Clone)]
+struct SupervisorSharedStatus {
+    mode: String,
+    prelogin_running_healthy: bool,
+}
+
+impl Default for SupervisorSharedStatus {
+    fn default() -> Self {
+        Self {
+            mode: "waiting-console".to_string(),
+            prelogin_running_healthy: false,
+        }
+    }
+}
+
+/// 线程安全监管控制句柄（实现 [`SupervisorControl`]，供 `service.rs` 与 `DaemonAuthService` 使用）。
+pub struct SupervisorHandle {
+    signals: Arc<SupervisorSignals>,
+    auth: Arc<DaemonAuthService>,
+    cmd_tx: Mutex<SyncSender<SupervisorCmd>>,
+    status: Arc<Mutex<SupervisorSharedStatus>>,
+}
+
+/// 创建一对 `(SupervisorHandle, Receiver<SupervisorCmd>)` 供 `service_main` 装配。
+pub fn create_supervisor_channel(
+    signals: Arc<SupervisorSignals>,
+    auth: Arc<DaemonAuthService>,
+) -> (Arc<SupervisorHandle>, Receiver<SupervisorCmd>) {
+    let (tx, rx) = mpsc::sync_channel(CMD_CHANNEL_CAPACITY);
+    let handle = Arc::new(SupervisorHandle {
+        signals,
+        auth,
+        cmd_tx: Mutex::new(tx),
+        status: Arc::new(Mutex::new(SupervisorSharedStatus::default())),
+    });
+    (handle, rx)
+}
+
+impl SupervisorHandle {
+    fn try_send_cmd(&self, cmd: SupervisorCmd) -> bool {
+        let tx = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = tx.try_send(cmd).is_ok();
+        drop(tx);
+        if ok {
+            self.signals.wake();
+        }
+        ok
+    }
+
+    fn update_status(&self, mode: &str, prelogin_running_healthy: bool) {
+        let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        if st.mode != mode {
+            st.mode.clear();
+            st.mode.push_str(mode);
+        }
+        st.prelogin_running_healthy = prelogin_running_healthy;
+    }
+}
+
+impl SupervisorControl for SupervisorHandle {
+    fn stop_prelogin(&self, session_switching: bool) {
+        if self.signals.stop_event.is_signaled() {
+            return;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + STOP_PRELOGIN_REPLY_TIMEOUT;
+
+        // 有界通道短暂满载时短退避重试入队，绝不因突发命令丢弃 StopPrelogin
+        let mut pending = Some(SupervisorCmd::StopPrelogin {
+            session_switching,
+            reply: reply_tx,
+        });
+        while let Some(cmd) = pending.take() {
+            if self.signals.stop_event.is_signaled() || Instant::now() >= deadline {
+                return;
+            }
+            let send_res = {
+                let tx = self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner());
+                tx.try_send(cmd)
+            };
+            match send_res {
+                Ok(()) => {
+                    self.signals.wake();
+                    break;
+                }
+                Err(TrySendError::Full(returned)) => {
+                    pending = Some(returned);
+                    self.signals.wake();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+            }
+        }
+
+        // 周期检查 stop_event，SCM 停服时 <= 50ms 退出等待
+        while Instant::now() < deadline && !self.signals.stop_event.is_signaled() {
+            match reply_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    fn ensure_user_agent(&self) {
+        self.signals.wake_with_fast_retry();
+        let _ = self.try_send_cmd(SupervisorCmd::EnsureUserAgent);
+    }
+
+    fn notify_prelogin_reload_config(&self) {
+        let _ = self.try_send_cmd(SupervisorCmd::NotifyPreloginReloadConfig);
+    }
+
+    fn notify_prelogin_cert_renewed(&self) {
+        let _ = self.try_send_cmd(SupervisorCmd::NotifyPreloginCertRenewed);
+    }
+
+    fn status_snapshot(&self) -> (String, bool) {
+        let (mode, prelogin_running_healthy) = {
+            let st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            (st.mode.clone(), st.prelogin_running_healthy)
+        };
+        let standdown = self.signals.standdown.load(Ordering::Acquire);
+        let eligible = self
+            .auth
+            .prelogin_binding_snapshot()
+            .is_some_and(|b| b.eligible);
+        let prelogin_ready = if standdown || !eligible {
+            false
+        } else if mode == "prelogin" {
+            prelogin_running_healthy
+        } else {
+            true
+        };
+        (mode, prelogin_ready)
+    }
+}
+
+/// 控制台状态机纯决策输出（与 Win32 API 解耦，100% 离线单测覆盖）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SupervisorTarget {
+    /// 用户主动整体退出（`ManualStop == true`）：停机全部子进程。
+    Standdown,
+    /// 当前无活跃控制台会话：停机全部子进程。
+    NoConsole,
+    /// 控制台状态瞬态未知：保持同会话既有子进程，不新建子进程，开启 500ms 快速重试。
+    TransientHold { session_id: u32 },
+    /// 活动控制台停在登录界面且满足登录前资格：运行 `desktop-helper` + `--prelogin`。
+    PreLoginActive { session_id: u32 },
+    /// 活动控制台停在登录界面但不满足登录前资格（未绑定/关闭/机主在 RDP）：停机待命。
+    PreLoginStandby,
+    /// 活动控制台已有交互用户登录：运行 `desktop-helper` + 用户态常驻代理。
+    UserSession {
+        session_id: u32,
+        user_sid: Vec<u8>,
+        is_owner_or_unbound: bool,
+    },
+}
+
+impl SupervisorTarget {
+    pub(crate) fn mode_str(&self) -> &'static str {
+        match self {
+            SupervisorTarget::Standdown => "standdown",
+            SupervisorTarget::NoConsole | SupervisorTarget::PreLoginStandby => "waiting-console",
+            SupervisorTarget::TransientHold { .. } => "waiting-console",
+            SupervisorTarget::PreLoginActive { .. } => "prelogin",
+            SupervisorTarget::UserSession {
+                is_owner_or_unbound,
+                ..
+            } => {
+                if *is_owner_or_unbound {
+                    "user-session"
+                } else {
+                    "other-user"
+                }
+            }
+        }
+    }
+}
+
+/// 确定性监管真值表决策函数（严格对应方案 §4.1.3）。
+pub(crate) fn decide_supervisor_target(
+    manual_stop: bool,
+    active_console: Option<u32>,
+    probe: &ConsoleSessionProbe,
+    binding: Option<&PreloginBindingSnapshot>,
+    owner_logged_in_other_session: bool,
+) -> SupervisorTarget {
+    if manual_stop {
+        return SupervisorTarget::Standdown;
+    }
+    let Some(console_sid) = active_console else {
+        return SupervisorTarget::NoConsole;
+    };
+    match probe {
+        ConsoleSessionProbe::TransientUnknown => SupervisorTarget::TransientHold {
+            session_id: console_sid,
+        },
+        ConsoleSessionProbe::PreLogin { session_id } => {
+            let can_prelogin =
+                binding.is_some_and(|b| b.eligible) && !owner_logged_in_other_session;
+            if can_prelogin {
+                SupervisorTarget::PreLoginActive {
+                    session_id: *session_id,
+                }
+            } else {
+                SupervisorTarget::PreLoginStandby
+            }
+        }
+        ConsoleSessionProbe::LoggedIn {
+            session_id,
+            user_sid,
+        } => {
+            let is_owner_or_unbound = match binding {
+                None => true,
+                Some(b) => b.owner_sid_bytes == *user_sid,
+            };
+            SupervisorTarget::UserSession {
+                session_id: *session_id,
+                user_sid: user_sid.clone(),
+                is_owner_or_unbound,
+            }
+        }
+    }
+}
+
 /// 事件驱动会话监管主循环（运行在 `rc-daemon-supervisor` 专用线程）。
-pub fn run_supervisor_loop(signals: Arc<SupervisorSignals>) {
-    let mut agent: Option<AgentChild> = None;
+pub fn run_supervisor_loop(
+    signals: Arc<SupervisorSignals>,
+    auth: Arc<DaemonAuthService>,
+    handle: Arc<SupervisorHandle>,
+    cmd_rx: Receiver<SupervisorCmd>,
+) {
+    let mut agent: Option<AgentSlot> = None;
     let mut helper: Option<HelperChild> = None;
     let now = Instant::now();
     let mut agent_backoff = RestartBackoff::new(now);
@@ -190,10 +390,12 @@ pub fn run_supervisor_loop(signals: Arc<SupervisorSignals>) {
 
     loop {
         if signals.stop_event.is_signaled() {
-            shutdown_children(&mut helper, &mut agent);
+            drain_commands_on_shutdown(&cmd_rx);
+            // 服务退场：cancel_event 传 None，确保子进程获得完整有界优雅停机窗口，避免 0ms 强杀
+            shutdown_all(&mut helper, &mut agent, &auth, None);
             return;
         }
-        // 消费唤醒信号（先 reset 再评估，避免漏唤醒竞态）
+        // 先 reset 再评估，避免漏唤醒竞态
         signals.wake_event.reset();
         let now = Instant::now();
         if signals.fast_retry_hint.swap(false, Ordering::AcqRel) {
@@ -201,88 +403,206 @@ pub fn run_supervisor_loop(signals: Arc<SupervisorSignals>) {
             helper_backoff.trigger_fast_window(now);
         }
 
+        // 1. 优先排空跨线程命令（StopPrelogin / EnsureUserAgent / ReloadConfig / CertRenewed）
+        drain_pending_commands(
+            &cmd_rx,
+            &mut agent,
+            &mut agent_backoff,
+            &auth,
+            &signals.stop_event,
+        );
+        if signals.stop_event.is_signaled() {
+            drain_commands_on_shutdown(&cmd_rx);
+            shutdown_all(&mut helper, &mut agent, &auth, None);
+            return;
+        }
+
+        // 2. 回收已退出子进程并更新退避
+        reap_dead_children(
+            &mut helper,
+            &mut agent,
+            &mut helper_backoff,
+            &mut agent_backoff,
+            now,
+        );
+
+        // 3. 采集控制台与绑定状态并按真值表做确定性决策
         let manual_stop = signals.standdown.load(Ordering::SeqCst);
-        let active_session = active_console_session_id();
-
-        if manual_stop || active_session.is_none() {
-            // 用户主动「整体退出」或当前无活跃控制台会话：立即回收全部受管子进程
-            shutdown_children(&mut helper, &mut agent);
-        } else if let Some(session_id) = active_session {
-            // 快速用户切换：会话号变化时先清理旧会话子进程
-            if agent.as_ref().is_some_and(|c| c.session_id != session_id) {
-                terminate_agent(&mut agent);
-                agent_backoff.trigger_fast_window(now);
+        let active_console = active_console_session_id();
+        let probe = match active_console {
+            Some(sid) if !manual_stop => query_console_session_state(sid),
+            _ => ConsoleSessionProbe::TransientUnknown,
+        };
+        let binding = auth.prelogin_binding_snapshot();
+        let owner_in_other = match (&probe, binding.as_ref()) {
+            (ConsoleSessionProbe::PreLogin { session_id }, Some(b)) if b.eligible => {
+                is_sid_logged_in_other_session(&b.owner_sid_bytes, *session_id)
             }
-            if helper.as_ref().is_some_and(|c| c.session_id != session_id) {
-                stop_helper_gracefully(&mut helper);
-                helper_backoff.trigger_fast_window(now);
-            }
+            _ => false,
+        };
+        let target = decide_supervisor_target(
+            manual_stop,
+            active_console,
+            &probe,
+            binding.as_ref(),
+            owner_in_other,
+        );
 
-            // 回收已退出的子进程并更新退避
-            if let Some(child) = agent.as_ref() {
-                if !process_is_alive(child.process.0) {
-                    let uptime = child.started_at.elapsed();
-                    agent = None;
-                    agent_backoff.record_exit_or_failure(now, Some(uptime));
+        let mut transient_fast_wait = false;
+        let cancel_ev = Some(signals.stop_event.as_ref());
+        match &target {
+            SupervisorTarget::Standdown => {
+                shutdown_all(&mut helper, &mut agent, &auth, cancel_ev);
+            }
+            SupervisorTarget::NoConsole | SupervisorTarget::PreLoginStandby => {
+                // 停掉 desktop-helper 与任何登录前代理；但若受管用户态代理所属用户仍在某会话登录（如控制台→RDP 接管），
+                // 严禁误杀其活跃 RDP 代理，改为解绑句柄保持原代理在线。
+                stop_helper_gracefully(&mut helper, cancel_ev);
+                stop_or_detach_agent_for_session_loss(&mut agent, &auth, cancel_ev);
+            }
+            SupervisorTarget::TransientHold { session_id } => {
+                // 保持同会话既有子进程，跨会话遗留按相同 RDP 保护规则清理/解绑，500ms 后重查
+                if helper.as_ref().is_some_and(|h| h.session_id != *session_id) {
+                    stop_helper_gracefully(&mut helper, cancel_ev);
                 }
-            }
-            if let Some(child) = helper.as_ref() {
-                if !process_is_alive(child.process.0) {
-                    let uptime = child.started_at.elapsed();
-                    tracing::warn!(
-                        "[rc-daemon] desktop-helper(session={session_id}) 已退出（存活 {} s）",
-                        uptime.as_secs()
-                    );
-                    helper = None;
-                    helper_backoff.record_exit_or_failure(now, Some(uptime));
+                if agent
+                    .as_ref()
+                    .is_some_and(|a| a.session_id() != *session_id)
+                {
+                    stop_or_detach_agent_for_session_loss(&mut agent, &auth, cancel_ev);
                 }
+                transient_fast_wait = true;
             }
+            SupervisorTarget::PreLoginActive { session_id } => {
+                let sid = *session_id;
+                if helper.as_ref().is_some_and(|h| h.session_id != sid) {
+                    stop_helper_gracefully(&mut helper, cancel_ev);
+                    helper_backoff.trigger_fast_window(now);
+                }
+                // 若当前槽位是旧会话或用户态代理（注销回登录界面），先优雅停妥再启登录前代理
+                let need_stop_agent = match agent.as_ref() {
+                    Some(AgentSlot::PreLogin(c)) => c.session_id != sid,
+                    Some(AgentSlot::User(_)) => true,
+                    None => false,
+                };
+                if need_stop_agent {
+                    // 绑定机主从控制台注销回登录界面：发 SessionSwitching 让主控自动重连回登录页；他人注销发 Normal
+                    let switching = match (&agent, binding.as_ref()) {
+                        (Some(AgentSlot::User(u)), Some(b)) => u.user_sid == b.owner_sid_bytes,
+                        _ => false,
+                    };
+                    stop_agent_slot(&mut agent, switching, &auth, cancel_ev);
+                    agent_backoff.trigger_fast_window(now);
+                }
 
-            // 仅在活动控制台会话已有交互登录用户（WTSQueryUserToken 成功）时拉起两个子进程
-            if has_logged_in_user_token(session_id) {
-                if helper.is_none() && helper_backoff.can_spawn(now) {
-                    match spawn_desktop_helper(session_id) {
+                ensure_helper_running(
+                    sid,
+                    &mut helper,
+                    &mut helper_backoff,
+                    &signals.stop_event,
+                    now,
+                );
+                if agent.is_none()
+                    && agent_backoff.can_spawn(now)
+                    && !signals.stop_event.is_signaled()
+                {
+                    match spawn_prelogin_agent(sid) {
                         Ok(child) => {
                             tracing::info!(
-                                "[rc-daemon] 已在 Session {session_id} 拉起 desktop-helper"
+                                "[rc-daemon] 已在 Session {sid} 拉起登录前受限代理 {AGENT_EXE}"
                             );
-                            helper = Some(child);
-                            helper_backoff.record_spawned();
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "[rc-daemon] 拉起 Session {session_id} desktop-helper 失败：{err}"
-                            );
-                            helper_backoff.record_exit_or_failure(now, None);
-                        }
-                    }
-                }
-                if agent.is_none() && agent_backoff.can_spawn(now) {
-                    match spawn_user_agent(session_id) {
-                        Ok(child) => {
-                            tracing::info!(
-                                "[rc-daemon] 已在 Session {session_id} 拉起 {AGENT_EXE}"
-                            );
-                            agent = Some(child);
+                            agent = Some(AgentSlot::PreLogin(child));
                             agent_backoff.record_spawned();
                         }
                         Err(err) => {
-                            tracing::debug!(
-                                "[rc-daemon] 拉起 Session {session_id} {AGENT_EXE} 暂缓：{err}"
+                            tracing::warn!(
+                                "[rc-daemon] 拉起 Session {sid} 登录前受限代理失败：{err}"
                             );
                             agent_backoff.record_exit_or_failure(now, None);
                         }
                     }
                 }
             }
+            SupervisorTarget::UserSession {
+                session_id,
+                user_sid,
+                is_owner_or_unbound,
+            } => {
+                let sid = *session_id;
+                if helper.as_ref().is_some_and(|h| h.session_id != sid) {
+                    stop_helper_gracefully(&mut helper, cancel_ev);
+                    helper_backoff.trigger_fast_window(now);
+                }
+                let need_stop_agent = match agent.as_ref() {
+                    Some(AgentSlot::PreLogin(_)) => true,
+                    Some(AgentSlot::User(u)) => u.session_id != sid || u.user_sid != *user_sid,
+                    None => false,
+                };
+                if need_stop_agent {
+                    let switching = match agent.as_ref() {
+                        // PreLogin -> 机主登录/未绑定：SessionSwitching 无缝自动重连；异用户登录：Normal 严禁自动重连他人桌面
+                        Some(AgentSlot::PreLogin(_)) => *is_owner_or_unbound,
+                        // 快速用户切换：仅同用户跨会话发 SessionSwitching，异用户发 Normal
+                        Some(AgentSlot::User(u)) => u.user_sid == *user_sid,
+                        None => false,
+                    };
+                    stop_agent_slot(&mut agent, switching, &auth, cancel_ev);
+                    // 关键：阶段交接立即清零退避，0 延迟拉起用户态代理
+                    agent_backoff.trigger_fast_window(now);
+                }
+
+                ensure_helper_running(
+                    sid,
+                    &mut helper,
+                    &mut helper_backoff,
+                    &signals.stop_event,
+                    now,
+                );
+                if agent.is_none()
+                    && agent_backoff.can_spawn(now)
+                    && !signals.stop_event.is_signaled()
+                {
+                    // 先安全探测并优雅切换同会话已运行的非受管便携版代理，防撞互斥量秒退死循环
+                    takeover_unmanaged_portable_agent(sid, &signals.stop_event);
+                    if !signals.stop_event.is_signaled() {
+                        match spawn_user_agent(sid, user_sid.clone()) {
+                            Ok(child) => {
+                                tracing::info!(
+                                    "[rc-daemon] 已在 Session {sid} 拉起用户态常驻代理 {AGENT_EXE}"
+                                );
+                                agent = Some(AgentSlot::User(child));
+                                agent_backoff.record_spawned();
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    "[rc-daemon] 拉起 Session {sid} {AGENT_EXE} 暂缓：{err}"
+                                );
+                                agent_backoff.record_exit_or_failure(now, None);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // 计算下一次唤醒超时：优先取退避到期时间，并监听子进程退出句柄以毫秒级感知崩溃
-        let mut wait_dur = STEADY_POLL_INTERVAL;
-        if let Some(d) = helper_backoff.wait_duration(Instant::now()) {
+        // 4. 更新共享状态快照（< 1us）
+        let prelogin_healthy = matches!(agent.as_ref(), Some(AgentSlot::PreLogin(c)) if process_is_alive(c.process.0))
+            && helper
+                .as_ref()
+                .is_some_and(|h| process_is_alive(h.process.0));
+        handle.update_status(target.mode_str(), prelogin_healthy);
+
+        // 5. 事件驱动等待（stop_event / wake_event / helper / agent 任一触发立即醒来）
+        let mut wait_dur = if transient_fast_wait {
+            FAST_RETRY_INTERVAL
+        } else {
+            STEADY_POLL_INTERVAL
+        };
+        let after = Instant::now();
+        if let Some(d) = helper_backoff.wait_duration(after) {
             wait_dur = wait_dur.min(d);
         }
-        if let Some(d) = agent_backoff.wait_duration(Instant::now()) {
+        if let Some(d) = agent_backoff.wait_duration(after) {
             wait_dur = wait_dur.min(d);
         }
         let wait_ms = (wait_dur.as_millis().min(u128::from(u32::MAX - 1)) as u32).max(50);
@@ -296,241 +616,195 @@ pub fn run_supervisor_loop(signals: Arc<SupervisorSignals>) {
             count += 1;
         }
         if let Some(a) = agent.as_ref() {
-            wait_handles[count] = a.process.0;
+            wait_handles[count] = a.process_handle();
             count += 1;
         }
         let waited = unsafe { WaitForMultipleObjects(&wait_handles[..count], false, wait_ms) };
         if waited == WAIT_OBJECT_0 {
-            shutdown_children(&mut helper, &mut agent);
+            drain_commands_on_shutdown(&cmd_rx);
+            shutdown_all(&mut helper, &mut agent, &auth, None);
             return;
         }
     }
 }
 
-fn shutdown_children(helper: &mut Option<HelperChild>, agent: &mut Option<AgentChild>) {
-    stop_helper_gracefully(helper);
-    terminate_agent(agent);
-}
-
-fn process_is_alive(handle: HANDLE) -> bool {
-    let mut code = 0u32;
-    unsafe { GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32 }
-}
-
-fn has_logged_in_user_token(session_id: u32) -> bool {
-    let mut token = HANDLE::default();
-    if unsafe { WTSQueryUserToken(session_id, &mut token) }.is_ok() {
-        let _guard = OwnedHandle(token);
-        true
-    } else {
-        false
-    }
-}
-
-fn terminate_agent(slot: &mut Option<AgentChild>) {
-    if let Some(child) = slot.take() {
-        if process_is_alive(child.process.0) {
-            unsafe {
-                let _ = TerminateProcess(child.process.0, 0);
-            }
+fn drain_pending_commands(
+    cmd_rx: &Receiver<SupervisorCmd>,
+    agent: &mut Option<AgentSlot>,
+    agent_backoff: &mut RestartBackoff,
+    auth: &DaemonAuthService,
+    stop_event: &OwnedEvent,
+) {
+    loop {
+        if stop_event.is_signaled() {
+            break;
         }
-    }
-}
-
-fn stop_helper_gracefully(slot: &mut Option<HelperChild>) {
-    if let Some(child) = slot.take() {
-        child.stop_event.set();
-        if process_is_alive(child.process.0) {
-            let waited = unsafe { WaitForSingleObject(child.process.0, HELPER_GRACEFUL_STOP_MS) };
-            if waited != WAIT_OBJECT_0 && process_is_alive(child.process.0) {
-                tracing::warn!(
-                    "[rc-daemon] desktop-helper(session={}) 优雅退出超时，执行强杀",
-                    child.session_id
-                );
-                unsafe {
-                    let _ = TerminateProcess(child.process.0, 0);
+        match cmd_rx.try_recv() {
+            Ok(SupervisorCmd::StopPrelogin {
+                session_switching,
+                reply,
+            }) => {
+                if matches!(agent.as_ref(), Some(AgentSlot::PreLogin(_))) {
+                    stop_agent_slot(agent, session_switching, auth, Some(stop_event));
+                    agent_backoff.trigger_fast_window(Instant::now());
+                }
+                let _ = reply.try_send(());
+            }
+            Ok(SupervisorCmd::EnsureUserAgent) => {
+                agent_backoff.trigger_fast_window(Instant::now());
+            }
+            Ok(SupervisorCmd::NotifyPreloginReloadConfig) => {
+                if let Some(AgentSlot::PreLogin(c)) = agent.as_ref() {
+                    if let Err(err) = call_prelogin_control_pipe(
+                        c.session_id,
+                        &PreloginControlRequest::ReloadConfig,
+                        NOTIFY_PRELOGIN_TIMEOUT_MS,
+                        Some(stop_event),
+                    ) {
+                        tracing::debug!("[rc-daemon] 通知登录前代理重载偏好失败：{err}");
+                    }
                 }
             }
+            Ok(SupervisorCmd::NotifyPreloginCertRenewed) => {
+                if let Some(AgentSlot::PreLogin(c)) = agent.as_ref() {
+                    if let Err(err) = call_prelogin_control_pipe(
+                        c.session_id,
+                        &PreloginControlRequest::CertRenewed,
+                        NOTIFY_PRELOGIN_TIMEOUT_MS,
+                        Some(stop_event),
+                    ) {
+                        tracing::debug!("[rc-daemon] 通知登录前代理热刷证书失败：{err}");
+                    }
+                }
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
         }
-        // drop(child) 自动关闭 _job（KILL_ON_JOB_CLOSE）与 process / stop_event 句柄
     }
 }
 
-/// 以当前登录用户的标准权限拉起 `rc-host-agent.exe`（`CreateEnvironmentBlock` 失败则绝不启动）。
-fn spawn_user_agent(session_id: u32) -> Result<AgentChild, String> {
-    let exe_path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join(AGENT_EXE)))
-        .filter(|p| p.exists())
-        .ok_or_else(|| format!("未找到同目录 {AGENT_EXE}"))?;
-
-    let mut token_raw = HANDLE::default();
-    unsafe { WTSQueryUserToken(session_id, &mut token_raw) }
-        .map_err(|e| format!("WTSQueryUserToken({session_id}) 失败：{e}"))?;
-    let token = OwnedHandle(token_raw);
-
-    let mut env = std::ptr::null_mut();
-    // 硬性安全门禁：CreateEnvironmentBlock 失败时严禁传 None 继承 LocalSystem 环境！
-    unsafe { CreateEnvironmentBlock(&mut env, token.0, false) }
-        .map_err(|e| format!("CreateEnvironmentBlock 失败，拒绝继承 SYSTEM 环境：{e}"))?;
-
-    let mut command = encode_wide(&format!("\"{}\"", exe_path.display()));
-    let mut desktop = encode_wide(r"winsta0\default");
-    let startup = STARTUPINFOW {
-        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: PWSTR(desktop.as_mut_ptr()),
-        ..Default::default()
-    };
-    let mut pi = PROCESS_INFORMATION::default();
-    let created = unsafe {
-        CreateProcessAsUserW(
-            token.0,
-            PCWSTR::null(),
-            PWSTR(command.as_mut_ptr()),
-            None,
-            None,
-            false,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-            Some(env),
-            None,
-            &startup,
-            &mut pi,
-        )
-    };
-    unsafe {
-        let _ = DestroyEnvironmentBlock(env);
+fn drain_commands_on_shutdown(cmd_rx: &Receiver<SupervisorCmd>) {
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let SupervisorCmd::StopPrelogin { reply, .. } = cmd {
+            drop(reply);
+        }
     }
-    created.map_err(|e| format!("CreateProcessAsUserW({AGENT_EXE}) 失败：{e}"))?;
-    unsafe {
-        let _ = CloseHandle(pi.hThread);
-    }
-    Ok(AgentChild {
-        session_id,
-        process: OwnedHandle(pi.hProcess),
-        started_at: Instant::now(),
-    })
 }
 
-/// 在 Session S 中以 `LocalSystem` 启动受 Job Object 约束的极简无状态 `desktop-helper`。
-fn spawn_desktop_helper(session_id: u32) -> Result<HelperChild, String> {
-    let exe_path = std::env::current_exe().map_err(|e| format!("定位 rc-daemon.exe 失败：{e}"))?;
-
-    // 1. 创建/打开 SYSTEM+BA 专用 DACL 具名停止 Event，并重置为无信号态
-    let sec = PipeSecurity::from_sddl(SYSTEM_ADMIN_ONLY_SDDL)
-        .map_err(|e| format!("构造停止事件 SDDL 失败：{e}"))?;
-    let sa = sec.attributes();
-    let stop_name = encode_wide(&helper_stop_event_name(session_id));
-    let stop_raw = unsafe { CreateEventW(Some(&sa), true, false, PCWSTR(stop_name.as_ptr())) }
-        .map_err(|e| format!("创建停止事件失败：{e}"))?;
-    let stop_event =
-        OwnedEvent::from_raw(stop_raw).ok_or_else(|| "CreateEventW 返回无效句柄".to_string())?;
-    stop_event.reset();
-
-    // 2. 创建 KILL_ON_JOB_CLOSE Job Object，确保 daemon 意外退出时子进程自动回收
-    let job_raw = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
-        .map_err(|e| format!("CreateJobObjectW 失败：{e}"))?;
-    let job = OwnedHandle(job_raw);
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    unsafe {
-        SetInformationJobObject(
-            job.0,
-            JobObjectExtendedLimitInformation,
-            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    }
-    .map_err(|e| format!("SetInformationJobObject 失败：{e}"))?;
-
-    // 3. 复制本服务 LocalSystem 主令牌并设置 TokenSessionId = session_id
-    let mut self_tok_raw = HANDLE::default();
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut self_tok_raw) }
-        .map_err(|e| format!("OpenProcessToken(self) 失败：{e}"))?;
-    let self_tok = OwnedHandle(self_tok_raw);
-
-    let mut dup_tok_raw = HANDLE::default();
-    unsafe {
-        DuplicateTokenEx(
-            self_tok.0,
-            TOKEN_ALL_ACCESS,
-            None,
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut dup_tok_raw,
-        )
-    }
-    .map_err(|e| format!("DuplicateTokenEx 失败：{e}"))?;
-    let dup_tok = OwnedHandle(dup_tok_raw);
-
-    unsafe {
-        SetTokenInformation(
-            dup_tok.0,
-            TokenSessionId,
-            (&session_id as *const u32).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    }
-    .map_err(|e| format!("SetTokenInformation(TokenSessionId={session_id}) 失败：{e}"))?;
-
-    // 4. 创建环境块并以 CREATE_SUSPENDED 启动，绑定 Job 后再 ResumeThread（消除未绑定窗口）
-    let mut env = std::ptr::null_mut();
-    unsafe { CreateEnvironmentBlock(&mut env, dup_tok.0, false) }
-        .map_err(|e| format!("CreateEnvironmentBlock(helper) 失败：{e}"))?;
-
-    let mut command = encode_wide(&format!(
-        "\"{}\" desktop-helper --session {session_id}",
-        exe_path.display()
-    ));
-    let mut desktop = encode_wide(r"winsta0\default");
-    let startup = STARTUPINFOW {
-        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        lpDesktop: PWSTR(desktop.as_mut_ptr()),
-        ..Default::default()
-    };
-    let mut pi = PROCESS_INFORMATION::default();
-    let created = unsafe {
-        CreateProcessAsUserW(
-            dup_tok.0,
-            PCWSTR::null(),
-            PWSTR(command.as_mut_ptr()),
-            None,
-            None,
-            false,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-            Some(env),
-            None,
-            &startup,
-            &mut pi,
-        )
-    };
-    unsafe {
-        let _ = DestroyEnvironmentBlock(env);
-    }
-    created.map_err(|e| format!("CreateProcessAsUserW(desktop-helper) 失败：{e}"))?;
-
-    let proc_guard = OwnedHandle(pi.hProcess);
-    let thread_guard = OwnedHandle(pi.hThread);
-    if let Err(err) = unsafe { AssignProcessToJobObject(job.0, proc_guard.0) } {
-        unsafe {
-            let _ = TerminateProcess(proc_guard.0, 1);
+fn reap_dead_children(
+    helper: &mut Option<HelperChild>,
+    agent: &mut Option<AgentSlot>,
+    helper_backoff: &mut RestartBackoff,
+    agent_backoff: &mut RestartBackoff,
+    now: Instant,
+) {
+    if let Some(slot) = agent.as_ref() {
+        if !process_is_alive(slot.process_handle()) {
+            let uptime = slot.started_at().elapsed();
+            let sid = slot.session_id();
+            let kind = match slot {
+                AgentSlot::PreLogin(_) => "登录前代理",
+                AgentSlot::User(_) => "用户态代理",
+            };
+            tracing::warn!(
+                "[rc-daemon] {kind}(session={sid}) 已退出（存活 {} s）",
+                uptime.as_secs()
+            );
+            *agent = None;
+            agent_backoff.record_exit_or_failure(now, Some(uptime));
         }
-        return Err(format!("AssignProcessToJobObject 失败：{err}"));
     }
-    if unsafe { ResumeThread(thread_guard.0) } == u32::MAX {
-        unsafe {
-            let _ = TerminateProcess(proc_guard.0, 1);
+    if let Some(child) = helper.as_ref() {
+        if !process_is_alive(child.process.0) {
+            let uptime = child.started_at.elapsed();
+            let sid = child.session_id;
+            tracing::warn!(
+                "[rc-daemon] desktop-helper(session={sid}) 已退出（存活 {} s）",
+                uptime.as_secs()
+            );
+            *helper = None;
+            helper_backoff.record_exit_or_failure(now, Some(uptime));
         }
-        return Err("ResumeThread(desktop-helper) 失败".to_string());
     }
-    drop(thread_guard);
+}
 
-    Ok(HelperChild {
-        session_id,
-        process: proc_guard,
-        _job: job,
-        stop_event,
-        started_at: Instant::now(),
-    })
+fn ensure_helper_running(
+    session_id: u32,
+    helper: &mut Option<HelperChild>,
+    helper_backoff: &mut RestartBackoff,
+    stop_event: &OwnedEvent,
+    now: Instant,
+) {
+    if stop_event.is_signaled() {
+        return;
+    }
+    if helper.is_none() && helper_backoff.can_spawn(now) {
+        match spawn_desktop_helper(session_id) {
+            Ok(child) => {
+                tracing::info!("[rc-daemon] 已在 Session {session_id} 拉起 desktop-helper");
+                *helper = Some(child);
+                helper_backoff.record_spawned();
+            }
+            Err(err) => {
+                tracing::warn!("[rc-daemon] 拉起 Session {session_id} desktop-helper 失败：{err}");
+                helper_backoff.record_exit_or_failure(now, None);
+            }
+        }
+    }
+}
+
+fn stop_or_detach_agent_for_session_loss(
+    agent: &mut Option<AgentSlot>,
+    auth: &DaemonAuthService,
+    cancel_event: Option<&OwnedEvent>,
+) {
+    match agent.as_ref() {
+        Some(AgentSlot::PreLogin(_)) => {
+            stop_agent_slot(agent, false, auth, cancel_event);
+        }
+        Some(AgentSlot::User(u)) => {
+            if is_sid_logged_in_other_session(&u.user_sid, u32::MAX) {
+                tracing::info!(
+                    "[rc-daemon] 会话 {} 用户仍在其他/RDP 会话登录中，保留其用户态代理不强停",
+                    u.session_id
+                );
+                // 仅解绑监管跟踪句柄，不杀进程；待切回物理控制台时由 takeover_unmanaged_portable_agent 平滑接管
+                *agent = None;
+            } else {
+                stop_agent_slot(agent, false, auth, cancel_event);
+            }
+        }
+        None => {}
+    }
+}
+
+fn stop_agent_slot(
+    slot: &mut Option<AgentSlot>,
+    session_switching: bool,
+    auth: &DaemonAuthService,
+    cancel_event: Option<&OwnedEvent>,
+) {
+    let Some(child) = slot.take() else {
+        return;
+    };
+    match child {
+        AgentSlot::PreLogin(c) => {
+            stop_prelogin_agent_gracefully(c, session_switching, auth, cancel_event);
+        }
+        AgentSlot::User(c) => {
+            stop_user_agent_gracefully(c, session_switching, cancel_event);
+        }
+    }
+}
+
+fn shutdown_all(
+    helper: &mut Option<HelperChild>,
+    agent: &mut Option<AgentSlot>,
+    auth: &DaemonAuthService,
+    cancel_event: Option<&OwnedEvent>,
+) {
+    // 先停代理（对 PreLogin 先置 PreloginRevoked 再停），再优雅回收 desktop-helper
+    stop_agent_slot(agent, false, auth, cancel_event);
+    stop_helper_gracefully(helper, cancel_event);
 }
 
 #[cfg(test)]

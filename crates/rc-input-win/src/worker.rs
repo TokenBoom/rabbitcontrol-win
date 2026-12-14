@@ -981,6 +981,10 @@ fn send_local_inputs(inputs: &[INPUT]) -> bool {
     if inputs.is_empty() {
         return true;
     }
+    // 登录前受限模式严禁走本进程直接 SendInput（必须全部经 desktop-helper 三重零泄露门禁）
+    if rc_win32core::is_prelogin_mode() {
+        return false;
+    }
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     sent as usize == inputs.len()
 }

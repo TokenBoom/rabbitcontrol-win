@@ -186,6 +186,8 @@ pub struct App {
     pending_reconnect_tick: Option<u64>,
     reconnect_target: Option<String>,
     reconnect_attempts: u32,
+    /// `SessionSwitching` 专用 8 次 25 秒全路径自动重连上下文（不消耗 `reconnect_attempts`）。
+    session_switch_reconnect: Option<crate::biz::reconnect::SessionSwitchReconnect>,
     /// 用户主动断开 → 不自动重连。
     manual_disconnect: bool,
     /// 这次会话是被别的设备接管（顶掉）的：不自动重连，重连按钮改成「重新接管」。
@@ -336,6 +338,32 @@ pub struct App {
     host_banner_disconnect_seq: u64,
     /// 更换设备 ID 前的被控开关状态，刷新完成后自动恢复。
     assist_refresh_restore_host: bool,
+    /// 当前是否运行在用户态代理模式（信令与被控由常驻 `rc-host-agent` 持有，托盘开/关 GUI 0 重连）。
+    proxy_mode: bool,
+    /// 后台代理精简状态镜像（代理模式下唯一状态源）。
+    proxy_view: crate::biz::agent_proxy::AgentProxyView,
+    /// 代理模式 500ms 后台同步线程句柄。
+    agent_sync: Option<crate::biz::agent_proxy::AgentSyncHandle>,
+    /// 两阶段停服交还期间共享暂停开关（暂停 `AgentSyncHandle` 与 `DaemonAuthWatcher`）。
+    handoff_paused: Arc<std::sync::atomic::AtomicBool>,
+    /// 守护服务当前已知运行态（用于过滤 `AutoStartToggle` 程序回填触发的 `Toggled` 回声，防 UAC 循环）。
+    autostart_running: bool,
+    /// 后台守护状态探测单调代次（防旧探测晚到覆盖登录/切换后的最新状态）。
+    autostart_probe_gen: u64,
+    /// 当前登录用户是否处于守护服务单点纳管态（由后台线程更新，供 UI 线程零阻塞读取）。
+    daemon_managed_cached: bool,
+    /// 当前已知的最新守护认证代次（用于屏蔽改密瞬间旧连接的自踢线）。
+    known_auth_epoch: u64,
+    /// 停服交还在途标记（12 项关窗守卫之一）。
+    handoff_in_flight: bool,
+    /// 修改密码在途标记（12 项关窗守卫之一）。
+    password_change_in_flight: bool,
+    /// 本机改密成功后的短暂宽限截止 tick（~3s，用于忽略便携模式下改密前旧信令连接晚到的 `password_changed` 自踢线）。
+    password_change_grace_until_tick: Option<u64>,
+    /// 设备证书续签在途标记（12 项关窗守卫之一）。
+    cert_renew_in_flight: bool,
+    /// 开启「启动时自动锁定」且本次会话用户已手动解锁（12 项关窗守卫之一：点 × 降级隐藏避免重开重锁）。
+    auto_lock_on_start_unlocked_this_session: bool,
     /// 走查用的视觉状态预览（仅调试构建，见 `preview.rs`）：命令文件上一次的修改时间。
     #[cfg(debug_assertions)]
     preview_stamp: Option<std::time::SystemTime>,
@@ -396,7 +424,11 @@ use crate::biz::{
 use crate::ui::{shell, Shell, DESIGN_HEIGHT, DESIGN_WIDTH};
 
 impl App {
-    pub fn new(shell: &Shell) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(
+        shell: &Shell,
+        proxy_mode: bool,
+        startup_daemon_managed: bool,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         install_styles()?;
         let root: FrameworkElement =
             XamlReader::Load(include_str!("../ui/assets/view.xaml"))?.cast()?;
@@ -421,7 +453,9 @@ impl App {
         };
         let (tx, inbox) = mpsc::channel();
         let notifier = shell.notifier();
-        let auth = AuthRuntime::new().map_err(std::io::Error::other)?;
+        let handoff_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auth = AuthRuntime::new(proxy_mode, Arc::clone(&handoff_paused))
+            .map_err(std::io::Error::other)?;
         let runtime = Arc::new(SignalRuntime::new(auth.manager()));
         let prefs_path = app_prefs::default_prefs_path();
         let prefs = app_prefs::load_from_path(&prefs_path);
@@ -522,6 +556,7 @@ impl App {
             pending_reconnect_tick: None,
             reconnect_target: None,
             reconnect_attempts: 0,
+            session_switch_reconnect: None,
             manual_disconnect: false,
             session_preempted: false,
             session_host: None,
@@ -611,6 +646,19 @@ impl App {
             pending_auto_p1_route: false,
             host_banner_disconnect_seq: 0,
             assist_refresh_restore_host: false,
+            proxy_mode,
+            proxy_view: crate::biz::agent_proxy::AgentProxyView::default(),
+            agent_sync: None,
+            handoff_paused,
+            autostart_running: false,
+            autostart_probe_gen: 0,
+            daemon_managed_cached: startup_daemon_managed,
+            known_auth_epoch: 0,
+            handoff_in_flight: false,
+            password_change_in_flight: false,
+            password_change_grace_until_tick: None,
+            cert_renew_in_flight: false,
+            auto_lock_on_start_unlocked_this_session: false,
             #[cfg(debug_assertions)]
             preview_stamp: None,
             #[cfg(debug_assertions)]
@@ -630,13 +678,7 @@ impl App {
         let _ = app.set_title_bar_visible(false);
         crate::ui::session_window::set_main_hwnd(shell.hwnd());
         window_mode::set_main_hwnd_for_remote_windows(shell.hwnd().0);
-        {
-            let events = app.sender();
-            thread::spawn(move || {
-                let running = crate::biz::autostart::daemon_reachable();
-                events.send(Event::AutoStartFinished(Ok(running)));
-            });
-        }
+        app.spawn_autostart_probe();
         // 启动时触发一次后台静默更新检查（后续由回前台与定时 tick 按 10 分钟 TTL 复查）。
         app.maybe_silent_update_check();
         {
@@ -652,7 +694,7 @@ impl App {
         if !app.auth.server_config().is_configured() {
             // 门禁 1：首次启动未锚定服务器时强制停留在服务器连接页
             app.open_gate_server_view(false)?;
-        } else if app.auth.has_saved_session() {
+        } else if app.auth.has_saved_session(startup_daemon_managed) {
             app.set_busy(true)?;
             // 恢复登录要等网络：这段时间显示「正在启动」，不露登录表单（以前每次启动都先闪一下表单）。
             // 必须赶在下面 set_content 之前切，窗口一出来看到的就是启动视图
@@ -666,6 +708,7 @@ impl App {
                 events.send(Event::RestoreFinished(auth::restore_session(
                     &manager,
                     &server_path,
+                    proxy_mode,
                 )));
             });
         } else {
@@ -678,6 +721,8 @@ impl App {
             tracing::error!("[App::new] set_content FAIL: {e}");
             e
         })?;
+        // 启动伊始即同步 12 项关窗守卫（覆盖启动恢复 busy 窗口）
+        app.sync_close_ui_only_guard();
         tracing::debug!("[App::new] set_content OK");
         Ok(app)
     }
@@ -1358,6 +1403,8 @@ impl App {
                 err.code().0 as u32
             );
         }
+        // 无论 dispatch_inner 是否中途出错，均无条件同步 12 项关窗守卫
+        self.sync_close_ui_only_guard();
         Ok(())
     }
 
@@ -1466,23 +1513,35 @@ impl App {
                                 self.return_to_login("服务器地址已变更，请重新登录。".to_string())?;
                             } else {
                                 self.settings_tab_current()?;
-                                // 端口或节点配置变化后同步完整信令与 WOL、被控连接句柄
-                                self.sync_signal_from_prefs();
+                                // 独立模式下按新端口重建信令；代理模式已在 probe_and_save_server 中发 ReloadAuthAndCerts
+                                if !self.proxy_mode {
+                                    self.sync_signal_from_prefs();
+                                }
                             }
                         }
                     }
                 }
-                Event::DevicesRefreshed(result) => {
+                Event::DevicesRefreshed(result, base_signal_epoch, base_events_seq) => {
                     self.devices_refreshing = false;
                     if let Ok(devices) = result {
-                        self.install_devices(devices)?;
+                        self.install_devices_with_base_seq(
+                            devices,
+                            base_signal_epoch,
+                            base_events_seq,
+                        )?;
                     }
                 }
-                Event::DevicesFinished(result) => {
+                Event::DevicesFinished(result, base_signal_epoch, base_events_seq) => {
                     self.set_busy(false)?;
                     self.devices_refreshing = false;
                     match result {
-                        Ok(devices) => self.install_devices(devices)?,
+                        Ok(devices) => {
+                            self.install_devices_with_base_seq(
+                                devices,
+                                base_signal_epoch,
+                                base_events_seq,
+                            )?;
+                        }
                         Err(message) => {
                             if !self.auth.is_logged_in() {
                                 self.return_to_login(message)?;
@@ -1507,10 +1566,14 @@ impl App {
                         return Ok(());
                     }
                     self.connect_cancel_flag = None;
+                    if self.proxy_mode {
+                        self.proxy_view.active_connect_request_id = None;
+                    }
                     let (target_id, target_name) =
                         (launch.target_id.clone(), launch.target_name.clone());
                     match launch.result {
                         Ok(handle) => {
+                            self.pending_reconnect_tick = None;
                             let watch_only = self.peer_watch_only;
                             // 对端的工具权限在握手时就定了：先取一份，之后以通告为准
                             let tool_perms = handle.tool_permissions();
@@ -1560,35 +1623,13 @@ impl App {
                             }
                         }
                         Err(message) => {
-                            // 目标正被别的设备控制、而我们手上的名单过期了没拦住：直接切常驻接管面板或问要不要接管
-                            if !launch.takeover && sess::is_target_in_session(&message) {
-                                // 名单过期了：重新拉一遍，设备的「被控中」标记跟上
-                                self.refresh_devices_silently()?;
-                                if !launch.tools_only {
-                                    self.pending_tool_tab = None;
-                                }
-                                if self.session_host.is_some() {
-                                    self.pending_tool_tab = None;
-                                    self.session_ended_busy_controlled = true;
-                                    self.session_view = SessionView::Ended(message);
-                                    self.apply_session_view();
-                                } else {
-                                    self.open_takeover_prompt(
-                                        &target_id,
-                                        Some(&message),
-                                        if launch.tools_only {
-                                            Some(false)
-                                        } else {
-                                            Some(launch.watch_only)
-                                        },
-                                    )?;
-                                }
-                            } else {
-                                self.pending_tool_tab = None;
-                                self.label("AssistError", &format!("连接失败：{message}"))?;
-                                self.session_view = SessionView::Ended(message);
-                                self.apply_session_view();
-                            }
+                            self.on_session_launch_error(
+                                launch.takeover,
+                                launch.watch_only,
+                                launch.tools_only,
+                                &target_id,
+                                message,
+                            )?;
                         }
                     }
                 }
@@ -1635,18 +1676,23 @@ impl App {
                 Event::AssistRefreshIdFinished(result) => {
                     self.set_busy(false)?;
                     let restore_host = std::mem::take(&mut self.assist_refresh_restore_host);
-                    self.sync_signal_from_prefs();
+                    if !self.proxy_mode {
+                        self.sync_signal_from_prefs();
+                    }
                     match result {
                         Ok((new_id, devices)) => {
                             let _ = self.label(
                                 "LocalIdText",
                                 &rc_client_core::server_config::format_device_id(&new_id),
                             );
-                            self.runtime.set_lan_local_device_id(Some(new_id.clone()));
+                            if !self.proxy_mode {
+                                self.runtime.set_lan_local_device_id(Some(new_id.clone()));
+                            }
                             self.install_devices(devices)?;
-                            if restore_host {
+                            if !self.proxy_mode && restore_host {
                                 let _ = self.start_host_service();
                             }
+                            let _ = self.refresh_cert_status();
                             self.refresh_host_code()?;
                             self.render_p2_lan_sub()?;
                             self.show_toast("已生成新设备 ID")?;
@@ -1680,35 +1726,27 @@ impl App {
                 Event::UpdateProgress(progress) => self.on_update_progress(progress)?,
                 Event::UpdateInstallFinished(result) => self.on_update_install_finished(result)?,
                 Event::PrepareRemoteUpdateRestart => {
-                    self.host_rt
-                        .stop_with_reason(rc_session::proto::ByeReason::SessionSwitching);
+                    if self.proxy_mode {
+                        thread::spawn(|| {
+                            crate::biz::agent_proxy::proxy_prepare_update_restart();
+                        });
+                    } else {
+                        self.host_rt
+                            .stop_with_reason(rc_session::proto::ByeReason::SessionSwitching);
+                    }
                 }
                 Event::PasswordChanged(result) => self.on_password_changed(result)?,
                 Event::LockKeyReady(result) => self.on_lock_key_ready(result)?,
                 Event::LockVerified(ok) => self.on_lock_verified(ok)?,
-                Event::AutoStartFinished(result) => {
-                    self.set_busy(false)?;
-                    match result {
-                        Ok(running) => {
-                            self.set_switch_on("AutoStartToggle", running)?;
-                            let caption = if running {
-                                "后台服务运行中（支持锁屏、UAC 安全桌面、管理员窗口远控与 Ctrl+Alt+Del）"
-                            } else {
-                                "便携模式（未启用服务）：锁屏与 UAC 弹窗期间画面会暂停；开启以启用锁屏/UAC/管理员窗口远控（需 UAC 授权）"
-                            };
-                            self.label("AutoStartCaption", caption)?;
-                        }
-                        Err(err) => {
-                            let _ = self.set_switch_on("AutoStartToggle", false);
-                            // 提权被取消 / 失败：用错误目录里 Windows 专属的那条说法（带「去哪儿开」的建议）
-                            let caption = if err.contains("UAC") {
-                                rc_appcore::auth_text::uac_required_text()
-                            } else {
-                                format!("失败：{err}")
-                            };
-                            self.label("AutoStartCaption", &caption)?;
-                        }
-                    }
+                Event::AutoStartProbed(probe_gen, state) => {
+                    self.on_autostart_probed(probe_gen, state);
+                }
+                Event::AutoStartFinished(result) => self.on_autostart_finished(result)?,
+                Event::AgentSync(update) => self.on_agent_sync_update(update)?,
+                Event::DaemonCertSynced(epoch) => self.on_daemon_cert_synced(epoch),
+                Event::HostTempCodeRotated(result) => self.on_host_temp_code_rotated(result)?,
+                Event::LocalHostDisconnectFinished(seq, result) => {
+                    self.on_local_host_disconnect_finished(seq, result)?;
                 }
                 Event::HostStarted(result) => {
                     self.set_busy(false)?;
@@ -1730,81 +1768,86 @@ impl App {
             }
         }
         self.on_tick()?;
+        self.sync_close_ui_only_guard();
         Ok(())
     }
 
     /// M5：被控事件归纳 → UI（码/审批/横幅计时）。
     fn poll_host(&mut self) -> Result<()> {
-        let updates = self.host_rt.poll();
-        for update in updates {
-            match update {
-                rc_client_core::host_bridge::HostUpdate::Listening { .. }
-                | rc_client_core::host_bridge::HostUpdate::PasswordRotated { .. } => {
-                    // 监听状态变更或临时码轮换时同步刷新界面与局域网广播载荷
-                    self.sync_lan_advertising();
-                    self.refresh_host_code()?;
-                }
-                rc_client_core::host_bridge::HostUpdate::ApprovalRequested(prompt) => {
-                    self.approval_generation = Some(prompt.generation);
-                    let _ = self.label(
-                        "ApprovalPeer",
-                        &format!(
-                            "设备 {}（{}）请求连接本机",
-                            prompt.remote_addr, prompt.remote_addr
-                        ),
-                    );
-                    let pw = if prompt.password_verified {
-                        "密码已验证"
-                    } else {
-                        "未验证密码"
-                    };
-                    let _ = self.label(
-                        "ApprovalDetail",
-                        &format!(
-                            "分辨率 {} @ {} fps · {} · 代次 {}，超时自动拒绝",
-                            prompt.requested_res, prompt.requested_fps, pw, prompt.generation
-                        ),
-                    );
-                    self.set_visible("HostApprovalOverlay", true)?;
-                }
-                rc_client_core::host_bridge::HostUpdate::ApprovalCancelled { .. } => {
-                    self.approval_generation = None;
-                    self.set_visible("HostApprovalOverlay", false)?;
-                }
-                rc_client_core::host_bridge::HostUpdate::ClientConnected { .. }
-                | rc_client_core::host_bridge::HostUpdate::OwnerConnected { .. } => {
-                    self.approval_generation = None;
-                    self.set_visible("HostApprovalOverlay", false)?;
-                    self.host_session_start_tick = self.tick;
-                    self.render_host_banner()?;
-                    self.on_host_assist_active(true)?;
-                }
-                rc_client_core::host_bridge::HostUpdate::ClientDisconnected { .. } => {
-                    // core 收尾时先清名单、后报断开：走到这里名单一定已经空了
-                    self.finish_disconnect_ui()?;
-                    self.on_host_assist_active(false)?;
-                }
-                // core 的权威名单：横幅上「是谁在控制」与控制端详情抽屉按它来
-                rc_client_core::host_bridge::HostUpdate::ActiveControllersChanged { .. } => {
-                    self.finish_disconnect_ui()?;
-                }
-                rc_client_core::host_bridge::HostUpdate::Error { message, ui_error } => {
-                    // 被控服务报的错（DXGI 输出重置、证书、超时…）：按错误目录建议的形式显示，
-                    // 本设备卡片下面同时留一行具体原因
-                    let ui = rc_appcore::auth_text::host_error(
-                        &message,
-                        ui_error,
-                        rc_client_core::ui_error::ErrorPlatform::Windows,
-                    );
-                    self.set_host_error(&message)?;
-                    self.show_ui_error(&ui, "HostError")?;
-                }
-                rc_client_core::host_bridge::HostUpdate::Stopped => {
-                    self.sync_lan_advertising();
-                    self.finish_disconnect_ui()?;
-                    self.render_p2_lan_sub()?;
-                    self.on_host_assist_active(false)?;
-                    self.refresh_host_code()?;
+        if !self.proxy_mode {
+            let updates = self.host_rt.poll();
+            for update in updates {
+                match update {
+                    rc_client_core::host_bridge::HostUpdate::Listening { .. }
+                    | rc_client_core::host_bridge::HostUpdate::PasswordRotated { .. } => {
+                        // 监听状态变更或临时码轮换时同步刷新界面与局域网广播载荷
+                        self.sync_lan_advertising();
+                        self.refresh_host_code()?;
+                    }
+                    rc_client_core::host_bridge::HostUpdate::ApprovalRequested(prompt) => {
+                        self.approval_generation = Some(prompt.generation);
+                        let _ = self.label(
+                            "ApprovalPeer",
+                            &format!(
+                                "设备 {}（{}）请求连接本机",
+                                prompt.remote_addr, prompt.remote_addr
+                            ),
+                        );
+                        let pw = if prompt.password_verified {
+                            "密码已验证"
+                        } else {
+                            "未验证密码"
+                        };
+                        let _ = self.label(
+                            "ApprovalDetail",
+                            &format!(
+                                "分辨率 {} @ {} fps · {} · 代次 {}，超时自动拒绝",
+                                prompt.requested_res, prompt.requested_fps, pw, prompt.generation
+                            ),
+                        );
+                        self.set_visible("HostApprovalOverlay", true)?;
+                    }
+                    rc_client_core::host_bridge::HostUpdate::ApprovalCancelled { .. } => {
+                        self.approval_generation = None;
+                        self.set_visible("HostApprovalOverlay", false)?;
+                    }
+                    rc_client_core::host_bridge::HostUpdate::ClientConnected { .. }
+                    | rc_client_core::host_bridge::HostUpdate::OwnerConnected { .. } => {
+                        self.approval_generation = None;
+                        self.set_visible("HostApprovalOverlay", false)?;
+                        self.host_session_start_tick = self.tick;
+                        self.render_host_banner()?;
+                        self.on_host_assist_active(true)?;
+                    }
+                    rc_client_core::host_bridge::HostUpdate::ClientDisconnected { .. } => {
+                        // core 收尾时先清名单、后报断开：走到这里名单一定已经空了
+                        self.finish_disconnect_ui()?;
+                        self.on_host_assist_active(false)?;
+                    }
+                    // core 的权威名单：横幅上「是谁在控制」与控制端详情抽屉按它来
+                    rc_client_core::host_bridge::HostUpdate::ActiveControllersChanged {
+                        ..
+                    } => {
+                        self.finish_disconnect_ui()?;
+                    }
+                    rc_client_core::host_bridge::HostUpdate::Error { message, ui_error } => {
+                        // 被控服务报的错（DXGI 输出重置、证书、超时…）：按错误目录建议的形式显示，
+                        // 本设备卡片下面同时留一行具体原因
+                        let ui = rc_appcore::auth_text::host_error(
+                            &message,
+                            ui_error,
+                            rc_client_core::ui_error::ErrorPlatform::Windows,
+                        );
+                        self.set_host_error(&message)?;
+                        self.show_ui_error(&ui, "HostError")?;
+                    }
+                    rc_client_core::host_bridge::HostUpdate::Stopped => {
+                        self.sync_lan_advertising();
+                        self.finish_disconnect_ui()?;
+                        self.render_p2_lan_sub()?;
+                        self.on_host_assist_active(false)?;
+                        self.refresh_host_code()?;
+                    }
                 }
             }
         }
@@ -1820,7 +1863,7 @@ impl App {
             self.show_toast("断开远控超时，请检查被控状态或重试")?;
         }
         // 横幅与抽屉计时（每 ~1s 刷新一次）
-        if (self.host_rt.session_active || !self.host_rt.controllers().is_empty())
+        if self.effective_host_session_active()
             && (self.tick == self.host_session_start_tick || self.tick.is_multiple_of(20))
         {
             self.tick_host_banner_timers();
@@ -1924,6 +1967,7 @@ impl App {
             allow_remote_assist,
             file_transfer_dir,
             signal_client,
+            prelogin_mode: false,
         };
         self.set_busy(true)?;
         thread::spawn(move || {
@@ -1945,19 +1989,27 @@ impl App {
         }
         let _ = self.set_switch_on("HostSwitch", on);
         let _ = self.set_switch_on("AssistToggle", on);
-        let sent = self.runtime.set_allow_remote_assist(on);
-        // 信令没在线时发送会失败，但门控已经记进客户端、重连后的注册帧会带上，
-        // 不值得打扰用户
-        if self.signal_online {
-            if let Err(err) = sent {
-                self.label("AssistError", &err)?;
+        if self.proxy_mode {
+            // 开启他人远程协助且后台被控总开关为关时，补发 SetHostEnabled(true) 拉起被控
+            if on && !self.proxy_view.snapshot.host_enabled {
+                persist_host_enabled(true);
+                crate::biz::agent_proxy::proxy_set_host_enabled_async(true);
             }
-        }
-        // 被控服务在跑：门控同步热切换（只对之后的新连接生效）；未跑且开启时兜底拉起
-        self.host_rt.set_allow_remote_assist(on);
-        self.sync_lan_advertising();
-        if on && self.host_rt.handle.is_none() {
-            self.start_host_service()?;
+        } else {
+            let sent = self.runtime.set_allow_remote_assist(on);
+            // 信令没在线时发送会失败，但门控已经记进客户端、重连后的注册帧会带上，
+            // 不值得打扰用户
+            if self.signal_online {
+                if let Err(err) = sent {
+                    self.label("AssistError", &err)?;
+                }
+            }
+            // 被控服务在跑：门控同步热切换（只对之后的新连接生效）；未跑且开启时兜底拉起
+            self.host_rt.set_allow_remote_assist(on);
+            self.sync_lan_advertising();
+            if on && self.host_rt.handle.is_none() {
+                self.start_host_service()?;
+            }
         }
         self.save_prefs_patch(|prefs| {
             prefs.apply_security_patch(rc_client_core::app_prefs::SecurityPrefsPatch {
@@ -2036,64 +2088,74 @@ impl App {
         if self.tool_panel_visible && self.tick.is_multiple_of(10) {
             self.apply_tool_width()?;
         }
-        let generation = self.runtime.generation();
-        let events = self.runtime.poll();
-        // M5：信令入站中继桥接（被控开关未开 → 快速拒绝）
-        for incoming in events.host_incoming {
-            rc_appcore::host::bridge_relay_incoming(
-                self.host_rt.handle.as_ref(),
-                incoming,
-                &self.auth.manager(),
-            );
-        }
-        if let Some(reason) = events.kicked_reason {
-            self.auth.stop_maintainer();
-            self.runtime.stop();
-            self.set_busy(false)?;
-            self.stop_host_for_logout();
-            self.return_to_login(format!("已退出登录：{reason}"))?;
-            return Ok(());
-        }
-        if let Some(status) = events.status {
-            self.apply_status(&status, generation)?;
-        }
-        if !events.device_events.is_empty() {
-            for event in events.device_events {
-                self.online_override
-                    .insert(event.device_id.clone(), event.online);
-                // 设备掉线后不可能还有人控制着它（服务端在它掉线时清空名单）
-                if !event.online {
-                    self.controlled.remove(&event.device_id);
+        if !self.proxy_mode {
+            let generation = self.runtime.generation();
+            let events = self.runtime.poll();
+            // M5：信令入站中继桥接（被控开关未开 → 快速拒绝）
+            for incoming in events.host_incoming {
+                rc_appcore::host::bridge_relay_incoming(
+                    self.host_rt.handle.as_ref(),
+                    incoming,
+                    &self.auth.manager(),
+                );
+            }
+            if let Some(reason) = events.kicked_reason {
+                if self.is_stale_password_kick(Some(&reason), None) {
+                    tracing::info!("[standalone] 忽略改密过渡期旧信令自踢线：{reason}");
+                } else {
+                    self.auth.stop_maintainer();
+                    self.runtime.stop();
+                    self.auth.manager().wipe_local_credentials();
+                    if self.daemon_managed_cached {
+                        self.spawn_revoke_daemon_on_kick(self.known_auth_epoch);
+                    }
+                    self.set_busy(false)?;
+                    self.stop_host_for_logout();
+                    self.return_to_login(format!("已退出登录：{reason}"))?;
+                    return Ok(());
                 }
             }
-            self.render_sidebar_devices()?;
-            self.render_devices()?;
-            if self.page == Page::DeviceDetail {
-                self.render_p1()?;
+            if let Some(status) = events.status {
+                self.apply_status(&status, generation)?;
             }
-            if self.page == Page::Favorites {
-                self.render_favorites()?;
+            if !events.device_events.is_empty() {
+                for event in events.device_events {
+                    self.online_override
+                        .insert(event.device_id.clone(), event.online);
+                    // 设备掉线后不可能还有人控制着它（服务端在它掉线时清空名单）
+                    if !event.online {
+                        self.controlled.remove(&event.device_id);
+                    }
+                }
+                self.render_sidebar_devices()?;
+                self.render_devices()?;
+                if self.page == Page::DeviceDetail {
+                    self.render_p1()?;
+                }
+                if self.page == Page::Favorites {
+                    self.render_favorites()?;
+                }
             }
-        }
-        // 同账号设备的「正在被谁控制」变了：更新标记；正要连的设备没人控制了，撤掉接管确认
-        if !events.control_states.is_empty() {
-            for (device_id, controllers) in events.control_states {
-                self.remember_controllers(&device_id, controllers);
-            }
-            if self
-                .takeover_target
-                .as_ref()
-                .is_some_and(|target| !self.controlled.contains_key(target))
-            {
-                self.close_modal()?;
-            }
-            self.render_sidebar_devices()?;
-            self.render_devices()?;
-            if self.page == Page::DeviceDetail {
-                self.render_p1()?;
-            }
-            if self.page == Page::Favorites {
-                self.render_favorites()?;
+            // 同账号设备的「正在被谁控制」变了：更新标记；正要连的设备没人控制了，撤掉接管确认
+            if !events.control_states.is_empty() {
+                for (device_id, controllers) in events.control_states {
+                    self.remember_controllers(&device_id, controllers);
+                }
+                if self
+                    .takeover_target
+                    .as_ref()
+                    .is_some_and(|target| !self.controlled.contains_key(target))
+                {
+                    self.close_modal()?;
+                }
+                self.render_sidebar_devices()?;
+                self.render_devices()?;
+                if self.page == Page::DeviceDetail {
+                    self.render_p1()?;
+                }
+                if self.page == Page::Favorites {
+                    self.render_favorites()?;
+                }
             }
         }
         // 会话更新排空（状态机 + HUD + 结束处理）。
@@ -2538,39 +2600,72 @@ impl App {
                     *retry_after_secs,
                 )?;
             }
-            // M3.7：远端切换桌面 → 短延迟自动重连（不计入次数）
+            // M3.7 / S6：远端切换桌面 → 专用 8 次 25 秒全路径自动重连（不消耗常规 reconnect_attempts）
             if let SessionUpdate::SessionSwitching { reason } = &update {
-                self.reconnect_target = self.session.as_ref().map(|s| s.target_id.clone());
-                self.pending_reconnect_tick = Some(self.tick + 40); // 2s
-                self.set_session_overlay(&format!("{reason}，自动重连中…"), true);
+                let target_id = self
+                    .session
+                    .as_ref()
+                    .map(|s| s.target_id.clone())
+                    .or_else(|| self.last_connect_target.as_ref().map(|(id, _)| id.clone()));
+                if let Some(target_id) = target_id {
+                    let watch_only = self
+                        .session
+                        .as_ref()
+                        .map(|s| s.watch_only)
+                        .or_else(|| self.last_connect_target.as_ref().map(|(_, w)| *w))
+                        .unwrap_or(false);
+                    let tools_only = self
+                        .session
+                        .as_ref()
+                        .map(|s| s.tools_only)
+                        .unwrap_or(self.last_connect_tools_only);
+                    if let Some(sw) = self
+                        .session_switch_reconnect
+                        .as_mut()
+                        .filter(|sw| sw.target_id == target_id)
+                    {
+                        sw.reason = reason.clone();
+                    } else {
+                        self.session_switch_reconnect =
+                            Some(crate::biz::reconnect::SessionSwitchReconnect::begin(
+                                target_id,
+                                reason.clone(),
+                                watch_only,
+                                tools_only,
+                            ));
+                    }
+                    if self.pending_reconnect_tick.is_none()
+                        && !self.schedule_next_session_switch_attempt()
+                    {
+                        self.session_switch_reconnect = None;
+                    }
+                }
             }
-            // M3.7：意外断线 → 最多 3 次自动重连，3s 间隔。
+            // M3.7 / S6：断线自动重连（优先走 SessionSwitching 8 次 25s 握手前重试，其余走常规 3×3s）
             if let SessionUpdate::Ended {
                 reason,
                 recoverable,
                 ..
             } = &update
             {
-                if *recoverable && !self.manual_disconnect && self.reconnect_attempts < 3 {
-                    self.reconnect_target = self.session.as_ref().map(|s| s.target_id.clone());
-                    self.pending_reconnect_tick = Some(self.tick + 60); // 3s
-                    self.set_session_overlay(
-                        &format!(
-                            "连接已断开（{reason}），3 秒后自动重连（第 {}/3 次）…",
-                            self.reconnect_attempts + 1
-                        ),
-                        true,
-                    );
-                }
+                self.on_session_ended_reconnect(reason, *recoverable);
             }
-            // 协商成功 → 重置重连计数
+            // 协商成功 → 重置常规与 SessionSwitching 重连计数并清空残留定时器
             if matches!(
                 update,
                 SessionUpdate::Negotiated { .. } | SessionUpdate::DisplayConfig { .. }
             ) {
                 self.reconnect_attempts = 0;
+                self.session_switch_reconnect = None;
+                self.pending_reconnect_tick = None;
             }
-            self.session_view = sess::view_state_of(&update, &self.session_view);
+            // 若 SessionSwitching 重试已经安排了下一轮等待，保持 Connecting 视图不闪退成 Ended
+            if !(matches!(update, SessionUpdate::Ended { .. })
+                && self.session_switch_reconnect.is_some()
+                && self.pending_reconnect_tick.is_some())
+            {
+                self.session_view = sess::view_state_of(&update, &self.session_view);
+            }
         }
         // 舞台上的系统光标：仅会话状态变化时才刷新顶栏与控制中心，避免高频光标推送打断菜单交互
         if cursor_dirty || self.session_view != view_before {
@@ -2596,18 +2691,8 @@ impl App {
             self.window_mode.poll_actions(&active.handle);
         }
 
-        // M3.7：到点触发自动重连（会话已结束时启动新连接）。
-        if let (Some(at), Some(target)) =
-            (self.pending_reconnect_tick, self.reconnect_target.clone())
-        {
-            if self.tick >= at && self.session.as_ref().map(|s| s.handle.is_running()) != Some(true)
-            {
-                self.pending_reconnect_tick = None;
-                self.reconnect_attempts += 1;
-                self.manual_disconnect = false;
-                self.start_session(&target)?;
-            }
-        }
+        // M3.7 / S6：到点触发自动重连（会话已结束且无在途拨号时启动新连接）。
+        self.tick_pending_reconnect()?;
         // 断线且不再自动重连：直接断开会话并关掉会话窗口，不留「已断开 / 重新连接」面板。
         // 仍可恢复的断线走上面的自动重连，被占用或被接管这类不重连的会话同样直接退出。
         let close_ended_session = self.session.is_some()
@@ -2646,22 +2731,24 @@ impl App {
             }
         }
 
-        // 每约 1s 刷新一次 LAN 直连候选与 P2 局域网地址提示。
+        // 每约 1s 刷新一次 LAN 直连候选与 P2 局域网地址提示（代理模式 LAN 候选由 DrainSignalEvents 推送）。
         if self.tick.is_multiple_of(20) {
-            let codes = self
-                .runtime
-                .lan_peers()
-                .iter()
-                .filter_map(|peer| peer.device_id.clone())
-                .collect::<Vec<_>>();
-            if codes != self.lan_codes {
-                self.lan_codes = codes;
-                self.render_devices()?;
-                if self.page == Page::DeviceDetail {
-                    self.render_p1()?;
-                }
-                if self.page == Page::Favorites {
-                    self.render_favorites()?;
+            if !self.proxy_mode {
+                let codes = self
+                    .runtime
+                    .lan_peers()
+                    .iter()
+                    .filter_map(|peer| peer.device_id.clone())
+                    .collect::<Vec<_>>();
+                if codes != self.lan_codes {
+                    self.lan_codes = codes;
+                    self.render_devices()?;
+                    if self.page == Page::DeviceDetail {
+                        self.render_p1()?;
+                    }
+                    if self.page == Page::Favorites {
+                        self.render_favorites()?;
+                    }
                 }
             }
             if self.page == Page::Assist {
@@ -2714,6 +2801,7 @@ impl App {
     }
 
     fn sync_signal_from_prefs(&mut self) {
+        self.sync_standalone_signal_token_hooks();
         let (allow_remote_assist, upnp_enabled, allow_wol) = {
             let prefs = self.prefs.lock().unwrap();
             (
@@ -2737,27 +2825,22 @@ impl App {
     }
 
     fn assist_refresh_device_id(&mut self) -> Result<()> {
-        if self.host_rt.session_active || !self.host_rt.controllers().is_empty() {
+        if self.effective_host_session_active() {
             return self.show_toast("当前正处于被控会话中，请先断开连接后再更换设备 ID");
         }
-        self.assist_refresh_restore_host = self.host_rt.handle.is_some();
-        self.host_rt.stop();
-        self.sync_lan_advertising();
-        self.runtime.stop();
-        if let Err(err) = self.auth.reset_device_identity_for_refresh() {
-            self.assist_refresh_restore_host = false;
-            self.sync_signal_from_prefs();
-            return self.show_toast(&err);
+        if !self.proxy_mode {
+            self.assist_refresh_restore_host = self.host_rt.handle.is_some();
+            self.host_rt.stop();
+            self.sync_lan_advertising();
+            self.runtime.stop();
         }
         self.set_busy(true)?;
         let manager = self.auth.manager();
         let server_path = self.auth.server_path();
+        let proxy_mode = self.proxy_mode;
         let events = self.sender();
         thread::spawn(move || {
-            let res = auth::renew_device_cert(&manager, &server_path).map(|id| {
-                let devices = auth::list_my_devices(&manager).unwrap_or_default();
-                (id, devices)
-            });
+            let res = auth::refresh_device_id_unified(&manager, &server_path, proxy_mode);
             events.send(Event::AssistRefreshIdFinished(res));
         });
         Ok(())
@@ -2789,11 +2872,20 @@ impl App {
                 if self.host_banner_disconnect_busy {
                     return Ok(());
                 }
-                let _ = self.next_disconnect_seq();
+                let seq = self.next_disconnect_seq();
                 self.host_banner_disconnect_busy = true;
                 self.controller_fallback_tick = Some(self.tick + 30);
                 self.render_host_banner()?;
-                self.host_rt.disconnect_controller(Some(&sid));
+                if self.proxy_mode {
+                    let events = self.sender();
+                    thread::spawn(move || {
+                        let res =
+                            crate::biz::agent_proxy::proxy_disconnect_local_controllers(Some(&sid));
+                        events.send(Event::LocalHostDisconnectFinished(seq, res));
+                    });
+                } else {
+                    self.host_rt.disconnect_controller(Some(&sid));
+                }
                 Ok(())
             }
             Action::UpdateRestartNow => {
@@ -2810,11 +2902,18 @@ impl App {
                 }
                 self.label("DevicesStatus", "正在发送唤醒请求…")?;
                 self.set_visible("DevicesStatus", true)?;
+                let proxy_mode = self.proxy_mode;
                 let runtime = Arc::clone(&self.runtime);
                 let events = self.sender();
                 thread::spawn(move || {
-                    let result =
-                        runtime.request_wol(&target, rc_appcore::signal_runtime::WOL_TIMEOUT);
+                    let result = if proxy_mode {
+                        crate::biz::agent_proxy::proxy_request_wol(
+                            &target,
+                            rc_appcore::signal_runtime::WOL_TIMEOUT,
+                        )
+                    } else {
+                        runtime.request_wol(&target, rc_appcore::signal_runtime::WOL_TIMEOUT)
+                    };
                     events.send(Event::WolFinished(target, result));
                 });
                 Ok(())
@@ -2839,10 +2938,16 @@ impl App {
                 if self.logged_in {
                     self.set_busy(true)?;
                     self.devices_refreshing = true;
+                    let base_signal_epoch = self.proxy_view.signal_epoch;
+                    let base_events_seq = self.proxy_view.events_seq;
                     let manager = self.auth.manager();
                     let events = self.sender();
                     thread::spawn(move || {
-                        events.send(Event::DevicesFinished(auth::list_my_devices(&manager)));
+                        events.send(Event::DevicesFinished(
+                            auth::list_my_devices(&manager),
+                            base_signal_epoch,
+                            base_events_seq,
+                        ));
                     });
                 }
                 Ok(())
@@ -2860,7 +2965,7 @@ impl App {
                 if let Some(id) = self.auth.server_config().cached_device_id {
                     let mut text = match self.host_verify_mode {
                         Some(HostVerifyUiMode::TempCode) | None => {
-                            rc_appcore::share_code::share_text(&id, &self.host_rt.temp_code)
+                            rc_appcore::share_code::share_text(&id, self.effective_host_temp_code())
                         }
                         Some(HostVerifyUiMode::CustomPassword) => format!(
                             "设备码：{}\n验证方式：自定义密码",
@@ -2914,6 +3019,8 @@ impl App {
                 self.close_modal()?;
                 match target {
                     Some(code) => {
+                        self.session_switch_reconnect = None;
+                        self.pending_reconnect_tick = None;
                         self.pending_tool_tab = tool_tab;
                         let tools_only = self.pending_tool_tab.is_some();
                         self.launch_session_with_options(&code, true, watch_override, tools_only)
@@ -2980,8 +3087,10 @@ impl App {
                 )?;
                 if saved {
                     self.allow_file_transfer = on;
-                    if let Some(handle) = self.host_rt.handle.as_ref() {
-                        handle.set_allow_assist_file_transfer(on);
+                    if !self.proxy_mode {
+                        if let Some(handle) = self.host_rt.handle.as_ref() {
+                            handle.set_allow_assist_file_transfer(on);
+                        }
                     }
                 }
                 Ok(())
@@ -3048,10 +3157,30 @@ impl App {
                 Ok(())
             }
             Action::AutoStartToggled(on) => {
+                // 过滤程序回填 `set_switch_on` 产生的 `Toggled` 回声，彻底防止 UAC 弹窗风暴
+                if on == self.autostart_running {
+                    return Ok(());
+                }
+                self.autostart_probe_gen = self.autostart_probe_gen.wrapping_add(1).max(1);
+                self.handoff_in_flight = true;
                 let events = self.sender();
+                let manager = self.auth.manager();
+                let server_path = self.auth.server_path();
+                let proxy_mode = self.proxy_mode;
+                let handoff_paused = Arc::clone(&self.handoff_paused);
                 self.set_busy(true)?;
                 thread::spawn(move || {
-                    let result = crate::biz::autostart::set_enabled(on).map(|_| on);
+                    let result = crate::biz::autostart::set_enabled_with_handoff(
+                        on,
+                        &manager,
+                        &server_path,
+                        proxy_mode,
+                        handoff_paused,
+                    )
+                    .map_err(|err| {
+                        let actual_running = crate::biz::autostart::daemon_reachable();
+                        (err, actual_running)
+                    });
                     events.send(Event::AutoStartFinished(result));
                 });
                 Ok(())
@@ -3649,8 +3778,19 @@ impl App {
             }
             Action::SessionCancelConnect => self.cancel_pending_connect(),
             Action::SessionRetryNow => {
-                self.pending_reconnect_tick = None;
-                self.trigger_stage_reconnect(Some(false))
+                if self.session_switch_reconnect.is_some() {
+                    // 仅在退避等待态且无在途拨号/运行中会话时提前触发，避免重复挂起残留定时器
+                    if self.pending_reconnect_tick.is_some()
+                        && self.connect_cancel_flag.is_none()
+                        && self.session.as_ref().map(|s| s.handle.is_running()) != Some(true)
+                    {
+                        self.pending_reconnect_tick = Some(self.tick);
+                    }
+                    Ok(())
+                } else {
+                    self.pending_reconnect_tick = None;
+                    self.trigger_stage_reconnect(Some(false))
+                }
             }
             Action::SessionUpgradeToDesktop => self.upgrade_current_session_to_desktop(None),
             Action::DefaultCodecPrefChanged => self.on_default_codec_pref_changed(),

@@ -185,7 +185,7 @@ pub fn handle_install_update(
         Some(target_version),
     )?;
 
-    let logs_dir = registry::ensure_programdata_logs_dir();
+    let logs_dir = registry::ensure_programdata_logs_dir()?;
     let log_path = logs_dir.join("update-install.log");
     let args = build_remote_installer_args(&log_path);
     let staged_for_thread = staged_path.clone();

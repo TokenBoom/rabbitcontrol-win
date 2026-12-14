@@ -1,6 +1,6 @@
 use std::{
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
 use windows::{
@@ -31,13 +31,47 @@ pub fn take_foreground_gained() -> bool {
     FOREGROUND_GAINED.swap(false, Ordering::SeqCst)
 }
 
+/// 主窗口消息循环的退出语义分类（严格区分「仅退 UI」「OS 注销/关机」「整体退出」「自更新重启」）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ExitKind {
+    /// 尚未触发退出。
+    None = 0,
+    /// 代理模式下空闲关闭主窗：退出 `rc-ui` 释放 XAML/WinRT 内存，**不动后台代理与守护服务**。
+    CloseUiOnly = 1,
+    /// Windows 注销或关机（`WM_ENDSESSION`）：快速停本进程出站会话，**绝不发 `Quit` / `standdown()`**。
+    OsSessionEnding = 2,
+    /// 用户主动整体退出（菜单「完全退出应用」/ 托盘「退出」/ `CLOSE_TO_TRAY=false` 关窗）：同步退出后台并 `standdown()`。
+    FullExit = 3,
+    /// 自更新安装程序已启动：退出 `rc-ui` 让位给安装程序，**绝不写 `ManualStop=1`**。
+    UpdateExit = 4,
+}
+
+impl ExitKind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::CloseUiOnly,
+            2 => Self::OsSessionEnding,
+            3 => Self::FullExit,
+            4 => Self::UpdateExit,
+            _ => Self::None,
+        }
+    }
+}
+
 /// 客户端安全锁定期间，关窗被拦下：App 把它变成解锁弹窗，而不是退出。
 static CLOSE_GUARD: AtomicBool = AtomicBool::new(false);
 static CLOSE_BLOCKED: AtomicBool = AtomicBool::new(false);
 /// 关闭主窗口时是否隐藏到系统托盘而不终止进程。
 static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
-/// 是否由用户或托盘触发「整应用强制退出」。
-static FORCE_EXIT: AtomicBool = AtomicBool::new(false);
+/// 当前进程是否运行在用户态代理模式（信令与被控由常驻 `rc-host-agent` 持有）。
+static PROXY_MODE: AtomicBool = AtomicBool::new(false);
+/// 代理模式下是否存在任一在途操作守卫（为真时点 `×` 降级 `SW_HIDE`，绝不退出 `rc-ui`）。
+static HIDE_INSTEAD_OF_CLOSE_UI: AtomicBool = AtomicBool::new(false);
+/// 当前消息循环退出原因（[`ExitKind`]）。
+static EXIT_KIND: AtomicU8 = AtomicU8::new(ExitKind::None as u8);
+/// `WM_ENDSESSION` 是否属于 Windows 注销（`ENDSESSION_LOGOFF = 0x8000_0000`）。
+static OS_SESSION_LOGOFF: AtomicBool = AtomicBool::new(false);
 /// 当前存在活跃或正在退役的独立全屏 HWND：关窗/退出需先异步确认交换链释放再 `PostQuitMessage`（§5.4.3）。
 static IMMERSIVE_EXIT_GUARD: AtomicBool = AtomicBool::new(false);
 /// 消息循环仍在运行且收到了退出请求，等待 App 启动异步退役并收尾。
@@ -53,17 +87,48 @@ pub fn set_close_to_tray(on: bool) {
     CLOSE_TO_TRAY.store(on, Ordering::SeqCst);
 }
 
-/// 主动请求整应用退出（跳过隐藏到托盘逻辑并置位整应用退出标志）。
+/// 标记当前 `rc-ui` 是否运行在用户态代理模式。
+pub fn set_proxy_mode(on: bool) {
+    PROXY_MODE.store(on, Ordering::SeqCst);
+}
+
+/// 同步代理模式下的 12 项在途操作守卫：为真时点主窗 `×` 降级 `SW_HIDE` 而不退出 `rc-ui`。
+pub fn set_hide_instead_of_close_ui(hide: bool) {
+    HIDE_INSTEAD_OF_CLOSE_UI.store(hide, Ordering::SeqCst);
+}
+
+/// 主动请求整应用退出（跳过隐藏到托盘逻辑并置位 `ExitKind::FullExit`）。
 pub fn request_force_exit(hwnd: HWND) {
-    FORCE_EXIT.store(true, Ordering::SeqCst);
+    EXIT_KIND.store(ExitKind::FullExit as u8, Ordering::SeqCst);
     unsafe {
         let _ = PostMessageW(hwnd, WM_CLOSE, None, None);
     }
 }
 
-/// 查询当前消息循环是否以「整应用强制退出」方式结束（用于同步退出后台代理）。
-pub fn is_force_exit() -> bool {
-    FORCE_EXIT.load(Ordering::SeqCst)
+/// 自更新安装程序已启动：请求退出 `rc-ui`（**不写 `ManualStop=1`**，不发 `Request::Quit`）。
+pub fn request_update_exit(hwnd: HWND) {
+    EXIT_KIND.store(ExitKind::UpdateExit as u8, Ordering::SeqCst);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_CLOSE, None, None);
+    }
+}
+
+/// 仅退出前台 `rc-ui` 进程（供代理模式看门狗或空闲关窗用，不动后台代理与守护服务）。
+pub fn request_close_ui_only(hwnd: HWND) {
+    EXIT_KIND.store(ExitKind::CloseUiOnly as u8, Ordering::SeqCst);
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_CLOSE, None, None);
+    }
+}
+
+/// 查询当前消息循环退出原因分类。
+pub fn exit_kind() -> ExitKind {
+    ExitKind::from_u8(EXIT_KIND.load(Ordering::SeqCst))
+}
+
+/// 查询本次 `WM_ENDSESSION` 是否为 Windows 注销（独立回退模式下发 `ByeReason::SessionSwitching` 用）。
+pub fn is_os_session_logoff() -> bool {
+    OS_SESSION_LOGOFF.load(Ordering::SeqCst)
 }
 
 /// 标记当前是否存在活跃或退役中的独立全屏 HWND，用于协调普通关窗/托盘退出的异步退役窗口。
@@ -653,11 +718,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION if w.0 != 0 => {
-            FORCE_EXIT.store(true, Ordering::SeqCst);
+            // OS 注销或关机：绝不置位 FullExit，避免误发 Request::Quit 或写入 ManualStop=1
+            const ENDSESSION_LOGOFF: u32 = 0x8000_0000;
+            OS_SESSION_LOGOFF.store((l.0 as u32 & ENDSESSION_LOGOFF) != 0, Ordering::SeqCst);
+            EXIT_KIND.store(ExitKind::OsSessionEnding as u8, Ordering::SeqCst);
             PostQuitMessage(0);
         }
         WM_CLOSE => {
-            if FORCE_EXIT.load(Ordering::SeqCst) {
+            let kind = exit_kind();
+            if kind != ExitKind::None {
                 if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
                     QUIT_REQUESTED.store(true, Ordering::SeqCst);
                     PostMessageW(hwnd, UI_EVENT, None, None);
@@ -668,11 +737,36 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 // 客户端安全锁定中：不隐藏/退出，唤醒 App 去弹解锁框
                 CLOSE_BLOCKED.store(true, Ordering::SeqCst);
                 PostMessageW(hwnd, UI_EVENT, None, None);
-            } else if CLOSE_TO_TRAY.load(Ordering::SeqCst) && crate::ensure_tray_agent_running() {
-                crate::ui::title_drag::cancel_for_hwnd(hwnd.0);
-                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else if CLOSE_TO_TRAY.load(Ordering::SeqCst) {
+                if PROXY_MODE.load(Ordering::SeqCst) {
+                    if HIDE_INSTEAD_OF_CLOSE_UI.load(Ordering::SeqCst) {
+                        // 存在任一在途操作守卫：降级隐藏，不打断拨号/重连/下载/改密/交还或安全锁态
+                        crate::ui::title_drag::cancel_for_hwnd(hwnd.0);
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    } else {
+                        // 代理模式空闲态关闭主窗：仅退出 rc-ui 释放内存，后台代理 0 断线继续运行
+                        EXIT_KIND.store(ExitKind::CloseUiOnly as u8, Ordering::SeqCst);
+                        if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
+                            QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                            PostMessageW(hwnd, UI_EVENT, None, None);
+                        } else {
+                            PostQuitMessage(0);
+                        }
+                    }
+                } else if crate::ensure_tray_agent_running() {
+                    crate::ui::title_drag::cancel_for_hwnd(hwnd.0);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                } else {
+                    EXIT_KIND.store(ExitKind::FullExit as u8, Ordering::SeqCst);
+                    if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
+                        QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                        PostMessageW(hwnd, UI_EVENT, None, None);
+                    } else {
+                        PostQuitMessage(0);
+                    }
+                }
             } else {
-                FORCE_EXIT.store(true, Ordering::SeqCst);
+                EXIT_KIND.store(ExitKind::FullExit as u8, Ordering::SeqCst);
                 if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
                     QUIT_REQUESTED.store(true, Ordering::SeqCst);
                     PostMessageW(hwnd, UI_EVENT, None, None);
@@ -682,12 +776,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
         }
         _ if msg == rc_appcore::agent_ipc::GUI_QUIT_MSG => {
-            FORCE_EXIT.store(true, Ordering::SeqCst);
-            if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
-                QUIT_REQUESTED.store(true, Ordering::SeqCst);
+            // 客户端安全锁定期间：GUI_QUIT_MSG 同样受 CLOSE_GUARD 约束，彻底堵死托盘绕过漏洞
+            if CLOSE_GUARD.load(Ordering::SeqCst) {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                CLOSE_BLOCKED.store(true, Ordering::SeqCst);
                 PostMessageW(hwnd, UI_EVENT, None, None);
             } else {
-                PostQuitMessage(0);
+                EXIT_KIND.store(ExitKind::FullExit as u8, Ordering::SeqCst);
+                if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
+                    QUIT_REQUESTED.store(true, Ordering::SeqCst);
+                    PostMessageW(hwnd, UI_EVENT, None, None);
+                } else {
+                    PostQuitMessage(0);
+                }
             }
         }
         _ => return DefWindowProcW(hwnd, msg, w, l),

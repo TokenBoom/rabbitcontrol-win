@@ -335,6 +335,9 @@ fn wts_session_locked() -> bool {
 /// 同时覆盖 Win11 26300 WTS 锁屏与 UAC 安全桌面（普通用户态与 `LocalSystem` 均可用，绝不调
 /// `WTSQueryUserToken`），并内置 50 ms 无锁原子微缓存降低多模块轮询 RPC 开销。
 pub fn is_secure_desktop_or_locked() -> bool {
+    if crate::is_prelogin_mode() {
+        return true;
+    }
     let now_ms = crate::host_time_us() / 1_000;
     let packed = SECURE_DESKTOP_CACHE.load(Ordering::Acquire);
     let valid = (packed & 0b10) != 0;

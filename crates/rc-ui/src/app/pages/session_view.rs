@@ -213,17 +213,21 @@ impl App {
             .net_debounce
             .should_trigger_fingerprint(fingerprint, std::time::Instant::now());
         if !has_connectivity {
-            // 断网时立即清空局域网缓存，避免下次恢复前误连旧网段地址
-            self.runtime.clear_and_refresh_lan();
+            // 断网时立即清空局域网缓存，避免下次恢复前误连旧网段地址（代理模式由后台代理独立监听）
+            if !self.proxy_mode {
+                self.runtime.clear_and_refresh_lan();
+            }
             return Ok(());
         }
         if !triggered {
             return Ok(());
         }
         tracing::info!("[net] 系统网络变化：信令快重连、LAN 刷新与活跃会话复探");
-        self.runtime.clear_and_refresh_lan();
-        if let Some(client) = self.runtime.signal_client() {
-            client.trigger_reconnect("network_route_changed");
+        if !self.proxy_mode {
+            self.runtime.clear_and_refresh_lan();
+            if let Some(client) = self.runtime.signal_client() {
+                client.trigger_reconnect("network_route_changed");
+            }
         }
         if let Some(active) = self.session.as_ref() {
             // 复位路径监控的退避并预约快速直连复探（core 的 RuntimePathMonitor）
@@ -780,10 +784,23 @@ impl App {
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
-        if let Some(cancel) = self.connect_cancel_flag.take() {
-            cancel.store(true, Ordering::Relaxed);
+        self.stop_agent_sync();
+        self.auth.stop_maintainer();
+        // 独立回退模式下处理 OS 注销/关机：注销发 SessionSwitching 供主控无缝重连，关机发 Normal
+        if !self.proxy_mode
+            && crate::ui::shell::exit_kind() == crate::ui::shell::ExitKind::OsSessionEnding
+        {
+            let reason = if crate::ui::shell::is_os_session_logoff() {
+                rc_session::proto::ByeReason::SessionSwitching
+            } else {
+                rc_session::proto::ByeReason::Normal
+            };
+            self.host_rt.stop_with_reason(reason);
+            self.runtime.stop();
         }
-        self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
+        self.cancel_in_flight_connect();
+        self.session_switch_reconnect = None;
+        self.pending_reconnect_tick = None;
         self.release_pressed_input();
         self.window_mode.reset();
         if let Some(active) = self.session.take() {
@@ -804,7 +821,7 @@ impl App {
     /// 目标正被别的设备控制着时先问要不要接管：直接连会被服务端以「目标设备正在被控制」
     /// 拒绝；接管则把现有的控制端断开。名单过期、没拦住的情况在连接失败后补问
     /// （见 `Event::SessionLaunched`）。
-    fn prepare_controlled_launch(
+    pub(crate) fn prepare_controlled_launch(
         &mut self,
         code: &str,
         watch_only_override: Option<bool>,
@@ -814,7 +831,7 @@ impl App {
             self.pending_tool_tab = None;
             return Ok(false);
         }
-        let self_id = self.runtime.snapshot().and_then(|s| s.device_id);
+        let self_id = self.effective_signal_device_id();
         let controllers = self.controlled.get(code).map(Vec::as_slice).unwrap_or(&[]);
         if sess::takeover_needed(controllers, self_id.as_deref()) {
             // 触发接管前同步记录工具 tab，确认接管后可按原模式继续
@@ -838,6 +855,8 @@ impl App {
         if !self.prepare_controlled_launch(code, None, None)? {
             return Ok(());
         }
+        self.session_switch_reconnect = None;
+        self.pending_reconnect_tick = None;
         self.launch_session_with_options(code, false, None, false)
     }
 
@@ -854,6 +873,8 @@ impl App {
         if !self.prepare_controlled_launch(code, Some(true), None)? {
             return Ok(());
         }
+        self.session_switch_reconnect = None;
+        self.pending_reconnect_tick = None;
         self.launch_session_with_options(code, false, Some(true), false)
     }
 
@@ -874,6 +895,8 @@ impl App {
         if !self.prepare_controlled_launch(code, Some(false), Some(tab))? {
             return Ok(());
         }
+        self.session_switch_reconnect = None;
+        self.pending_reconnect_tick = None;
         self.launch_session_with_options(code, false, Some(false), true)
     }
 
@@ -965,7 +988,7 @@ impl App {
             self.label("AssistError", "请先登录。")?;
             return Ok(false);
         }
-        if self.runtime.snapshot().and_then(|s| s.device_id).is_none() {
+        if self.effective_signal_device_id().is_none() {
             self.label("AssistError", "信令尚未在线，请稍候重试。")?;
             return Ok(false);
         }
@@ -1020,14 +1043,16 @@ impl App {
                 prefs.connection_mode,
             )
         };
-        let lan_direct_addrs =
-            if connection_mode == rc_client_core::app_prefs::ConnectionMode::TcpRelay {
-                Vec::new()
-            } else {
-                lan_code
-                    .map(|code| self.runtime.lookup_lan_addrs(code))
-                    .unwrap_or_default()
-            };
+        let lan_direct_addrs = if self.proxy_mode
+            || connection_mode == rc_client_core::app_prefs::ConnectionMode::TcpRelay
+        {
+            // 代理模式下不在 UI 线程同步阻塞管道查询 LAN 候选，移至 launch_session_with_options 后台线程
+            Vec::new()
+        } else {
+            lan_code
+                .map(|code| self.runtime.lookup_lan_addrs(code))
+                .unwrap_or_default()
+        };
         let lan_direct = lan_direct_addrs.first().map(ToString::to_string);
         sess::ConnectParams {
             password,
@@ -1036,9 +1061,13 @@ impl App {
             fps: 60,
             lan_direct,
             lan_direct_addrs,
-            signal_client: self.runtime.signal_client(),
+            signal_client: if self.proxy_mode {
+                None
+            } else {
+                self.runtime.signal_client()
+            },
             // core v0.2.8：告诉被控端是谁在控制（设备码 + 计算机名）
-            self_device_id: self.runtime.snapshot().and_then(|s| s.device_id),
+            self_device_id: self.effective_signal_device_id(),
             self_device_name: sess::local_device_name(),
             still_refinement_enabled,
             codec_selection_pref,
@@ -1053,9 +1082,7 @@ impl App {
         watch_only: bool,
         tools_only: bool,
     ) -> (u64, Arc<AtomicBool>) {
-        if let Some(prev_cancel) = self.connect_cancel_flag.take() {
-            prev_cancel.store(true, Ordering::Relaxed);
-        }
+        self.cancel_in_flight_connect();
         self.release_pressed_input();
         if self.immersive_window.is_some() {
             self.fullscreen = false;
@@ -1070,8 +1097,16 @@ impl App {
         self.reset_transfer_conflict_state();
         self.window_mode.reset();
         self.pending_reconnect_tick = None;
+        // 仅在本次拨号属于同一目标与同模式的 SessionSwitching 在途重试时保留上下文，否则由新一轮人工连接清空
+        if self.session_switch_reconnect.as_ref().is_some_and(|sw| {
+            sw.target_id != target_id
+                || sw.watch_only != watch_only
+                || sw.tools_only != tools_only
+                || !sw.in_flight_attempt
+        }) {
+            self.session_switch_reconnect = None;
+        }
         self.manual_disconnect = false;
-        self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
         let cancel = Arc::new(AtomicBool::new(false));
         self.connect_cancel_flag = Some(Arc::clone(&cancel));
         self.last_connect_target = Some((target_id, watch_only));
@@ -1160,20 +1195,47 @@ impl App {
         };
         let surface = self.prepare_session_window(&name, connecting_label, tools_only)?;
         let manager = self.auth.manager();
+        let server_path = self.auth.server_path();
         let runtime = Arc::clone(&self.runtime);
+        let proxy_mode = self.proxy_mode;
+        let proxy_req_id = if proxy_mode {
+            Some(self.proxy_view.allocate_connect_request_id())
+        } else {
+            None
+        };
         let events = self.sender();
         let code = code.to_string();
         let connection_mode = params.connection_mode;
+        let mut params = params;
         thread::spawn(move || {
-            let result = runtime
-                .request_connect_with_mode_cancellable(
+            // build_mtls() 前先自愈本地公开设备证书，防第 7 天续签窗口导致出站 mTLS 握手失败
+            crate::biz::daemon_auth::ensure_mtls_certs_fresh_before_connect(&manager, &server_path);
+            let result = if proxy_mode {
+                if connection_mode != rc_client_core::app_prefs::ConnectionMode::TcpRelay {
+                    let addrs = crate::biz::agent_proxy::proxy_lookup_lan_addrs(&code);
+                    params.lan_direct = addrs.first().map(ToString::to_string);
+                    params.lan_direct_addrs = addrs;
+                }
+                crate::biz::agent_proxy::proxy_request_connect(
+                    proxy_req_id.unwrap_or(1),
                     &code,
                     sess::CONNECT_TIMEOUT,
                     takeover,
                     connection_mode,
                     &cancel,
                 )
-                .and_then(|grant| sess::build_session_config(&manager, grant, &params));
+                .and_then(|grant| sess::build_session_config(&manager, grant, &params))
+            } else {
+                runtime
+                    .request_connect_with_mode_cancellable(
+                        &code,
+                        sess::CONNECT_TIMEOUT,
+                        takeover,
+                        connection_mode,
+                        &cancel,
+                    )
+                    .and_then(|grant| sess::build_session_config(&manager, grant, &params))
+            };
             let outcome = if cancel.load(Ordering::Relaxed) {
                 Err("已取消连接".to_string())
             } else {
@@ -1204,10 +1266,8 @@ impl App {
 
     /// 舞台「取消连接」：通知信令发送 `ConnectCancel`，并立即将等待面切换为可重连/关闭态。
     pub(crate) fn cancel_pending_connect(&mut self) -> Result<()> {
-        if let Some(cancel) = self.connect_cancel_flag.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
+        self.cancel_in_flight_connect();
+        self.session_switch_reconnect = None;
         self.pending_reconnect_tick = None;
         self.manual_disconnect = true;
         self.release_pressed_input();
@@ -1292,11 +1352,9 @@ impl App {
         self.release_pressed_input();
         self.window_mode.reset();
         self.manual_disconnect = true;
+        self.session_switch_reconnect = None;
         self.pending_reconnect_tick = None;
-        if let Some(cancel) = self.connect_cancel_flag.take() {
-            cancel.store(true, Ordering::Relaxed);
-        }
-        self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
+        self.cancel_in_flight_connect();
         let lock_on_exit = apply_lock_on_exit && self.prefs.lock().unwrap().lock_on_exit;
         // §5.4.3：关会话时先启动独立全屏两阶段退役再断开会话，确保渲染器析构回执能由 retiring_immersive 接住
         self.start_retiring_active_immersive(false);
@@ -1558,8 +1616,11 @@ impl App {
                 }
             ),
         )?;
-        // 会话窗口先收掉：确认之后会重新建连，留着它只会显示一句「连接失败」
-        self.close_session_windows();
+        // 彻底收尾旧会话、在途拨号与桌面切换退避，但保留本次接管待打开的工具页签
+        let saved_tool_tab = self.pending_tool_tab.take();
+        let close_res = self.stage_close_action(false);
+        self.pending_tool_tab = saved_tool_tab;
+        close_res?;
         self.open_modal(super::chrome::Modal::Takeover, "接管设备")
     }
 
@@ -1596,8 +1657,9 @@ impl App {
                 let _ = self.set_visible("SessionBackendChip", false);
                 let _ = self.set_visible("SessionWatchPill", false);
                 let _ = self.set_visible("SessionReconnect", false);
-                let _ = self.set_visible("SessionConnectingActions", true);
-                let _ = self.set_visible("SessionReconnectingActions", false);
+                let waiting_retry = self.pending_reconnect_tick.is_some();
+                let _ = self.set_visible("SessionConnectingActions", !waiting_retry);
+                let _ = self.set_visible("SessionReconnectingActions", waiting_retry);
                 let _ = self.set_visible("SessionToolsOnlyCard", false);
                 let _ = self.set_visible("SessionOverlayDesc", false);
                 let _ = self.set_visible("SessionHudPanel", false);

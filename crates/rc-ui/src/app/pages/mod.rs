@@ -10,6 +10,8 @@ pub mod devices;
 pub mod favorites;
 pub mod log_settings;
 pub mod login;
+pub mod proxy_sync;
+pub mod reconnect_events;
 pub mod session_chrome;
 pub mod session_view;
 pub mod settings_page;

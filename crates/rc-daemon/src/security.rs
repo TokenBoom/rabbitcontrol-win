@@ -11,9 +11,10 @@
 #![allow(unsafe_code)] // 安全描述符 / 进程与令牌查询 FFI 边界
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(test)]
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Security::{
-    GetTokenInformation, TokenElevation, TokenSessionId, SECURITY_ATTRIBUTES,
-    TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    GetTokenInformation, TokenElevation, TokenSessionId, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
 };
 use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows::Win32::System::RemoteDesktop::WTSQueryUserToken;
@@ -21,6 +22,7 @@ use windows::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+#[cfg(test)]
 use rc_appcore::named_pipe::PipeSecurity as CorePipeSecurity;
 use rc_win32core::token::{
     active_console_session_id, caller_integrity_at_least_medium, token_is_builtin_admin,
@@ -33,8 +35,14 @@ pub const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 /// 仅允许 `SYSTEM` 与 `BUILTIN\Administrators` 访问的严格 SDDL（用于停止事件与单实例互斥量）。
 pub const SYSTEM_ADMIN_ONLY_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
-/// 允许访问桌面辅助器与 `send-sas` 的最小同目录可执行文件白名单（严禁包含 `rc-cli.exe`）。
+/// 允许访问桌面辅助器与 `send-sas`/12 项凭据业务 IPC 的最小同目录可执行文件白名单（严禁包含 `rc-cli.exe`）。
 pub const ALLOWED_CLIENT_EXES: [&str; 2] = ["rabbitcontrol-win.exe", "rc-host-agent.exe"];
+
+/// 允许以 `LocalSystem` 身份连入 `desktop-helper` 的唯一登录前代理白名单。
+pub const ALLOWED_PRELOGIN_HELPER_EXES: [&str; 1] = ["rc-host-agent.exe"];
+
+/// 允许访问运维控制类 IPC（`ping`/`status`/`resume`/`stop-daemon`）的同目录守护进程自身。
+pub const ALLOWED_DAEMON_SELF_EXES: [&str; 1] = ["rc-daemon.exe"];
 
 /// RAII 进程句柄守卫（供单句柄鉴权 + `DuplicateHandle` 全链路复用，杜绝 PID 复用 TOCTOU）。
 pub struct OwnedProcessHandle(HANDLE);
@@ -90,6 +98,8 @@ pub struct CallerIdentity {
     pub at_least_medium: bool,
     /// 可执行文件是否命中同目录最小白名单（`rabbitcontrol-win.exe` / `rc-host-agent.exe`）。
     pub same_dir_allowed: bool,
+    /// 可执行文件是否为同目录 `rc-daemon.exe`（仅用于 `setup`/`status`/`ping` 等运维控制自检）。
+    pub same_dir_daemon: bool,
 }
 
 /// 已通过单句柄四重校验的桌面辅助器客户端（携带同一 `proc_handle` 供 `DuplicateHandle` 使用）。
@@ -98,14 +108,18 @@ pub struct AuthenticatedClient {
     pub pid: u32,
     /// 已通过全部校验的同一进程句柄（含 `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE`）。
     pub proc_handle: OwnedProcessHandle,
+    /// 是否为 `LocalSystem` 登录前受限代理客户端（必须施加三重零泄露门禁）。
+    pub is_prelogin_client: bool,
 }
 
 /// 管道的安全属性（复用 `rc_appcore::named_pipe::PipeSecurity`）。
+#[cfg(test)]
 pub struct PipeSecurity {
     inner: CorePipeSecurity,
     attrs: SECURITY_ATTRIBUTES,
 }
 
+#[cfg(test)]
 impl PipeSecurity {
     /// 只允许本机交互登录的用户、SYSTEM 与管理员连接。
     pub fn interactive_only() -> windows::core::Result<Self> {
@@ -172,7 +186,21 @@ pub fn authenticate_desktop_client(
 
     let is_system = token_is_local_system(token.0);
     let is_admin = token_is_builtin_admin(token.0);
-    if !is_system && !is_admin {
+    if is_system {
+        // 全部 LocalSystem 客户端均视为登录前代理，严格仅放行同目录 rc-host-agent.exe
+        if !verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_PRELOGIN_HELPER_EXES) {
+            return Err(format!(
+                "拒绝非 rc-host-agent.exe 的 SYSTEM 客户端(pid={pid})连接桌面辅助器"
+            ));
+        }
+        return Ok(AuthenticatedClient {
+            pid,
+            proc_handle,
+            is_prelogin_client: true,
+        });
+    }
+
+    if !is_admin {
         let client_sid = token_sid_bytes(token.0)
             .ok_or_else(|| format!("读取客户端(pid={pid})用户 SID 失败"))?;
         let console_sid = session_user_sid(expected_session_id)
@@ -189,7 +217,11 @@ pub fn authenticate_desktop_client(
         ));
     }
 
-    Ok(AuthenticatedClient { pid, proc_handle })
+    Ok(AuthenticatedClient {
+        pid,
+        proc_handle,
+        is_prelogin_client: false,
+    })
 }
 
 /// 管道对端进程的身份（Session 0 `rc-daemon` 控制面使用，单句柄一次查齐）。
@@ -227,6 +259,8 @@ fn process_identity(pid: u32) -> Option<CallerIdentity> {
     let elevated = is_system || token_u32(token.0, TokenElevation).is_some_and(|v| v != 0);
     let at_least_medium = caller_integrity_at_least_medium(token.0);
     let same_dir_allowed = verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_CLIENT_EXES);
+    let same_dir_daemon =
+        verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_DAEMON_SELF_EXES);
 
     Some(CallerIdentity {
         session_id,
@@ -236,6 +270,7 @@ fn process_identity(pid: u32) -> Option<CallerIdentity> {
         is_admin,
         at_least_medium,
         same_dir_allowed,
+        same_dir_daemon,
     })
 }
 

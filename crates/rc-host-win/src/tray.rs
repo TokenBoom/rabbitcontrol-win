@@ -88,6 +88,8 @@ pub struct MenuState {
     pub status: String,
     /// 当前活跃控制端简要标签列表。
     pub active_controllers: Vec<String>,
+    /// 客户端是否处于安全锁定状态（锁定期间隐藏临时码、禁止切换被控与整体退出）。
+    pub client_locked: bool,
 }
 
 /// 将活跃控制端会话格式化为托盘菜单展示文案（与 macOS 状态栏对齐）。
@@ -132,16 +134,16 @@ pub fn status_text(view: TrayView, peer: Option<&str>) -> String {
             Some(peer) if !peer.is_empty() => format!("正在被控（{peer}）"),
             _ => "正在被控".to_string(),
         },
-        TrayView::Suspended => "由主界面托管".to_string(),
         TrayView::Blocked => "登录已失效".to_string(),
     }
 }
 
-/// 码两行的文案：有的码显示并可点复制；没有的说明原因且不可点。
+/// 码两行的文案：有的码显示并可点复制；没有或安全锁定时说明原因且不可点。
 pub fn code_rows(
     device_code: Option<&str>,
     temp_code: Option<&str>,
     host_enabled: bool,
+    client_locked: bool,
 ) -> CodeRows {
     let device = match device_code {
         Some(id) if !id.is_empty() => {
@@ -149,14 +151,18 @@ pub fn code_rows(
         }
         _ => ("设备码：未分配".to_string(), false),
     };
-    let temp = match temp_code {
-        Some(code) if !code.is_empty() => (format!("临时验证码：{code}（点击复制）"), true),
-        // 被控开着却没有临时码 = 用的是自定义密码：密码不在托盘里明文展示
-        _ if host_enabled => ("临时验证码：已设自定义密码".to_string(), false),
-        _ => ("临时验证码：被控未开启".to_string(), false),
+    let temp = if client_locked {
+        ("临时验证码：安全锁定中（已隐藏）".to_string(), false)
+    } else {
+        match temp_code {
+            Some(code) if !code.is_empty() => (format!("临时验证码：{code}（点击复制）"), true),
+            // 被控开着却没有临时码 = 用的是自定义密码：密码不在托盘里明文展示
+            _ if host_enabled => ("临时验证码：已设自定义密码".to_string(), false),
+            _ => ("临时验证码：被控未开启".to_string(), false),
+        }
     };
     CodeRows {
-        share: device.1 && temp.1,
+        share: !client_locked && device.1 && temp.1,
         device,
         temp,
     }
@@ -305,6 +311,7 @@ pub fn show_menu(hwnd: HWND, at: Option<(i32, i32)>, state: &MenuState) -> Optio
         state.device_code.as_deref(),
         state.temp_code.as_deref(),
         state.host_enabled,
+        state.client_locked,
     );
     // 不可点的行用灰字：说明「为什么没有」，但点了没反应
     let row = |enabled| {
@@ -334,17 +341,18 @@ pub fn show_menu(hwnd: HWND, at: Option<(i32, i32)>, state: &MenuState) -> Optio
     append(menu, MF_SEPARATOR, 0, "");
     append(menu, MF_STRING, CMD_OPEN_GUI, "打开主界面");
     append(menu, MF_SEPARATOR, 0, "");
-    append(
-        menu,
-        MF_STRING
-            | if state.host_enabled {
-                MF_CHECKED
-            } else {
-                MF_STRING
-            },
-        CMD_TOGGLE_HOST,
-        "允许被控",
-    );
+    let toggle_flags = MF_STRING
+        | if state.host_enabled {
+            MF_CHECKED
+        } else {
+            MF_STRING
+        }
+        | if state.client_locked {
+            MF_GRAYED
+        } else {
+            MF_STRING
+        };
+    append(menu, toggle_flags, CMD_TOGGLE_HOST, "允许被控");
     append(
         menu,
         MF_STRING
@@ -361,7 +369,20 @@ pub fn show_menu(hwnd: HWND, at: Option<(i32, i32)>, state: &MenuState) -> Optio
         },
     );
     append(menu, MF_SEPARATOR, 0, "");
-    append(menu, MF_STRING, CMD_QUIT, "退出 RabbitControl");
+    append(
+        menu,
+        if state.client_locked {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        },
+        CMD_QUIT,
+        if state.client_locked {
+            "退出 RabbitControl（已锁定）"
+        } else {
+            "退出 RabbitControl"
+        },
+    );
     // 菜单需要一个前台窗口配合，点击别处时才会自动关闭；弹完补发一个空消息是微软给的
     // 标准写法，不然下一次右键可能弹不出来
     let at = at.or_else(|| {
@@ -388,9 +409,9 @@ pub fn show_menu(hwnd: HWND, at: Option<(i32, i32)>, state: &MenuState) -> Optio
             CMD_COPY_DEVICE if rows.device.1 => Some(TrayCommand::CopyDeviceCode),
             CMD_COPY_TEMP if rows.temp.1 => Some(TrayCommand::CopyTempCode),
             CMD_COPY_SHARE if rows.share => Some(TrayCommand::CopyShareText),
-            CMD_TOGGLE_HOST => Some(TrayCommand::ToggleHost),
+            CMD_TOGGLE_HOST if !state.client_locked => Some(TrayCommand::ToggleHost),
             CMD_DISCONNECT if state.session_active => Some(TrayCommand::Disconnect),
-            CMD_QUIT => Some(TrayCommand::Quit),
+            CMD_QUIT if !state.client_locked => Some(TrayCommand::Quit),
             _ => None,
         }
     }
@@ -467,19 +488,25 @@ mod tests {
 
     #[test]
     fn code_rows_explain_what_is_missing() {
-        let both = code_rows(Some("419450905"), Some("BAM78E4U"), true);
+        let both = code_rows(Some("419450905"), Some("BAM78E4U"), true, false);
         assert_eq!(
             both.device,
             ("设备码：419 450 905（点击复制）".into(), true)
         );
         assert_eq!(both.temp, ("临时验证码：BAM78E4U（点击复制）".into(), true));
         assert!(both.share);
+        let locked = code_rows(Some("419450905"), Some("BAM78E4U"), true, true);
+        assert_eq!(
+            locked.temp,
+            ("临时验证码：安全锁定中（已隐藏）".into(), false)
+        );
+        assert!(!locked.share);
         // 用的是自定义密码：不明文展示，只说明是自定义密码
-        let custom = code_rows(Some("419450905"), None, true);
+        let custom = code_rows(Some("419450905"), None, true, false);
         assert_eq!(custom.temp, ("临时验证码：已设自定义密码".into(), false));
         assert!(!custom.share);
         // 被控没开：临时码无从谈起
-        let off = code_rows(None, None, false);
+        let off = code_rows(None, None, false, false);
         assert_eq!(off.device, ("设备码：未分配".into(), false));
         assert_eq!(off.temp, ("临时验证码：被控未开启".into(), false));
         assert!(!off.share);
@@ -496,7 +523,6 @@ mod tests {
             "正在被控（1.2.3.4:5000）"
         );
         assert_eq!(status_text(TrayView::InSession, None), "正在被控");
-        assert_eq!(status_text(TrayView::Suspended, None), "由主界面托管");
         assert_eq!(status_text(TrayView::Blocked, None), "登录已失效");
     }
 }

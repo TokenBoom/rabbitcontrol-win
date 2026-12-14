@@ -10,26 +10,102 @@ mod ui;
 use std::error::Error;
 use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, SW_RESTORE,
-    SW_SHOW,
-};
+use std::time::Duration;
 
 use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+    LPARAM,
+};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow,
+    MB_ICONERROR, SW_RESTORE, SW_SHOW,
+};
 
 use rc_appcore::agent_ipc::{self, AGENT_WINDOW_CLASS, GUI_WINDOW_CLASS as WINDOW_CLASS};
 
-/// 与后台被控进程握手的超时（它可能正在收尾一个远端会话）。
-const AGENT_HANDSHAKE_MS: u32 = 5_000;
 /// 当前运行是否允许与后台托盘进程联动（诊断模式会禁用）。
 static AGENT_HANDSHAKE_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 启动阶段轮询后台代理管道就绪的最大尝试次数（15 × 150ms ≈ 2.25s）。
+const AGENT_PING_MAX_ATTEMPTS: u32 = 15;
+/// 启动阶段轮询间隔。
+const AGENT_PING_INTERVAL: Duration = Duration::from_millis(150);
 
-/// 进程级单实例守卫：已存在实例时唤起其窗口（含隐藏到托盘的状态）并返回 false。
-fn acquire_single_instance() -> bool {
-    let class = HSTRING::from(WINDOW_CLASS);
-    let existing = unsafe { FindWindowW(PCWSTR(class.as_wide().as_ptr()), None) };
-    if existing.0 != 0 {
+/// 会话级单实例互斥量守卫（随进程退出自动释放）。
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 通过 `EnumWindows` 查找当前会话中指定类名的顶层窗口（兼容 Win11 Build 26300 隐藏窗）。
+fn find_top_level_window_by_class(target_class: &str) -> Option<HWND> {
+    struct SearchCtx {
+        target: Vec<u16>,
+        found: HWND,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut SearchCtx);
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut buf) as usize;
+        if len == ctx.target.len() && buf[..len] == ctx.target[..] {
+            ctx.found = hwnd;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut ctx = SearchCtx {
+        target: target_class.encode_utf16().collect(),
+        found: HWND(0),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut SearchCtx as isize));
+    }
+    (ctx.found.0 != 0).then_some(ctx.found)
+}
+
+/// 进程级单实例守卫：会话级互斥量 `Local\RabbitControlGui-s{S}` + `EnumWindows` 唤起已有窗口。
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    let sid = rc_appcore::named_pipe::current_session_id();
+    let mutex_name = HSTRING::from(format!("Local\\RabbitControlGui-s{sid}"));
+    let handle = unsafe {
+        CreateMutexW(
+            std::ptr::null(),
+            false,
+            PCWSTR(mutex_name.as_wide().as_ptr()),
+        )
+    }
+    .ok();
+    let last_err = unsafe { GetLastError() };
+    let already_exists =
+        last_err == ERROR_ALREADY_EXISTS || (handle.is_none() && last_err == ERROR_ACCESS_DENIED);
+
+    if already_exists {
+        if let Some(existing) = find_top_level_window_by_class(WINDOW_CLASS) {
+            unsafe {
+                let _ = ShowWindow(existing, SW_SHOW);
+                if IsIconic(existing).as_bool() {
+                    let _ = ShowWindow(existing, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(existing);
+            }
+        }
+        if let Some(h) = handle {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        return None;
+    }
+
+    if let Some(existing) = find_top_level_window_by_class(WINDOW_CLASS) {
         unsafe {
             let _ = ShowWindow(existing, SW_SHOW);
             if IsIconic(existing).as_bool() {
@@ -37,29 +113,68 @@ fn acquire_single_instance() -> bool {
             }
             let _ = SetForegroundWindow(existing);
         }
+        if let Some(h) = handle {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        return None;
+    }
+
+    Some(SingleInstanceGuard(handle.unwrap_or_default()))
+}
+
+/// 启动阶段判定是否进入用户态代理模式（先完成代理探测/拉活，再初始化 `AuthRuntime`，防双 Ed25519 密钥竞争）：
+/// 1. 诊断豁免（`--no-agent-handshake` 或自定义 `RC_CONFIG_DIR`）→ 强制独立模式；
+/// 2. 服务纳管模式（`daemon_ipc::reachable_fast()`）→ `resume` + `prepare_user_takeover` + 轮询 `Ping`（0 `GuiOnline`）；
+/// 3. 便携模式（同目录存在 `rc-host-agent.exe`）→ `Ping` 或无参拉起 `spawn_agent()` + 轮询 `Ping`；
+/// 4. 同目录无代理或探测失败 → 平滑回退独立模式（`proxy_mode = false`）。
+fn resolve_startup_proxy_mode(no_handshake: bool) -> bool {
+    if no_handshake || !biz::daemon_auth::is_standard_user_config_dir() {
+        tracing::info!("[startup] 诊断/自定义配置目录模式：使用单进程独立模式");
         return false;
     }
-    true
-}
 
-/// 与后台被控进程（`rc-host-agent`）交接。
-///
-/// 同一设备只能有一条信令连接：主界面打开期间由主界面托管信令与被控，后台进程
-/// 让位；主界面退出后它再接管（见 `rc-appcore::signal_runtime` 的说明）。所以
-/// 启动时先让它让位；它没在运行就拉起一个（带上本进程 PID，它据此等待）。
-/// 同时请守护服务恢复「登录时拉起后台进程」——用户上次可能是从托盘主动退出的。
-fn handshake_with_agent() {
-    let pid = std::process::id();
-    let yielded = agent_ipc::call(&agent_ipc::Request::GuiOnline { pid }, AGENT_HANDSHAKE_MS)
-        .is_ok_and(|response| response.ok);
-    if !yielded {
-        spawn_agent(pid);
+    if rc_appcore::daemon_ipc::reachable_fast() {
+        let _ = rc_appcore::daemon_ipc::resume();
+        if let Err(err) = rc_appcore::daemon_ipc::prepare_user_takeover() {
+            tracing::debug!("[startup] prepare_user_takeover 返回（继续探测用户代理）：{err}");
+        }
+        if poll_agent_ping() {
+            tracing::info!("[startup] 服务纳管代理模式已就绪（0 GuiOnline / 0 重连）");
+            return true;
+        }
+        tracing::warn!("[startup] 守护服务可达但用户态代理未在窗口内响应，回退单进程独立模式");
+        return false;
     }
-    let _ = rc_appcore::daemon_ipc::resume();
+
+    // 便携模式：优先复用已运行的托盘代理，否则无参拉起常驻代理
+    if agent_ipc::call_typed(&agent_ipc::Request::Ping, 300).is_ok() {
+        tracing::info!("[startup] 便携代理模式：已连接运行中的后台托盘代理（0 重连）");
+        return true;
+    }
+    if spawn_agent() && poll_agent_ping() {
+        tracing::info!("[startup] 便携代理模式：已拉起常驻后台托盘代理");
+        return true;
+    }
+    tracing::info!("[startup] 后台代理不可用，回退单进程独立模式");
+    false
 }
 
-/// 拉起后台被控进程（独立于本进程的生存期）。
-fn spawn_agent(gui_pid: u32) -> bool {
+fn poll_agent_ping() -> bool {
+    for attempt in 0..AGENT_PING_MAX_ATTEMPTS {
+        if agent_ipc::call_typed(&agent_ipc::Request::Ping, 300).is_ok() {
+            return true;
+        }
+        if attempt + 1 < AGENT_PING_MAX_ATTEMPTS {
+            std::thread::sleep(AGENT_PING_INTERVAL);
+        }
+    }
+    false
+}
+
+/// 拉起后台被控进程（独立于本进程的生存期，不传 `--gui-pid`、绝不让位，显式设定工作目录）。
+pub(crate) fn spawn_agent() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
@@ -78,8 +193,7 @@ fn spawn_agent(gui_pid: u32) -> bool {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let mut command = std::process::Command::new(&agent);
     command
-        .arg("--gui-pid")
-        .arg(gui_pid.to_string())
+        .current_dir(dir)
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     if let Err(err) = command.spawn() {
         tracing::warn!("[agent] 拉起后台被控进程失败：{err}");
@@ -88,17 +202,18 @@ fn spawn_agent(gui_pid: u32) -> bool {
     true
 }
 
-/// 关闭主窗口准备隐藏到托盘前，确保当前会话存在可用的后台托盘进程。
+/// 独立模式下关闭主窗口准备隐藏到托盘前，确保当前会话存在可用的后台托盘进程。
 pub(crate) fn ensure_tray_agent_running() -> bool {
     if !AGENT_HANDSHAKE_ENABLED.load(Ordering::SeqCst) {
         return false;
     }
-    let class = HSTRING::from(AGENT_WINDOW_CLASS);
-    let existing = unsafe { FindWindowW(PCWSTR(class.as_wide().as_ptr()), None) };
-    if existing.0 != 0 {
+    if agent_ipc::call_typed(&agent_ipc::Request::Ping, 300).is_ok() {
         return true;
     }
-    if spawn_agent(std::process::id()) {
+    if find_top_level_window_by_class(AGENT_WINDOW_CLASS).is_some() {
+        return true;
+    }
+    if spawn_agent() {
         return true;
     }
     tracing::warn!("[agent] 托盘进程未运行且拉起失败，关闭主窗口将直接退出");
@@ -126,19 +241,22 @@ fn init_app_log() {
 
 fn run() -> Result<(), Box<dyn Error>> {
     init_app_log();
-    if !acquire_single_instance() {
+    let Some(_single_instance) = acquire_single_instance() else {
         return Ok(());
-    }
+    };
     biz::update_check::cleanup_stale_installers();
-    // 必须先于登录恢复与信令连接：否则主界面会与后台进程互踢信令。
-    // 诊断时可以跳过（本进程用 RC_CONFIG_DIR 扮演第二台设备，不该让本机后台进程让位）。
     let no_handshake = std::env::args()
         .skip(1)
         .any(|arg| arg == "--no-agent-handshake");
     AGENT_HANDSHAKE_ENABLED.store(!no_handshake, Ordering::SeqCst);
+    // 启动前先自愈上次崩溃残留的 auth.json.handoff / 陈旧 daemon-managed.json（诊断模式跳过）
     if !no_handshake {
-        handshake_with_agent();
+        biz::daemon_auth::reconcile_startup_handoff();
     }
+    let startup_daemon_managed = !no_handshake && biz::daemon_auth::has_daemon_saved_session();
+    let proxy_mode = resolve_startup_proxy_mode(no_handshake);
+    ui::shell::set_proxy_mode(proxy_mode);
+
     rc_platform_win::register_all();
     rc_appcore::updater::register_win_update_hooks();
     // 后台预热硬件能力缓存：编解码能力探测要枚举 MFT，放到启动时不挡界面
@@ -146,7 +264,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     // P2P 打洞要用信令注册时的本地 UDP 端口；探测套接字在后台进程手里时经管道向它租用
     rc_appcore::p2p_port_lease::register_hook();
     let shell = ui::shell::Shell::new()?;
-    let mut app = app::App::new(&shell)?;
+    let mut app = app::App::new(&shell, proxy_mode, startup_daemon_managed)?;
     // 调试：不连远端，直接开会话窗口演示终端面板（演示输出 + 键入本地回显）
     #[cfg(debug_assertions)]
     if std::env::args().skip(1).any(|arg| arg == "--demo-terminal") {
@@ -165,7 +283,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     if let Err(err) = app.shutdown() {
         tracing::warn!("[ui] 退出收尾出错：{err}");
     }
-    if ui::shell::is_force_exit() {
+    // 仅用户主动整体退出（FullExit）时停后台代理并写易失 ManualStop=1；
+    // CloseUiOnly / OsSessionEnding / UpdateExit 绝不动后台与守护服务！
+    if ui::shell::exit_kind() == ui::shell::ExitKind::FullExit {
         let _ = agent_ipc::call(&agent_ipc::Request::Quit, 1500);
         let _ = rc_appcore::daemon_ipc::standdown();
     }

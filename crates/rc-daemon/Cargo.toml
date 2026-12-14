@@ -16,6 +16,7 @@ tracing.workspace = true
 
 rc-appcore = { path = "../rc-appcore" }
 rc-capture-win = { path = "../rc-capture-win" }
+rc-client-core.workspace = true
 rc-d3d11 = { path = "../rc-d3d11" }
 rc-win32core = { path = "../rc-win32core" }
 serde.workspace = true

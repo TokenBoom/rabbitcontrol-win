@@ -83,9 +83,9 @@ fn sign_in(
     if !manager.server_config().is_configured() {
         let origin = flag_value(args, "--origin")
             .ok_or("这套配置目录还没保存服务器，请加 --origin https://主机:21118")?;
-        auth::probe_and_save_server(manager, server_path, origin, None, None)?;
+        auth::probe_and_save_server(manager, server_path, origin, None, None, false)?;
     }
-    if let Some(account) = auth::restore_session(manager, server_path)? {
+    if let Some(account) = auth::restore_session(manager, server_path, false)? {
         if account.must_change_password {
             manager.wipe_local_credentials();
             return Err("该账号需要先修改初始密码后再使用无头探针。".to_string());
@@ -99,7 +99,7 @@ fn sign_in(
         .ok()
         .filter(|password| !password.is_empty())
         .ok_or("没有已保存的登录：请设置环境变量 RC_PROBE_PASSWORD")?;
-    let account = auth::login(manager, server_path, email, &password)?;
+    let account = auth::login(manager, server_path, email, &password, false)?;
     if account.must_change_password {
         let _ = manager.logout(None);
         return Err("该账号需要先修改初始密码后再使用无头探针。".to_string());
@@ -153,10 +153,18 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
         Ok(None) => eprintln!("[probe] 出站代理：不使用（直连）"),
         Err(err) => return Err(format!("代理配置无效：{err}")),
     }
-    let auth_runtime = auth::AuthRuntime::new()?;
+    let auth_runtime =
+        auth::AuthRuntime::new(false, Arc::new(std::sync::atomic::AtomicBool::new(false)))?;
     let account = sign_in(&auth_runtime.manager(), &auth_runtime.server_path(), args)?;
 
     let runtime = SignalRuntime::new(auth_runtime.manager());
+    if crate::biz::daemon_auth::is_daemon_managed_for_current_user() {
+        runtime.set_token_hooks(Some(SignalRuntime::build_daemon_token_hooks(
+            auth_runtime.manager(),
+            Arc::new(|_| {}),
+            Arc::new(|_, _| {}),
+        )));
+    }
     runtime.sync(true)?;
     let _ = runtime.set_wol_enabled(prefs.allow_wol);
     wait_signal_online(&runtime)?;

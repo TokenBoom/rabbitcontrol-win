@@ -1,19 +1,53 @@
-//! 响应主界面 / 诊断工具经命名管道发来的请求（协议见 `rc_appcore::agent_ipc`）。
+//! 响应主界面 / 守护服务 / 诊断工具经命名管道发来的请求（协议见 `rc_appcore::agent_ipc`）。
 //!
-//! 单线程循环，一次只处理一个客户端。需要同步拿到结果的握手（`gui-online`）
-//! 直接在引擎上加锁执行——引擎线程一次 `tick` 只占锁几十毫秒，主界面等得起。
-//! 本模块不碰任何窗口：状态变化经 [`EventSink`] 推给界面线程，进程级动作
-//! （打开主界面、退出）由 [`Hooks`] 注入。
+//! 并发与安全不变量：
+//! - **8 实例并发消息管道池 + 有界 8 线程池**：彻底消除单连接串行阻塞，支持 `ERROR_MORE_DATA` 续读至 `512 KiB`；
+//! - **跨权限正确鉴权**：`read_frame` 之后调 `impersonate_pipe_client_identity`：
+//!   - `is_system || is_admin` 直接放行（不调 `OpenProcess`，避免 Medium IL 进程遭遇 `ERROR_ACCESS_DENIED (5)`）；
+//!   - 普通同用户要求 `Integrity >= Medium` + `verify_client_process_same_dir(["rabbitcontrol-win.exe", "rc-host-agent.exe"])`；
+//! - **严格无锁转发与并发配额**：`RequestConnect`（并发上限 `<= 2`，超时封顶 `10s`）、`SendConnectCancel`、
+//!   `RequestWol`、`ForceDisconnectRemote` 均短锁克隆 `Arc<SignalClientHandle>` 后**释放 `engine.lock()`** 执行；
+//!   `Ping` 与 `CancelConnect` 全程零 `engine.lock()`；
+//! - **`Request::GuiOnline` 退化为无操作兼容回执**：绝不触发让位或断开被控会话（托盘开/关 GUI 0 重连）。
 
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+#![allow(unsafe_code)]
 
-use rc_appcore::agent_ipc::{self, AgentSnapshot, Request, Response};
-use rc_appcore::named_pipe::PipeServer;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use rc_appcore::agent_ipc::{self, AgentSnapshot, ConnectGrantReply, Request, Response};
+use rc_appcore::auth_text;
+use rc_appcore::named_pipe::{
+    ConcurrentMessagePipeServer, MessagePipeConnection, OwnedEvent, MAX_MESSAGE_FRAME_BYTES,
+};
+use rc_client_core::app_prefs::ConnectionMode;
+use rc_win32core::session_probe::{
+    current_user_sid_bytes, current_user_sid_string, impersonate_pipe_client_identity,
+    ImpersonatedPipeClient,
+};
+use rc_win32core::token::verify_client_process_same_dir;
 use serde_json::json;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 use crate::diag_log;
 use crate::engine::{Engine, EngineEvent, TrayView};
+
+/// 管道并发工作线程数（与 8 实例管道池对齐）。
+const PIPE_WORKER_COUNT: usize = 8;
+/// `RequestConnect` 最大并发数（至少预留 6 个管道槽给 `Snapshot` / `Ping` / `AcquireP2pUdpPort`）。
+const MAX_CONCURRENT_CONNECTS: usize = 2;
+/// `RequestConnect` 单次最大超时（毫秒）。
+const MAX_CONNECT_TIMEOUT_MS: u64 = 10_000;
+/// 服务端单帧读写超时（毫秒）。
+const SERVER_IO_TIMEOUT_MS: u32 = 5_000;
+/// `CancelTable` 有界容量（防未匹配 `CancelConnect` 导致内存增长）。
+const MAX_CANCEL_TABLE_ENTRIES: usize = 64;
+/// 同用户调用方允许的同目录白名单可执行文件名。
+const ALLOWED_USER_CLIENTS: &[&str] = &["rabbitcontrol-win.exe", "rc-host-agent.exe"];
 
 /// 引擎状态出口：界面线程据此刷新托盘与审批窗。
 pub trait EventSink: Send + Sync {
@@ -27,104 +61,543 @@ pub trait EventSink: Send + Sync {
 pub struct Hooks {
     /// 打开或激活主界面。
     pub open_gui: Box<dyn Fn() + Send + Sync>,
-    /// 整体退出。
-    pub quit: Box<dyn Fn() + Send + Sync>,
+    /// 整体退出（`privileged=true` 表示 `SYSTEM`/管理员调用，豁免安全锁定门禁）。
+    pub quit: Box<dyn Fn(bool) + Send + Sync>,
+    /// 优雅停机（发送指定 `ByeReason`，**不置 `USER_QUIT`、不调 `standdown()`**）。
+    pub shutdown: Box<dyn Fn(bool) + Send + Sync>,
+    /// 通知引擎线程异步重载认证/证书（`logout=true` 立即停服登出）。
+    pub reload_auth_and_certs: Box<dyn Fn(bool) + Send + Sync>,
 }
 
-/// 在当前线程运行管道服务，直到 `stop` 置位。
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// RAII 建连并发配额守卫（封顶 `MAX_CONCURRENT_CONNECTS = 2`）。
+struct ConnectSlotGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ConnectSlotGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_CONNECTS {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 轻量建连取消表（完全独立于 `Engine` 锁，支持乱序预取消与自动清理）。
+#[derive(Default)]
+struct CancelTable {
+    entries: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+}
+
+impl CancelTable {
+    fn evict_one(map: &mut HashMap<u64, Arc<AtomicBool>>) {
+        // 优先淘汰已取消的过期条目，绝不淘汰正在执行中的活跃建连（flag == false）
+        if let Some(stale_key) = map
+            .iter()
+            .find_map(|(&k, v)| v.load(Ordering::Acquire).then_some(k))
+        {
+            map.remove(&stale_key);
+        } else if let Some(&any_key) = map.keys().next() {
+            map.remove(&any_key);
+        }
+    }
+
+    fn register(&self, request_id: u64) -> (Arc<AtomicBool>, bool) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&request_id) {
+            if existing.load(Ordering::Acquire) {
+                // `CancelConnect` 抢先到达：直接消费并返回已取消
+                let flag = map.remove(&request_id).expect("刚命中键");
+                return (flag, true);
+            }
+            return (Arc::clone(existing), false);
+        }
+        if map.len() >= MAX_CANCEL_TABLE_ENTRIES {
+            Self::evict_one(&mut map);
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        map.insert(request_id, Arc::clone(&flag));
+        (flag, false)
+    }
+
+    fn cancel(&self, request_id: u64) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = map.get(&request_id) {
+            flag.store(true, Ordering::Release);
+            return;
+        }
+        if map.len() >= MAX_CANCEL_TABLE_ENTRIES {
+            Self::evict_one(&mut map);
+        }
+        map.insert(request_id, Arc::new(AtomicBool::new(true)));
+    }
+
+    fn remove(&self, request_id: u64) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id);
+    }
+}
+
+struct CancelEntryGuard<'a> {
+    table: &'a CancelTable,
+    request_id: u64,
+}
+
+impl Drop for CancelEntryGuard<'_> {
+    fn drop(&mut self) {
+        self.table.remove(self.request_id);
+    }
+}
+
+/// 停机可中断的有界连接分发队列。
+struct BoundedConnQueue {
+    buf: Mutex<VecDeque<MessagePipeConnection>>,
+    not_empty: Condvar,
+    not_full: Condvar,
+    closed: AtomicBool,
+    capacity: usize,
+}
+
+impl BoundedConnQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: Mutex::new(VecDeque::with_capacity(capacity)),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+            closed: AtomicBool::new(false),
+            capacity,
+        }
+    }
+
+    fn push(&self, conn: MessagePipeConnection, stop_event: &OwnedEvent) -> bool {
+        let mut guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= self.capacity
+            && !self.closed.load(Ordering::Acquire)
+            && !stop_event.is_signaled()
+        {
+            let (next, _) = self
+                .not_full
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+        if self.closed.load(Ordering::Acquire) || stop_event.is_signaled() {
+            return false;
+        }
+        guard.push_back(conn);
+        self.not_empty.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<MessagePipeConnection> {
+        let mut guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(conn) = guard.pop_front() {
+                self.not_full.notify_one();
+                return Some(conn);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            guard = self
+                .not_empty
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _guard = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+    }
+}
+
+struct WorkerCtx {
+    engine: Arc<Mutex<Engine>>,
+    hooks: Arc<Hooks>,
+    sink: Arc<dyn EventSink>,
+    stop_event: Arc<OwnedEvent>,
+    own_sid: Option<Vec<u8>>,
+    enforce_same_dir: bool,
+    connect_slots: Arc<AtomicUsize>,
+    cancels: Arc<CancelTable>,
+}
+
+/// 在当前线程运行 8 并发用户态代理管道服务，直到 `stop_event` 置位。
 pub fn serve(
     engine: Arc<Mutex<Engine>>,
     hooks: Arc<Hooks>,
     sink: Arc<dyn EventSink>,
-    stop: Arc<AtomicBool>,
+    stop_event: Arc<OwnedEvent>,
 ) {
-    serve_named(&agent_ipc::pipe_name(), engine, hooks, sink, stop);
+    let Some(user_sid) = current_user_sid_string() else {
+        diag_log!("无法解析当前用户 SID，拒绝启动开放权限管道服务");
+        return;
+    };
+    let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{user_sid})");
+    serve_named_inner(
+        &agent_ipc::pipe_name(),
+        Some(&sddl),
+        true,
+        engine,
+        hooks,
+        sink,
+        stop_event,
+    );
 }
 
-/// [`serve`] 的底层形式：指定管道名（测试用唯一的名字，互不干扰）。
+/// [`serve`] 的测试入口：指定管道名并放宽同目录可执行文件名检查（仍保留 SID 与完整性鉴权）。
 pub fn serve_named(
     pipe: &str,
     engine: Arc<Mutex<Engine>>,
     hooks: Arc<Hooks>,
     sink: Arc<dyn EventSink>,
-    stop: Arc<AtomicBool>,
+    stop_event: Arc<OwnedEvent>,
 ) {
-    let server = match PipeServer::create(pipe, agent_ipc::MAX_FRAME_BYTES, None) {
+    serve_named_inner(pipe, None, false, engine, hooks, sink, stop_event);
+}
+
+fn serve_named_inner(
+    pipe: &str,
+    sddl: Option<&str>,
+    enforce_same_dir: bool,
+    engine: Arc<Mutex<Engine>>,
+    hooks: Arc<Hooks>,
+    sink: Arc<dyn EventSink>,
+    stop_event: Arc<OwnedEvent>,
+) {
+    let mut server = match ConcurrentMessagePipeServer::create(
+        pipe,
+        sddl,
+        PIPE_WORKER_COUNT as u32,
+        MAX_MESSAGE_FRAME_BYTES,
+    ) {
         Ok(server) => server,
         Err(err) => {
-            diag_log!("管道服务无法创建 {pipe}：{err}");
+            diag_log!("并发管道服务无法创建 {pipe}：{err}");
             return;
         }
     };
-    diag_log!("管道服务已就绪：{pipe}");
-    while server.wait_client(&stop) {
-        let frame = match server.read_frame() {
-            Ok(frame) => frame,
-            Err(err) => {
-                diag_log!("读取请求失败：{err}");
-                server.finish_session();
-                continue;
-            }
-        };
-        let response = match serde_json::from_str::<Request>(frame.trim_end_matches(['\n', '\r'])) {
-            Ok(request) => {
-                // 每条请求都记会很吵：放到「调试」级
-                tracing::debug!("管道请求：{request:?}");
-                handle(&engine, &hooks, sink.as_ref(), request)
-            }
-            Err(err) => Response::err(format!("无法识别的请求：{err}")),
-        };
-        let wire = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
-        if let Err(err) = server.write_frame(&wire) {
-            diag_log!("写入响应失败：{err}");
+    diag_log!("并发管道服务已就绪：{pipe}（{PIPE_WORKER_COUNT} 并发槽）");
+
+    let queue = Arc::new(BoundedConnQueue::new(PIPE_WORKER_COUNT + 1));
+    let ctx = Arc::new(WorkerCtx {
+        engine,
+        hooks,
+        sink,
+        stop_event: Arc::clone(&stop_event),
+        own_sid: current_user_sid_bytes(),
+        enforce_same_dir,
+        connect_slots: Arc::new(AtomicUsize::new(0)),
+        cancels: Arc::new(CancelTable::default()),
+    });
+
+    let mut workers = Vec::with_capacity(PIPE_WORKER_COUNT);
+    for idx in 0..PIPE_WORKER_COUNT {
+        let q = Arc::clone(&queue);
+        let c = Arc::clone(&ctx);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name(format!("rc-agent-ipc-w{idx}"))
+            .spawn(move || {
+                while let Some(conn) = q.pop() {
+                    handle_connection(conn, &c);
+                }
+            })
+        {
+            workers.push(handle);
         }
-        server.finish_session();
+    }
+    if workers.is_empty() {
+        diag_log!("并发管道工作线程池启动全部失败，中止管道服务");
+        return;
+    }
+
+    while !stop_event.is_signaled() {
+        match server.accept(&stop_event) {
+            Ok(Some(conn)) => {
+                if !queue.push(conn, &stop_event) {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                diag_log!("管道 accept 异常：{err}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    queue.close();
+    for worker in workers {
+        let _ = worker.join();
     }
 }
 
-fn handle(
-    engine: &Mutex<Engine>,
-    hooks: &Hooks,
-    sink: &dyn EventSink,
-    request: Request,
-) -> Response {
-    // 硬件能力重载严格在 Engine 锁外执行磁盘 I/O，且仅在无任何活跃被控会话时放行（绝不打扰流媒体热路径）。
-    if matches!(request, Request::ReloadMediaCaps) {
-        let is_idle = {
-            let guard = engine.lock().unwrap_or_else(|e| e.into_inner());
-            let snap = guard.snapshot();
-            !snap.session_active && snap.active_controllers.is_empty()
-        };
-        if !is_idle {
-            return Response::ok(json!({ "reloaded": false, "idle": false }));
+fn handle_connection(conn: MessagePipeConnection, ctx: &WorkerCtx) {
+    let cancel = [ctx.stop_event.raw()];
+    let frame = match conn.read_frame(&cancel, SERVER_IO_TIMEOUT_MS) {
+        Ok(frame) => frame,
+        Err(_) => {
+            conn.finish_session(&cancel);
+            return;
         }
-        let core_ok = rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
-        let win_ok = rc_platform_win::media_caps::reload_from_disk_if_present();
-        return Response::ok(json!({ "reloaded": core_ok || win_ok, "idle": true }));
+    };
+
+    // Win32 前置条件：必须在完成至少一次 ReadFile 之后调用 ImpersonateNamedPipeClient
+    let auth = authorize_client(
+        conn.raw_handle(),
+        ctx.own_sid.as_deref(),
+        ctx.enforce_same_dir,
+    );
+    let mut is_stop_op = false;
+    let response = match auth {
+        Err(reason) => {
+            diag_log!("拒绝未授权管道访问：{reason}");
+            Response::err(reason)
+        }
+        Ok(caller) => match serde_json::from_str::<Request>(frame.trim_end_matches(['\n', '\r'])) {
+            Ok(request) => {
+                is_stop_op = matches!(request, Request::Shutdown { .. } | Request::Quit);
+                tracing::debug!("管道请求：{request:?}");
+                handle_request(ctx, &caller, request)
+            }
+            Err(err) => Response::err(format!("无法识别的请求：{err}")),
+        },
+    };
+
+    let wire = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
+    if is_stop_op {
+        // 停机回执与连接收尾均不受 stop_event 提前取消，避免 DisconnectNamedPipe 冲掉内核缓冲里的 ACK
+        if let Err(err) = conn.write_frame(&wire, &[], 500) {
+            diag_log!("写入停机管道响应失败：{err}");
+        }
+        conn.finish_session(&[]);
+    } else {
+        if let Err(err) = conn.write_frame(&wire, &cancel, SERVER_IO_TIMEOUT_MS) {
+            diag_log!("写入管道响应失败：{err}");
+        }
+        conn.finish_session(&cancel);
+    }
+}
+
+fn authorize_client(
+    pipe: HANDLE,
+    own_sid: Option<&[u8]>,
+    enforce_same_dir: bool,
+) -> Result<ImpersonatedPipeClient, String> {
+    let caller = impersonate_pipe_client_identity(pipe)
+        .ok_or_else(|| "无法验证管道调用方身份".to_string())?;
+    if caller.is_system || caller.is_admin {
+        return Ok(caller);
+    }
+    if !caller.at_least_medium {
+        return Err("拒绝低完整性进程访问后台代理".to_string());
+    }
+    let Some(expected_sid) = own_sid else {
+        return Err("无法核对当前用户 SID".to_string());
+    };
+    if caller.sid.as_slice() != expected_sid {
+        return Err("拒绝跨用户进程访问后台代理".to_string());
+    }
+    if enforce_same_dir {
+        let mut client_pid = 0u32;
+        if unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) }.is_err() || client_pid == 0
+        {
+            return Err("无法读取管道调用方进程 ID".to_string());
+        }
+        let proc_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) }
+            .map_err(|_| "无法打开调用方进程校验路径".to_string())?;
+        if proc_raw.is_invalid() {
+            return Err("调用方进程句柄无效".to_string());
+        }
+        let proc_guard = OwnedHandle(proc_raw);
+        if !verify_client_process_same_dir(proc_guard.0, ALLOWED_USER_CLIENTS) {
+            return Err("拒绝非同目录白名单进程访问后台代理".to_string());
+        }
+    }
+    Ok(caller)
+}
+
+fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Request) -> Response {
+    // 1. 全程零 Engine 锁的快速路径
+    match request {
+        Request::Ping => {
+            return Response::ok(json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "app_version": env!("CARGO_PKG_VERSION"),
+                "pid": std::process::id(),
+            }));
+        }
+        Request::CancelConnect { request_id } => {
+            ctx.cancels.cancel(request_id);
+            return Response::ok(serde_json::Value::Null);
+        }
+        Request::OpenGui => {
+            (ctx.hooks.open_gui)();
+            return Response::ok(serde_json::Value::Null);
+        }
+        Request::ReloadAuthAndCerts { logout } => {
+            (ctx.hooks.reload_auth_and_certs)(logout);
+            return Response::ok(serde_json::Value::Null);
+        }
+        Request::Shutdown { session_switching } => {
+            (ctx.hooks.shutdown)(session_switching);
+            return Response::ok(serde_json::Value::Null);
+        }
+        Request::ReloadMediaCaps => {
+            let is_idle = {
+                let guard = ctx.engine.lock().unwrap_or_else(|e| e.into_inner());
+                let snap = guard.snapshot();
+                !snap.session_active && snap.active_controllers.is_empty()
+            };
+            if !is_idle {
+                return Response::ok(json!({ "reloaded": false, "idle": false }));
+            }
+            let core_ok = rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
+            let win_ok = rc_platform_win::media_caps::reload_from_disk_if_present();
+            return Response::ok(json!({ "reloaded": core_ok || win_ok, "idle": true }));
+        }
+        Request::RequestConnect {
+            request_id,
+            target_id,
+            timeout_ms,
+            takeover,
+            connection_mode,
+        } => {
+            return handle_request_connect(
+                ctx,
+                request_id,
+                &target_id,
+                timeout_ms,
+                takeover,
+                &connection_mode,
+            );
+        }
+        Request::SendConnectCancel {
+            session_id,
+            target_id,
+        } => {
+            let signal = ctx
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .signal_client();
+            if let Some(signal) = signal {
+                let target = (!target_id.trim().is_empty()).then_some(target_id);
+                signal.send_connect_cancel(&session_id, target);
+            }
+            return Response::ok(serde_json::Value::Null);
+        }
+        Request::RequestWol {
+            target_id,
+            timeout_ms,
+        } => {
+            let signal = ctx
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .signal_client();
+            let Some(signal) = signal else {
+                return Response::err("信令未运行，请先登录");
+            };
+            let timeout = Duration::from_millis(timeout_ms.clamp(1_000, 15_000));
+            return match signal.request_wol(&target_id, timeout) {
+                Ok(ack) if ack.ok => Response::ok(json!({ "method": ack.method })),
+                Ok(ack) => {
+                    let msg = ack
+                        .ui_error
+                        .as_ref()
+                        .map(auth_text::ui_error_text)
+                        .or_else(|| (!ack.message.trim().is_empty()).then_some(ack.message))
+                        .unwrap_or_else(|| "服务端拒绝了唤醒请求".to_string());
+                    Response::err(msg)
+                }
+                Err(err) => Response::err(auth_text::ui_error_text(&err)),
+            };
+        }
+        Request::ForceDisconnectRemote {
+            target_id,
+            controller_device_id,
+            session_id,
+        } => {
+            let signal = ctx
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .signal_client();
+            let Some(signal) = signal else {
+                return Response::err("信令未运行，请先登录");
+            };
+            return match signal.force_disconnect_device(
+                &target_id,
+                controller_device_id.as_deref(),
+                session_id.as_deref(),
+            ) {
+                Ok(()) => Response::ok(serde_json::Value::Null),
+                Err(err) => Response::err(err),
+            };
+        }
+        _ => {}
     }
 
-    let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
+    // 2. 短持 Engine 锁的本地内存操作（均 < 5ms）
+    let mut engine = ctx.engine.lock().unwrap_or_else(|e| e.into_inner());
     let publish = |engine: &Engine, events: Vec<EngineEvent>| {
-        sink.publish(engine.tray_view(), engine.snapshot());
-        sink.push(events);
+        ctx.sink.publish(engine.tray_view(), engine.snapshot());
+        ctx.sink.push(events);
     };
     match request {
-        Request::ReloadMediaCaps => unreachable!("handled before locking engine"),
-        Request::Ping => Response::ok(json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "app_version": env!("CARGO_PKG_VERSION"),
-            "pid": std::process::id(),
-        })),
         Request::Snapshot => {
             let snapshot = engine.snapshot();
             Response::ok(serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null))
         }
-        Request::GuiOnline { pid } => {
-            // 同步让位：主界面拿到响应时，信令与被控已完全交给它
-            let (host_enabled, events) =
-                engine.suspend_for_gui(crate::gui_probe::process_probe(pid));
-            publish(&engine, events);
-            Response::ok(json!({ "host_enabled": host_enabled }))
+        Request::DrainSignalEvents { since_seq } => {
+            let drain = engine.drain_signal_events(since_seq);
+            Response::ok(serde_json::to_value(drain).unwrap_or(serde_json::Value::Null))
+        }
+        Request::LookupLanAddrs { device_id } => {
+            let addrs: Vec<String> = engine
+                .lookup_lan_addrs(&device_id)
+                .into_iter()
+                .map(|a| a.to_string())
+                .collect();
+            Response::ok(json!({ "addrs": addrs }))
+        }
+        Request::GuiOnline { .. } => {
+            // 代理模式下彻底取消自动让位，保留兼容响应以防旧版本前端探测报错
+            Response::ok(json!({ "host_enabled": engine.host_enabled() }))
         }
         Request::SetHostEnabled { enabled } => match engine.set_host_enabled(enabled) {
             Ok(events) => {
@@ -152,16 +625,27 @@ fn handle(
             publish(&engine, events);
             Response::ok(serde_json::Value::Null)
         }
-        Request::OpenGui => {
-            (hooks.open_gui)();
+        Request::RotateTempCode => match engine.rotate_temp_code() {
+            Ok(code) => {
+                publish(&engine, vec![EngineEvent::StateChanged]);
+                Response::ok(json!({ "temp_code": code }))
+            }
+            Err(err) => Response::err(err),
+        },
+        Request::PrepareUpdateRestart => {
+            engine.prepare_for_update_restart();
+            publish(&engine, vec![EngineEvent::StateChanged]);
             Response::ok(serde_json::Value::Null)
         }
         Request::Quit => {
-            (hooks.quit)();
+            let privileged = caller.is_system || caller.is_admin;
+            if !privileged && engine.effective_client_locked_fresh() {
+                return Response::err("客户端处于安全锁定状态，请先解锁后再退出");
+            }
+            drop(engine);
+            (ctx.hooks.quit)(privileged);
             Response::ok(serde_json::Value::Null)
         }
-        // 跨进程 P2P UDP 端口租约（见 rc_appcore::p2p_port_lease）：本进程持有探测端口，
-        // 主界面的打洞要用时临时让出
         Request::AcquireP2pUdpPort { port, lease_ttl_ms } => {
             match engine.acquire_p2p_port_lease(port, lease_ttl_ms) {
                 Ok(lease_id) => Response::ok(json!({ "lease_id": lease_id })),
@@ -179,192 +663,72 @@ fn handle(
             engine.release_p2p_port_lease(lease_id);
             Response::ok(serde_json::Value::Null)
         }
+        Request::Ping
+        | Request::CancelConnect { .. }
+        | Request::OpenGui
+        | Request::ReloadAuthAndCerts { .. }
+        | Request::Shutdown { .. }
+        | Request::ReloadMediaCaps
+        | Request::RequestConnect { .. }
+        | Request::SendConnectCancel { .. }
+        | Request::RequestWol { .. }
+        | Request::ForceDisconnectRemote { .. } => unreachable!("handled before locking engine"),
+    }
+}
+
+fn handle_request_connect(
+    ctx: &WorkerCtx,
+    request_id: u64,
+    target_id: &str,
+    timeout_ms: u64,
+    takeover: bool,
+    connection_mode: &str,
+) -> Response {
+    let Some(_slot) = ConnectSlotGuard::try_acquire(&ctx.connect_slots) else {
+        return Response::err("当前建连请求已达并发上限，请稍候重试");
+    };
+    let (cancel, pre_cancelled) = ctx.cancels.register(request_id);
+    if pre_cancelled {
+        return Response::err("已取消连接");
+    }
+    let _entry_guard = CancelEntryGuard {
+        table: &ctx.cancels,
+        request_id,
+    };
+
+    let signal = ctx
+        .engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .signal_client();
+    let Some(signal) = signal else {
+        return Response::err("信令未运行，请先登录");
+    };
+
+    let timeout = Duration::from_millis(timeout_ms.clamp(1_000, MAX_CONNECT_TIMEOUT_MS));
+    let result = if connection_mode.eq_ignore_ascii_case(ConnectionMode::TcpRelay.as_str()) {
+        signal.request_relay_with_takeover(target_id, timeout, takeover)
+    } else {
+        let mode_arg = (!connection_mode.trim().is_empty()).then_some(connection_mode);
+        signal.request_connect_with_options(target_id, timeout, takeover, mode_arg)
+    };
+
+    if cancel.load(Ordering::Acquire) {
+        if let Ok(grant) = &result {
+            signal.send_connect_cancel(&grant.session_id, Some(target_id.to_string()));
+        }
+        return Response::err("已取消连接");
+    }
+
+    match result {
+        Ok(grant) => {
+            let reply = ConnectGrantReply::from_grant(grant);
+            Response::ok(json!({ "reply": reply }))
+        }
+        Err(err) => Response::err(err),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
-
-    /// 起一个真实的管道服务（独立线程），用一个未被登录的临时引擎应答。
-    struct TestServer {
-        pipe: String,
-        stop: Arc<AtomicBool>,
-    }
-
-    impl TestServer {
-        fn start(tag: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("rc-host-ipc-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("server.json"), b"{}").unwrap();
-            let engine = Arc::new(Mutex::new(
-                Engine::with_paths(
-                    &dir.join("server.json"),
-                    &dir.join("auth.json"),
-                    Some(&dir.join("certs")),
-                    &dir.join("prefs.json"),
-                    &dir.join("agent.json"),
-                    Box::new(|| false),
-                )
-                .unwrap(),
-            ));
-            struct Recorder;
-            impl EventSink for Recorder {
-                fn publish(&self, _view: TrayView, _snapshot: AgentSnapshot) {}
-                fn push(&self, _events: Vec<EngineEvent>) {}
-            }
-            let stop = Arc::new(AtomicBool::new(false));
-            let hooks = Arc::new(Hooks {
-                open_gui: Box::new(|| {}),
-                quit: Box::new(|| {}),
-            });
-            let pipe = format!(
-                r"\\.\pipe\rabbitcontrol-agent-test-{tag}-{}",
-                std::process::id()
-            );
-            let client_pipe = pipe.clone();
-            let stop_for_thread = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                serve_named(&pipe, engine, hooks, Arc::new(Recorder), stop_for_thread);
-                let _ = std::fs::remove_dir_all(&dir);
-            });
-            // 服务线程刚被拉起：等它把管道建好再让测试发请求
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                match agent_ipc::call_pipe(&client_pipe, &Request::Ping, 1_000) {
-                    Ok(_) => break,
-                    Err(err)
-                        if err == "后台被控进程未运行" && std::time::Instant::now() < deadline =>
-                    {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                    Err(err) => panic!("测试管道服务未就绪：{err}"),
-                }
-            }
-            Self {
-                pipe: client_pipe,
-                stop,
-            }
-        }
-    }
-
-    impl Drop for TestServer {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-        }
-    }
-
-    fn call(pipe: &str, request: &Request) -> Response {
-        agent_ipc::call_pipe(pipe, request, 5_000).expect("管道调用应成功")
-    }
-
-    #[test]
-    fn ping_reports_version_and_pid() {
-        let server = TestServer::start("ping");
-        // 服务线程刚起：管道可能还没建好，稍等
-        let response = agent_ipc::call_pipe(&server.pipe, &Request::Ping, 5_000).expect("ping");
-        assert!(response.ok);
-        assert_eq!(
-            response.get::<String>("version").as_deref(),
-            Some(env!("CARGO_PKG_VERSION"))
-        );
-        assert_eq!(response.get::<u32>("pid"), Some(std::process::id()));
-    }
-
-    #[test]
-    fn snapshot_and_host_toggle_round_trip() {
-        let server = TestServer::start("toggle");
-        let snapshot = call(&server.pipe, &Request::Snapshot);
-        assert!(snapshot.ok);
-        assert_eq!(snapshot.get::<bool>("logged_in"), Some(false));
-        assert_eq!(snapshot.get::<bool>("host_enabled"), Some(true));
-
-        let toggled = call(&server.pipe, &Request::SetHostEnabled { enabled: false });
-        assert!(toggled.ok);
-        assert_eq!(toggled.get::<bool>("host_enabled"), Some(false));
-        let again = call(&server.pipe, &Request::Snapshot);
-        assert_eq!(again.get::<bool>("host_enabled"), Some(false));
-
-        let restored = call(&server.pipe, &Request::SetHostEnabled { enabled: true });
-        assert!(restored.ok);
-        assert_eq!(restored.get::<bool>("host_enabled"), Some(true));
-        assert_eq!(
-            again.get::<serde_json::Value>("pending_approval"),
-            Some(serde_json::Value::Null)
-        );
-    }
-
-    #[test]
-    fn gui_online_handshake_reports_host_toggle_and_suspends() {
-        let server = TestServer::start("handshake");
-        call(&server.pipe, &Request::SetHostEnabled { enabled: true });
-        // 用本测试进程的 PID 冒充「主界面」：探测函数会盯着它（它一直活着）
-        let response = call(
-            &server.pipe,
-            &Request::GuiOnline {
-                pid: std::process::id(),
-            },
-        );
-        assert!(response.ok);
-        assert_eq!(response.get::<bool>("host_enabled"), Some(true));
-        let snapshot = call(&server.pipe, &Request::Snapshot);
-        assert_eq!(snapshot.get::<bool>("suspended"), Some(true));
-        assert_eq!(
-            snapshot.get::<serde_json::Value>("last_error"),
-            Some(serde_json::Value::Null)
-        );
-    }
-
-    #[test]
-    fn unknown_requests_get_a_structured_error() {
-        let server = TestServer::start("unknown");
-        let raw =
-            rc_appcore::named_pipe::round_trip(&server.pipe, "{\"op\":\"nope\"}", 4096, 5_000)
-                .expect("管道应答");
-        let response: Response = serde_json::from_str(&raw).unwrap();
-        assert!(!response.ok);
-        assert!(response.error.unwrap().contains("无法识别"));
-    }
-
-    #[test]
-    fn udp_port_lease_is_refused_when_the_port_is_not_held() {
-        // 未登录的引擎没有信令、也就没有探测套接字：任何端口都租不出来，但协议走得通
-        let server = TestServer::start("lease");
-        let response = agent_ipc::call_pipe(
-            &server.pipe,
-            &Request::AcquireP2pUdpPort {
-                port: 44350,
-                lease_ttl_ms: 30_000,
-            },
-            5_000,
-        )
-        .expect("管道调用应成功");
-        assert!(!response.ok);
-        assert_eq!(
-            response.error.as_deref(),
-            Some("后台进程当前未持有 UDP 端口 44350 的探测槽位")
-        );
-        let renewed = call(
-            &server.pipe,
-            &Request::RenewP2pUdpPort {
-                lease_id: 1,
-                lease_ttl_ms: 30_000,
-            },
-        );
-        assert!(!renewed.ok);
-        assert!(call(&server.pipe, &Request::ReleaseP2pUdpPort { lease_id: 1 }).ok);
-    }
-
-    #[test]
-    fn missing_pipe_is_reported_as_not_running() {
-        let missing = format!(r"\\.\pipe\rabbitcontrol-agent-gone-{}", std::process::id());
-        let started = std::time::Instant::now();
-        let err = agent_ipc::call_pipe(&missing, &Request::Ping, 5_000).unwrap_err();
-        assert_eq!(err, "后台被控进程未运行");
-        assert!(started.elapsed() < Duration::from_secs(3));
-    }
-}
+#[path = "ipc_server_tests.rs"]
+mod tests;

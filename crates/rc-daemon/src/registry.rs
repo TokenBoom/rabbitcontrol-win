@@ -37,6 +37,8 @@ const SYSTEM_POLICY_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\P
 const VAL_MANUAL_STOP: &str = "ManualStop";
 /// `ServiceOptOut` 值名（位于非易失根键下）。
 const VAL_SERVICE_OPT_OUT: &str = "ServiceOptOut";
+/// 单调递增守护认证代次（非易失，跨撤销与重启不归零；`teardown --purge` 随子树一并清理）。
+const VAL_AUTH_EPOCH: &str = "AuthEpoch";
 /// Windows `SoftwareSASGeneration` 值名。
 const VAL_SOFTWARE_SAS: &str = "SoftwareSASGeneration";
 
@@ -56,21 +58,65 @@ impl Drop for OwnedHkey {
     }
 }
 
-/// 解析 `ProgramData` 下的服务与桌面辅助器共享日志目录（`C:\ProgramData\RabbitControl\logs`）。
-pub fn programdata_logs_dir() -> PathBuf {
+/// 解析 `ProgramData` 下的产品根目录（`C:\ProgramData\RabbitControl`）。
+pub fn programdata_root_dir() -> PathBuf {
     let base = std::env::var_os("ProgramData")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("RabbitControl").join("logs")
+    base.join("RabbitControl")
+}
+
+/// 解析 `ProgramData` 下的服务与桌面辅助器共享日志目录（`C:\ProgramData\RabbitControl\logs`）。
+pub fn programdata_logs_dir() -> PathBuf {
+    programdata_root_dir().join("logs")
+}
+
+/// 守护服务独占凭据保险库目录（`C:\ProgramData\RabbitControl\daemon-vault`，仅 `rc-daemon` 读写 `auth.json` 与 `binding.json`）。
+pub fn programdata_vault_dir() -> PathBuf {
+    programdata_root_dir().join("daemon-vault")
+}
+
+/// 登录前受限代理的 `RC_CONFIG_DIR` 目录（`C:\ProgramData\RabbitControl\service-config`，绝不存放 `auth.json`）。
+pub fn programdata_service_config_dir() -> PathBuf {
+    programdata_root_dir().join("service-config")
+}
+
+/// 登录前代理隔离缓存目录（`C:\ProgramData\RabbitControl\service-cache`，供 `LOCALAPPDATA`/`TEMP`/`TMP` 使用）。
+pub fn programdata_service_cache_dir() -> PathBuf {
+    programdata_root_dir().join("service-cache")
+}
+
+/// 创建受保护目录并施加 `SYSTEM + Administrators` 保护性 DACL，创建前后均逐级校验无重解析点（防 Junction/Symlink LPE）。
+pub fn ensure_protected_dir(path: &Path) -> Result<PathBuf, String> {
+    let root = programdata_root_dir();
+    rc_win32core::session_probe::verify_no_reparse_points(&root)?;
+    rc_win32core::session_probe::verify_no_reparse_points(path)?;
+    std::fs::create_dir_all(&root).map_err(|e| format!("创建产品根目录失败：{e}"))?;
+    apply_protected_system_admin_dacl(&root)?;
+    std::fs::create_dir_all(path)
+        .map_err(|e| format!("创建受保护目录 {} 失败：{e}", path.display()))?;
+    apply_protected_system_admin_dacl(path)?;
+    rc_win32core::session_probe::verify_no_reparse_points(path)?;
+    Ok(path.to_path_buf())
+}
+
+/// 安全递归删除受保护目录（删除前逐级校验无重解析点，目录不存在时视为幂等成功）。
+pub fn remove_protected_dir_if_exists(path: &Path) -> Result<(), String> {
+    rc_win32core::session_probe::verify_no_reparse_points(path)?;
+    if !path.exists() {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(path)
+        .map_err(|e| format!("删除受保护目录 {} 失败：{e}", path.display()))
 }
 
 /// 创建 `C:\ProgramData\RabbitControl\logs` 并施加 `SYSTEM + Administrators` 保护性 DACL。
-pub fn ensure_programdata_logs_dir() -> PathBuf {
+///
+/// 遇重解析点或路径校验失败时严格 fail-closed 返回 `Err`，调用方绝不得向未校验目录初始化文件日志。
+pub fn ensure_programdata_logs_dir() -> Result<PathBuf, String> {
     let dir = programdata_logs_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let _ = apply_protected_system_admin_dacl(&dir);
-    dir
+    ensure_protected_dir(&dir)
 }
 
 /// 对目录应用 `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` 保护性 DACL。
@@ -234,6 +280,19 @@ pub fn set_service_opt_out(opt_out: bool) -> Result<(), String> {
         u32::from(opt_out),
         false,
     )
+}
+
+/// 读取持久化的单调递增守护认证代次（键缺失时返回 0）。
+pub fn read_auth_epoch() -> u64 {
+    read_hklm_dword(PRODUCT_SUBKEY, VAL_AUTH_EPOCH)
+        .map(u64::from)
+        .unwrap_or(0)
+}
+
+/// 持久化单调递增守护认证代次（用于跨 `revoke` 与服务重启维持单调性）。
+pub fn save_auth_epoch(epoch: u64) -> Result<(), String> {
+    let clamped = epoch.min(u64::from(u32::MAX)) as u32;
+    write_hklm_dword(PRODUCT_SUBKEY, VAL_AUTH_EPOCH, clamped, false)
 }
 
 /// 彻底卸载时递归删除 `HKLM\SOFTWARE\RabbitControl` 整棵子树（键不存在视为幂等成功）。

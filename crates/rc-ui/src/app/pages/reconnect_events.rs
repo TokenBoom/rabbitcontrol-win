@@ -1,0 +1,247 @@
+//! 后台服务事件、桌面切换（`SessionSwitching`）8 次 25s 退避重连与建连错误分派（拆自 `app/mod.rs`）。
+
+use windows::core::Result;
+
+use super::super::App;
+use super::proxy_sync;
+use crate::biz::autostart::AutoStartResult;
+use crate::biz::reconnect::SessionSwitchReconnect;
+use crate::biz::session::{self as sess, SessionView};
+
+impl App {
+    pub(crate) fn on_autostart_probed(&mut self, probe_gen: u64, state: AutoStartResult) {
+        if probe_gen != self.autostart_probe_gen || self.handoff_in_flight {
+            return;
+        }
+        self.autostart_running = state.running;
+        self.sync_daemon_managed_from_autostart(&state);
+        let _ = self.set_switch_on("AutoStartToggle", state.running);
+        let caption = proxy_sync::format_autostart_caption(&state);
+        let _ = self.label("AutoStartCaption", &caption);
+    }
+
+    pub(crate) fn on_autostart_finished(
+        &mut self,
+        result: std::result::Result<AutoStartResult, (String, bool)>,
+    ) -> Result<()> {
+        self.handoff_in_flight = false;
+        self.set_busy(false)?;
+        match result {
+            Ok(state) => {
+                self.autostart_running = state.running;
+                self.sync_daemon_managed_from_autostart(&state);
+                self.set_switch_on("AutoStartToggle", state.running)?;
+                let caption = proxy_sync::format_autostart_caption(&state);
+                self.label("AutoStartCaption", &caption)?;
+                self.restart_auth_maintainer();
+            }
+            Err((err, actual_running)) => {
+                self.autostart_running = actual_running;
+                if !actual_running || !crate::biz::daemon_auth::is_standard_user_config_dir() {
+                    self.daemon_managed_cached = false;
+                    self.known_auth_epoch = 0;
+                }
+                let _ = self.set_switch_on("AutoStartToggle", actual_running);
+                // 提权被取消 / 失败：用错误目录里 Windows 专属的那条说法（带「去哪儿开」的建议）
+                let caption = if err.contains("UAC") {
+                    rc_appcore::auth_text::uac_required_text()
+                } else {
+                    format!("失败：{err}")
+                };
+                self.label("AutoStartCaption", &caption)?;
+                self.restart_auth_maintainer();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_daemon_cert_synced(&mut self, epoch: Option<u64>) {
+        if let Some(ep) = epoch {
+            if self.daemon_managed_cached && ep > self.known_auth_epoch {
+                self.known_auth_epoch = ep;
+            }
+        }
+        if !self.proxy_mode {
+            let _ = self.host_rt.refresh_mtls(&self.auth.manager());
+        }
+        let _ = self.refresh_cert_status();
+        if let Some(id) = self.auth.server_config().cached_device_id {
+            let _ = self.label(
+                "LocalIdText",
+                &rc_client_core::server_config::format_device_id(&id),
+            );
+        }
+    }
+
+    pub(crate) fn on_host_temp_code_rotated(
+        &mut self,
+        result: std::result::Result<String, String>,
+    ) -> Result<()> {
+        match result {
+            Ok(code) => {
+                if !code.is_empty() {
+                    self.proxy_view.snapshot.temp_code = Some(code);
+                }
+                self.refresh_host_code()?;
+                self.show_toast("临时验证码已刷新，旧码立即作废")
+            }
+            Err(err) => self.show_toast(&err),
+        }
+    }
+
+    pub(crate) fn on_local_host_disconnect_finished(
+        &mut self,
+        seq: u64,
+        result: std::result::Result<(), String>,
+    ) -> Result<()> {
+        if seq == self.host_banner_disconnect_seq {
+            self.finish_disconnect_ui()?;
+        }
+        if let Err(err) = result {
+            self.show_toast(&err)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_session_launch_error(
+        &mut self,
+        takeover: bool,
+        watch_only: bool,
+        tools_only: bool,
+        target_id: &str,
+        message: String,
+    ) -> Result<()> {
+        let is_switch_retry = self
+            .session_switch_reconnect
+            .as_ref()
+            .is_some_and(|sw| sw.target_id == target_id && sw.in_flight_attempt);
+        if is_switch_retry
+            && !takeover
+            && !self.manual_disconnect
+            && !sess::is_target_in_session(&message)
+            && SessionSwitchReconnect::is_transient_launch_error(&message)
+            && self.schedule_next_session_switch_attempt()
+        {
+            // 桌面交接期瞬态建连失败：保留会话窗口并进入下一次退避重试
+            self.apply_session_view();
+            return Ok(());
+        }
+        self.session_switch_reconnect = None;
+        // 目标正被别的设备控制、而我们手上的名单过期了没拦住：直接切常驻接管面板或问要不要接管
+        if !takeover && sess::is_target_in_session(&message) {
+            // 名单过期了：重新拉一遍，设备的「被控中」标记跟上
+            self.refresh_devices_silently()?;
+            if !tools_only {
+                self.pending_tool_tab = None;
+            }
+            if self.session_host.is_some() {
+                self.pending_tool_tab = None;
+                self.session_ended_busy_controlled = true;
+                self.session_view = SessionView::Ended(message);
+                self.apply_session_view();
+            } else {
+                self.open_takeover_prompt(
+                    target_id,
+                    Some(&message),
+                    if tools_only {
+                        Some(false)
+                    } else {
+                        Some(watch_only)
+                    },
+                )?;
+            }
+        } else {
+            self.pending_tool_tab = None;
+            self.label("AssistError", &format!("连接失败：{message}"))?;
+            if is_switch_retry {
+                // 桌面交接重试耗尽或遇终态错误：收掉会话窗口避免留下空白僵尸窗
+                self.stage_close_action(false)?;
+                self.show_toast(&format!("重连失败：{message}"))?;
+            } else {
+                self.session_view = SessionView::Ended(message);
+                self.apply_session_view();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_session_ended_reconnect(&mut self, reason: &str, recoverable: bool) {
+        if self.pending_reconnect_tick.is_some() || self.manual_disconnect {
+            return;
+        }
+        if !self.session_seen_connected
+            && self
+                .session_switch_reconnect
+                .as_ref()
+                .is_some_and(|sw| sw.in_flight_attempt)
+        {
+            if !SessionSwitchReconnect::is_non_retryable_session_end(
+                self.session_preempted,
+                self.session_ended_busy_controlled,
+                reason,
+            ) && self.schedule_next_session_switch_attempt()
+            {
+                // 已安排下一轮桌面交接重试，保持等待态不关闭窗口
+            } else {
+                self.session_switch_reconnect = None;
+            }
+        } else if recoverable
+            && self.session_switch_reconnect.is_none()
+            && self.reconnect_attempts < 3
+        {
+            self.reconnect_target = self.session.as_ref().map(|s| s.target_id.clone());
+            self.pending_reconnect_tick = Some(self.tick + 60); // 3s
+            self.set_session_overlay(
+                &format!(
+                    "连接已断开（{reason}），3 秒后自动重连（第 {}/3 次）…",
+                    self.reconnect_attempts + 1
+                ),
+                true,
+            );
+        }
+    }
+
+    pub(crate) fn tick_pending_reconnect(&mut self) -> Result<()> {
+        let Some(at) = self.pending_reconnect_tick else {
+            return Ok(());
+        };
+        let Some(target) = self.reconnect_target.clone() else {
+            return Ok(());
+        };
+        if self.tick < at
+            || self.session.as_ref().map(|s| s.handle.is_running()) == Some(true)
+            || self.connect_cancel_flag.is_some()
+        {
+            return Ok(());
+        }
+        self.pending_reconnect_tick = None;
+        self.manual_disconnect = false;
+        if let Some(sw) = self.session_switch_reconnect.as_mut() {
+            let sw_target = sw.target_id.clone();
+            let watch_only = sw.watch_only;
+            let tools_only = sw.tools_only;
+            sw.mark_attempt_dispatched();
+            if self.prepare_controlled_launch(&sw_target, Some(watch_only), None)? {
+                self.launch_session_with_options(&sw_target, false, Some(watch_only), tools_only)?;
+            } else if self.logged_in
+                && self.takeover_target.is_none()
+                && self.effective_signal_device_id().is_none()
+                && self.schedule_next_session_switch_attempt()
+            {
+                // 本端信令短暂未就绪：继续等待下一次 SessionSwitching 重试，不关窗放弃
+                self.apply_session_view();
+            } else {
+                self.session_switch_reconnect = None;
+                if self.takeover_target.is_none() {
+                    // 耗尽或不可恢复时显式关闭会话窗口，防止留下空白僵尸窗与卡住 HIDE_INSTEAD_OF_CLOSE_UI
+                    self.stage_close_action(false)?;
+                    self.show_toast("远端桌面切换后重连失败")?;
+                }
+            }
+        } else {
+            self.reconnect_attempts += 1;
+            self.start_session(&target)?;
+        }
+        Ok(())
+    }
+}

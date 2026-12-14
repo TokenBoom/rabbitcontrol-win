@@ -9,9 +9,15 @@
 
 #![allow(unsafe_code)] // Win32 管道 FFI 边界
 
+#[path = "named_pipe_message_pool.rs"]
+mod message_pool;
 #[path = "named_pipe_stream.rs"]
 mod stream;
 
+pub use message_pool::{
+    ConcurrentMessagePipeServer, MessagePipeConnection, DEFAULT_MESSAGE_PIPE_INSTANCES,
+    MAX_MESSAGE_FRAME_BYTES,
+};
 pub use stream::{
     ConcurrentPipeServer, LengthPrefixedPipe, PersistentPipeClient, MAX_LENGTH_PREFIXED_FRAME_BYTES,
 };
@@ -22,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
-    ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     ERROR_PIPE_NOT_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
@@ -33,11 +39,11 @@ use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
     FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_MESSAGE,
-    PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, SetNamedPipeHandleState,
+    WaitNamedPipeW, PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
@@ -50,8 +56,6 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 const WAIT_POLL_MS: u32 = 200;
 /// 服务端单帧读写超时（毫秒，避免恶意或卡死客户端永久占住 MESSAGE 模式服务端）。
 const SERVER_IO_TIMEOUT_MS: u32 = 5_000;
-/// 客户端遇到「管道忙」时的最多重试次数。
-const BUSY_RETRIES: u32 = 4;
 /// 写完应答后等客户端关闭连接的最长时间（毫秒）。
 const CLIENT_CLOSE_WAIT_MS: u32 = 3_000;
 /// `wait_overlapped` 支持的最大额外取消事件数（`io_event` + 最多 7 个取消事件）。
@@ -369,6 +373,15 @@ pub(crate) fn run_overlapped_io(
         Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
             wait_pending_overlapped(handle, io_event, &mut overlapped, cancel_events, timeout_ms)
         }
+        Err(err) if err.code() == ERROR_MORE_DATA.to_hresult() => {
+            let mut transferred = 0u32;
+            let _ = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, false) };
+            OverlappedWait::Failed {
+                err,
+                transferred,
+                started_pending: false,
+            }
+        }
         Err(err) => OverlappedWait::Failed {
             err,
             transferred: 0,
@@ -487,27 +500,16 @@ impl PipeServer {
         true
     }
 
-    /// 读一帧请求（Overlapped MESSAGE 模式单次读齐，带超时且绝不传 `lpOverlapped = None`）。
+    /// 读一帧请求（Overlapped MESSAGE 模式，支持 `ERROR_MORE_DATA` 续读）。
     pub fn read_frame(&self) -> windows::core::Result<String> {
-        let mut buffer = vec![0u8; self.max_frame_bytes];
-        match run_overlapped_io(
+        message_pool::read_message_frame(
             self.handle.0,
             self.io_event.raw(),
             &[],
+            self.max_frame_bytes,
             SERVER_IO_TIMEOUT_MS,
-            |overlapped| unsafe {
-                ReadFile(self.handle.0, Some(&mut buffer), None, Some(overlapped))
-            },
-        ) {
-            OverlappedWait::Completed(read) => {
-                buffer.truncate((read as usize).min(buffer.len()));
-                Ok(String::from_utf8_lossy(&buffer).into_owned())
-            }
-            OverlappedWait::TimedOut { .. } | OverlappedWait::Cancelled { .. } => Err(
-                windows::core::Error::from_hresult(ERROR_OPERATION_ABORTED.to_hresult()),
-            ),
-            OverlappedWait::Failed { err, .. } => Err(err),
-        }
+        )
+        .map_err(|_| windows::core::Error::from_hresult(ERROR_OPERATION_ABORTED.to_hresult()))
     }
 
     /// 写一帧响应（追加 `\n` 结尾，Overlapped 模式带超时）。
@@ -572,18 +574,69 @@ pub fn current_session_id() -> u32 {
     session
 }
 
-/// 客户端：打开管道 → 写一帧 → 读一帧 → 关闭（每一步 ≤ `timeout_ms` 毫秒）。
+/// 客户端：打开管道 → 写一帧 → 读一帧 → 关闭（每一步 ≤ `timeout_ms` 毫秒，支持 `ERROR_MORE_DATA` 续读）。
 pub fn round_trip(
     pipe: &str,
     frame: &str,
     max_frame_bytes: usize,
     timeout_ms: u32,
 ) -> Result<String, PipeError> {
+    round_trip_with_options(pipe, frame, max_frame_bytes, timeout_ms, false, None)
+}
+
+/// 客户端增强调用：支持显式 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`（防 `SYSTEM` 连用户态管道遭
+/// Named Pipe Impersonation LPE）及写帧前对端服务端身份校验回调（如 `GetNamedPipeServerProcessId`）。
+pub fn round_trip_with_options(
+    pipe: &str,
+    frame: &str,
+    max_frame_bytes: usize,
+    timeout_ms: u32,
+    sqos_identification: bool,
+    verify_server: Option<&dyn Fn(HANDLE) -> bool>,
+) -> Result<String, PipeError> {
+    round_trip_with_options_cancellable(
+        pipe,
+        frame,
+        max_frame_bytes,
+        timeout_ms,
+        sqos_identification,
+        verify_server,
+        &[],
+    )
+}
+
+/// 可取消、受单一总截止时间约束的客户端增强调用（防占槽 tarpit DoS 与停服阻塞）。
+///
+/// 整段「连接（含 `ERROR_PIPE_BUSY` `<= 100ms` 切片重试）+ 写请求 + 读响应」共享同一个 `deadline`，
+/// 且每次切片与 Overlapped I/O 均检查 `cancel_events`。
+pub fn round_trip_with_options_cancellable(
+    pipe: &str,
+    frame: &str,
+    max_frame_bytes: usize,
+    timeout_ms: u32,
+    sqos_identification: bool,
+    verify_server: Option<&dyn Fn(HANDLE) -> bool>,
+    cancel_events: &[HANDLE],
+) -> Result<String, PipeError> {
+    if any_event_signaled(cancel_events) {
+        return Err(PipeError::Cancelled);
+    }
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+    let remaining_ms = |dl: std::time::Instant| -> u32 {
+        dl.saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .min(u128::from(u32::MAX - 1)) as u32
+    };
     let name = encode_wide(pipe);
-    // 服务端正忙着处理别的客户端时管道实例全部被占（ERROR_PIPE_BUSY）：
-    // 稍等重试几次，而不是把「忙」当成「没在运行」
-    let mut attempts = 0u32;
+    let mut flags = FILE_FLAG_OVERLAPPED;
+    if sqos_identification {
+        flags |= SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    }
     let handle = loop {
+        if any_event_signaled(cancel_events) {
+            return Err(PipeError::Cancelled);
+        }
         let opened = unsafe {
             CreateFileW(
                 PCWSTR(name.as_ptr()),
@@ -591,16 +644,20 @@ pub fn round_trip(
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED as FILE_FLAGS_AND_ATTRIBUTES,
+                flags as FILE_FLAGS_AND_ATTRIBUTES,
                 None,
             )
         };
         match opened {
             Ok(handle) => break handle,
-            Err(err) if err.code() == ERROR_PIPE_BUSY.to_hresult() && attempts < BUSY_RETRIES => {
-                attempts += 1;
+            Err(err) if err.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                let rem = remaining_ms(deadline);
+                if rem == 0 {
+                    return Err(PipeError::TimedOut("连接管道"));
+                }
+                let slice = rem.min(100);
                 unsafe {
-                    let _ = WaitNamedPipeW(PCWSTR(name.as_ptr()), timeout_ms.min(2_000));
+                    let _ = WaitNamedPipeW(PCWSTR(name.as_ptr()), slice);
                 }
             }
             Err(err) if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
@@ -610,16 +667,36 @@ pub fn round_trip(
         }
     };
     let handle = OwnedHandle(handle);
+    if any_event_signaled(cancel_events) {
+        return Err(PipeError::Cancelled);
+    }
+    if let Some(check) = verify_server {
+        if !check(handle.0) {
+            return Err(PipeError::Io(
+                "管道服务端身份校验未通过，已拒绝写入".to_string(),
+            ));
+        }
+    }
+    // Windows CreateFileW 打开 MESSAGE 模式管道时客户端句柄默认处于 PIPE_READMODE_BYTE；
+    // 必须显式切换为 PIPE_READMODE_MESSAGE，否则超过 64 KiB 缓冲的响应不会返回 ERROR_MORE_DATA (234)，
+    // 导致 read_message_frame 在第一块 64 KiB 处静默截断。
+    let read_mode = PIPE_READMODE_MESSAGE;
+    unsafe { SetNamedPipeHandleState(handle.0, Some(&read_mode), None, None) }
+        .map_err(|err| PipeError::Io(format!("切换管道 MESSAGE 读模式失败：{err}")))?;
     let event = OwnedEvent::new_manual_reset()
         .map_err(|err| PipeError::Io(format!("创建事件失败：{err}")))?;
 
+    let write_rem = remaining_ms(deadline);
+    if write_rem == 0 {
+        return Err(PipeError::TimedOut("发送请求"));
+    }
     let mut data = frame.as_bytes().to_vec();
     data.push(b'\n');
     match run_overlapped_io(
         handle.0,
         event.raw(),
-        &[],
-        timeout_ms,
+        cancel_events,
+        write_rem,
         |overlapped| unsafe { WriteFile(handle.0, Some(&data), None, Some(overlapped)) },
     ) {
         OverlappedWait::Completed(_) => {}
@@ -628,24 +705,17 @@ pub fn round_trip(
         OverlappedWait::Failed { err, .. } => return Err(classify_io_error("发送请求", err)),
     }
 
-    let mut buffer = vec![0u8; max_frame_bytes];
-    let read = match run_overlapped_io(
+    let read_rem = remaining_ms(deadline);
+    if read_rem == 0 {
+        return Err(PipeError::TimedOut("读取消息帧"));
+    }
+    message_pool::read_message_frame(
         handle.0,
         event.raw(),
-        &[],
-        timeout_ms,
-        |overlapped| unsafe { ReadFile(handle.0, Some(&mut buffer), None, Some(overlapped)) },
-    ) {
-        OverlappedWait::Completed(n) => n,
-        OverlappedWait::TimedOut { .. } => return Err(PipeError::TimedOut("读取响应")),
-        OverlappedWait::Cancelled { .. } => return Err(PipeError::Cancelled),
-        OverlappedWait::Failed { err, .. } => return Err(classify_io_error("读取响应", err)),
-    };
-    if read as usize > max_frame_bytes {
-        return Err(PipeError::Io("对端响应过长".to_string()));
-    }
-    let text = String::from_utf8_lossy(&buffer[..read as usize]).into_owned();
-    Ok(text.trim_end_matches(['\n', '\r']).to_string())
+        cancel_events,
+        max_frame_bytes,
+        read_rem,
+    )
 }
 
 #[cfg(test)]

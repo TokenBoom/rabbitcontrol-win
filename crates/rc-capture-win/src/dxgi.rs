@@ -237,6 +237,11 @@ struct PointerSample {
 impl DuplicationSource {
     /// 在独立设备上打开目标显示器的输出并创建 duplication。
     fn new(display: u32) -> Result<Self> {
+        if rc_win32core::is_prelogin_mode() {
+            return Err(recoverable(
+                "登录前受限模式禁止 Direct 桌面直采，必须经 desktop-helper 采集",
+            ));
+        }
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
         let device = shared
             .open_isolated_device()
@@ -733,7 +738,7 @@ impl DxgiBackend {
                 info,
                 Some(InvalidationReason::SessionLocked),
             )
-        } else if rc_win32core::is_secure_desktop_or_locked() {
+        } else if rc_win32core::is_prelogin_mode() || rc_win32core::is_secure_desktop_or_locked() {
             match HelperCaptureClient::connect(cfg.display, cfg.shows_cursor) {
                 Ok(helper) => {
                     let info = DisplayInfo {
@@ -1571,11 +1576,13 @@ impl CaptureBackend for DxgiBackend {
                 };
                 match outcome {
                     HelperFrameOutcome::Timeout { desktop_is_default } => {
-                        if self.return_debounce.observe(
-                            desktop_is_default,
-                            rc_win32core::is_secure_desktop_or_locked(),
-                            Instant::now(),
-                        ) {
+                        if !rc_win32core::is_prelogin_mode()
+                            && self.return_debounce.observe(
+                                desktop_is_default,
+                                rc_win32core::is_secure_desktop_or_locked(),
+                                Instant::now(),
+                            )
+                        {
                             tracing::info!(
                                 "[capture] 普通 Default 桌面已稳定 ≥ 300 ms：触发 0 ms 重建切回 Direct 直采"
                             );
@@ -1604,11 +1611,13 @@ impl CaptureBackend for DxgiBackend {
                         change,
                     }) => {
                         self.diag.callbacks_total.fetch_add(1, Ordering::Relaxed);
-                        if self.return_debounce.observe(
-                            desktop_is_default,
-                            rc_win32core::is_secure_desktop_or_locked(),
-                            Instant::now(),
-                        ) {
+                        if !rc_win32core::is_prelogin_mode()
+                            && self.return_debounce.observe(
+                                desktop_is_default,
+                                rc_win32core::is_secure_desktop_or_locked(),
+                                Instant::now(),
+                            )
+                        {
                             tracing::info!(
                                 "[capture] 普通 Default 桌面已稳定 ≥ 300 ms：交出本帧后切回 Direct 直采"
                             );
@@ -1669,8 +1678,8 @@ impl CaptureBackend for DxgiBackend {
                 .to_capture_error("显示器熄屏，采集挂起待亮屏唤醒"));
         }
 
-        // 2. 锁屏 / UAC 安全桌面：优先接入 Session N desktop-helper；无服务便携模式进入 SessionLocked 挂起
-        if rc_win32core::is_secure_desktop_or_locked() {
+        // 2. 锁屏 / UAC 安全桌面 / 登录前受限模式：优先接入 Session N desktop-helper；不可达时保持挂起绝不回落 Direct
+        if rc_win32core::is_prelogin_mode() || rc_win32core::is_secure_desktop_or_locked() {
             self.source = CaptureSource::Suspended;
             match HelperCaptureClient::connect(self.cfg.display, self.cfg.shows_cursor) {
                 Ok(helper) => {

@@ -379,6 +379,12 @@ pub fn probed_or_probe() -> Arc<MediaCaps> {
 
     let fresh_opt = if let Some(cached) = maybe_fresh {
         Some(cached)
+    } else if rc_win32core::is_prelogin_mode() {
+        // 登录前受限模式严禁以 LocalSystem 拉起 rc-cli.exe 或在本进程内探测写盘，直接返回默认空表（不缓存、不写盘）
+        return Arc::new(MediaCaps {
+            notes: vec!["登录前模式跳过硬件能力探测（不拉起 rc-cli / 不写盘）".to_string()],
+            ..MediaCaps::default()
+        });
     } else if !is_auto {
         let fresh = probe();
         let _ = save_caps_to_core_cache(&fresh);

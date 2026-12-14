@@ -107,10 +107,16 @@ impl App {
             return Ok(());
         }
         self.devices_refreshing = true;
+        let base_signal_epoch = self.proxy_view.signal_epoch;
+        let base_events_seq = self.proxy_view.events_seq;
         let manager = self.auth.manager();
         let events = self.sender();
         thread::spawn(move || {
-            events.send(Event::DevicesRefreshed(auth::list_my_devices(&manager)));
+            events.send(Event::DevicesRefreshed(
+                auth::list_my_devices(&manager),
+                base_signal_epoch,
+                base_events_seq,
+            ));
         });
         Ok(())
     }
@@ -154,15 +160,30 @@ impl App {
     /// 请求断开设备控制，记录递增 `disconnect_seq` 防晚到回调乱序覆盖状态。
     pub(crate) fn disconnect_device_control(&mut self, device_id: &str) -> Result<()> {
         let seq = self.next_disconnect_seq();
-        if device_id == self.local_device_id() && self.host_rt.handle.is_some() {
-            self.host_rt.disconnect_controller(None);
-            return Ok(());
+        if device_id == self.local_device_id() {
+            if self.proxy_mode {
+                let events = self.sender();
+                thread::spawn(move || {
+                    let result = crate::biz::agent_proxy::proxy_disconnect_local_controllers(None);
+                    events.send(Event::LocalHostDisconnectFinished(seq, result));
+                });
+                return Ok(());
+            }
+            if self.host_rt.handle.is_some() {
+                self.host_rt.disconnect_controller(None);
+                return Ok(());
+            }
         }
+        let proxy_mode = self.proxy_mode;
         let runtime = Arc::clone(&self.runtime);
         let events = self.sender();
         let target = device_id.to_string();
         thread::spawn(move || {
-            let result = runtime.force_disconnect(&target, None, None);
+            let result = if proxy_mode {
+                crate::biz::agent_proxy::proxy_force_disconnect_remote(&target, None, None)
+            } else {
+                runtime.force_disconnect(&target, None, None)
+            };
             events.send(Event::DeviceDisconnectFinished(target, seq, result));
         });
         Ok(())
@@ -178,20 +199,43 @@ impl App {
         self.p1_disconnect_busy = true;
         let _ = self.next_disconnect_seq();
         let _ = self.render_p1();
-        if target_id == self.local_device_id() && self.host_rt.handle.is_some() {
-            self.host_rt.disconnect_controller(session_id);
-            self.p1_disconnect_busy = false;
-            return self.render_p1();
+        if target_id == self.local_device_id() {
+            if self.proxy_mode {
+                self.controller_fallback_tick = Some(self.tick + 30);
+                let seq = self.host_banner_disconnect_seq;
+                let sid = session_id.filter(|s| !s.is_empty()).map(str::to_string);
+                let events = self.sender();
+                thread::spawn(move || {
+                    let result =
+                        crate::biz::agent_proxy::proxy_disconnect_local_controllers(sid.as_deref());
+                    events.send(Event::LocalHostDisconnectFinished(seq, result));
+                });
+                return Ok(());
+            }
+            if self.host_rt.handle.is_some() {
+                self.host_rt.disconnect_controller(session_id);
+                self.p1_disconnect_busy = false;
+                return self.render_p1();
+            }
         }
         self.controller_fallback_tick = Some(self.tick + 30);
         let seq = self.host_banner_disconnect_seq;
+        let proxy_mode = self.proxy_mode;
         let runtime = Arc::clone(&self.runtime);
         let events = self.sender();
         let target = target_id.to_string();
         let ctrl = controller_id.filter(|s| !s.is_empty()).map(str::to_string);
         let sid = session_id.filter(|s| !s.is_empty()).map(str::to_string);
         thread::spawn(move || {
-            let result = runtime.force_disconnect(&target, ctrl.as_deref(), sid.as_deref());
+            let result = if proxy_mode {
+                crate::biz::agent_proxy::proxy_force_disconnect_remote(
+                    &target,
+                    ctrl.as_deref(),
+                    sid.as_deref(),
+                )
+            } else {
+                runtime.force_disconnect(&target, ctrl.as_deref(), sid.as_deref())
+            };
             events.send(Event::DeviceDisconnectFinished(target, seq, result));
         });
         Ok(())
@@ -865,8 +909,8 @@ impl App {
 
     /// 重绘全局「本机被控中」横幅及可展开控制端详情抽屉。
     pub(crate) fn render_host_banner(&mut self) -> Result<()> {
-        let controllers = self.host_rt.controllers().to_vec();
-        let active = self.logged_in && (self.host_rt.session_active || !controllers.is_empty());
+        let controllers = self.effective_host_controllers().to_vec();
+        let active = self.logged_in && self.effective_host_session_active();
         self.set_visible("HostBanner", active)?;
         if !active {
             self.host_banner_expanded = false;
@@ -963,7 +1007,7 @@ impl App {
     /// 每秒刷新一次主横幅计时器及抽屉内每个控制端的已连接时长。
     pub(crate) fn tick_host_banner_timers(&self) {
         let now_ms = current_unix_ms();
-        let controllers = self.host_rt.controllers();
+        let controllers = self.effective_host_controllers();
         let earliest = controllers
             .iter()
             .filter_map(|c| (c.connected_at_ms > 0).then_some(c.connected_at_ms))

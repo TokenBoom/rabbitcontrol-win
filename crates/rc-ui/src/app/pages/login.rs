@@ -56,6 +56,7 @@ impl App {
         self.label("LoginError", "正在登录…")?;
         let manager = self.auth.manager();
         let server_path = self.auth.server_path();
+        let proxy_mode = self.proxy_mode;
         let events = self.sender();
         thread::spawn(move || {
             events.send(Event::LoginFinished(auth::login(
@@ -63,6 +64,7 @@ impl App {
                 &server_path,
                 &email,
                 &password,
+                proxy_mode,
             )));
         });
         Ok(())
@@ -144,6 +146,7 @@ impl App {
         self.label("RegError", "注册中…")?;
         let manager = self.auth.manager();
         let server_path = self.auth.server_path();
+        let proxy_mode = self.proxy_mode;
         let events = self.sender();
         thread::spawn(move || {
             let name = if display_name.trim().is_empty() {
@@ -157,6 +160,7 @@ impl App {
                 &email,
                 name,
                 &password,
+                proxy_mode,
             )));
         });
         Ok(())
@@ -203,24 +207,35 @@ impl App {
         self.label("GateCpError", "正在提交修改…")?;
         let manager = self.auth.manager();
         let server_path = self.auth.server_path();
+        let proxy_mode = self.proxy_mode;
         let events = self.sender();
         thread::spawn(move || {
             events.send(Event::ForcePasswordChanged(
-                auth::complete_forced_password_change(&manager, &server_path, &current, &next),
+                auth::complete_forced_password_change(
+                    &manager,
+                    &server_path,
+                    &current,
+                    &next,
+                    proxy_mode,
+                ),
             ));
         });
         Ok(())
     }
 
     pub(crate) fn do_logout(&mut self) -> Result<()> {
+        self.stop_agent_sync();
         self.auth.stop_maintainer();
-        self.stop_host_for_logout();
-        self.runtime.stop();
+        if !self.proxy_mode {
+            self.stop_host_for_logout();
+            self.runtime.stop();
+        }
         self.set_busy(true)?;
         let manager = self.auth.manager();
+        let proxy_mode = self.proxy_mode;
         let events = self.sender();
         thread::spawn(move || {
-            events.send(Event::LogoutFinished(auth::logout(&manager)));
+            events.send(Event::LogoutFinished(auth::logout(&manager, proxy_mode)));
         });
         Ok(())
     }
@@ -245,6 +260,7 @@ impl App {
         }
         ctx("清空登录提示", self.label("LoginError", ""))?;
         self.logged_in = true;
+        self.daemon_managed_cached = account.daemon_managed;
         ctx("隐藏改密页", self.set_visible("PasswordChangeView", false))?;
         // 先恢复这个账号的安全锁定状态：后面的回填开关会发出 `Toggled` 回声，
         // 锁定状态下要在「静默窗口」里把它们丢掉，而不是当成有人在改设置
@@ -262,32 +278,42 @@ impl App {
         ctx("显示主界面", self.set_visible("MainShell", true))?;
         ctx("记录 DPI", self.apply_scale())?;
         ctx("载入设置", self.load_prefs_into_ui())?;
-        // 信令按保存的门控重建：注册帧第一次上报的就是用户设置的那一档
+        // 信令按保存的门控重建：代理模式下信令与被控常驻后台 rc-host-agent，rc-ui 只做同步与 IPC 转发
         let (allow_remote_assist, upnp_enabled) = {
             let prefs = self.prefs.lock().unwrap();
             (prefs.allow_remote_assist, prefs.upnp_enabled)
         };
         let host_enabled = rc_appcore::agent_state::AgentState::load().host_enabled;
-        if let Err(err) =
-            self.runtime
-                .sync_with_options(allow_remote_assist, host_enabled, upnp_enabled)
-        {
+        if self.proxy_mode {
             ctx(
-                "信令启动失败提示",
-                self.label("AssistError", &format!("信令启动失败：{err}")),
+                "同步首帧代理快照",
+                self.sync_initial_agent_snapshot_on_open_main(
+                    account.initial_agent_snapshot.clone(),
+                ),
             )?;
+        } else {
+            self.sync_standalone_signal_token_hooks();
+            if let Err(err) =
+                self.runtime
+                    .sync_with_options(allow_remote_assist, host_enabled, upnp_enabled)
+            {
+                ctx(
+                    "信令启动失败提示",
+                    self.label("AssistError", &format!("信令启动失败：{err}")),
+                )?;
+            }
+            // 「允许远程唤醒本机」按保存的偏好上报：值先记进信令客户端，连上后的注册帧会带上
+            let allow_wol = self.prefs.lock().unwrap().allow_wol;
+            let _ = self.runtime.set_wol_enabled(allow_wol);
+            // 信令换了句柄：被控服务手里的那份跟着换，同时补齐本机设备码至 LAN 发现
+            self.sync_host_signal_client();
+            self.runtime.set_lan_local_device_id(
+                account
+                    .device_id
+                    .clone()
+                    .or_else(|| self.auth.server_config().cached_device_id),
+            );
         }
-        // 「允许远程唤醒本机」按保存的偏好上报：值先记进信令客户端，连上后的注册帧会带上
-        let allow_wol = self.prefs.lock().unwrap().allow_wol;
-        let _ = self.runtime.set_wol_enabled(allow_wol);
-        // 信令换了句柄：被控服务手里的那份跟着换，同时补齐本机设备码至 LAN 发现
-        self.sync_host_signal_client();
-        self.runtime.set_lan_local_device_id(
-            account
-                .device_id
-                .clone()
-                .or_else(|| self.auth.server_config().cached_device_id),
-        );
         ctx("渲染设备列表", self.render_devices())?;
         ctx("渲染历史记录", self.render_history())?;
         // 对齐 macOS 默认落点：有可用远端计算机时直达 P1 控制页，否则留在「全部设备」
@@ -308,25 +334,35 @@ impl App {
         }
         ctx("刷新 P2 局域网地址", self.render_p2_lan_sub())?;
         ctx("刷新设备", self.on_click(Action::RefreshDevices))?;
-        let events = self.sender();
-        self.auth.start_maintainer(move |reason| {
-            // 强制重登：后台维护线程回调，停运行时并回登录页——原因必须告诉用户。
-            tracing::warn!("[auth] 需要重新登录：{reason}");
-            events.send(Event::LogoutFinished(Err(format!("登录已失效：{reason}"))));
-        });
+        self.restart_auth_maintainer();
+        // 登录后刷新一次设置页后台服务就绪态文案（反映 Unbound -> BoundSelf 变更）
+        self.spawn_autostart_probe();
         // P2「允许他人远程协助」开关反映 prefs.allow_remote_assist；被控服务只要允许被控即常驻启动
         let _ = self.set_switch_on("HostSwitch", allow_remote_assist);
-        if host_enabled {
+        // 若首帧代理快照因活跃远程协助触发了 auto_lock_on_assist，延长回声静默窗防止 load_prefs/HostSwitch 弹误锁框
+        self.extend_lock_echo_window();
+        if !self.proxy_mode && host_enabled {
             ctx("启动被控服务", self.start_host_service())?;
         }
         Ok(())
     }
 
     pub(crate) fn return_to_login(&mut self, message: String) -> Result<()> {
+        self.stop_agent_sync();
+        self.proxy_view.reset_for_logout();
         self.auth.stop_maintainer();
-        self.stop_host_for_logout();
-        self.runtime.stop();
+        if !self.proxy_mode {
+            self.stop_host_for_logout();
+            self.runtime.stop();
+        } else {
+            let _ = self.set_visible("HostBanner", false);
+            let _ = self.set_visible("HostApprovalOverlay", false);
+        }
         self.logged_in = false;
+        self.known_auth_epoch = 0;
+        self.password_change_grace_until_tick = None;
+        self.daemon_managed_cached = false;
+        self.auto_lock_on_start_unlocked_this_session = false;
         self.devices.clear();
         self.online_override.clear();
         self.signal_online = false;
@@ -343,10 +379,12 @@ impl App {
         self.pending_tool_tab = None;
         self.pending_auto_p1_route = false;
         self.host_banner_disconnect_seq = 0;
-        if let Some(cancel) = self.connect_cancel_flag.take() {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.session_switch_reconnect = None;
+        self.pending_reconnect_tick = None;
+        if self.session.is_some() || self.session_host.is_some() {
+            let _ = self.stage_close_action(false);
         }
-        self.connect_attempt_id = self.connect_attempt_id.wrapping_add(1).max(1);
+        self.cancel_in_flight_connect();
         self.last_connect_target = None;
         self.last_connect_tools_only = false;
         self.keep_awake_guard = None;
@@ -362,6 +400,7 @@ impl App {
         self.set_visible("LoginOverlay", true)?;
         self.set_visible("ServerSettingsView", false)?;
         self.set_visible("PasswordChangeView", false)?;
+        self.spawn_autostart_probe();
         if !self.auth.server_config().is_configured() {
             self.open_gate_server_view(false)?;
         } else {
@@ -544,6 +583,7 @@ impl App {
             self.label("NetworkError", "正在连接并校验服务器…")?;
             let manager = self.auth.manager();
             let server_path = self.auth.server_path();
+            let proxy_mode = self.proxy_mode;
             let events = self.sender();
             thread::spawn(move || {
                 let result = auth::probe_and_save_server_with_options(
@@ -554,6 +594,7 @@ impl App {
                     Some(signal_port),
                     Some(relay_port),
                     None,
+                    proxy_mode,
                 )
                 .map(|(_, allow_reg)| allow_reg);
                 events.send(Event::SaveServerFinished(result));
@@ -578,6 +619,7 @@ impl App {
         self.label("SettingsError", "正在检测并保存服务器…")?;
         let manager = self.auth.manager();
         let server_path = self.auth.server_path();
+        let proxy_mode = self.proxy_mode;
         let events = self.sender();
         thread::spawn(move || {
             let result = auth::probe_and_save_server_with_options(
@@ -588,6 +630,7 @@ impl App {
                 Some(signal_port),
                 Some(relay_port),
                 expected_ca.as_deref(),
+                proxy_mode,
             )
             .map(|(_, allow_reg)| allow_reg);
             events.send(Event::SaveServerFinished(result));

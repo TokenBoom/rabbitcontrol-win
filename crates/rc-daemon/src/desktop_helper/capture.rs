@@ -45,8 +45,9 @@ use rc_appcore::desktop_ipc::{
 };
 use rc_d3d11::{create_event_query, open_isolated_device_by_luid, wait_gpu_query};
 use rc_win32core::cursor::current_cursor;
-use rc_win32core::desktop::{DesktopSwitch, InputDesktopGuard};
+use rc_win32core::desktop::{input_desktop_is_not_default, DesktopSwitch, InputDesktopGuard};
 
+use super::prelogin_gate::PreloginGate;
 use crate::security::{AuthenticatedClient, OwnedProcessHandle};
 
 /// GPU 写帧完成同步超时（毫秒）。
@@ -148,6 +149,8 @@ impl Drop for ReleaseFrameGuard<'_> {
 pub enum CaptureReply {
     /// 普通响应（不携带待回收的跨进程句柄）。
     Plain(DesktopResponse),
+    /// 登录前客户端触发零泄露门禁，已销毁采集会话并要求连接线程立即关闭管道。
+    Revoked(DesktopResponse),
     /// 携带已复制到客户端进程的句柄列表（由调用方按写管道结果决定 `mark_delivered` 或回滚）。
     WithRemoteHandles {
         /// `DesktopResponse::SurfaceReady` 响应体。
@@ -178,12 +181,12 @@ pub struct HelperCaptureDispatcher {
 
 impl HelperCaptureDispatcher {
     /// 启动唯一常驻无窗线程 `rc-helper-capture`。
-    pub fn start() -> Result<Self, String> {
+    pub fn start(prelogin_gate: Arc<PreloginGate>) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel::<CaptureCmd>(16);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let worker = std::thread::Builder::new()
             .name("rc-helper-capture".to_string())
-            .spawn(move || capture_worker_loop(rx, init_tx))
+            .spawn(move || capture_worker_loop(rx, init_tx, prelogin_gate))
             .map_err(|e| format!("启动 rc-helper-capture 线程失败：{e}"))?;
         init_rx
             .recv()
@@ -271,6 +274,7 @@ struct ActiveCaptureSession {
 fn capture_worker_loop(
     rx: mpsc::Receiver<CaptureCmd>,
     init_tx: mpsc::SyncSender<Result<(), String>>,
+    prelogin_gate: Arc<PreloginGate>,
 ) {
     let mut desktop_guard = match InputDesktopGuard::new() {
         Ok(guard) => {
@@ -313,8 +317,33 @@ fn capture_worker_loop(
                         shows_cursor,
                         force_shm,
                     } => {
+                        // 登录前客户端先完成零泄露门禁判定，防止登录后陈旧登录前请求误杀已登录用户的 active 会话
+                        if client.is_prelogin_client
+                            && (prelogin_gate.is_revoked_signaled()
+                                || prelogin_gate.has_logged_in_user_fresh()
+                                || !input_desktop_is_not_default())
+                        {
+                            let _ = reply.send(CaptureReply::Revoked(DesktopResponse::Error {
+                                message: "登录前会话已吊销或已切入用户桌面".to_string(),
+                            }));
+                            continue;
+                        }
                         // 先彻底释放旧会话，保证同一输出不会出现双 duplication 或显存叠加
                         active = None;
+                        if client.is_prelogin_client {
+                            if let Err(err) = desktop_guard.attach_input_desktop() {
+                                let _ = reply.send(CaptureReply::Revoked(DesktopResponse::Error {
+                                    message: format!("登录前附加输入桌面失败：{err}"),
+                                }));
+                                continue;
+                            }
+                            if let Err(reason) = prelogin_gate.check_allowed(&desktop_guard, true) {
+                                let _ = reply.send(CaptureReply::Revoked(DesktopResponse::Error {
+                                    message: reason.to_string(),
+                                }));
+                                continue;
+                            }
+                        }
                         generation_seq = generation_seq.saturating_add(1);
                         match start_capture_session(
                             &mut desktop_guard,
@@ -324,26 +353,29 @@ fn capture_worker_loop(
                             client_adapter_luid,
                             shows_cursor,
                             force_shm,
-                            client,
+                            Arc::clone(&client),
+                            &prelogin_gate,
                         ) {
                             Ok((session, response, guards)) => {
                                 active = Some(session);
                                 CaptureReply::WithRemoteHandles { response, guards }
                             }
-                            Err(err) => {
+                            Err(StartCaptureError::Revoked(reason)) => {
+                                CaptureReply::Revoked(DesktopResponse::Error { message: reason })
+                            }
+                            Err(StartCaptureError::Other(err)) => {
                                 CaptureReply::Plain(DesktopResponse::Error { message: err })
                             }
                         }
                     }
-                    DesktopRequest::AcquireFrame { timeout_ms } => {
-                        let resp = acquire_next_frame(
-                            &mut desktop_guard,
-                            &mut active,
-                            session_token,
-                            timeout_ms,
-                        );
-                        CaptureReply::Plain(resp)
-                    }
+                    DesktopRequest::AcquireFrame { timeout_ms } => acquire_next_frame(
+                        &mut desktop_guard,
+                        &mut active,
+                        session_token,
+                        timeout_ms,
+                        client.is_prelogin_client,
+                        &prelogin_gate,
+                    ),
                     DesktopRequest::CaptureStop => {
                         if active
                             .as_ref()
@@ -365,6 +397,17 @@ fn capture_worker_loop(
     drop(desktop_guard);
 }
 
+enum StartCaptureError {
+    Revoked(String),
+    Other(String),
+}
+
+impl From<String> for StartCaptureError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_capture_session(
     desktop_guard: &mut InputDesktopGuard,
@@ -375,15 +418,21 @@ fn start_capture_session(
     shows_cursor: bool,
     force_shm: bool,
     client: Arc<AuthenticatedClient>,
+    prelogin_gate: &PreloginGate,
 ) -> Result<
     (
         ActiveCaptureSession,
         DesktopResponse,
         Vec<RemoteHandleGuard>,
     ),
-    String,
+    StartCaptureError,
 > {
     let _ = desktop_guard.attach_input_desktop()?;
+    if client.is_prelogin_client {
+        if let Err(reason) = prelogin_gate.check_allowed(desktop_guard, true) {
+            return Err(StartCaptureError::Revoked(reason.to_string()));
+        }
+    }
 
     let output1 = rc_capture_win::displays::open_output(display_id)
         .map_err(|e| format!("打开显示器 {display_id} 输出失败：{e}"))?;
@@ -406,7 +455,9 @@ fn start_capture_session(
     let height = dupl_desc.ModeDesc.Height;
     if width == 0 || height == 0 || width > MAX_DESKTOP_DIMENSION || height > MAX_DESKTOP_DIMENSION
     {
-        return Err(format!("桌面分辨率异常：{width}x{height}"));
+        return Err(StartCaptureError::Other(format!(
+            "桌面分辨率异常：{width}x{height}"
+        )));
     }
     let write_done_query = create_event_query(&device)?;
 
@@ -653,32 +704,54 @@ fn acquire_next_frame(
     active_slot: &mut Option<ActiveCaptureSession>,
     session_token: u64,
     timeout_ms: u32,
-) -> DesktopResponse {
+    is_prelogin_client: bool,
+    prelogin_gate: &PreloginGate,
+) -> CaptureReply {
     if !active_slot
         .as_ref()
         .is_some_and(|s| s.session_token == session_token)
     {
-        return DesktopResponse::AccessLost;
+        return CaptureReply::Plain(DesktopResponse::AccessLost);
     }
 
     // 每次采帧前确保线程附着在最新活动输入桌面；桌面切换时主动释放并通知客户端重建 + 强制 IDR
-    match desktop_guard.attach_input_desktop() {
-        Ok(DesktopSwitch::Unchanged { .. }) => {}
+    let switched = match desktop_guard.attach_input_desktop() {
+        Ok(DesktopSwitch::Unchanged { .. }) => false,
         Ok(DesktopSwitch::Switched { name }) => {
             tracing::info!("[desktop-helper] 检测到输入桌面切换至 {name}，通知客户端重建采集");
             *active_slot = None;
-            return DesktopResponse::AccessLost;
+            if is_prelogin_client {
+                if let Err(reason) = prelogin_gate.check_allowed(desktop_guard, true) {
+                    return CaptureReply::Revoked(DesktopResponse::Error {
+                        message: reason.to_string(),
+                    });
+                }
+            }
+            return CaptureReply::Plain(DesktopResponse::AccessLost);
         }
         Err(err) => {
             tracing::debug!("[desktop-helper] attach_input_desktop 失败：{err}");
             *active_slot = None;
-            return DesktopResponse::AccessLost;
+            if is_prelogin_client {
+                return CaptureReply::Revoked(DesktopResponse::Error {
+                    message: format!("登录前输入桌面不可用：{err}"),
+                });
+            }
+            return CaptureReply::Plain(DesktopResponse::AccessLost);
+        }
+    };
+    if is_prelogin_client {
+        if let Err(reason) = prelogin_gate.check_allowed(desktop_guard, switched) {
+            *active_slot = None;
+            return CaptureReply::Revoked(DesktopResponse::Error {
+                message: reason.to_string(),
+            });
         }
     }
     let desktop_is_default = desktop_guard.is_on_default_desktop();
 
     let Some(session) = active_slot.as_mut() else {
-        return DesktopResponse::AccessLost;
+        return CaptureReply::Plain(DesktopResponse::AccessLost);
     };
 
     let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -691,20 +764,30 @@ fn acquire_next_frame(
     } {
         Ok(()) => {}
         Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-            return DesktopResponse::Timeout { desktop_is_default };
+            return CaptureReply::Plain(DesktopResponse::Timeout { desktop_is_default });
         }
         Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
             *active_slot = None;
-            return DesktopResponse::AccessLost;
+            return CaptureReply::Plain(DesktopResponse::AccessLost);
         }
         Err(err) => {
             tracing::warn!("[desktop-helper] AcquireNextFrame 失败：{err}");
             *active_slot = None;
-            return DesktopResponse::AccessLost;
+            return CaptureReply::Plain(DesktopResponse::AccessLost);
         }
     }
 
     let release_guard = ReleaseFrameGuard(&session.duplication);
+    // 二次实时复核：防止在 AcquireNextFrame 阻塞的几毫秒内刚完成登录切入 Default 桌面
+    if is_prelogin_client
+        && (prelogin_gate.is_revoked_signaled() || !input_desktop_is_not_default())
+    {
+        drop(release_guard);
+        *active_slot = None;
+        return CaptureReply::Revoked(DesktopResponse::Error {
+            message: "登录前会话已吊销或已切入 Default 桌面，丢弃当前帧".to_string(),
+        });
+    }
 
     if frame_info.LastMouseUpdateTime != 0 {
         session.last_pointer_visible = frame_info.PointerPosition.Visible.as_bool();
@@ -729,24 +812,24 @@ fn acquire_next_frame(
         let Some(dxgi_res) = resource else {
             drop(release_guard);
             *active_slot = None;
-            return DesktopResponse::AccessLost;
+            return CaptureReply::Plain(DesktopResponse::AccessLost);
         };
         let Ok(desktop_tex) = dxgi_res.cast::<ID3D11Texture2D>() else {
             drop(release_guard);
             *active_slot = None;
-            return DesktopResponse::AccessLost;
+            return CaptureReply::Plain(DesktopResponse::AccessLost);
         };
         let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { desktop_tex.GetDesc(&mut tex_desc) };
         if tex_desc.Width != session.width || tex_desc.Height != session.height {
             drop(release_guard);
             *active_slot = None;
-            return DesktopResponse::AccessLost;
+            return CaptureReply::Plain(DesktopResponse::AccessLost);
         }
         let Ok(src_res) = desktop_tex.cast::<ID3D11Resource>() else {
             drop(release_guard);
             *active_slot = None;
-            return DesktopResponse::AccessLost;
+            return CaptureReply::Plain(DesktopResponse::AccessLost);
         };
 
         let write_result: Result<u8, String> = match &mut session.transport {
@@ -794,7 +877,7 @@ fn acquire_next_frame(
             Err(err) => {
                 tracing::warn!("[desktop-helper] 写帧失败：{err}");
                 *active_slot = None;
-                return DesktopResponse::AccessLost;
+                return CaptureReply::Plain(DesktopResponse::AccessLost);
             }
         };
 
@@ -810,7 +893,7 @@ fn acquire_next_frame(
             ) {
                 tracing::warn!("[desktop-helper] 写帧 GPU 同步失败：{err}");
                 *active_slot = None;
-                return DesktopResponse::AccessLost;
+                return CaptureReply::Plain(DesktopResponse::AccessLost);
             }
         }
         session.has_written_frame = true;
@@ -835,7 +918,7 @@ fn acquire_next_frame(
         None
     };
 
-    DesktopResponse::Frame {
+    CaptureReply::Plain(DesktopResponse::Frame {
         generation: session.generation,
         slot_idx,
         width: session.width,
@@ -847,7 +930,7 @@ fn acquire_next_frame(
         cursor_shape,
         desktop_is_default,
         dirty_rects,
-    }
+    })
 }
 
 /// 将 `D3D11_USAGE_STAGING` 纹理按 `RowPitch` 逐行紧打包拷贝到匿名共享内存。

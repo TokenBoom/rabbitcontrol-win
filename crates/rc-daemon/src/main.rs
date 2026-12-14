@@ -16,6 +16,8 @@
 
 #![allow(unsafe_code)] // 入口 PerMonitorV2 DPI 声明
 
+mod auth_service;
+mod auth_storage;
 mod desktop_helper;
 mod firewall;
 mod protocol;

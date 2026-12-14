@@ -1,0 +1,186 @@
+//! `engine` 与 `engine_events` 独立单元测试模块（零联网、零系统回调）。
+
+use super::*;
+
+fn temp_engine(tag: &str) -> (Engine, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("rc-host-agent-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("server.json"), b"{}").unwrap();
+    let engine = engine_at(&dir).expect("引擎创建（不联网）");
+    (engine, dir)
+}
+
+fn engine_at(dir: &Path) -> Result<Engine, String> {
+    Engine::with_paths(
+        &dir.join("server.json"),
+        &dir.join("auth.json"),
+        Some(&dir.join("certs")),
+        &dir.join("prefs.json"),
+        &dir.join("agent.json"),
+    )
+}
+
+fn cleanup(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn not_logged_in_means_idle_and_nothing_runs() {
+    let (mut engine, dir) = temp_engine("idle");
+    assert_eq!(engine.activate(), vec![EngineEvent::StateChanged]);
+    assert!(!engine.is_active());
+    assert_eq!(engine.tray_view(), TrayView::NotLoggedIn);
+    assert!(engine.host.handle.is_none());
+    let out = engine.tick();
+    assert!(out.events.is_empty());
+    assert!(!out.needs_activate);
+    cleanup(&dir);
+}
+
+#[test]
+fn host_toggle_persists_and_survives_restart() {
+    let (mut engine, dir) = temp_engine("toggle");
+    assert!(engine.host_enabled());
+    engine.set_host_enabled(false).expect("保存开关");
+    assert!(!engine.host_enabled());
+    assert!(!engine_at(&dir).unwrap().host_enabled());
+    engine.set_host_enabled(true).expect("保存开关");
+    assert!(engine_at(&dir).unwrap().host_enabled());
+    cleanup(&dir);
+}
+
+#[test]
+fn kick_reasons_map_to_block_or_transient_without_yield() {
+    for reason in [
+        "replaced_by_new_connection",
+        " Replaced_By_New_Connection ",
+        "user_logout",
+        "password_changed",
+        "token_revoked",
+        "device_unbound",
+        "cert_revoked",
+        "account_disabled",
+        "disabled_by_admin",
+    ] {
+        assert_eq!(classify_kick(reason), KickAction::Block, "{reason}");
+    }
+    assert_eq!(classify_kick("server_shutdown"), KickAction::Transient);
+    assert_eq!(classify_kick(""), KickAction::Transient);
+}
+
+#[test]
+fn stale_approval_generation_is_ignored() {
+    let (mut engine, dir) = temp_engine("approval");
+    engine.pending_approval = Some(HostApprovalPrompt {
+        generation: 7,
+        session_id: 1,
+        remote_addr: "1.2.3.4:5".into(),
+        requested_res: "1920x1080".into(),
+        requested_fps: 60,
+        password_verified: false,
+    });
+    assert!(engine.respond_approval(6, true).is_empty());
+    assert!(engine.pending_approval.is_some());
+    assert_eq!(
+        engine.respond_approval(7, false),
+        vec![EngineEvent::ApprovalResolved]
+    );
+    assert!(engine.pending_approval.is_none());
+    cleanup(&dir);
+}
+
+#[test]
+fn auth_file_change_requests_reactivation_after_recheck_interval() {
+    let (mut engine, dir) = temp_engine("wakeup");
+    engine.activate();
+    assert_eq!(engine.tray_view(), TrayView::NotLoggedIn);
+    if let RunState::Idle { last_check, .. } = &mut engine.state {
+        *last_check = Instant::now();
+    }
+    std::fs::write(dir.join("auth.json"), b"{}").unwrap();
+    assert!(!engine.tick().needs_activate, "检查间隔内不重复尝试");
+    if let RunState::Idle { last_check, .. } = &mut engine.state {
+        *last_check = Instant::now() - AUTH_RECHECK_INTERVAL - Duration::from_secs(1);
+    }
+    assert!(engine.tick().needs_activate, "auth.json 出现应触发重新激活");
+    cleanup(&dir);
+}
+
+#[test]
+fn transient_network_backoff_wakes_immediately_when_reset_and_escalates() {
+    let (mut engine, dir) = temp_engine("transient");
+    engine.go_idle_transient("无网络连接".to_string());
+    assert_eq!(engine.tray_view(), TrayView::Idle);
+    assert_eq!(engine.snapshot().auth_relogin_seq, 0);
+    if let RunState::Idle {
+        kind: IdleKind::TransientNetwork { next_retry, .. },
+        ..
+    } = &mut engine.state
+    {
+        *next_retry = Instant::now();
+    }
+    assert!(engine.tick().needs_activate);
+    cleanup(&dir);
+}
+
+#[test]
+fn stale_activation_outcome_is_discarded_after_reload_or_logout() {
+    let (mut engine, dir) = temp_engine("stale-gen");
+    let inputs = engine.preflight_inputs();
+    let outcome = run_activation_preflight(inputs);
+    let (should_reactivate, _) = engine.begin_reload_auth_and_certs(true);
+    assert!(!should_reactivate);
+    // 过期代次的预检结果必须被丢弃，不发任何事件
+    assert!(engine.apply_activation_outcome(outcome).is_empty());
+    cleanup(&dir);
+}
+
+#[test]
+fn kick_increments_kick_seq_and_blocks_without_yielding() {
+    let (mut engine, dir) = temp_engine("kick-seq");
+    let mut events = Vec::new();
+    engine.handle_kick("replaced_by_new_connection".to_string(), &mut events);
+    assert_eq!(engine.tray_view(), TrayView::Blocked);
+    let snap = engine.snapshot();
+    assert_eq!(snap.kick_seq, 1);
+    assert_eq!(
+        snap.kicked_reason.as_deref(),
+        Some("replaced_by_new_connection")
+    );
+    assert!(!snap.suspended);
+    cleanup(&dir);
+}
+
+#[test]
+fn signal_event_ring_tracks_cursor_and_resets_on_new_epoch() {
+    let mut ring = SignalEventRing::default();
+    ring.push_device_event("123456789".to_string(), true);
+    ring.push_device_event("987654321".to_string(), false);
+    ring.set_lan_codes(vec!["123456789".to_string(), "123456789".to_string()]);
+    let drain1 = ring.drain_since(0);
+    assert_eq!(drain1.latest_seq, 2);
+    assert_eq!(drain1.device_deltas.len(), 2);
+    assert_eq!(drain1.lan_codes, vec!["123456789".to_string()]);
+
+    let drain2 = ring.drain_since(1);
+    assert_eq!(drain2.device_deltas.len(), 1);
+    assert_eq!(drain2.device_deltas[0].device_id, "987654321");
+
+    ring.reset_for_new_signal_epoch();
+    let drain3 = ring.drain_since(0);
+    assert_eq!(drain3.signal_epoch, 1);
+    assert!(drain3.device_deltas.is_empty());
+    assert!(drain3.lan_codes.is_empty());
+}
+
+#[test]
+fn sanitize_transfer_dir_filters_empty_and_whitespace() {
+    assert_eq!(sanitize_transfer_dir(None), None);
+    assert_eq!(sanitize_transfer_dir(Some("")), None);
+    assert_eq!(sanitize_transfer_dir(Some("   \t ")), None);
+    assert_eq!(
+        sanitize_transfer_dir(Some("  C:\\Users\\Demo\\Downloads ")),
+        Some(PathBuf::from("C:\\Users\\Demo\\Downloads"))
+    );
+}

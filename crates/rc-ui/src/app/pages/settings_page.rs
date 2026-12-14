@@ -271,8 +271,9 @@ impl App {
             let _ = self.label("SecurityStatus", &format!("写入安全设置失败：{err}"));
             return Err(err);
         }
+        let snapshot = prefs.clone();
         drop(prefs);
-        notify_agent_reload_prefs();
+        notify_agent_and_daemon_prefs(snapshot);
         let _ = self.label("SecurityStatus", done);
         Ok(())
     }
@@ -295,10 +296,11 @@ impl App {
             let mut prefs = self.prefs.lock().unwrap();
             apply(&mut prefs)
                 .and_then(|_| app_prefs::save_to_path(&app_prefs::default_prefs_path(), &prefs))
+                .map(|_| prefs.clone())
         };
         match saved {
-            Ok(()) => {
-                notify_agent_reload_prefs();
+            Ok(snapshot) => {
+                notify_agent_and_daemon_prefs(snapshot);
                 let _ = self.label("SecurityStatus", done);
                 Ok(true)
             }
@@ -343,7 +345,15 @@ impl App {
             Err(err) => return self.label("ProxyStatus", &format!("失败：{err}")),
         };
         rc_client_core::proxy::set_global_proxy_config(cfg.clone());
-        let switched = self.runtime.set_proxy(cfg.clone());
+        let switched = if self.proxy_mode {
+            if self.logged_in {
+                Ok(())
+            } else {
+                Err(String::new())
+            }
+        } else {
+            self.runtime.set_proxy(cfg.clone())
+        };
         // 输入框回写为不含密码的地址
         if let Some(box_) = self.find_opt::<TextBox>("ProxyUrl") {
             let _ = box_.SetText(HSTRING::from(proxy_cfg::display(&cfg)));
@@ -381,8 +391,11 @@ impl App {
         )? {
             return Ok(());
         }
-        // 信令还没连上时发送会失败：值已经记进客户端，重连后的注册帧会带上，不必报错
-        let _ = self.runtime.set_wol_enabled(on);
+        // 信令还没连上时发送会失败：值已经记进客户端，重连后的注册帧会带上，不必报错；
+        // 代理模式下已由 ReloadPrefs 通知后台代理立即同步上报
+        if !self.proxy_mode {
+            let _ = self.runtime.set_wol_enabled(on);
+        }
         self.show_toast(if on {
             "已允许远程唤醒本机"
         } else {
@@ -429,11 +442,11 @@ impl App {
                 }
                 self.sync_host_password_box(None)?;
                 self.show_host_verify_mode(HostVerifyUiMode::ApprovalOnly)?;
-                if self.host_rt.handle.is_some() {
+                if !self.proxy_mode && self.host_rt.handle.is_some() {
                     self.host_rt.set_password_mode(Some(String::new()));
                     self.sync_lan_advertising();
-                    self.refresh_host_code()?;
                 }
+                self.refresh_host_code()?;
                 self.show_toast("已关闭访问密码，连接需经本机审批")
             }
             HostVerifyUiMode::TempCode => {
@@ -449,11 +462,11 @@ impl App {
                 }
                 self.sync_host_password_box(None)?;
                 self.show_host_verify_mode(HostVerifyUiMode::TempCode)?;
-                if self.host_rt.handle.is_some() {
+                if !self.proxy_mode && self.host_rt.handle.is_some() {
                     self.host_rt.set_password_mode(None);
                     self.sync_lan_advertising();
-                    self.refresh_host_code()?;
                 }
+                self.refresh_host_code()?;
                 self.show_toast("已切换为临时验证码")
             }
         }
@@ -484,21 +497,30 @@ impl App {
         }
         self.host_verify_mode = Some(HostVerifyUiMode::CustomPassword);
         self.sync_host_password_box(Some(&password))?;
-        if self.host_rt.handle.is_some() {
+        if !self.proxy_mode && self.host_rt.handle.is_some() {
             self.host_rt.set_password_mode(Some(password.clone()));
             self.sync_lan_advertising();
-            self.refresh_host_code()?;
         }
+        self.refresh_host_code()?;
         Ok(())
     }
 
     /// 「刷新临时验证码」（本设备卡片与设置页都能点）：被控服务在跑才有的刷；刷完立刻生效。
     pub(crate) fn on_host_rotate_code(&mut self) -> Result<()> {
-        if self.host_rt.handle.is_none() {
+        if !self.effective_host_running() {
             return self.show_toast("被控未开启，没有可刷新的临时验证码");
         }
         if self.host_verify_mode != Some(HostVerifyUiMode::TempCode) {
             return self.show_toast("当前不是临时验证码模式");
+        }
+        if self.proxy_mode {
+            let events = self.sender();
+            std::thread::spawn(move || {
+                events.send(Event::HostTempCodeRotated(
+                    crate::biz::agent_proxy::proxy_rotate_temp_code(),
+                ));
+            });
+            return Ok(());
         }
         self.host_rt.set_password_mode(None);
         self.sync_lan_advertising();
@@ -506,18 +528,20 @@ impl App {
         self.show_toast("临时验证码已刷新，旧码立即作废")
     }
 
-    /// 设置页「立即续签」：后台清掉旧证书、重新绑定并签发。
+    /// 设置页「立即续签」：后台清掉旧证书、重新绑定并签发（纳管态走守护权威续签）。
     pub(crate) fn on_cert_renew(&mut self) -> Result<()> {
         if !self.logged_in {
             return self.label("SecurityStatus", "请先登录");
         }
+        self.cert_renew_in_flight = true;
         let manager = self.auth.manager();
         let server_path = self.auth.server_path();
+        let proxy_mode = self.proxy_mode;
         let events = self.sender();
         self.label("SecurityStatus", "正在续签设备证书…")?;
         std::thread::spawn(move || {
             events.send(Event::CertRenewFinished(
-                crate::biz::auth::renew_device_cert(&manager, &server_path),
+                crate::biz::auth::renew_device_cert(&manager, &server_path, proxy_mode),
             ));
         });
         Ok(())
@@ -527,14 +551,17 @@ impl App {
         &mut self,
         result: std::result::Result<String, String>,
     ) -> Result<()> {
+        self.cert_renew_in_flight = false;
         match result {
             Ok(device_id) => {
-                // 被控服务留着的是旧证书的 mTLS 束：换成新的，在途会话不受影响
-                if let Err(err) = self.host_rt.refresh_mtls(&self.auth.manager()) {
-                    return self.label(
-                        "SecurityStatus",
-                        &format!("设备证书续签成功，但被控服务更新证书失败：{err}"),
-                    );
+                // 独立模式下热刷本进程被控服务 mTLS；代理模式已在 renew_device_cert 中通知后台代理重载
+                if !self.proxy_mode {
+                    if let Err(err) = self.host_rt.refresh_mtls(&self.auth.manager()) {
+                        return self.label(
+                            "SecurityStatus",
+                            &format!("设备证书续签成功，但被控服务更新证书失败：{err}"),
+                        );
+                    }
                 }
                 self.label(
                     "LocalIdText",
@@ -570,10 +597,13 @@ impl App {
             return Ok(());
         }
         let path = app_prefs::default_prefs_path();
-        if let Err(err) = app_prefs::save_to_path(&path, &prefs) {
+        let snapshot = prefs.clone();
+        let write_res = app_prefs::save_to_path(&path, &prefs);
+        drop(prefs);
+        if let Err(err) = write_res {
             self.label("AssistError", &format!("写入设置失败：{err}"))?;
         } else {
-            notify_agent_reload_prefs();
+            notify_agent_and_daemon_prefs(snapshot);
         }
         Ok(())
     }
@@ -731,7 +761,9 @@ impl App {
             resolved
         };
         notify_agent_reload_prefs();
-        self.host_rt.set_file_transfer_dir(Some(resolved.clone()));
+        if !self.proxy_mode {
+            self.host_rt.set_file_transfer_dir(Some(resolved.clone()));
+        }
         let text = resolved.display().to_string();
         let _ = self.label("FileTransferDirCaption", &text);
         self.show_toast("已更新文件传输存储目录")
@@ -766,6 +798,10 @@ impl App {
             prefs.upnp_enabled = on;
             Ok(())
         })?;
+        // 独立回退模式下同步热切换本进程信令的 UPnP 映射（代理模式由 ReloadPrefs 通知后台代理处理）
+        if !self.proxy_mode {
+            self.runtime.set_upnp_enabled(on);
+        }
         self.show_toast(if on {
             "已启用 UPnP / NAT-PMP 自动端口映射"
         } else {
@@ -824,6 +860,13 @@ fn notify_agent_reload_prefs() {
     std::thread::spawn(|| {
         let _ = rc_appcore::agent_ipc::call(&rc_appcore::agent_ipc::Request::ReloadPrefs, 800);
     });
+}
+
+/// 异步通知后台代理重载偏好，并按需将 6 字段白名单与 `host_enabled` 同步至守护服务（纳管态）。
+fn notify_agent_and_daemon_prefs(prefs: AppPrefs) {
+    notify_agent_reload_prefs();
+    let host_enabled = rc_appcore::agent_state::AgentState::load().host_enabled;
+    crate::biz::daemon_auth::sync_prefs_to_daemon_async(prefs, host_enabled);
 }
 
 #[cfg(test)]
