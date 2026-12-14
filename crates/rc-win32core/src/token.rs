@@ -99,6 +99,19 @@ pub fn is_running_as_local_system() -> bool {
     *IS_SYSTEM.get_or_init(|| token_has_well_known_sid(None, WinLocalSystemSid))
 }
 
+/// 判断当前进程是否已具备提权管理员（或 `LocalSystem`）权限。
+pub fn is_current_process_elevated() -> bool {
+    if is_running_as_local_system() {
+        return true;
+    }
+    let mut token_raw = HANDLE::default();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) }.is_err() {
+        return false;
+    }
+    let token = OwnedHandle(token_raw);
+    token_is_builtin_admin(token.0)
+}
+
 /// 判断指定进程访问令牌是否属于 `NT AUTHORITY\SYSTEM`。
 pub fn token_is_local_system(token: HANDLE) -> bool {
     if token.is_invalid() {

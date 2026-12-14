@@ -3,6 +3,8 @@
 //! 协议是行分隔 JSON（`{"op":"..."}`），服务端实现在 `rc-daemon`。管道名与收发
 //! 逻辑只在这里定义一份，主界面、后台进程、注入代理都用它。
 
+use std::path::Path;
+
 use serde_json::Value;
 
 use crate::named_pipe::{round_trip, PipeError};
@@ -13,8 +15,12 @@ pub const PIPE_NAME: &str = r"\\.\pipe\rabbitcontrol-daemon";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024;
 /// 单次调用超时（毫秒）。
 const TIMEOUT_MS: u32 = 3_000;
+/// 握手/能力上报路径使用的快速存活探测超时（毫秒，防阻塞主机循环）。
+const FAST_PROBE_TIMEOUT_MS: u32 = 300;
 /// `send-sas` 专用超时（毫秒，短超时防输入线程长时间阻塞）。
 const SEND_SAS_TIMEOUT_MS: u32 = 1_500;
+/// `install-update` 专用超时（毫秒，覆盖隔离拷贝、流式 SHA-256 与 PE 版本校验耗时）。
+const INSTALL_UPDATE_TIMEOUT_MS: u32 = 15_000;
 
 /// 原样发一帧、收一帧（服务端会去掉结尾换行）。
 pub fn call(frame: &str, timeout_ms: u32) -> Result<String, PipeError> {
@@ -24,6 +30,11 @@ pub fn call(frame: &str, timeout_ms: u32) -> Result<String, PipeError> {
 /// 守护服务是否在运行（未安装、未启动或没有响应都算「不在」）。
 pub fn reachable() -> bool {
     call(r#"{"op":"ping"}"#, TIMEOUT_MS).is_ok()
+}
+
+/// 快速探测守护服务是否可达（300ms 短超时，供主机握手上报 `service_installed`/`update_capable` 使用）。
+pub fn reachable_fast() -> bool {
+    call(r#"{"op":"ping"}"#, FAST_PROBE_TIMEOUT_MS).is_ok()
 }
 
 /// 请守护服务不要再拉起后台进程（用户主动退出后）。服务不在时无需通知。
@@ -68,6 +79,42 @@ pub fn parse_send_sas_reply(reply: &str) -> Result<bool, String> {
         return Err(reason.to_string());
     }
     Err(format!("守护服务拒绝触发 Ctrl+Alt+Del：{parsed}"))
+}
+
+/// 请求 Session 0 守护服务隔离拷贝、复核 SHA-256 与 PE 版本后静默启动远程更新安装程序。
+pub fn install_update(
+    package_path: &Path,
+    expected_sha256: &str,
+    target_version: &str,
+) -> Result<(), String> {
+    let frame = serde_json::json!({
+        "op": "install-update",
+        "package_path": package_path.to_string_lossy(),
+        "expected_sha256": expected_sha256,
+        "target_version": target_version,
+    })
+    .to_string();
+    match call(&frame, INSTALL_UPDATE_TIMEOUT_MS) {
+        Ok(reply) => parse_install_update_reply(&reply),
+        Err(PipeError::NotFound) => Err("守护服务未运行，无法执行免 UAC 静默更新".to_string()),
+        Err(err) => Err(format!("向守护服务派发远程更新失败：{err}")),
+    }
+}
+
+/// 解析守护服务对 `{"op":"install-update", ...}` 的 JSON 响应帧。
+pub fn parse_install_update_reply(reply: &str) -> Result<(), String> {
+    let parsed: Value =
+        serde_json::from_str(reply).map_err(|err| format!("守护服务响应无法解析：{err}"))?;
+    let Some(map) = parsed.as_object() else {
+        return Err(format!("守护服务返回了意外的内容：{parsed}"));
+    };
+    if map.get("ok") == Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    if let Some(reason) = map.get("error").and_then(Value::as_str) {
+        return Err(reason.to_string());
+    }
+    Err(format!("守护服务拒绝执行远程更新：{parsed}"))
 }
 
 fn simple_op(op: &str) -> Result<(), String> {

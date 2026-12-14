@@ -60,6 +60,8 @@ enum Command {
     RespondApproval { generation: u64, accept: bool },
     /// 断开当前远端。
     Disconnect,
+    /// 远程更新重启前向控制端发送 `ByeReason::SessionSwitching` 优雅收口。
+    PrepareUpdateRestart,
     /// 整体退出。
     Quit,
 }
@@ -203,6 +205,12 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
     };
     let queue = Arc::new(UiQueue::new(hwnd, view, snapshot));
     let (sender, receiver) = mpsc::channel::<Command>();
+    let restart_tx = Mutex::new(sender.clone());
+    rc_appcore::updater::register_pre_restart_hook(Arc::new(move || {
+        if let Ok(tx) = restart_tx.lock() {
+            let _ = tx.send(Command::PrepareUpdateRestart);
+        }
+    }));
     // HWND 不是 Send：以裸值带进闭包，调用时再还原
     let hwnd_raw = hwnd.0 as isize;
     let open_gui: Arc<dyn Fn() -> Result<(), String> + Send + Sync> = Arc::new(move || {
@@ -367,6 +375,10 @@ fn apply(engine: &mut Engine, command: Command) -> Vec<EngineEvent> {
         }
         Command::Disconnect => {
             let _ = engine.disconnect_controllers(None);
+            vec![EngineEvent::StateChanged]
+        }
+        Command::PrepareUpdateRestart => {
+            engine.prepare_for_update_restart();
             vec![EngineEvent::StateChanged]
         }
         Command::Quit => Vec::new(),

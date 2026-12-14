@@ -9,6 +9,14 @@ fn request_roundtrip_all_ops() {
         (r#"{"op":"stop-daemon"}"#, Request::StopDaemon),
         (r#"{"op":"standdown"}"#, Request::Standdown),
         (r#"{"op":"resume"}"#, Request::Resume),
+        (
+            r#"{"op":"install-update","package_path":"C:\\Temp\\a.exe","expected_sha256":"abcd","target_version":"0.2.20"}"#,
+            Request::InstallUpdate {
+                package_path: r"C:\Temp\a.exe".to_string(),
+                expected_sha256: "abcd".to_string(),
+                target_version: "0.2.20".to_string(),
+            },
+        ),
     ] {
         assert_eq!(parse_request(frame).expect(frame), expect);
     }
@@ -73,6 +81,16 @@ fn send_sas_requires_same_dir_console_user_or_admin() {
     let other_session = caller(2, b"S-1-5-21-a", false, true);
     assert!(authorize(&Request::SendSas, Some(&other_session), Some(console)).is_err());
     assert!(authorize(&Request::SendSas, Some(&owner_allowed), None).is_err());
+
+    let upd_req = Request::InstallUpdate {
+        package_path: r"C:\Temp\setup.exe".to_string(),
+        expected_sha256: "a".repeat(64),
+        target_version: "0.2.20".to_string(),
+    };
+    assert!(authorize(&upd_req, Some(&owner_allowed), Some(console)).is_ok());
+    assert!(authorize(&upd_req, Some(&owner_other_exe), Some(console)).is_err());
+    assert!(authorize(&upd_req, Some(&admin), Some(console)).is_ok());
+    assert!(authorize(&upd_req, Some(&other_session), Some(console)).is_err());
 }
 
 #[test]

@@ -391,6 +391,8 @@ pub(crate) enum Event {
     UpdateProgress(rc_client_core::updater::UpdateProgress),
     /// 本机自更新执行完毕结果（拉起安装程序或打开便携包目录）。
     UpdateInstallFinished(std::result::Result<crate::biz::update_check::InstallOutcome, String>),
+    /// 远程更新即将重启前通知 UI 线程向控制端发送 `ByeReason::SessionSwitching`。
+    PrepareRemoteUpdateRestart,
     /// 修改密码的结果（后台线程）。
     PasswordChanged(std::result::Result<(), String>),
     /// 安全密钥的校验值算好了（后台线程：PBKDF2 要算一会儿）。

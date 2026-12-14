@@ -149,6 +149,7 @@ jobs:
           if (-not $iscc) { throw "ISCC.exe not found after installation" }
 
           $cleanVer = $ver.TrimStart('v')
+          $numericVer = ($cleanVer -split '-')[0]
           $setupBase = "$stageName-setup"
           $setupName = "$setupBase.exe"
           $setupPath = Join-Path $distDir $setupName
@@ -156,6 +157,7 @@ jobs:
           $absDistDir = (Resolve-Path $distDir).Path
           & $iscc `
             "/DMyAppVersion=$cleanVer" `
+            "/DMyAppNumericVersion=$numericVer" `
             "/DMyStageDir=$absStageDir" `
             "/DMyOutputDir=$absDistDir" `
             "/DMyOutputBaseFilename=$setupBase" `

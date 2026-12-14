@@ -732,6 +732,11 @@ impl Engine {
         vec![EngineEvent::StateChanged]
     }
 
+    /// 远程更新即将重启前优雅停掉被控会话（发送 `ByeReason::SessionSwitching` 供控制端无缝重连）。
+    pub fn prepare_for_update_restart(&mut self) {
+        self.host.stop_with_reason(ByeReason::SessionSwitching);
+    }
+
     /// 停止全部后台服务（退出前调用）。
     pub fn shutdown(&mut self) {
         self.stop_services();

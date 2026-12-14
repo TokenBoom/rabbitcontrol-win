@@ -73,8 +73,8 @@ pub fn ensure_programdata_logs_dir() -> PathBuf {
     dir
 }
 
-/// 对目录应用 `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` 保护性 DACL（失败仅降级不阻断启动）。
-fn apply_protected_system_admin_dacl(path: &Path) -> Result<(), String> {
+/// 对目录应用 `D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` 保护性 DACL。
+pub(crate) fn apply_protected_system_admin_dacl(path: &Path) -> Result<(), String> {
     let security = PipeSecurity::from_sddl(PROGRAMDATA_LOGS_SDDL)
         .map_err(|e| format!("解析日志目录 SDDL 失败：{e}"))?;
     let sa = security.attributes();

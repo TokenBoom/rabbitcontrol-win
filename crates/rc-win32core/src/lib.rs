@@ -43,6 +43,7 @@ pub mod keyboard;
 pub mod mf;
 pub mod net;
 pub mod net_monitor;
+pub mod pe_version;
 pub mod power;
 pub mod privacy_curtain;
 mod qos;

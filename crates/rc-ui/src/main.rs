@@ -140,6 +140,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         handshake_with_agent();
     }
     rc_platform_win::register_all();
+    rc_appcore::updater::register_win_update_hooks();
     // 后台预热硬件能力缓存：编解码能力探测要枚举 MFT，放到启动时不挡界面
     rc_client_core::codec_selector::trigger_default_hardware_caps_probe();
     // P2P 打洞要用信令注册时的本地 UDP 端口；探测套接字在后台进程手里时经管道向它租用

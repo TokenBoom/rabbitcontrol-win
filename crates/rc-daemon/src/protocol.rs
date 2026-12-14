@@ -31,6 +31,15 @@ pub enum Request {
     Standdown,
     /// 恢复拉起后台进程与桌面辅助器。
     Resume,
+    /// 请求守护服务隔离复核并静默安装远程更新包（仅放行同目录受控进程或管理员）。
+    InstallUpdate {
+        /// 待安装的 `.exe` 路径。
+        package_path: String,
+        /// 64 位 SHA-256 预期校验摘要。
+        expected_sha256: String,
+        /// 声明的目标版本号（须与 PE 版本一致且严格高于当前运行版本）。
+        target_version: String,
+    },
 }
 
 /// 一条请求对调用方身份的要求。
@@ -51,7 +60,7 @@ impl Request {
             Request::Ping | Request::Status | Request::Standdown | Request::Resume => {
                 Privilege::Interactive
             }
-            Request::SendSas => Privilege::SendSas,
+            Request::SendSas | Request::InstallUpdate { .. } => Privilege::SendSas,
             Request::StopDaemon => Privilege::Elevated,
         }
     }

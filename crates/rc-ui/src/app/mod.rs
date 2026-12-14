@@ -636,6 +636,14 @@ impl App {
         }
         // 启动时触发一次后台静默更新检查（后续由回前台与定时 tick 按 10 分钟 TTL 复查）。
         app.maybe_silent_update_check();
+        {
+            let events = Mutex::new(app.sender());
+            rc_appcore::updater::register_pre_restart_hook(Arc::new(move || {
+                if let Ok(tx) = events.lock() {
+                    tx.send(Event::PrepareRemoteUpdateRestart);
+                }
+            }));
+        }
         app.update_caption()?;
         app.apply_scale()?;
         if !app.auth.server_config().is_configured() {
@@ -1668,6 +1676,10 @@ impl App {
                 Event::UpdateCheckFinished(result) => self.on_update_check_finished(result)?,
                 Event::UpdateProgress(progress) => self.on_update_progress(progress)?,
                 Event::UpdateInstallFinished(result) => self.on_update_install_finished(result)?,
+                Event::PrepareRemoteUpdateRestart => {
+                    self.host_rt
+                        .stop_with_reason(rc_session::proto::ByeReason::SessionSwitching);
+                }
                 Event::PasswordChanged(result) => self.on_password_changed(result)?,
                 Event::LockKeyReady(result) => self.on_lock_key_ready(result)?,
                 Event::LockVerified(ok) => self.on_lock_verified(ok)?,

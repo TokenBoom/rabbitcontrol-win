@@ -56,6 +56,7 @@ fn main() {
 fn run(args: &[String]) -> Result<(), String> {
     let _com = app::init_com()?;
     rc_platform_win::register_all();
+    rc_appcore::updater::register_win_update_hooks();
     let mut engine = Engine::new()?;
     // 主界面在运行（或本进程正是由主界面拉起的）：先让位，等它退出再接管。
     // 否则什么都不做，交给引擎线程去接管——登录恢复可能要几秒。

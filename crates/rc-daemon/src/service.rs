@@ -86,6 +86,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
         tracing::error!("{err}");
     }
     let enabled_privs = enable_service_privileges();
+    crate::updater::cleanup_stale_staged_updates();
     tracing::info!(
         "rc-daemon 服务启动（pid={}，已启用服务特权 {} 项，日志目录 {}）",
         std::process::id(),
@@ -297,6 +298,26 @@ fn execute(request: Request, signals: &SupervisorSignals) -> Response {
             signals.wake_with_fast_retry();
             Response::ok_json("{}".to_string())
         }
+        Request::InstallUpdate {
+            package_path,
+            expected_sha256,
+            target_version,
+        } => match crate::updater::handle_install_update(
+            &package_path,
+            &expected_sha256,
+            &target_version,
+        ) {
+            Ok(()) => {
+                tracing::info!(
+                    "[rc-daemon] 远程更新校验通过并已排程静默安装（目标 v{target_version}）"
+                );
+                Response::ok_json("{}".to_string())
+            }
+            Err(err) => {
+                tracing::warn!("[rc-daemon] 远程更新请求失败：{err}");
+                Response::err(err)
+            }
+        },
         Request::StopDaemon => {
             STOP.store(true, Ordering::SeqCst);
             signals.stop_event.set();

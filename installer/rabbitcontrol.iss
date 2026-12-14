@@ -1,6 +1,9 @@
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.1"
 #endif
+#ifndef MyAppNumericVersion
+  #define MyAppNumericVersion "0.1.1"
+#endif
 #ifndef MyStageDir
   #define MyStageDir "..\dist\rabbitcontrol-win-v0.1.1"
 #endif
@@ -16,6 +19,10 @@ AppId={{8D6E4A7C-9F3B-4E21-B1C4-7A2E8F5C3D19}
 AppName=RabbitControl
 AppVersion={#MyAppVersion}
 AppVerName=RabbitControl {#MyAppVersion}
+VersionInfoVersion={#MyAppNumericVersion}
+VersionInfoTextVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyAppNumericVersion}
+VersionInfoProductTextVersion={#MyAppVersion}
 AppPublisher=TokenBoom
 AppPublisherURL=https://github.com/TokenBoom/rabbitcontrol-win
 AppSupportURL=https://github.com/TokenBoom/rabbitcontrol-win/issues
@@ -87,6 +94,21 @@ begin
   end;
 end;
 
+function IsRemoteUpdate(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/RC_REMOTE_UPDATE') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
 function IsProcessRunning(const ImageName: String): Boolean;
 var
   ResultCode: Integer;
@@ -106,6 +128,14 @@ var
   ResultCode: Integer;
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM ' + ImageName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure KillProcessNoTree(const ImageName: String);
+var
+  ResultCode: Integer;
+begin
+  // 远程升级由 rc-daemon.exe 拉起安装程序时绝不使用 /T，避免进程树误杀安装程序自身。
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ' + ImageName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function IsServiceOptedOut(): Boolean;
@@ -195,7 +225,7 @@ begin
   KillProcess('rabbitcontrol-win.exe');
   KillProcess('rc-host-agent.exe');
   KillProcess('rabbitcontrol.exe');
-  KillProcess('rc-daemon.exe');
+  KillProcessNoTree('rc-daemon.exe');
   KillProcess('rc-cli.exe');
 
   // 轮询确认主进程、后台代理、守护/辅助器及诊断工具均已退出，释放全部句柄后再覆盖安装
@@ -219,7 +249,7 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
-    if IsAutoUpdate() then
+    if IsAutoUpdate() or IsRemoteUpdate() then
       ShouldSetupService := DaemonWasRunning or (not IsServiceOptedOut())
     else
       ShouldSetupService := WizardIsTaskSelected('installservice');
