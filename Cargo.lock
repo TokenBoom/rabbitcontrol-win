@@ -1111,7 +1111,10 @@ version = "0.2.21"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
+ "rc-decode",
+ "rc-decode-mf",
  "rc-encode",
+ "rc-encode-win",
  "rc-types",
  "tracing",
  "windows 0.58.0",

@@ -12,6 +12,8 @@
 #![deny(missing_docs)]
 
 pub mod abi;
+#[cfg(any(windows, test))]
+mod desktop_brc;
 pub mod engine;
 #[cfg(target_os = "windows")]
 pub mod win_backend;

@@ -103,43 +103,14 @@ use crate::dxgi_recovery::{HelperReturnDebounce, RecoveryAction, RecoveryBackoff
 use crate::helper_client::{
     default_arrow_cursor_image, HelperCaptureClient, HelperFrameData, HelperFrameOutcome,
 };
+use crate::nv12_ring::Nv12Guard;
+pub(crate) use crate::nv12_ring::{Nv12Ring, NV12_RING};
 use crate::DxgiConfig;
 
 /// 重复帧判定阈值：AccumulatedFrames == 0 视为无内容更新。
 const NO_CONTENT_FRAMES: u32 = 0;
 /// 锁屏 / 熄屏状态的查询间隔（两种查询都是系统调用，不必每帧都查）。
 const STATE_POLL_INTERVAL_US: u64 = 250_000;
-/// 帧纹理环长度。
-/// NV12 帧纹理环槽位数：1 采集写入 + 1 邮箱待取 + 2 异步硬件编码在途 + 4 余量，
-/// 配合 `SharedDevice::in_flight_textures()` 无锁跳过在途槽，绝不阻塞、绝不覆写编码中纹理。
-pub(crate) const NV12_RING: usize = 8;
-
-/// 从 NV12 纹理环中无锁挑选下一个未被异步编码器占用的空闲槽位。
-///
-/// 最多扫描一圈（O(N) 常量时间，绝不阻塞）；若极端情况下全槽都在途，
-/// 退回当前起始槽位并记一条 debug 日志以保证采集热路径不卡死。
-pub(crate) fn pick_free_nv12_slot(
-    ring: &[ID3D11Texture2D],
-    ring_next: &mut usize,
-    in_flight: &rc_d3d11::InFlightTextureSet,
-) -> usize {
-    let len = ring.len();
-    if len == 0 {
-        return 0;
-    }
-    let start = *ring_next % len;
-    for offset in 0..len {
-        let idx = (start + offset) % len;
-        let ptr = Interface::as_raw(&ring[idx]) as usize;
-        if !in_flight.contains(ptr) {
-            *ring_next = (idx + 1) % len;
-            return idx;
-        }
-    }
-    tracing::debug!("[capture] NV12 纹理环 {len} 槽全部在途，退回槽位 {start} 以避免阻塞采集");
-    *ring_next = (start + 1) % len;
-    start
-}
 
 /// 可恢复的采集错误（资源问题按「重建可解决」上报，不拆会话）。
 fn recoverable(msg: impl Into<String>) -> Error {
@@ -694,14 +665,6 @@ fn pointer_placement(
     })
 }
 
-/// 帧纹理保活守卫（Arc 存入 CapturedFrame.resource_guard）。
-pub(crate) struct Nv12Guard {
-    pub(crate) _texture: ID3D11Texture2D,
-}
-// COM 引用自身线程安全（仅存活到编码器读取完本帧）
-unsafe impl Send for Nv12Guard {}
-unsafe impl Sync for Nv12Guard {}
-
 /// 指针纹理缓存项（按 `shape_id` 复用，保留热点供辅助器缺省光标回退）。
 type CachedCursorOverlay = (
     u64,
@@ -719,9 +682,8 @@ pub struct DxgiBackend {
     /// 三态采集源（正常直采 / 安全桌面辅助器 / 挂起）。
     source: CaptureSource,
     bgra_copy: Option<ID3D11Texture2D>,
-    /// NV12 帧纹理环（每帧一张，尺寸变化时重建）。
-    nv12_ring: Vec<ID3D11Texture2D>,
-    ring_next: usize,
+    /// NV12 帧纹理环（每帧一张，含全生命周期槽位占位守卫；尺寸变化时整组重建）。
+    nv12_ring: Option<Nv12Ring>,
     converter: Option<VideoConverter>,
     shader_converter: Option<crate::csc::ShaderConverter>,
     /// 指针图像的输入视图与着色器视图，按形状标识复用（形状没变就不重传纹理）。
@@ -859,8 +821,7 @@ impl DxgiBackend {
             seq: 0,
             source,
             bgra_copy: None,
-            nv12_ring: Vec::new(),
-            ring_next: 0,
+            nv12_ring: None,
             converter: None,
             shader_converter: None,
             overlay: None,
@@ -883,8 +844,7 @@ impl DxgiBackend {
     fn drop_frame_resources(&mut self) {
         self.converter = None;
         self.shader_converter = None;
-        self.nv12_ring.clear();
-        self.ring_next = 0;
+        self.nv12_ring = None;
         self.bgra_copy = None;
         self.overlay = None;
         self.drawn = None;
@@ -937,10 +897,14 @@ impl DxgiBackend {
         let bgra = bgra.ok_or_else(|| Error::InvalidConfig("BGRA 拷贝纹理未返回".into()))?;
 
         let (out_width, out_height) = output_size(self.cfg.resolution, width, height);
-        let nv12_ring = (0..NV12_RING)
+        let nv12_vec = (0..NV12_RING)
             .map(|_| shared.create_nv12_texture(out_width, out_height))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Error::InvalidConfig)?;
+        let nv12_arr: [ID3D11Texture2D; NV12_RING] = nv12_vec
+            .try_into()
+            .map_err(|_| Error::InvalidConfig("NV12 纹理环长度不匹配".into()))?;
+        let nv12_ring = Nv12Ring::new(nv12_arr);
         let fps = self.cfg.fps.max(1);
         let frame_rate = DXGI_RATIONAL {
             Numerator: fps,
@@ -960,15 +924,22 @@ impl DxgiBackend {
             .context()
             .cast()
             .map_err(|e| Error::InvalidConfig(format!("上下文无视频接口：{e}")))?;
-        let converter =
-            unsafe { create_converter(&device, &context, &bgra, &nv12_ring, &content_desc)? };
+        let converter = unsafe {
+            create_converter(
+                &device,
+                &context,
+                &bgra,
+                nv12_ring.textures(),
+                &content_desc,
+            )?
+        };
         let shader_converter =
             if matches!(PerfFlags::from_env().csc_backend, CscBackendPref::Shader) {
                 match crate::csc::ShaderConverter::new(
                     &device,
                     &shared.context(),
                     &bgra,
-                    &nv12_ring,
+                    nv12_ring.textures(),
                     (out_width, out_height),
                 ) {
                     Ok(sc) => {
@@ -986,29 +957,28 @@ impl DxgiBackend {
                 None
             };
         self.bgra_copy = Some(bgra);
-        self.nv12_ring = nv12_ring;
-        self.ring_next = 0;
+        self.nv12_ring = Some(nv12_ring);
         self.converter = Some(converter);
         self.shader_converter = shader_converter;
         Ok(())
     }
 
     /// 共享设备上：将已经写入 `self.bgra_copy` 的桌面帧（加上可选指针）转换并缩放至下一张 NV12 帧纹理。
+    ///
+    /// 若全部 8 个环槽位均仍在邮箱/编码队列/编码器在途中，返回 `Ok(None)` 跳过本帧，绝不覆写活跃 GPU 纹理。
     fn convert_bgra_to_nv12(
         &mut self,
         overlay: Option<&PointerOverlay>,
-    ) -> Result<ID3D11Texture2D> {
+    ) -> Result<Option<Nv12Guard>> {
         let Some(converter) = self.converter.as_ref() else {
             return Err(Error::InvalidConfig("视频处理器缺失".into()));
         };
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
-        let index = pick_free_nv12_slot(
-            &self.nv12_ring,
-            &mut self.ring_next,
-            shared.in_flight_textures(),
-        );
-        let Some(nv12) = self.nv12_ring.get(index) else {
+        let Some(ring) = self.nv12_ring.as_mut() else {
             return Err(Error::InvalidConfig("NV12 帧纹理环缺失".into()));
+        };
+        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let Some((index, guard)) = ring.acquire_free(shared.in_flight_textures()) else {
+            return Ok(None);
         };
         if let Some(sc) = self.shader_converter.as_ref() {
             let ptr = overlay.map(|o| crate::csc::ShaderPointer {
@@ -1031,7 +1001,7 @@ impl DxgiBackend {
                 shared.context().Flush();
             }
         }
-        Ok(nv12.clone())
+        Ok(Some(guard))
     }
 
     /// 这一帧要画的指针：
@@ -1335,7 +1305,9 @@ impl DxgiBackend {
                 }
             }
         }
-        let nv12 = self.convert_bgra_to_nv12(overlay.as_ref())?;
+        let Some(guard) = self.convert_bgra_to_nv12(overlay.as_ref())? else {
+            return Ok(None);
+        };
         self.drawn = now_drawn;
         self.last_overlay = overlay;
         self.seq += 1;
@@ -1359,13 +1331,14 @@ impl DxgiBackend {
         let origin = self.cfg.origin_us.unwrap_or(0);
         let ts = now_us.saturating_sub(origin.min(now_us)) as u32;
         self.diag.delivered_frames.fetch_add(1, Ordering::Relaxed);
+        let raw_ptr = guard.raw_ptr();
         Ok(Some(CapturedFrame {
-            texture: FrameTexture::D3D11(Interface::as_raw(&nv12)),
+            texture: FrameTexture::D3D11(raw_ptr),
             timestamp: rc_types::Timestamp(ts),
             dirty: change.frame_dirty(),
             seq: rc_types::CaptureSeq(self.seq),
             is_repeat: false,
-            resource_guard: Some(Arc::new(Nv12Guard { _texture: nv12 })),
+            resource_guard: Some(Arc::new(guard)),
         }))
     }
 }

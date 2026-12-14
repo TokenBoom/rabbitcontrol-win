@@ -18,7 +18,7 @@
 //! 主显示器可用显示模式（控制端的分辨率档位）、主显示器物理 / 逻辑分辨率；另有
 //! [`DisplayModeGuard`]（会话期间切换显示模式的守卫，见其文档）与 [`lock_screen_now`]。
 //! unsafe 策略：crate 级 `deny(unsafe_code)`，FFI 边界模块（`dxgi` / `displays` /
-//! `probe`）定点 `allow` 并在模块头注明安全不变量。
+//! `nv12_ring` / `probe`）定点 `allow` 并在模块头注明安全不变量。
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
@@ -32,6 +32,7 @@ mod csc;
 mod dirty;
 mod dxgi_recovery;
 mod helper_client;
+mod nv12_ring;
 
 pub use displays::{
     display_info_for, display_max_refresh_hz, display_native_resolution, list_main_display_modes,

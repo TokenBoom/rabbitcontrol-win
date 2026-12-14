@@ -43,8 +43,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
 
 use crate::dxgi::{
-    blt_to, copy_resource, create_converter, pick_free_nv12_slot, texture_size, Nv12Guard, Relay,
-    VideoConverter, NV12_RING,
+    blt_to, copy_resource, create_converter, texture_size, Nv12Ring, Relay, VideoConverter,
+    NV12_RING,
 };
 use crate::WindowCaptureConfigWin;
 
@@ -108,8 +108,7 @@ pub struct WgcWindowBackend {
     last_wake_seq: u64,
     relay: Option<Relay>,
     bgra_copy: Option<ID3D11Texture2D>,
-    nv12_ring: Vec<ID3D11Texture2D>,
-    ring_next: usize,
+    nv12_ring: Option<Nv12Ring>,
     converter: Option<VideoConverter>,
     converter_sizes: ((u32, u32), (u32, u32)),
     invalidation: Option<InvalidationReason>,
@@ -248,8 +247,7 @@ impl WgcWindowBackend {
             last_wake_seq: 0,
             relay: None,
             bgra_copy: None,
-            nv12_ring: Vec::new(),
-            ring_next: 0,
+            nv12_ring: None,
             converter: None,
             converter_sizes: ((0, 0), (0, 0)),
             invalidation: None,
@@ -295,8 +293,7 @@ impl WgcWindowBackend {
             return Ok(());
         }
         self.converter = None;
-        self.nv12_ring.clear();
-        self.ring_next = 0;
+        self.nv12_ring = None;
         self.bgra_copy = None;
 
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
@@ -326,10 +323,14 @@ impl WgcWindowBackend {
         .map_err(|e| Error::InvalidConfig(format!("创建 WGC BGRA 纹理失败：{e}")))?;
         let bgra = bgra.ok_or_else(|| Error::InvalidConfig("WGC BGRA 纹理未返回".into()))?;
 
-        let nv12_ring = (0..NV12_RING)
+        let nv12_vec = (0..NV12_RING)
             .map(|_| shared.create_nv12_texture(out_w, out_h))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Error::InvalidConfig)?;
+        let nv12_arr: [ID3D11Texture2D; NV12_RING] = nv12_vec
+            .try_into()
+            .map_err(|_| Error::InvalidConfig("WGC NV12 纹理环长度不匹配".into()))?;
+        let nv12_ring = Nv12Ring::new(nv12_arr);
 
         let fps = self.cfg.target_fps.max(1);
         let frame_rate = DXGI_RATIONAL {
@@ -350,11 +351,17 @@ impl WgcWindowBackend {
             .context()
             .cast()
             .map_err(|e| Error::InvalidConfig(format!("上下文无视频接口：{e}")))?;
-        let converter =
-            unsafe { create_converter(&device, &context, &bgra, &nv12_ring, &content_desc)? };
+        let converter = unsafe {
+            create_converter(
+                &device,
+                &context,
+                &bgra,
+                nv12_ring.textures(),
+                &content_desc,
+            )?
+        };
         self.bgra_copy = Some(bgra);
-        self.nv12_ring = nv12_ring;
-        self.ring_next = 0;
+        self.nv12_ring = Some(nv12_ring);
         self.converter = Some(converter);
         self.converter_sizes = ((in_w, in_h), (out_w, out_h));
         Ok(())
@@ -471,13 +478,11 @@ impl CaptureBackend for WgcWindowBackend {
             return Err(Error::InvalidConfig("WGC 视频处理器缺失".into()));
         };
         let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
-        let index = pick_free_nv12_slot(
-            &self.nv12_ring,
-            &mut self.ring_next,
-            shared.in_flight_textures(),
-        );
-        let Some(nv12) = self.nv12_ring.get(index).cloned() else {
+        let Some(ring) = self.nv12_ring.as_mut() else {
             return Err(Error::InvalidConfig("WGC NV12 环缺失".into()));
+        };
+        let Some((index, guard)) = ring.acquire_free(shared.in_flight_textures()) else {
+            return Ok(None);
         };
         copy_resource(&relay_reader, bgra)?;
         blt_to(converter, index, None)?;
@@ -491,13 +496,14 @@ impl CaptureBackend for WgcWindowBackend {
         let origin = self.cfg.clock_origin_us.unwrap_or(0);
         let ts = now_us.saturating_sub(origin.min(now_us)) as u32;
         self.diag.delivered_frames.fetch_add(1, Ordering::Relaxed);
+        let raw_ptr = guard.raw_ptr();
         Ok(Some(CapturedFrame {
-            texture: FrameTexture::D3D11(Interface::as_raw(&nv12)),
+            texture: FrameTexture::D3D11(raw_ptr),
             timestamp: rc_types::Timestamp(ts),
             dirty: None,
             seq: rc_types::CaptureSeq(self.seq),
             is_repeat: false,
-            resource_guard: Some(Arc::new(Nv12Guard { _texture: nv12 })),
+            resource_guard: Some(Arc::new(guard)),
         }))
     }
 

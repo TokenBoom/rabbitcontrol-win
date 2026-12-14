@@ -15,3 +15,8 @@ tracing.workspace = true
 [target.'cfg(target_os = "windows")'.dependencies]
 rc-d3d11 = { path = "../rc-d3d11" }
 windows.workspace = true
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+rc-decode.workspace = true
+rc-decode-mf = { path = "../rc-decode-mf" }
+rc-encode-win = { path = "../rc-encode-win" }
