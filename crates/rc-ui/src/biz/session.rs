@@ -473,6 +473,8 @@ pub struct QualityState {
     pub capture_backend: Option<String>,
     /// 被控端当前编码器是否启用硬件加速。
     pub encoder_hardware: Option<bool>,
+    /// `codec_choice_v1` 会话态编解码能力与两阶段切换权威快照。
+    pub codec_choice: Option<rc_client_core::session_bridge::CodecChoiceSnapshot>,
 }
 
 /// 鼠标模式候选（固定顺序，与下拉框索引一一对应）。
@@ -1100,49 +1102,6 @@ pub fn format_encrypted_channel(transport: &str, mtls_active: bool) -> String {
     format!("{raw}{suffix}")
 }
 
-/// 推算硬编/硬解状态描述标签（如 `"硬编/硬解"`）。
-pub fn format_hw_codec_label(encoder_hardware: Option<bool>, backend: &str) -> String {
-    let enc = match encoder_hardware {
-        Some(true) => Some("硬编"),
-        Some(false) => Some("软编"),
-        None => None,
-    };
-    let lower = backend.trim().to_ascii_lowercase();
-    let dec_hw = if lower.is_empty() || lower == "tools-only" {
-        None
-    } else if lower.contains("fake")
-        || lower.contains("降级")
-        || lower.contains("openh264")
-        || lower.contains("software")
-        || lower.contains("sw")
-    {
-        Some(false)
-    } else if lower.contains("d3d11")
-        || lower.contains("nvdec")
-        || lower.contains("mf")
-        || lower.contains("videotoolbox")
-        || lower.contains("metal")
-        || lower.contains("mediacodec")
-        || lower.contains("vaapi")
-        || lower.contains("hw")
-    {
-        Some(true)
-    } else {
-        None
-    };
-    let dec = match dec_hw {
-        Some(true) => Some("硬解"),
-        Some(false) => Some("软解"),
-        None => None,
-    };
-    match (enc, dec) {
-        (Some(e), Some(d)) => format!("{e}/{d}"),
-        (Some(e), None) => format!("{e}/--"),
-        (None, Some(d)) => format!("--/{d}"),
-        (None, None) => "--".to_string(),
-    }
-}
-
 /// 将 NAT 类型、对称端口步长与入站过滤行为格式化为中文简短摘要（对齐 macOS 口径）。
 pub fn format_nat_summary(
     nat_type: &str,
@@ -1434,7 +1393,11 @@ pub fn build_network_popover_model(
         direct_diag_tooltip,
         client_ver_text: format!("{} v{}", std::env::consts::OS, env!("CARGO_PKG_VERSION")),
         client_os_text: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
-        hw_codec_text: format_hw_codec_label(quality.encoder_hardware, backend),
+        hw_codec_text: crate::biz::session_codec_choice::format_hw_codec_label_with_choice(
+            quality.encoder_hardware,
+            backend,
+            quality.codec_choice.as_ref(),
+        ),
         codec_mode_text: if tag.is_empty() {
             "--".to_string()
         } else {
@@ -2699,7 +2662,8 @@ mod tests {
         let model = build_network_popover_model(&view, Some(&hud), &q, None, true);
         assert_eq!(model.level, NetworkSignalLevel::Good);
         assert_eq!(model.channel_text, "UDP 局域网直连");
-        assert_eq!(model.hw_codec_text, "硬编/硬解");
+        // 未收到 codec_choice_v1 实测硬件证据前，严禁拿裸 "mf+d3d11" 字符串伪报硬解
+        assert_eq!(model.hw_codec_text, "硬编/--");
         assert_eq!(model.codec_mode_text, "H265");
         assert_eq!(model.capture_text, "DXGI");
         let rich = format_hud_rich(&hud, Some("hevc"));

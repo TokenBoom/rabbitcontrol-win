@@ -64,6 +64,8 @@ pub enum Request {
     },
     /// 通知后台进程热重载磁盘偏好（代理、日志、协助开关、目录与密码）。
     ReloadPrefs,
+    /// 通知后台进程在空闲时非阻塞重载已落盘的硬件编解码能力缓存（不触发活跃会话期间 GPU 压测）。
+    ReloadMediaCaps,
     /// 请求后台打开或激活主界面。
     OpenGui,
     /// 整体退出后台进程（并请求守护服务暂不再拉起）。
@@ -229,6 +231,7 @@ mod tests {
                 r#"{"op":"disconnect-controllers","session_id":"s-1"}"#,
             ),
             (Request::ReloadPrefs, r#"{"op":"reload-prefs"}"#),
+            (Request::ReloadMediaCaps, r#"{"op":"reload-media-caps"}"#),
             (Request::OpenGui, r#"{"op":"open-gui"}"#),
             (Request::Quit, r#"{"op":"quit"}"#),
             (

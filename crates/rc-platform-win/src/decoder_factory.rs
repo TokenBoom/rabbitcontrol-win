@@ -16,7 +16,7 @@
 //! （`codec_swap`）重新调用 `create_decoder`，每次都必须重新取适配器信息并重新路由。
 
 use rc_decode::Decoder;
-use rc_pipeline::PipelineConfig;
+use rc_pipeline::{CodecAccelerationEvidence, CodecAttemptPolicy, CreatedDecoder, PipelineConfig};
 use rc_types::{Error, Resolution, Result};
 
 const VENDOR_NVIDIA: u32 = 0x10DE;
@@ -210,6 +210,160 @@ pub(crate) fn try_candidates<T>(
                 last_err = Some(e);
             }
         }
+    }
+    Err(last_err.unwrap_or_else(|| Error::Decoder("无可用解码后端".into())))
+}
+
+/// 纯路由函数：按偏好与单会话尝试策略给出候选后端顺序（无环境变量修改、无跨会话状态）。
+///
+/// - 默认 `Auto` 且非显式尝试：保持既有纯 MF 路径不变；
+/// - 显式手动尝试（`allow_native_fallback == true`）且 `pref != Mf`：在 MF 之后追加同卡 NVDEC / oneVPL；
+/// - AMD AMF 严格遵守红线，仅限 `RC_DECODER=native` 显式开启。
+pub(crate) fn route_candidates_for_attempt(
+    vendor_id: u32,
+    codec: rc_encode::Codec,
+    pref: DecoderPreference,
+    allow_native_fallback: bool,
+) -> Vec<DecoderBackendKind> {
+    if pref != DecoderPreference::Auto || !allow_native_fallback {
+        return route_candidates(vendor_id, codec, pref);
+    }
+    let mut out = Vec::with_capacity(2);
+    out.push(DecoderBackendKind::MfHardware);
+    match vendor_id {
+        VENDOR_NVIDIA => out.push(DecoderBackendKind::Nvdec),
+        VENDOR_INTEL => out.push(DecoderBackendKind::Vpl),
+        _ => {}
+    }
+    out
+}
+
+fn mf_decoder_acceleration_evidence(
+    codec: rc_encode::Codec,
+    info: &rc_decode_mf::DecoderInfo,
+) -> CodecAccelerationEvidence {
+    // 1) 纯软件 MFT（既非硬件 MFT 也不认 D3D11）直接诚实判为 Software，绝不因历史缓存误报硬解。
+    if !info.hardware && !info.d3d11_aware {
+        return CodecAccelerationEvidence::Software;
+    }
+    // 2) 若进程内已有本机 DXGI/CPU 实测结论，严格按实测归属：测得走显卡 → VerifiedHardware，测得走 CPU → Software。
+    if let Some(caps) = crate::media_caps::probed() {
+        if let Some(probed_cap) = caps.decode.iter().find(|c| c.codec == codec) {
+            return if probed_cap.hardware {
+                CodecAccelerationEvidence::VerifiedHardware
+            } else {
+                CodecAccelerationEvidence::Software
+            };
+        }
+    }
+    // 3) 尚无本次 DXGI 实测证据时，绝不伪报 VerifiedHardware。
+    CodecAccelerationEvidence::Unverified
+}
+
+fn create_mf_with_evidence(
+    cfg: &PipelineConfig,
+    require_hardware: bool,
+) -> Result<(Box<dyn Decoder>, CodecAccelerationEvidence)> {
+    let dec = rc_decode_mf::new_decoder(rc_decode_mf::MfDecoderConfig {
+        codec: cfg.codec,
+        frame_size: cfg.resolution.to_even(),
+        max_resolution: Resolution::new(
+            cfg.resolution.width.max(4096),
+            cfg.resolution.height.max(4096),
+        ),
+        single_thread: false,
+    })?;
+    let accel = mf_decoder_acceleration_evidence(cfg.codec, dec.info());
+    if require_hardware && accel == CodecAccelerationEvidence::Software {
+        return Err(Error::Decoder(format!(
+            "Media Foundation {:?} 仅存在软件/CPU 解码实现（{}），不满足强制硬解策略",
+            cfg.codec,
+            dec.info().mft
+        )));
+    }
+    Ok((Box::new(dec), accel))
+}
+
+/// 经工厂按单会话尝试策略创建解码器并返回结构化硬件加速证据（不缓存、不持锁）。
+pub(crate) fn create_decoder_for_attempt(
+    cfg: &PipelineConfig,
+    pref: DecoderPreference,
+    policy: &CodecAttemptPolicy,
+) -> Result<CreatedDecoder> {
+    // 严格遵守用户禁用硬件解码偏好（cfg.prefer_hardware == false）：不路由至纯硬解原厂后端。
+    if !cfg.prefer_hardware {
+        if policy.require_hardware {
+            return Err(Error::Decoder(format!(
+                "当前会话已关闭硬件解码，无法满足 {:?} 强制硬解尝试策略",
+                cfg.codec
+            )));
+        }
+        let (decoder, acceleration) = create_mf_with_evidence(cfg, false)?;
+        return Ok(CreatedDecoder {
+            decoder,
+            label: DecoderBackendKind::MfHardware.name(),
+            acceleration,
+        });
+    }
+
+    let vendor_id = rc_d3d11::SharedDevice::get()
+        .ok()
+        .filter(|d| d.kind() == rc_d3d11::DeviceKind::Hardware)
+        .map(|d| d.adapter_info().vendor_id)
+        .unwrap_or(0);
+    let allow_native_fallback = policy.bypass_soft_probe_cache || policy.require_hardware;
+    let routed = route_candidates_for_attempt(vendor_id, cfg.codec, pref, allow_native_fallback);
+    let candidates = select_available(&routed, implemented);
+    let has_native_after_mf = candidates
+        .iter()
+        .any(|k| !matches!(k, DecoderBackendKind::MfHardware));
+    let mut last_err: Option<Error> = None;
+    let mut deferred_sw_mf: Option<CreatedDecoder> = None;
+
+    for kind in candidates {
+        let res = match kind {
+            DecoderBackendKind::MfHardware => {
+                // 手动尝试且后续有同卡原厂硬解候选时，若 MF 实测为 CPU/软件则暂存并优先尝试同卡原厂硬解。
+                let defer_sw =
+                    !policy.require_hardware && allow_native_fallback && has_native_after_mf;
+                match create_mf_with_evidence(cfg, policy.require_hardware) {
+                    Ok((decoder, CodecAccelerationEvidence::Software)) if defer_sw => {
+                        deferred_sw_mf = Some(CreatedDecoder {
+                            decoder,
+                            label: kind.name(),
+                            acceleration: CodecAccelerationEvidence::Software,
+                        });
+                        continue;
+                    }
+                    other => other,
+                }
+            }
+            DecoderBackendKind::Nvdec => {
+                create_nvdec(cfg).map(|d| (d, CodecAccelerationEvidence::VerifiedHardware))
+            }
+            DecoderBackendKind::Vpl => {
+                create_vpl(cfg).map(|d| (d, CodecAccelerationEvidence::VerifiedHardware))
+            }
+            DecoderBackendKind::Amf => {
+                create_amf(cfg).map(|d| (d, CodecAccelerationEvidence::VerifiedHardware))
+            }
+        };
+        match res {
+            Ok((decoder, acceleration)) => {
+                return Ok(CreatedDecoder {
+                    decoder,
+                    label: kind.name(),
+                    acceleration,
+                });
+            }
+            Err(e) => {
+                tracing::warn!(backend = kind.name(), error = ?e, "解码器创建失败，尝试后续候选");
+                last_err = Some(e);
+            }
+        }
+    }
+    if let Some(sw) = deferred_sw_mf {
+        return Ok(sw);
     }
     Err(last_err.unwrap_or_else(|| Error::Decoder("无可用解码后端".into())))
 }

@@ -75,6 +75,22 @@ pub struct AdapterInfo {
     pub luid: u64,
     /// 适配器描述文本（UTF-8）。
     pub description: String,
+    /// DXGI UMD 驱动版本原始 64 位整数（`CheckInterfaceSupport(&IDXGIDevice::IID)`）。
+    pub driver_version: Option<u64>,
+}
+
+impl AdapterInfo {
+    /// 将 64 位 UMD 版本号格式化为标准四段式 `major.minor.build.revision`。
+    pub fn driver_version_string(&self) -> Option<String> {
+        let v = self.driver_version?;
+        Some(format!(
+            "{}.{}.{}.{}",
+            (v >> 48) & 0xFFFF,
+            (v >> 32) & 0xFFFF,
+            (v >> 16) & 0xFFFF,
+            v & 0xFFFF
+        ))
+    }
 }
 
 /// 进程级无锁在途编码纹理登记表。
@@ -355,11 +371,15 @@ impl SharedDevice {
         let description = String::from_utf16_lossy(&desc.Description[..end]);
         let luid =
             ((desc.AdapterLuid.HighPart as u32 as u64) << 32) | (desc.AdapterLuid.LowPart as u64);
+        let driver_version = unsafe { adapter1.CheckInterfaceSupport(&IDXGIDevice::IID) }
+            .ok()
+            .map(|v| v as u64);
         Some(AdapterInfo {
             vendor_id: desc.VendorId,
             device_id: desc.DeviceId,
             luid,
             description,
+            driver_version,
         })
     }
 

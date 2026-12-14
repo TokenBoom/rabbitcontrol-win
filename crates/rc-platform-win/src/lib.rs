@@ -12,9 +12,11 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+mod codec_evidence;
 mod decoder_factory;
 pub mod media_caps;
 mod net_iface_win;
+mod probe_runner;
 pub(crate) mod probe_streams;
 mod window_mode;
 
@@ -39,7 +41,8 @@ use rc_encode_win::{
 };
 use rc_input::InputInjector;
 use rc_pipeline::{
-    CodecCapability, PipelineConfig, PlatformMediaProvider, RefinementCapability,
+    CodecAccelerationEvidence, CodecAttemptPolicy, CodecCapability, CodecEvidenceSnapshot,
+    CreatedDecoder, CreatedEncoder, PipelineConfig, PlatformMediaProvider, RefinementCapability,
     WindowCaptureConfig,
 };
 use rc_render::Renderer;
@@ -94,12 +97,13 @@ pub fn create_encoder_for_config(
     create_encoder_for_config_on_device(rc_d3d11::SharedDevice::get().ok(), enc_cfg, priority)
 }
 
-/// 在指定 `SharedDevice` 上按统一厂商路由创建编码器（供 CLI 双显卡显式指定后端压测复用）。
-pub fn create_encoder_for_config_on_device(
+/// 在指定 `SharedDevice` 上按统一厂商路由与单会话尝试策略创建编码器，并返回结构化硬件加速证据。
+pub fn create_encoder_for_attempt_on_device(
     shared: Option<Arc<rc_d3d11::SharedDevice>>,
     enc_cfg: EncoderConfig,
     priority: SessionPriority,
-) -> Result<(Box<dyn Encoder>, &'static str)> {
+    policy: &CodecAttemptPolicy,
+) -> Result<CreatedEncoder> {
     enc_cfg.validate()?;
 
     let choice = active_encoder_backend_choice();
@@ -115,15 +119,19 @@ pub fn create_encoder_for_config_on_device(
         SessionPriority::WindowMode => {
             if let Some(p) = budget.try_acquire(SessionPriority::WindowMode) {
                 Some(p)
-            } else if choice == EncoderBackendChoice::Auto {
+            } else if choice == EncoderBackendChoice::Auto && !policy.require_hardware {
                 tracing::info!(
                     active = budget.active_count(),
                     limit = budget.effective_limit(),
                     "窗口流并发硬件编码配额已满，平滑回落软件 MF 编码"
                 );
-                return create_sw_mf_guarded(enc_cfg);
+                let (encoder, label) = create_sw_mf_guarded(enc_cfg)?;
+                return Ok(CreatedEncoder {
+                    encoder,
+                    label,
+                    acceleration: CodecAccelerationEvidence::Software,
+                });
             } else {
-                // 显式强制指定了硬件后端（A/B 诊断）：仍计入活跃硬件会话数，避免 active_count 失真。
                 budget.try_acquire(SessionPriority::PrimaryDesktop)
             }
         }
@@ -145,7 +153,11 @@ pub fn create_encoder_for_config_on_device(
                 match NvencEncoder::try_new_with_device(Arc::clone(dev), enc_cfg) {
                     Ok(enc) => {
                         let guarded = GuardedEncoder::new(enc, permit.take());
-                        return Ok((Box::new(guarded), backend.as_str()));
+                        return Ok(CreatedEncoder {
+                            encoder: Box::new(guarded),
+                            label: backend.as_str(),
+                            acceleration: CodecAccelerationEvidence::VerifiedHardware,
+                        });
                     }
                     Err(NvencErr::SessionLimit(msg)) => {
                         tracing::warn!(
@@ -159,8 +171,14 @@ pub fn create_encoder_for_config_on_device(
                         }
                         if priority == SessionPriority::WindowMode
                             && choice == EncoderBackendChoice::Auto
+                            && !policy.require_hardware
                         {
-                            return create_sw_mf_guarded(enc_cfg);
+                            let (encoder, label) = create_sw_mf_guarded(enc_cfg)?;
+                            return Ok(CreatedEncoder {
+                                encoder,
+                                label,
+                                acceleration: CodecAccelerationEvidence::Software,
+                            });
                         }
                         last_err = Some(Error::Encoder(msg));
                     }
@@ -183,7 +201,11 @@ pub fn create_encoder_for_config_on_device(
                 match VplEncoder::new(Arc::clone(dev), enc_cfg) {
                     Ok(enc) => {
                         let guarded = GuardedEncoder::new(enc, permit.take());
-                        return Ok((Box::new(guarded), backend.as_str()));
+                        return Ok(CreatedEncoder {
+                            encoder: Box::new(guarded),
+                            label: backend.as_str(),
+                            acceleration: CodecAccelerationEvidence::VerifiedHardware,
+                        });
                     }
                     Err(VplErr::SessionLimit(msg)) => {
                         tracing::warn!(
@@ -197,8 +219,14 @@ pub fn create_encoder_for_config_on_device(
                         }
                         if priority == SessionPriority::WindowMode
                             && choice == EncoderBackendChoice::Auto
+                            && !policy.require_hardware
                         {
-                            return create_sw_mf_guarded(enc_cfg);
+                            let (encoder, label) = create_sw_mf_guarded(enc_cfg)?;
+                            return Ok(CreatedEncoder {
+                                encoder,
+                                label,
+                                acceleration: CodecAccelerationEvidence::Software,
+                            });
                         }
                         last_err = Some(Error::Encoder(msg));
                     }
@@ -219,7 +247,11 @@ pub fn create_encoder_for_config_on_device(
                 match AmfEncoder::new(Arc::clone(dev), enc_cfg) {
                     Ok(enc) => {
                         let guarded = GuardedEncoder::new(enc, permit.take());
-                        return Ok((Box::new(guarded), backend.as_str()));
+                        return Ok(CreatedEncoder {
+                            encoder: Box::new(guarded),
+                            label: backend.as_str(),
+                            acceleration: CodecAccelerationEvidence::VerifiedHardware,
+                        });
                     }
                     Err(AmfErr::SessionLimit(msg)) => {
                         tracing::warn!(
@@ -233,8 +265,14 @@ pub fn create_encoder_for_config_on_device(
                         }
                         if priority == SessionPriority::WindowMode
                             && choice == EncoderBackendChoice::Auto
+                            && !policy.require_hardware
                         {
-                            return create_sw_mf_guarded(enc_cfg);
+                            let (encoder, label) = create_sw_mf_guarded(enc_cfg)?;
+                            return Ok(CreatedEncoder {
+                                encoder,
+                                label,
+                                acceleration: CodecAccelerationEvidence::Software,
+                            });
                         }
                         last_err = Some(Error::Encoder(msg));
                     }
@@ -244,44 +282,86 @@ pub fn create_encoder_for_config_on_device(
                     }
                 }
             }
-            BackendKind::MediaFoundation => match rc_encode_mf::MfEncoder::new(enc_cfg) {
-                Ok(enc) => {
-                    let is_hw = enc.info().hardware;
-                    let held = if is_hw {
-                        permit.take().or_else(|| {
-                            (priority == SessionPriority::PrimaryDesktop)
-                                .then(|| budget.try_acquire(SessionPriority::PrimaryDesktop))
-                                .flatten()
-                        })
-                    } else {
-                        // 软件 MF 不占用硬件并发会话槽位
-                        drop(permit.take());
-                        None
-                    };
-                    let label = if is_hw {
-                        backend.as_str()
-                    } else {
-                        "mediafoundation-sw"
-                    };
-                    let guarded = GuardedEncoder::new(enc, held);
-                    return Ok((Box::new(guarded), label));
+            BackendKind::MediaFoundation => {
+                let tier = if policy.require_hardware {
+                    rc_encode_mf::EncoderTier::Hardware
+                } else {
+                    rc_encode_mf::EncoderTier::Auto
+                };
+                match rc_encode_mf::MfEncoder::with_tier(enc_cfg, tier) {
+                    Ok(enc) => {
+                        let is_hw = enc.info().hardware;
+                        if policy.require_hardware && !is_hw {
+                            last_err = Some(Error::Encoder(format!(
+                                "Media Foundation {:?} 未返回硬件编码 MFT",
+                                enc_cfg.codec
+                            )));
+                            continue;
+                        }
+                        let held = if is_hw {
+                            permit.take().or_else(|| {
+                                (priority == SessionPriority::PrimaryDesktop)
+                                    .then(|| budget.try_acquire(SessionPriority::PrimaryDesktop))
+                                    .flatten()
+                            })
+                        } else {
+                            drop(permit.take());
+                            None
+                        };
+                        let (label, acceleration) = if is_hw {
+                            (
+                                backend.as_str(),
+                                CodecAccelerationEvidence::VerifiedHardware,
+                            )
+                        } else {
+                            ("mediafoundation-sw", CodecAccelerationEvidence::Software)
+                        };
+                        let guarded = GuardedEncoder::new(enc, held);
+                        return Ok(CreatedEncoder {
+                            encoder: Box::new(guarded),
+                            label,
+                            acceleration,
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!("Media Foundation 编码器初始化失败：{err}");
+                        last_err = Some(err);
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!("Media Foundation 编码器初始化失败：{err}");
-                    last_err = Some(err);
-                }
-            },
+            }
         }
     }
 
     drop(permit);
-    if priority == SessionPriority::WindowMode && choice == EncoderBackendChoice::Auto {
-        if let Ok(sw) = create_sw_mf_guarded(enc_cfg) {
-            return Ok(sw);
+    if priority == SessionPriority::WindowMode
+        && choice == EncoderBackendChoice::Auto
+        && !policy.require_hardware
+    {
+        if let Ok((encoder, label)) = create_sw_mf_guarded(enc_cfg) {
+            return Ok(CreatedEncoder {
+                encoder,
+                label,
+                acceleration: CodecAccelerationEvidence::Software,
+            });
         }
     }
 
     Err(last_err.unwrap_or_else(|| Error::Encoder("无可用 Windows 视频编码器".into())))
+}
+
+/// 在指定 `SharedDevice` 上按统一厂商路由创建编码器（供 CLI 双显卡显式指定后端压测复用）。
+pub fn create_encoder_for_config_on_device(
+    shared: Option<Arc<rc_d3d11::SharedDevice>>,
+    enc_cfg: EncoderConfig,
+    priority: SessionPriority,
+) -> Result<(Box<dyn Encoder>, &'static str)> {
+    let created = create_encoder_for_attempt_on_device(
+        shared,
+        enc_cfg,
+        priority,
+        &CodecAttemptPolicy::auto(false),
+    )?;
+    Ok((created.encoder, created.label))
 }
 
 struct WinMediaProvider;
@@ -319,9 +399,66 @@ impl PlatformMediaProvider for WinMediaProvider {
         )
     }
 
+    fn create_encoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedEncoder> {
+        create_encoder_for_attempt_on_device(
+            rc_d3d11::SharedDevice::get().ok(),
+            rc_pipeline::default_encoder_config(cfg),
+            SessionPriority::PrimaryDesktop,
+            policy,
+        )
+    }
+
     fn create_decoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>, &'static str)> {
         // 偏好来自环境变量 RC_DECODER（缺省 Auto = 只选 MF）；TODO(D5): 接设置项。
         decoder_factory::create_decoder_via_factory(cfg, decoder_factory::preference_from_env())
+    }
+
+    fn create_decoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedDecoder> {
+        decoder_factory::create_decoder_for_attempt(
+            cfg,
+            decoder_factory::preference_from_env(),
+            policy,
+        )
+    }
+
+    fn hardware_cache_fingerprint(&self) -> Option<(String, String)> {
+        media_caps::hardware_cache_fingerprint()
+    }
+
+    fn prepare_forced_reprobe(&self) {
+        media_caps::mark_forced_reprobe_pending();
+        rc_encode_mf::clear_transient_mft_rejections();
+    }
+
+    fn codec_evidence_snapshot(&self) -> CodecEvidenceSnapshot {
+        let probed = media_caps::probed();
+        let (enc, dec) = match probed.as_deref() {
+            Some(c) => (c.encode.as_slice(), c.decode.as_slice()),
+            None => (&[][..], &[][..]),
+        };
+        codec_evidence::build_codec_evidence_snapshot(probed.as_deref(), enc, dec, 1)
+    }
+
+    fn codec_evidence_snapshot_with_caps(
+        &self,
+        encode_caps: &[CodecCapability],
+        decode_caps: &[CodecCapability],
+    ) -> CodecEvidenceSnapshot {
+        let probed = media_caps::probed();
+        codec_evidence::build_codec_evidence_snapshot(
+            probed.as_deref(),
+            encode_caps,
+            decode_caps,
+            1,
+        )
     }
 
     /// 建连热路径会调：只读探测好的结果，探测没做完就当不支持（不在这里等探测）。
@@ -693,8 +830,10 @@ fn collect_hardware_info() -> DeviceHardwareInfo {
 
 /// 幂等注册全部 Windows 硬件提供者与原生钩子（应在主程序/Agent/CLI 入口最早阶段调用）。
 pub fn register_all() {
-    media_caps::invalidate_legacy_cache_if_migrating();
+    // 必须先注册 PlatformMediaProvider 再执行旧缓存迁移检查，确保 `HardwareCapsCacheKey::current_default()`
+    // 与 `win_caps_cache_key()` 在首次启动与后续运行使用完全一致的指纹键。
     let _ = rc_pipeline::register_platform_provider(Arc::new(WinMediaProvider));
+    media_caps::invalidate_legacy_cache_if_migrating();
     let _ = rc_audio_win::register();
     let _ = rc_clipboard_win::register();
     let _ = rc_client_core::platform::register_platform_hooks(Arc::new(WinClientPlatformHooks));

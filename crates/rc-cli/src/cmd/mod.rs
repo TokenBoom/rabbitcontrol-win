@@ -488,6 +488,6 @@ fn run_probe() {
     println!("== 编解码能力（真建真试） ==");
     print!(
         "{}",
-        rc_platform_win::media_caps::describe(rc_platform_win::media_caps::probed_or_probe())
+        rc_platform_win::media_caps::describe(&rc_platform_win::media_caps::probed_or_probe())
     );
 }

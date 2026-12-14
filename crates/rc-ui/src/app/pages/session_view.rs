@@ -1080,6 +1080,8 @@ impl App {
         self.session_seen_connected = false;
         self.session_preempted = false;
         self.session_adaptive_notice_key.clear();
+        self.session_codec_feedback_key.clear();
+        self.quality.codec_choice = None;
         self.session_started_tick = 0;
         self.session_clipboard_enabled = true;
         {
@@ -1801,32 +1803,16 @@ impl App {
                     }
                     toast_msg = Some(format!("已切换码率上限：{}", preset.label));
                 }
-                // 编解码：跟随当前（0）不下发
                 StreamSetting::Codec => {
-                    if let Some(raw) = self
+                    if index == 0 {
+                        let _ = self.on_codec_choice_picked(None);
+                    } else if let Some(codec) = self
                         .quality
                         .supported_codecs
                         .get(index.saturating_sub(1))
-                        .filter(|_| index > 0)
-                        .cloned()
+                        .and_then(|raw| rc_client_core::display_ctrl::StreamCodec::parse_lossy(raw))
                     {
-                        if let Some(codec) =
-                            rc_client_core::display_ctrl::StreamCodec::parse_lossy(&raw)
-                        {
-                            tracing::info!(
-                                "[session] 画质菜单 Codec(index={index}, raw={raw}) → SetCodec {{ codec: {codec:?} }} (client_supports_hevc={}, supported={:?})",
-                                self.quality.client_supports_hevc,
-                                self.quality.supported_codecs
-                            );
-                            handle.send(SessionCommand::SetCodec { codec });
-                            let label = match raw.as_str() {
-                                "hevc" => "HEVC".to_string(),
-                                "h264" => "H.264".to_string(),
-                                "av1" => "AV1".to_string(),
-                                other => other.to_uppercase(),
-                            };
-                            toast_msg = Some(format!("已请求切换编码器：{label}"));
-                        }
+                        let _ = self.on_codec_choice_picked(Some(codec));
                     }
                 }
                 // 鼠标模式：与当前生效一致时跳过，下发后乐观更新本地状态并同步舞台光标

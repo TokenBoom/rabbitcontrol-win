@@ -500,10 +500,15 @@ pub fn measured_throughput(codec: Codec, mft: &str) -> Option<u64> {
         .and_then(|measured| measured.throughput)
 }
 
+#[cfg(test)]
+use crate::reject_policy::resolution_pixels;
+
 /// 基准分辨率像素数（1080p）：若硬件编码器在此分辨率及以下自测失败，则全分辨率跳过。
+#[cfg(test)]
 const BASELINE_HW_PIXELS: u64 = 1920 * 1080;
 
 /// 硬件编码 MFT 按分辨率记录的自测健康状态。
+#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy)]
 struct MftHealth {
     /// 自测通过的最大像素数。
@@ -512,6 +517,7 @@ struct MftHealth {
     min_failed_pixels: Option<u64>,
 }
 
+#[cfg(test)]
 impl MftHealth {
     fn record_pass(&mut self, pixels: u64) {
         self.max_passed_pixels = self.max_passed_pixels.max(pixels);
@@ -532,42 +538,41 @@ impl MftHealth {
     }
 }
 
-fn mft_health() -> &'static Mutex<HashMap<(Codec, String), MftHealth>> {
-    static TABLE: OnceLock<Mutex<HashMap<(Codec, String), MftHealth>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn resolution_pixels(resolution: Resolution) -> u64 {
-    u64::from(resolution.width) * u64::from(resolution.height)
-}
-
 /// 记录硬件编码 MFT 在指定分辨率自测通过。
 fn record_hw_mft_pass(codec: Codec, mft: &str, resolution: Resolution) {
-    mft_health()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry((codec, mft.to_string()))
-        .or_default()
-        .record_pass(resolution_pixels(resolution));
+    crate::reject_policy::record_pass(codec, mft, resolution);
 }
 
-/// 记录硬件编码 MFT 在指定分辨率自测失败。
-fn record_hw_mft_fail(codec: Codec, mft: &str, resolution: Resolution) {
-    mft_health()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry((codec, mft.to_string()))
-        .or_default()
-        .record_fail(resolution_pixels(resolution));
+/// 记录硬件编码 MFT 在指定分辨率按分类自测失败（区分正确性缺陷与瞬时/性能失败）。
+fn record_hw_mft_fail_kind(
+    codec: Codec,
+    mft: &str,
+    resolution: Resolution,
+    kind: crate::reject_policy::MftRejectKind,
+) {
+    crate::reject_policy::record_fail(codec, mft, resolution, kind);
 }
 
-/// 判断硬件编码 MFT 在目标分辨率是否因自测失败而被排除。
-fn is_hw_mft_rejected(codec: Codec, mft: &str, resolution: Resolution) -> bool {
-    mft_health()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(codec, mft.to_string()))
-        .is_some_and(|health| health.is_rejected(resolution_pixels(resolution)))
+/// 判断硬件编码 MFT 在目标分辨率是否应被跳过：`Correctness` 缺陷对 `Auto` 与 `Hardware` 均生效，
+/// `TransientOrPerf` 仅在 `Auto` 下规避，避免手动尝试被单次性能/忙碌锁死（仅单次查询适配器键与表锁）。
+fn is_hw_mft_rejected(
+    selection: Selection<'_>,
+    codec: Codec,
+    mft: &str,
+    resolution: Resolution,
+) -> bool {
+    let check_correctness = matches!(
+        selection,
+        Selection::Tier(EncoderTier::Auto | EncoderTier::Hardware)
+    );
+    let check_transient = matches!(selection, Selection::Tier(EncoderTier::Auto));
+    crate::reject_policy::is_rejected_for_selection(
+        codec,
+        mft,
+        resolution,
+        check_correctness,
+        check_transient,
+    )
 }
 
 /// 一次码控实测量到的数。
@@ -935,9 +940,8 @@ impl MfEncoder {
             if selection.skips(&info) {
                 continue;
             }
-            if matches!(selection, Selection::Tier(EncoderTier::Auto))
-                && info.hardware
-                && is_hw_mft_rejected(cfg.codec, &info.friendly_name, cfg.resolution)
+            if info.hardware
+                && is_hw_mft_rejected(selection, cfg.codec, &info.friendly_name, cfg.resolution)
             {
                 tracing::info!(
                     "[encoder] 跳过自测未通过的硬件编码 MFT：{}（{:?} {}×{}）",
@@ -2304,14 +2308,24 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
         Ok(res) => res,
         Err(err) => {
             if is_hw {
-                record_hw_mft_fail(cfg.codec, &mft_name, cfg.resolution);
+                record_hw_mft_fail_kind(
+                    cfg.codec,
+                    &mft_name,
+                    cfg.resolution,
+                    crate::reject_policy::MftRejectKind::TransientOrPerf,
+                );
             }
             return Err(err);
         }
     };
     if first.data.is_empty() {
         if is_hw {
-            record_hw_mft_fail(cfg.codec, &mft_name, cfg.resolution);
+            record_hw_mft_fail_kind(
+                cfg.codec,
+                &mft_name,
+                cfg.resolution,
+                crate::reject_policy::MftRejectKind::Correctness,
+            );
         }
         return Err(Error::InvalidConfig(format!(
             "{} 建起来了但没吐出码流",
@@ -2320,7 +2334,12 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
     }
     if detected != Some(true) {
         if is_hw {
-            record_hw_mft_fail(cfg.codec, &mft_name, cfg.resolution);
+            record_hw_mft_fail_kind(
+                cfg.codec,
+                &mft_name,
+                cfg.resolution,
+                crate::reject_policy::MftRejectKind::Correctness,
+            );
         }
         return Err(Error::InvalidConfig(format!(
             "{} 吐出的首帧认不出关键帧（解码端会一直等）",
@@ -2335,7 +2354,12 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
         let gop = gop_summary(cfg.codec, &info.mft);
         if let Some(gop) = &gop {
             if let Err(err) = require_closed_gop(&info, gop) {
-                record_hw_mft_fail(cfg.codec, &info.mft, cfg.resolution);
+                record_hw_mft_fail_kind(
+                    cfg.codec,
+                    &info.mft,
+                    cfg.resolution,
+                    crate::reject_policy::MftRejectKind::Correctness,
+                );
                 return Err(err);
             }
         }

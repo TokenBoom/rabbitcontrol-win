@@ -22,5 +22,9 @@ pub(crate) fn run() -> ExitCode {
             "已跳过写缓存（非 Auto 编码覆盖或写盘失败）"
         }
     );
-    ExitCode::SUCCESS
+    if saved {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

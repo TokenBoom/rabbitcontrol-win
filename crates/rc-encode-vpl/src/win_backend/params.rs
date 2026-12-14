@@ -224,6 +224,8 @@ pub fn probe_vpl(shared: &SharedDevice, codec: Codec) -> Option<VplProbeInfo> {
             if query_res(Resolution::new(1920, 1080), low_power) {
                 let (max_w, max_h) = if query_res(Resolution::new(3840, 2160), low_power) {
                     (3840, 2160)
+                } else if query_res(Resolution::new(2560, 1440), low_power) {
+                    (2560, 1440)
                 } else {
                     (1920, 1080)
                 };

@@ -295,7 +295,7 @@ pub fn probe_nvenc(codec: Codec) -> std::result::Result<NvencProbeInfo, NvencErr
         Ok(NvencProbeInfo {
             codec,
             max_width: max_w.min(4096),
-            max_height: max_h.min(2304),
+            max_height: max_h.min(4096),
             async_supported,
             dynamic_bitrate,
         })
@@ -383,7 +383,7 @@ impl WinNvencOps {
             .clamp(1920, 4096) as u32;
         let max_h = query_cap(lib, session, guid, NV_ENC_CAPS_HEIGHT_MAX)
             .unwrap_or(2304)
-            .clamp(1080, 2304) as u32;
+            .clamp(1080, 4096) as u32;
         if cfg.resolution.width > max_w || cfg.resolution.height > max_h {
             return Err(NvencErr::Unsupported(format!(
                 "分辨率 {}x{} 超过 NVENC 上限 {max_w}x{max_h}",

@@ -39,6 +39,7 @@ mod com;
 pub mod cursor;
 pub mod desktop;
 pub mod image;
+pub mod job;
 pub mod keyboard;
 pub mod mf;
 pub mod net;

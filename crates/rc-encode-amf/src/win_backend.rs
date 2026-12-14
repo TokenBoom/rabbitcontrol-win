@@ -1297,6 +1297,8 @@ pub fn probe_amf(shared: &SharedDevice, codec: Codec) -> Option<AmfProbeInfo> {
             if try_init_res(1920, 1080) {
                 let (max_w, max_h) = if try_init_res(3840, 2160) {
                     (3840, 2160)
+                } else if try_init_res(2560, 1440) {
+                    (2560, 1440)
                 } else {
                     (1920, 1080)
                 };

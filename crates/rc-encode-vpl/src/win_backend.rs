@@ -246,8 +246,19 @@ impl VplLibrary {
                     st == MFX_ERR_NONE
                 };
 
-            // 先按 LUID 精确匹配当前 SharedDevice 显卡；若旧版 runtime 不支持 LUID 过滤则退回 VendorID + D3D11 硬件过滤。
-            for match_luid in [adapter_luid != 0, false] {
+            // 先按 LUID 精确匹配当前 SharedDevice 显卡；仅当旧版 runtime 本身拒绝 DeviceLUID
+            // 过滤属性时才退回 VendorID + D3D11 过滤，严禁在 LUID 过滤器生效但该卡无实现时静默跨卡打开。
+            let mut luid_filter_unsupported = false;
+            let mut luid_filter_enforced = false;
+            let attempts: &[bool] = if adapter_luid != 0 {
+                &[true, false]
+            } else {
+                &[false]
+            };
+            for &match_luid in attempts {
+                if !match_luid && adapter_luid != 0 && !luid_filter_unsupported {
+                    break;
+                }
                 let loader = unsafe { (d.load)() };
                 if loader.is_null() {
                     continue;
@@ -266,15 +277,22 @@ impl VplLibrary {
                     mfxVariant::from_u32(VENDOR_INTEL),
                 );
                 let ok_luid = if match_luid {
-                    set_filter(
+                    let ok = set_filter(
                         loader,
                         c"mfxImplDescription.mfxDeviceDescription.DeviceLUID",
                         mfxVariant::from_u64(adapter_luid),
-                    )
+                    );
+                    if !ok {
+                        luid_filter_unsupported = true;
+                    }
+                    ok
                 } else {
                     true
                 };
                 if ok_core && ok_luid {
+                    if match_luid {
+                        luid_filter_enforced = true;
+                    }
                     let mut session: mfxSession = std::ptr::null_mut();
                     let st = unsafe { (d.create_session)(loader, 0, &mut session) };
                     if st >= MFX_ERR_NONE && !session.is_null() {
@@ -282,6 +300,11 @@ impl VplLibrary {
                     }
                 }
                 unsafe { (d.unload)(loader) };
+            }
+            if luid_filter_enforced {
+                return Err(VplErr::Unsupported(
+                    "Intel oneVPL hardware D3D11 session unavailable on target adapter LUID".into(),
+                ));
             }
         }
 

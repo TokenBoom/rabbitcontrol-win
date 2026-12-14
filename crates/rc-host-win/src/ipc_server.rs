@@ -88,12 +88,28 @@ fn handle(
     sink: &dyn EventSink,
     request: Request,
 ) -> Response {
+    // 硬件能力重载严格在 Engine 锁外执行磁盘 I/O，且仅在无任何活跃被控会话时放行（绝不打扰流媒体热路径）。
+    if matches!(request, Request::ReloadMediaCaps) {
+        let is_idle = {
+            let guard = engine.lock().unwrap_or_else(|e| e.into_inner());
+            let snap = guard.snapshot();
+            !snap.session_active && snap.active_controllers.is_empty()
+        };
+        if !is_idle {
+            return Response::ok(json!({ "reloaded": false, "idle": false }));
+        }
+        let core_ok = rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
+        let win_ok = rc_platform_win::media_caps::reload_from_disk_if_present();
+        return Response::ok(json!({ "reloaded": core_ok || win_ok, "idle": true }));
+    }
+
     let mut engine = engine.lock().unwrap_or_else(|e| e.into_inner());
     let publish = |engine: &Engine, events: Vec<EngineEvent>| {
         sink.publish(engine.tray_view(), engine.snapshot());
         sink.push(events);
     };
     match request {
+        Request::ReloadMediaCaps => unreachable!("handled before locking engine"),
         Request::Ping => Response::ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "app_version": env!("CARGO_PKG_VERSION"),

@@ -28,6 +28,7 @@ rc-client-core.workspace = true
 rc-decode.workspace = true
 rc-decode-mf = { path = "../rc-decode-mf" }
 rc-encode.workspace = true
+rc-pipeline.workspace = true
 rc-render.workspace = true
 rc-render-win = { path = "../rc-render-win" }
 rc-session.workspace = true

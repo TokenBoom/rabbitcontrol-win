@@ -402,23 +402,47 @@ impl App {
                 }
 
                 Self::push_ctrl_label(&children, "视频编码器")?;
-                if let Some(cg) = groups.iter().find(|g| g.setting == StreamSetting::Codec) {
-                    if cg.enabled {
-                        for (idx, opt) in cg.options.iter().enumerate().skip(1) {
-                            self.push_ctrl_row(
-                                &children,
-                                opt,
-                                None,
-                                None,
-                                idx == cg.selected,
-                                true,
-                                true,
-                                Some(Action::StreamSettingPicked(StreamSetting::Codec, idx)),
-                            )?;
-                        }
+                let codec_entries =
+                    crate::biz::session_codec_choice::build_codec_menu_entries(&self.quality);
+                for entry in &codec_entries {
+                    self.push_ctrl_row(
+                        &children,
+                        &entry.label,
+                        entry.subtitle.as_deref(),
+                        None,
+                        entry.checked,
+                        true,
+                        entry.enabled,
+                        Some(Action::SessionCodecChoicePicked(entry.choice)),
+                    )?;
+                }
+                let is_probing = self
+                    .quality
+                    .codec_choice
+                    .as_ref()
+                    .is_some_and(|c| c.probing)
+                    || rc_client_core::codec_selector::is_default_hardware_caps_probe_in_flight();
+                self.push_ctrl_row(
+                    &children,
+                    if is_probing {
+                        "正在重新检测硬件能力…"
                     } else {
-                        Self::push_ctrl_hint(&children, "对端未上报可选编码器，当前使用自动协商")?;
-                    }
+                        "重新检测硬件能力"
+                    },
+                    None,
+                    None,
+                    false,
+                    false,
+                    !is_probing,
+                    Some(Action::SessionCodecReprobe),
+                )?;
+                if let Some(hint) = self
+                    .quality
+                    .codec_choice
+                    .as_ref()
+                    .and_then(crate::biz::session_codec_choice::format_codec_choice_status_hint)
+                {
+                    Self::push_ctrl_hint(&children, &hint)?;
                 }
 
                 Self::push_ctrl_label(&children, "连接模式")?;
@@ -998,6 +1022,66 @@ impl App {
             sess::codec_pref_label(pref),
             sess::codec_pref_hint(pref)
         ))
+    }
+
+    pub(crate) fn on_codec_choice_picked(
+        &mut self,
+        choice: Option<rc_client_core::display_ctrl::StreamCodec>,
+    ) -> Result<()> {
+        let Some(active) = self.session.as_ref() else {
+            return Ok(());
+        };
+        if active.watch_only {
+            return self.show_session_toast("观看模式下不可切换视频编码器");
+        }
+        // 新发起一次切换/重试时清掉上次终态去重键，确保连续重试再次被拒/回退时仍弹提示。
+        self.session_codec_feedback_key.clear();
+        // 绝不在收到被控端与出画两阶段确认前篡改 self.quality.codec 或伪报成功。
+        match choice {
+            None => {
+                active.handle.send(
+                    rc_client_core::session_bridge::SessionCommand::SetCodecChoice {
+                        mode: rc_client_core::display_ctrl::CodecChoiceMode::Auto,
+                        codec: None,
+                    },
+                );
+                self.show_session_toast("正在切回自动选择视频编码…")
+            }
+            Some(codec) => {
+                active.handle.send(
+                    rc_client_core::session_bridge::SessionCommand::SetCodecChoice {
+                        mode: rc_client_core::display_ctrl::CodecChoiceMode::Manual,
+                        codec: Some(codec),
+                    },
+                );
+                self.show_session_toast(&format!(
+                    "正在尝试切换至 {}…",
+                    crate::biz::session_codec_choice::format_codec_display_name(codec)
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn on_codec_reprobe(&mut self) -> Result<()> {
+        if self
+            .quality
+            .codec_choice
+            .as_ref()
+            .is_some_and(|c| c.probing)
+            || rc_client_core::codec_selector::is_default_hardware_caps_probe_in_flight()
+        {
+            return self.show_session_toast("正在检测硬件编解码能力，请稍候…");
+        }
+        let rev_before = rc_client_core::codec_selector::default_hardware_caps_revision();
+        if let Some(active) = self.session.as_ref() {
+            active
+                .handle
+                .send(rc_client_core::session_bridge::SessionCommand::TriggerCodecReprobe);
+        } else {
+            let _ = rc_client_core::codec_selector::trigger_forced_default_hardware_caps_probe();
+        }
+        crate::biz::session_codec_choice::notify_host_agent_reload_media_caps_async(rev_before);
+        self.show_session_toast("已发起硬件编解码能力重新检测…")
     }
 
     pub(crate) fn apply_privacy_mode_and_send(

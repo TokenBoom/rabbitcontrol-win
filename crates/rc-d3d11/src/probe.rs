@@ -41,7 +41,10 @@ pub struct DeviceProbe {
 /// 否则退回第一块非软件硬件卡；供 `media_caps` 在主进程构造能力缓存键时使用。
 pub fn probe_primary_adapter_info() -> Option<AdapterInfo> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
-    let mut fallback: Option<AdapterInfo> = None;
+    let mut chosen: Option<(
+        IDXGIAdapter1,
+        windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1,
+    )> = None;
     let mut idx = 0u32;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
         idx += 1;
@@ -51,21 +54,50 @@ pub fn probe_primary_adapter_info() -> Option<AdapterInfo> {
         if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
             continue;
         }
-        let info = AdapterInfo {
-            vendor_id: desc.VendorId,
-            device_id: desc.DeviceId,
-            luid: ((desc.AdapterLuid.HighPart as u32 as u64) << 32)
-                | (desc.AdapterLuid.LowPart as u64),
-            description: rc_win32core::wide_to_string(&desc.Description),
-        };
         if unsafe { adapter.EnumOutputs(0) }.is_ok() {
-            return Some(info);
+            chosen = Some((adapter, desc));
+            break;
         }
-        if fallback.is_none() {
-            fallback = Some(info);
+        if chosen.is_none() {
+            chosen = Some((adapter, desc));
         }
     }
-    fallback
+    let (adapter, desc) = chosen?;
+    // 仅对最终选中的主显示适配器调用一次 CheckInterfaceSupport，避免在双显卡笔记本上唤醒休眠独显。
+    let driver_version = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+        .ok()
+        .map(|v| v as u64);
+    Some(AdapterInfo {
+        vendor_id: desc.VendorId,
+        device_id: desc.DeviceId,
+        luid: ((desc.AdapterLuid.HighPart as u32 as u64) << 32) | (desc.AdapterLuid.LowPart as u64),
+        description: rc_win32core::wide_to_string(&desc.Description),
+        driver_version,
+    })
+}
+
+/// 生成主显示硬件适配器的跨重启持久指纹（不含每次开机随机生成的 LUID，纯 DXGI 零 UMD 加载）。
+pub fn primary_adapter_persistent_fingerprint() -> Option<String> {
+    let adapter = probe_primary_adapter_info()?;
+    let drv = adapter
+        .driver_version_string()
+        .unwrap_or_else(|| "drv-unknown".to_string());
+    Some(format!(
+        "{:04x}:{:04x}:{}:{drv}",
+        adapter.vendor_id, adapter.device_id, adapter.description
+    ))
+}
+
+/// 生成主显示硬件适配器的进程内隔离指纹（含 Vendor/Device/LUID 与真实 UMD 驱动版本，纯 DXGI 零 UMD 加载）。
+pub fn primary_adapter_fingerprint() -> Option<String> {
+    let adapter = probe_primary_adapter_info()?;
+    let drv = adapter
+        .driver_version_string()
+        .unwrap_or_else(|| "drv-unknown".to_string());
+    Some(format!(
+        "{:04x}:{:04x}:{:016x}:{drv}",
+        adapter.vendor_id, adapter.device_id, adapter.luid
+    ))
 }
 
 /// 探测设备创建能力：优先硬件设备，失败回落 WARP；两者皆失败上抛末次错误。

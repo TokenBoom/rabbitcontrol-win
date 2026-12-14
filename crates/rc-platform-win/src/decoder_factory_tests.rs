@@ -235,3 +235,37 @@ fn select_available_keeps_order_with_custom_predicate() {
     );
     assert!(select_available(&all, |_| false).is_empty());
 }
+
+#[test]
+fn route_candidates_for_attempt_opens_same_vendor_native_only_on_manual_and_gates_amf() {
+    for codec in CODECS {
+        // 默认 Auto 非手动尝试：维持纯 MF 不变
+        assert_eq!(
+            route_candidates_for_attempt(0x10DE, codec, DecoderPreference::Auto, false),
+            vec![MfHardware]
+        );
+        assert_eq!(
+            route_candidates_for_attempt(0x8086, codec, DecoderPreference::Auto, false),
+            vec![MfHardware]
+        );
+        // 显式手动尝试：MF 失败后可回退同卡 NVDEC / oneVPL
+        assert_eq!(
+            route_candidates_for_attempt(0x10DE, codec, DecoderPreference::Auto, true),
+            vec![MfHardware, Nvdec]
+        );
+        assert_eq!(
+            route_candidates_for_attempt(0x8086, codec, DecoderPreference::Auto, true),
+            vec![MfHardware, Vpl]
+        );
+        // AMF 严守红线：Auto 下即使手动尝试也不引入 AMF，仅限 RC_DECODER=native
+        assert_eq!(
+            route_candidates_for_attempt(0x1002, codec, DecoderPreference::Auto, true),
+            vec![MfHardware]
+        );
+        // RC_DECODER=mf 严格仅 MF
+        assert_eq!(
+            route_candidates_for_attempt(0x10DE, codec, DecoderPreference::Mf, true),
+            vec![MfHardware]
+        );
+    }
+}

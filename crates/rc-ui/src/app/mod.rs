@@ -160,6 +160,8 @@ pub struct App {
     session_seen_connected: bool,
     /// 算力自适应降档提示去重签名。
     session_adaptive_notice_key: String,
+    /// `codec_choice_v1` 两阶段终态提示去重签名。
+    session_codec_feedback_key: String,
     /// 当前会话已生效的防窥模式（`"off"` | `"privacy"` | `"black"`）。
     session_privacy_mode: String,
     /// 当前防窥屏保预设 ID。
@@ -506,6 +508,7 @@ impl App {
             session_ended_busy_controlled: false,
             session_seen_connected: false,
             session_adaptive_notice_key: String::new(),
+            session_codec_feedback_key: String::new(),
             session_privacy_mode,
             session_privacy_preset,
             session_privacy_draft_preset,
@@ -2146,6 +2149,9 @@ impl App {
             }
             if matches!(update, SessionUpdate::Reconnecting { .. }) {
                 self.session_net_diag = None;
+                self.quality.codec_choice = None;
+                self.session_codec_feedback_key.clear();
+                chrome_dirty = true;
                 if self
                     .find_opt::<windows::UI::Xaml::UIElement>("NetDetailPopoverOverlay")
                     .and_then(|e| e.Visibility().ok())
@@ -2159,6 +2165,8 @@ impl App {
             }
             if let SessionUpdate::Negotiated { width, height, .. } = &update {
                 self.session_seen_connected = true;
+                self.quality.codec_choice = None;
+                self.session_codec_feedback_key.clear();
                 if let Some(active) = self.session.as_mut() {
                     active.video = Some((*width, *height));
                 }
@@ -2215,6 +2223,17 @@ impl App {
                 tracing::info!(
                     "[session] DisplayConfig: {width}×{height}@{fps} codec={codec:?} supported={supported_codecs:?} client_supports_hevc={client_supports_hevc}"
                 );
+                let hold_rendered_codec = self
+                    .quality
+                    .codec_choice
+                    .as_ref()
+                    .filter(|c| {
+                        c.v1_active
+                            && c.switch_state
+                                == rc_client_core::session_bridge::CodecChoiceUiState::PendingFrame
+                    })
+                    .and_then(|c| c.client_rendered_codec)
+                    .map(|c| c.as_str().to_string());
                 self.quality = sess::QualityState {
                     presets: presets.clone(),
                     width: *width,
@@ -2227,7 +2246,7 @@ impl App {
                     display_width: *display_width,
                     display_height: *display_height,
                     display_hidpi: *display_hidpi,
-                    codec: codec.clone(),
+                    codec: hold_rendered_codec.or_else(|| codec.clone()),
                     supported_codecs: supported_codecs.clone(),
                     client_supports_hevc: *client_supports_hevc,
                     client_supports_av1: self.quality.client_supports_av1,
@@ -2243,6 +2262,7 @@ impl App {
                     requested_fps: *requested_fps,
                     capture_backend: capture_backend.clone(),
                     encoder_hardware: *encoder_hardware,
+                    codec_choice: self.quality.codec_choice.clone(),
                 };
                 self.quality_fps_options = sess::fps_candidates(*max_fps);
                 chrome_dirty = true;
@@ -2417,11 +2437,49 @@ impl App {
                 };
                 chrome_dirty = true;
             }
+            if let SessionUpdate::CodecChoiceState(snap) = &update {
+                match snap.switch_state {
+                    rc_client_core::session_bridge::CodecChoiceUiState::PendingHost => {
+                        self.session_codec_feedback_key.clear();
+                    }
+                    rc_client_core::session_bridge::CodecChoiceUiState::PendingFrame => {
+                        self.session_codec_feedback_key.clear();
+                        // PendingFrame 仅在已有确认出画格式时保留已出画格式，不提前改为未出画的 host_actual_codec。
+                        if let Some(rendered) = snap.client_rendered_codec {
+                            self.quality.codec = Some(rendered.as_str().to_string());
+                        }
+                    }
+                    _ => {
+                        let effective =
+                            snap.client_rendered_codec.unwrap_or(snap.host_actual_codec);
+                        self.quality.codec = Some(effective.as_str().to_string());
+                    }
+                }
+                self.quality.codec_choice = Some(snap.clone());
+                chrome_dirty = true;
+                if self
+                    .find_opt::<windows::UI::Xaml::UIElement>("NetDetailPopoverOverlay")
+                    .and_then(|e| e.Visibility().ok())
+                    == Some(windows::UI::Xaml::Visibility::Visible)
+                {
+                    let _ = self.render_net_detail_popover();
+                }
+                if let Some((key, msg)) =
+                    crate::biz::session_codec_choice::format_codec_choice_toast(snap)
+                {
+                    if key != self.session_codec_feedback_key {
+                        self.session_codec_feedback_key = key;
+                        let _ = self.show_session_toast(&msg);
+                    }
+                }
+            }
             if matches!(update, SessionUpdate::Ended { .. }) {
                 session_running = false;
                 self.host_screen_hint = None;
                 self.host_unlock_caps = None;
                 self.desktop_unlock_in_flight = false;
+                self.quality.codec_choice = None;
+                self.session_codec_feedback_key.clear();
                 chrome_dirty = true;
             }
             // core 在 `Ended` 之前先给一条结构化的断开说明。被别的设备接管或被占用拒连的会话不自动重连
@@ -2433,6 +2491,8 @@ impl App {
             {
                 self.session_preempted = *preempted;
                 self.session_ended_busy_controlled = *busy_controlled;
+                self.quality.codec_choice = None;
+                self.session_codec_feedback_key.clear();
                 chrome_dirty = true;
             }
             // 被控端锁屏 / 熄屏 → 采集挂起、没有画面，说明原因而不是让人对着黑屏等
@@ -3372,6 +3432,8 @@ impl App {
                 self.on_fit_session_window()
             }
             Action::SessionCodecPrefPicked(pref) => self.on_codec_pref_picked(pref),
+            Action::SessionCodecChoicePicked(choice) => self.on_codec_choice_picked(choice),
+            Action::SessionCodecReprobe => self.on_codec_reprobe(),
             Action::SessionConnectionModePicked(mode) => self.switch_session_connection_mode(mode),
             Action::SessionStillRefinementToggle => {
                 let next = !self.prefs.lock().unwrap().still_refinement_enabled;

@@ -9,6 +9,7 @@ pub mod history;
 pub mod local_prefs;
 pub mod proxy_cfg;
 pub mod session;
+pub mod session_codec_choice;
 pub mod settings;
 pub mod terminal;
 #[cfg(debug_assertions)]
