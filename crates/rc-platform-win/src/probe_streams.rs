@@ -24,11 +24,14 @@ const H264_720P_RCPS: &[u8] = include_bytes!("../assets/probe_h264_720p.rcps");
 const HEVC_720P_RCPS: &[u8] = include_bytes!("../assets/probe_hevc_720p.rcps");
 const AV1_720P_RCPS: &[u8] = include_bytes!("../assets/probe_av1_720p.rcps");
 
+/// 已解析的解码探测码流：`(帧尺寸, 访问单元列表)`，每项为 `(码流载荷, 是否关键帧)`。
+pub type ProbeStream = (Resolution, Vec<(Vec<u8>, bool)>);
+
 /// 解析内嵌 `RCPS` 探测码流，返回 `(分辨率, 访问单元序列)`；按 `repeats` 展开闭合 GOP。
 pub(crate) fn parse_rcps_stream(
     raw: &[u8],
     repeats: usize,
-) -> std::result::Result<(Resolution, Vec<(Vec<u8>, bool)>), String> {
+) -> std::result::Result<ProbeStream, String> {
     if raw.len() < RCPS_HEADER_LEN || &raw[..4] != RCPS_MAGIC {
         return Err("RCPS 文件头魔数无效".to_string());
     }
@@ -74,9 +77,7 @@ pub(crate) fn parse_rcps_stream(
 }
 
 /// 返回指定编解码器的标准 720p 60 帧解码实测码流（零编码开销、不依赖本机编码器）。
-pub fn decode_probe_stream(
-    codec: Codec,
-) -> std::result::Result<(Resolution, Vec<(Vec<u8>, bool)>), String> {
+pub fn decode_probe_stream(codec: Codec) -> std::result::Result<ProbeStream, String> {
     let raw = match codec {
         Codec::H264 => H264_720P_RCPS,
         Codec::Hevc => HEVC_720P_RCPS,
