@@ -81,3 +81,24 @@ fn validate_bounds_response_rejects_error_and_unexpected_variants() {
         .is_err()
     );
 }
+
+#[test]
+fn filtered_pixel_wheel_roundtrips_through_helper_ipc_without_cross_axis_revival() {
+    let cases = [
+        InputEvent::MouseWheelPixel { dx: 0, dy: -40 },
+        InputEvent::MouseWheelPixel { dx: 24, dy: 0 },
+        InputEvent::MouseWheelPixel { dx: 8, dy: -8 },
+        InputEvent::MouseWheelPixel {
+            dx: i16::MIN,
+            dy: i16::MAX,
+        },
+    ];
+    let helper_events: Vec<HelperInputEvent> = cases
+        .iter()
+        .map(|ev| to_helper_event(ev).expect("pixel wheel maps to helper event"))
+        .collect();
+    let encoded = encode_input_events(&helper_events);
+    let decoded =
+        rc_appcore::desktop_ipc::decode_input_events(&encoded).expect("decode helper events");
+    assert_eq!(decoded, helper_events);
+}

@@ -18,6 +18,7 @@
 
 mod display_probe;
 mod helper_client;
+mod wheel_axis;
 mod worker;
 
 use std::time::Duration;
@@ -41,6 +42,11 @@ impl InputBridge {
         Ok(Self {
             worker: worker::InputWorkerHandle::spawn()?,
         })
+    }
+
+    /// 重置像素滚轮动态主轴判定状态（单应用窗口模式切换至不同窗口时隔离手势，不触发 I/O）。
+    pub fn reset_wheel_axis(&self) {
+        self.worker.reset_wheel_axis();
     }
 }
 

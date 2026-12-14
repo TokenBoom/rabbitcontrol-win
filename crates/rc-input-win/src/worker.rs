@@ -48,6 +48,7 @@ use crate::display_probe::{
 use crate::helper_client::{
     mouse_button_code, mouse_button_mask, to_helper_event, HelperInputClient, HelperScreenBounds,
 };
+use crate::wheel_axis::WheelAxisFilter;
 
 /// 滚轮一格的 Windows 单位（`WHEEL_DELTA`）。
 pub(crate) const WHEEL_DELTA: i32 = 120;
@@ -92,11 +93,53 @@ pub(crate) enum WorkerCmd {
     },
 }
 
+/// 轻量按键按下表（固定 8 槽、零堆分配），仅用于识别 OS 按键自动连发，
+/// 避免长按 `Space`/方向键同时滚动时反复重置像素滚轮主轴；绝不拦截或改写任何按键注入。
+#[derive(Default)]
+struct HeldKeyTracker {
+    scancodes: [u16; 8],
+    len: usize,
+}
+
+impl HeldKeyTracker {
+    /// 观察一条按键事件：仅当 `pressed == true` 且该扫描码此前未按下时返回 `true`（新键按下边沿）。
+    fn observe(&mut self, scancode: u16, pressed: bool) -> bool {
+        if pressed {
+            if self.scancodes[..self.len].contains(&scancode) {
+                return false;
+            }
+            if self.len < self.scancodes.len() {
+                self.scancodes[self.len] = scancode;
+                self.len += 1;
+            } else {
+                self.scancodes.copy_within(1.., 0);
+                self.scancodes[self.scancodes.len() - 1] = scancode;
+            }
+            true
+        } else {
+            if let Some(pos) = self.scancodes[..self.len]
+                .iter()
+                .position(|&s| s == scancode)
+            {
+                self.scancodes.copy_within(pos + 1..self.len, pos);
+                self.len -= 1;
+            }
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct InputQueue {
     events: VecDeque<WorkerCmd>,
     pending_move: Option<(u16, u16)>,
     last_enqueued_bounds: Option<(u64, u64, u32, u32)>,
+    wheel_axis: WheelAxisFilter,
+    held_keys: HeldKeyTracker,
     shutdown: bool,
 }
 
@@ -106,8 +149,13 @@ impl InputQueue {
         self.pending_move = Some((x, y));
     }
 
+    /// 显式重置像素滚轮动态主轴判定状态（如单应用窗口模式切换不同窗口但矩形相同时）。
+    pub(crate) fn reset_wheel_axis(&mut self) {
+        self.wheel_axis.reset();
+    }
+
     /// 去重推入 `SetScreenBounds`：窗口模式每事件前都会重复调用，边界未变化时直接跳过，
-    /// 避免打断 `pending_move` 单槽合并或灌满队列；返回 `true` 表示确实入了新边界。
+    /// 避免打断 `pending_move` 单槽合并或灌满队列；返回 `true` 表示确实入了新边界并重置滚轮态。
     pub(crate) fn push_screen_bounds(
         &mut self,
         origin_x: f64,
@@ -123,6 +171,7 @@ impl InputQueue {
             return false;
         }
         self.last_enqueued_bounds = Some(key);
+        self.wheel_axis.reset();
         self.push_ordered(WorkerCmd::SetScreenBounds {
             origin_x,
             origin_y,
@@ -130,6 +179,75 @@ impl InputQueue {
             height,
         });
         true
+    }
+
+    /// 按到达顺序将一批输入事件入队：高频移动合并单槽，`MouseWheelPixel` 单点动态主轴过滤后保序入队。
+    /// 返回 `true` 表示队列或 `pending_move` 收到新待执行项，需要唤醒工作线程。
+    pub(crate) fn enqueue_batch(
+        &mut self,
+        events: &[InputEvent],
+        wheel_now: Option<Instant>,
+    ) -> bool {
+        if self.shutdown {
+            return false;
+        }
+        let mut woke = false;
+        for event in events {
+            match *event {
+                InputEvent::Sync => {}
+                InputEvent::MouseMove { x, y } => {
+                    self.push_move(x, y);
+                    woke = true;
+                }
+                InputEvent::MouseWheelPixel { dx, dy } => {
+                    let ts = wheel_now.unwrap_or_else(Instant::now);
+                    if let Some((fdx, fdy)) = self.wheel_axis.filter(dx, dy, ts) {
+                        self.push_ordered(WorkerCmd::Inject(InputEvent::MouseWheelPixel {
+                            dx: fdx,
+                            dy: fdy,
+                        }));
+                        woke = true;
+                    }
+                }
+                ev @ InputEvent::MouseWheel { .. } | ev @ InputEvent::MouseButton { .. } => {
+                    self.wheel_axis.reset();
+                    self.push_ordered(WorkerCmd::Inject(ev));
+                    woke = true;
+                }
+                ev @ InputEvent::Key {
+                    scancode, pressed, ..
+                } => {
+                    if self.held_keys.observe(scancode, pressed) {
+                        self.wheel_axis.reset();
+                    }
+                    self.push_ordered(WorkerCmd::Inject(ev));
+                    woke = true;
+                }
+            }
+        }
+        woke
+    }
+
+    /// 推入 `InjectUnicode` 并重置像素滚轮方向态（输入文本属于明确的交互边界）。
+    pub(crate) fn push_unicode(&mut self, text: String, reply: mpsc::SyncSender<Result<()>>) {
+        self.wheel_axis.reset();
+        self.push_ordered(WorkerCmd::InjectUnicode { text, reply });
+    }
+
+    /// 推入 `SyncLockState`（可能由指针移动自动触发，绝不重置像素滚轮方向态）。
+    pub(crate) fn push_sync_lock_state(
+        &mut self,
+        caps: Option<bool>,
+        num: Option<bool>,
+        scroll: Option<bool>,
+        reply: mpsc::SyncSender<Result<Option<KeyboardLockState>>>,
+    ) {
+        self.push_ordered(WorkerCmd::SyncLockState {
+            caps,
+            num,
+            scroll,
+            reply,
+        });
     }
 
     /// 推入非 `MouseMove` 指令：先冲出待发 `pending_move` 保持严格 FIFO 坐标对齐，再受容量 64 约束入队。
@@ -169,6 +287,8 @@ impl InputQueue {
         self.shutdown = true;
         self.events.clear();
         self.pending_move = None;
+        self.wheel_axis.reset();
+        self.held_keys.clear();
     }
 
     /// 取出下一条待执行指令：停机优先退出，否则严格先清空有序 `events`，再消费最新 `pending_move`。
@@ -208,19 +328,23 @@ impl InputWorkerHandle {
 
     /// 投递一批输入事件（高频移动合并单槽，其余严格保序，绝不阻塞会话线程）。
     pub(crate) fn enqueue_events(&self, events: &[InputEvent]) {
+        // 仅在批内实际含像素滚轮时锁外取一次单调时间，纯移动路径零额外开销。
+        let wheel_now = events
+            .iter()
+            .any(|e| matches!(e, InputEvent::MouseWheelPixel { .. }))
+            .then(Instant::now);
         let (lock, cv) = &*self.shared;
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if q.shutdown {
-            return;
+        if q.enqueue_batch(events, wheel_now) {
+            cv.notify_one();
         }
-        for event in events {
-            match *event {
-                InputEvent::Sync => {}
-                InputEvent::MouseMove { x, y } => q.push_move(x, y),
-                other => q.push_ordered(WorkerCmd::Inject(other)),
-            }
-        }
-        cv.notify_one();
+    }
+
+    /// 显式重置像素滚轮动态主轴判定状态（不入队新指令、不唤醒工作线程）。
+    pub(crate) fn reset_wheel_axis(&self) {
+        let (lock, _) = &*self.shared;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.reset_wheel_axis();
     }
 
     /// 有序更新目标显示器物理边界（与后续鼠标事件严格 FIFO；重复相同边界零开销跳过）。
@@ -247,10 +371,7 @@ impl InputWorkerHandle {
             if q.shutdown {
                 return Err(Error::InvalidConfig("输入工作线程已停机".into()));
             }
-            q.push_ordered(WorkerCmd::InjectUnicode {
-                text: text.to_string(),
-                reply: reply_tx,
-            });
+            q.push_unicode(text.to_string(), reply_tx);
             cv.notify_one();
         }
         match reply_rx.recv_timeout(SYNC_REPLY_TIMEOUT) {
@@ -262,6 +383,7 @@ impl InputWorkerHandle {
     }
 
     /// 同步对齐键盘锁定键状态并返回最新硬件快照（最多等待 500 ms 回执）。
+    /// 注意：`sync_lock_state` 可能在指针移动时自动触发，绝不重置像素滚轮方向态。
     pub(crate) fn sync_lock_state(
         &self,
         caps: Option<bool>,
@@ -275,12 +397,7 @@ impl InputWorkerHandle {
             if q.shutdown {
                 return Err(Error::InvalidConfig("输入工作线程已停机".into()));
             }
-            q.push_ordered(WorkerCmd::SyncLockState {
-                caps,
-                num,
-                scroll,
-                reply: reply_tx,
-            });
+            q.push_sync_lock_state(caps, num, scroll, reply_tx);
             cv.notify_one();
         }
         match reply_rx.recv_timeout(SYNC_REPLY_TIMEOUT) {
@@ -603,6 +720,9 @@ impl WorkerState {
                 }
             }
             InputEvent::MouseWheelPixel { dx, dy } => {
+                if dx == 0 && dy == 0 {
+                    return;
+                }
                 let (px, py) = self.current_pointer_physical();
                 let locked = is_secure_desktop_or_locked();
                 let use_helper = locked || self.checker.point_or_foreground_is_elevated(px, py);
