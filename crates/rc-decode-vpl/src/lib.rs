@@ -36,10 +36,13 @@ pub use error::{
     VplDecError,
 };
 #[cfg(target_os = "windows")]
-pub use loader::{open_d3d11_session, open_d3d11_session_for_codec, VplSession};
+pub use loader::{
+    open_d3d11_session, open_d3d11_session_for_adapter, open_d3d11_session_for_codec, VplSession,
+};
 pub use probe::{
-    caps_from_impl_desc, codec_to_mfx, device_matches_luid, impl_is_hw_d3d11, luid_from_bytes,
-    probe_vpl, select_impl_index, VplCaps,
+    caps_from_impl_desc, classify_adapter_match, codec_to_mfx, device_matches_luid,
+    impl_is_hw_d3d11, luid_from_bytes, parse_device_id_hex, probe_vpl, probe_vpl_on_adapter,
+    select_impl_index, AdapterMatch, VplCaps, VENDOR_INTEL,
 };
 
 /// [`VplDecoder::new`] 的配置（跨平台可见，字段与 `NvdecConfig` 对齐）。

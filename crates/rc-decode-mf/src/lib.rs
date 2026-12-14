@@ -176,8 +176,10 @@ pub struct MfDecoder {
     waiting_keyframe: bool,
     /// 流水线解码：已提交、尚未被领走的帧 token（FIFO，与解码顺序一致）。
     in_flight: VecDeque<u64>,
-    /// 已解出、尚未被领走的画面，与 `in_flight` 队首一一对应。
-    ready: VecDeque<DecodeOutput>,
+    /// 已解出、尚未被领走的画面及其是否经 `IMFDXGIBuffer` 产出，与 `in_flight` 队首一一对应。
+    ready: VecDeque<(DecodeOutput, bool)>,
+    /// 最近一次被 `take_ready()` 领走的解码输出是否经 `IMFDXGIBuffer` 直接落入 D3D11 纹理。
+    last_output_dxgi: bool,
     /// 解码器限成单线程（见 [`MfDecoderConfig::single_thread`]）。
     single_thread: bool,
     /// Media Foundation 运行时引用（全进程配对 `MFStartup` / `MFShutdown`）。
@@ -291,6 +293,7 @@ impl MfDecoder {
                 waiting_keyframe: true,
                 in_flight: VecDeque::new(),
                 ready: VecDeque::new(),
+                last_output_dxgi: false,
                 single_thread: cfg.single_thread,
                 mf_guard: None,
             };
@@ -590,21 +593,22 @@ impl MfDecoder {
         }
     }
 
-    /// 领走最早的一帧输出及其 token。
+    /// 领走最早的一帧输出及其 token，并同步更新 `last_output_dxgi`。
     fn take_ready(&mut self) -> Result<(u64, DecodeOutput)> {
         let token = self
             .in_flight
             .pop_front()
             .ok_or_else(|| Error::InvalidConfig("解码输出没有对应的在途帧".into()))?;
-        let output = self
+        let (output, is_dxgi) = self
             .ready
             .pop_front()
             .ok_or_else(|| Error::InvalidConfig("在途帧没有解码输出".into()))?;
+        self.last_output_dxgi = is_dxgi;
         Ok((token, output))
     }
 
     /// 向 MFT 要一帧输出并拷进纹理环；`Ok(None)` 表示暂时没有可取的输出。
-    fn take_output(&mut self) -> Result<Option<DecodeOutput>> {
+    fn take_output(&mut self) -> Result<Option<(DecodeOutput, bool)>> {
         loop {
             let mut out = MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -626,19 +630,22 @@ impl MfDecoder {
                     let Some(sample) = sample else {
                         return Err(Error::InvalidConfig("解码 MFT 未返回样本".into()));
                     };
-                    let (texture, width, height) = unsafe { self.copy_to_ring(&sample)? };
+                    let (texture, width, height, is_dxgi) = unsafe { self.copy_to_ring(&sample)? };
                     if width == 0 || height == 0 {
                         continue;
                     }
                     self.waiting_keyframe = false;
-                    return Ok(Some(DecodeOutput::Frame(rc_decode::DecodedFrame {
-                        // 纹理由纹理环持有：只交出借用指针，不转移引用计数
-                        texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&texture)),
-                        // 管线记延迟用的是自己的会话时钟，这里只是解码器本地的完成时刻
-                        decode_done_ts: Timestamp(rc_win32core::host_time_us() as u32),
-                        width,
-                        height,
-                    })));
+                    return Ok(Some((
+                        DecodeOutput::Frame(rc_decode::DecodedFrame {
+                            // 纹理由纹理环持有：只交出借用指针，不转移引用计数
+                            texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&texture)),
+                            // 管线记延迟用的是自己的会话时钟，这里只是解码器本地的完成时刻
+                            decode_done_ts: Timestamp(rc_win32core::host_time_us() as u32),
+                            width,
+                            height,
+                        }),
+                        is_dxgi,
+                    )));
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
                 Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -652,16 +659,20 @@ impl MfDecoder {
         }
     }
 
-    /// 把解码样本的 D3D11 纹理拷进纹理环的下一张（子资源下标取自样本），返回这张纹理。
+    /// 把解码样本的 D3D11 纹理拷进纹理环的下一张（子资源下标取自样本），返回 `(纹理, 宽, 高, 是否经 IMFDXGIBuffer)`。
     ///
     /// 安全性：样本缓冲经 `IMFDXGIBuffer` 取出的纹理引用在拷贝期间保持存活。
-    unsafe fn copy_to_ring(&mut self, sample: &IMFSample) -> Result<(ID3D11Texture2D, u32, u32)> {
+    unsafe fn copy_to_ring(
+        &mut self,
+        sample: &IMFSample,
+    ) -> Result<(ID3D11Texture2D, u32, u32, bool)> {
         let buffer = sample
             .GetBufferByIndex(0)
             .map_err(invalid("取解码样本缓冲失败"))?;
         let Ok(dxgi_buffer) = buffer.cast::<IMFDXGIBuffer>() else {
             // 软件解码器可能直接给系统内存里的 NV12（没经 D3D11）：上传到纹理环
-            return self.upload_from_memory(&buffer);
+            let (target, width, height) = self.upload_from_memory(&buffer)?;
+            return Ok((target, width, height, false));
         };
         let mut source: Option<ID3D11Texture2D> = None;
         dxgi_buffer
@@ -688,7 +699,7 @@ impl MfDecoder {
             .ring
             .copy_subresource(&source, subresource, width, height)
             .map_err(Error::InvalidConfig)?;
-        Ok((target, width, height))
+        Ok((target, width, height, true))
     }
 
     /// 解码样本落在系统内存里（不经 D3D11 的软件解码器）：按输出类型里的尺寸与行距
@@ -763,12 +774,14 @@ impl Decoder for MfDecoder {
                 OUTPUT_WAIT
             };
         if !self.feed(data, kind, limit)? {
+            self.last_output_dxgi = false;
             return Ok(self.no_output());
         }
         self.in_flight.push_back(0);
         // 同步路径没有流水线缓冲：这一帧没在预算内解出、队列里又没有更早解好的画面，
         // 才算「没画面」；token 留在队列里，随下一帧一起按先进先出领走。
         if !self.collect_output(limit)? && self.ready.is_empty() {
+            self.last_output_dxgi = false;
             return Ok(self.no_output());
         }
         self.take_ready().map(|(_, output)| output)
@@ -795,6 +808,7 @@ impl Decoder for MfDecoder {
         self.queued_events.clear();
         self.in_flight.clear();
         self.ready.clear();
+        self.last_output_dxgi = false;
         self.waiting_keyframe = true;
         Ok(())
     }
@@ -890,14 +904,50 @@ pub fn gpu_decode_ceiling(
     })
 }
 
-/// 真解一段码流量出来的数：`calls` 是解出的帧数，判定用 [`ThreadWork::runs_off_cpu`]。
-pub type DecodeMeasure = rc_win32core::thread::ThreadWork;
+/// 整批解码提交完毕后等待 D3D11 GPU 命令队列排空的超时上限（防驱动挂死或 TDR 阻塞探测线程）。
+const DECODE_PROBE_GPU_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// 真解一段码流（`rc_encode_mf::encode_test_stream` 的产物），量调用线程的 CPU 时间与墙钟时间。
+/// 真解一段码流量出来的数：`calls` 是解出的帧数，`dxgi_frames` 是经 `IMFDXGIBuffer` 直接落入
+/// D3D11 显存纹理的帧数，综合判定用 [`DecodeMeasure::runs_off_cpu`]。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeMeasure {
+    /// 成功解出的帧数。
+    pub calls: u32,
+    /// 经 `IMFDXGIBuffer` 产出 D3D11 纹理的帧数（必须占绝大多数帧，排除系统内存软解）。
+    pub dxgi_frames: u32,
+    /// 含批末 GPU 排空等待的端到端墙钟时间合计。
+    pub wall: Duration,
+    /// 调用线程仅在 `decoder.decode()` 内消耗的 CPU 时间合计（不含探针自身 GPU 轮询开销）。
+    pub cpu: Duration,
+}
+
+impl DecodeMeasure {
+    /// 综合判断是否真走显卡硬解：
+    /// 1. 至少半数以上解出帧经 `IMFDXGIBuffer` 落入 D3D11 显存纹理（排除系统内存软解及偶发帧）；
+    /// 2. 结合批末单次 GPU Event Query 排空墙钟，调用线程解码 CPU 时间满足
+    ///    [`rc_win32core::thread::ThreadWork::runs_off_cpu`]（CPU 不到端到端墙钟一半，或总 CPU 低于 20 ms 节拍门槛）。
+    pub fn runs_off_cpu(&self) -> bool {
+        if self.calls == 0 || self.dxgi_frames.saturating_mul(2) < self.calls {
+            return false;
+        }
+        rc_win32core::thread::ThreadWork {
+            calls: self.calls,
+            wall: self.wall,
+            cpu: self.cpu,
+        }
+        .runs_off_cpu()
+    }
+}
+
+/// 真解一段标准测试码流，量调用线程的解码 CPU 时间与含批末单次 GPU 排空的端到端墙钟时间。
 ///
-/// 探测用的解码器限成单线程（支持这个设置的），解码的 CPU 开销就全落在调用线程上，量得准。
-/// 「显卡支持 + 解码器认 D3D11」证明不了解码真走了显卡——实测里 HEVC 扩展解码器就满足这两条、
-/// 却在 CPU 上解——所以解码档按这里量出来的算。
+/// 关键测量纪律：
+/// - 解码器限成单线程（支持该设置的），软件解码的 CPU 开销全落在调用线程上；
+/// - 仅统计 `decoder.decode()` 期间的线程 CPU 时间，绝不把探针自身等待 GPU 的轮询开销算作解码 CPU；
+/// - 仅在整批帧提交完毕后执行**一次** `End(D3D11_QUERY_EVENT)` + `Flush` + `wait_gpu_query`
+///   （配合作用域 `HighResTimerGuard::new(1)`），将定时器睡眠量化误差压至 ≤ 1 ms（杜绝逐帧 60× 睡眠注入假墙钟），
+///   同时真实覆盖同步 DXVA MFT 异步提交给显卡的整批硬解耗时；
+/// - GPU 等待超时或 TDR 立即 fail-closed 返回错误，绝不把超时墙钟误判为显卡硬解。
 pub fn measure_decode(
     codec: Codec,
     frame_size: Resolution,
@@ -905,8 +955,13 @@ pub fn measure_decode(
 ) -> Result<DecodeMeasure> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
         .map_err(Error::InvalidConfig)?;
+    // 局部高精度定时器守卫（析构自动归还）：将批末单次 GPU 排空等待的睡眠量化误差压至 ≤ 1 ms。
+    let _timer_guard = rc_win32core::HighResTimerGuard::new(1);
     // 整段解码期间持有 MFT 建立锁；守卫声明在最前面，最后才释放
     let _setup = rc_win32core::mf::lock_transform_setup();
+    let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+    let gpu_query = rc_d3d11::create_event_query(&shared.device()).map_err(Error::InvalidConfig)?;
+    let context = shared.context();
     let mut decoder = MfDecoder::new_locked(MfDecoderConfig {
         codec,
         frame_size,
@@ -914,6 +969,7 @@ pub fn measure_decode(
         ..MfDecoderConfig::default()
     })?;
     let mut measure = DecodeMeasure::default();
+    let batch_wall_started = Instant::now();
     for (data, keyframe) in stream {
         let kind = if *keyframe {
             FrameKind::Idr
@@ -921,50 +977,33 @@ pub fn measure_decode(
             FrameKind::P
         };
         let cpu_started = rc_win32core::thread_cpu_time();
-        let wall_started = Instant::now();
         let output = decoder.decode(data, kind, Timestamp(0))?;
-        // 解出一帧才算一次调用；没画面的那几次（解码器攒着没吐）不计入
+        // 在任何 GPU 同步前即结算解码调用 CPU 时间（含缓冲帧的 CPU 解析开销，不含 GPU 轮询开销）。
+        measure.cpu += rc_win32core::thread_cpu_time().saturating_sub(cpu_started);
         if matches!(output, DecodeOutput::Frame(_)) {
-            measure.add(
-                wall_started.elapsed(),
-                rc_win32core::thread_cpu_time().saturating_sub(cpu_started),
-            );
+            if decoder.last_output_dxgi {
+                measure.dxgi_frames += 1;
+            }
+            measure.calls += 1;
         }
     }
     if measure.calls == 0 {
         return Err(Error::InvalidConfig(format!("{codec:?}: 一帧都没解出来")));
     }
+    if measure.dxgi_frames > 0 {
+        // 整批提交完毕后做一次 GPU 完成栅栏等待，避免逐帧 60× 睡眠量化误差，同时覆盖异步 DXVA 真实执行期。
+        // SAFETY: `gpu_query` 属于同一 `SharedDevice`，先 `End` 再 `Flush` 提交 GPU 完成栅栏。
+        unsafe {
+            context.End(&gpu_query);
+            context.Flush();
+        }
+        rc_d3d11::wait_gpu_query(&context, &gpu_query, DECODE_PROBE_GPU_DRAIN_TIMEOUT)
+            .map_err(Error::InvalidConfig)?;
+    }
+    measure.wall = batch_wall_started.elapsed();
     Ok(measure)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn input_subtype_follows_the_codec() {
-        assert_eq!(input_subtype(Codec::H264), MFVideoFormat_H264);
-        assert_eq!(input_subtype(Codec::Hevc), MFVideoFormat_HEVC);
-        assert_eq!(input_subtype(Codec::Av1), MFVideoFormat_AV1);
-    }
-
-    /// 实机：三种 codec 的解码器各自能不能配起来（没有的 codec 允许失败，但不许 panic）。
-    /// `cargo test -p rc-decode-mf probe_all_codecs -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn probe_all_codecs() {
-        let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
-            .expect("COM");
-        let _ = SharedDevice::get().expect("D3D11");
-        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
-            match probe_decoder(codec) {
-                Ok(info) => eprintln!(
-                    "{codec:?}: {} ({})",
-                    info.mft,
-                    if info.hardware { "硬件" } else { "软件" }
-                ),
-                Err(err) => eprintln!("{codec:?}: 不可用（{err}）"),
-            }
-        }
-    }
-}
+#[path = "lib_tests.rs"]
+mod tests;

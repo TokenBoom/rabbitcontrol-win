@@ -15,6 +15,7 @@
 mod decoder_factory;
 pub mod media_caps;
 mod net_iface_win;
+pub(crate) mod probe_streams;
 mod window_mode;
 
 use std::any::Any;
@@ -326,6 +327,16 @@ impl PlatformMediaProvider for WinMediaProvider {
     /// 建连热路径会调：只读探测好的结果，探测没做完就当不支持（不在这里等探测）。
     fn supports_hevc(&self) -> bool {
         media_caps::supports_hevc()
+    }
+
+    /// 被控端热路径只读已探测的 HEVC 硬件编码能力（与本机解码能力解耦，O(1) 非阻塞）。
+    fn supports_hevc_encode(&self) -> bool {
+        media_caps::supports_hevc_encode()
+    }
+
+    /// 控制端热路径只读已探测的 HEVC 硬件解码能力（与本机编码能力解耦，O(1) 非阻塞）。
+    fn supports_hevc_decode(&self) -> bool {
+        media_caps::supports_hevc_decode()
     }
 
     /// 只有 core 的后台探测线程会调，在这里真建编码器 / 真编几帧是可以的。

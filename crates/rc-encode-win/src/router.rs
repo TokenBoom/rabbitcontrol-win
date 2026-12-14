@@ -1,10 +1,10 @@
 //! Windows 编码后端路由决策与能力缓存隔离代次。
 
-/// Windows 原生编码架构的能力缓存代次指纹。
+/// Windows 编解码能力探测缓存代次指纹。
 ///
-/// 当编码引擎从旧 MF 升级至原厂原生编码架构（或重大能力语义变更）时递增此标签，
-/// 防止老版本 `hardware-caps-cache.json` 污染新架构的能力协商。
-pub const WIN_ENCODER_CACHE_EPOCH: &str = "win-enc-v2";
+/// 当编码架构或解码 GPU 实测口径发生重大修复时递增此标签，
+/// 防止老版本 `hardware-caps-cache.json` / `hardware-caps-win-v2.json` 残留错误能力表污染协商。
+pub const WIN_ENCODER_CACHE_EPOCH: &str = "win-caps-v3";
 
 /// NVIDIA PCI Vendor ID。
 pub const VENDOR_NVIDIA: u32 = 0x10DE;

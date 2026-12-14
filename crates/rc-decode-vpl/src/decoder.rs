@@ -30,8 +30,8 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use crate::abi_dec::*;
 use crate::diag::{log_due, LogDue, VplCounters, VplTuning};
 use crate::error::{check, is_device_fatal_status, status_name, VplDecError};
-use crate::loader::{self, open_d3d11_session_for_codec, VplDecLib, VplSession};
-use crate::probe::{codec_to_mfx, probe_vpl, VplCaps};
+use crate::loader::{self, open_d3d11_session_for_adapter, VplDecLib, VplSession};
+use crate::probe::{codec_to_mfx, probe_vpl_on_adapter, VplCaps, VENDOR_INTEL};
 use crate::state_machine::{
     bitstream_bounds_ok, classify_sync_status, on_header_more_data, DecodeLoopState, StepDecision,
     SyncDecision, SYNC_TIMEOUT_MS,
@@ -102,8 +102,17 @@ impl VplDecoder {
         // 与 `is_available()` / `probe_vpl()` 共用同一套门禁。
         let lib = loader::lib().map_err(Error::from)?;
 
-        let luid = shared.adapter_info().luid;
-        let caps = probe_vpl(cfg.codec, luid).map_err(Error::from)?;
+        let adapter = shared.adapter_info();
+        if adapter.vendor_id != VENDOR_INTEL {
+            return Err(VplDecError::Unsupported(format!(
+                "oneVPL 仅支持 Intel 显卡（当前适配器 VendorID=0x{:04x}）",
+                adapter.vendor_id
+            ))
+            .into());
+        }
+        let luid = adapter.luid;
+        let device_id = adapter.device_id;
+        let caps = probe_vpl_on_adapter(cfg.codec, luid, device_id).map_err(Error::from)?;
         if !caps.supported {
             return Err(VplDecError::Unsupported(format!(
                 "oneVPL 不支持在 LUID 0x{luid:016x} 上硬解 {:?}",
@@ -120,7 +129,8 @@ impl VplDecoder {
         }
         let _ = cfg.max_resolution;
 
-        let session = open_d3d11_session_for_codec(luid, cfg.codec).map_err(Error::from)?;
+        let session = open_d3d11_session_for_adapter(luid, device_id, Some(cfg.codec))
+            .map_err(Error::from)?;
         // 必须在任何 DecodeHeader / Init 之前绑定 D3D11 设备句柄。
         // SAFETY: `session.session()` 有效；`shared.device()` 由本结构的 `TextureRing` 保活至会话关闭后，
         // 且 `SharedDevice` 已开启 `ID3D11Multithread::SetMultithreadProtected(true)`。

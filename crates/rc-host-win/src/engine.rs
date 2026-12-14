@@ -183,6 +183,8 @@ pub struct Engine {
     net_debounce: rc_appcore::net_debounce::NetworkDebounce,
     /// 系统网络接口 / 路由变化监听器（活着就行，事件经标志位进来）。
     net_monitor: Option<rc_win32core::net_monitor::NetworkChangeMonitor>,
+    /// 后台硬件编解码能力探测是否已在首次接管时触发过（每进程最多触发一次，避免与主界面让位期间竞态或反复拉起探测线程）。
+    hw_caps_probe_triggered: bool,
 }
 
 impl Engine {
@@ -269,6 +271,7 @@ impl Engine {
             net_changed: Arc::new(AtomicBool::new(false)),
             net_debounce: rc_appcore::net_debounce::NetworkDebounce::new(),
             net_monitor: None,
+            hw_caps_probe_triggered: false,
         })
     }
 
@@ -369,6 +372,13 @@ impl Engine {
         self.runtime
             .set_lan_local_device_id(self.manager.server_config().cached_device_id);
         self.state = RunState::Active;
+        // 首次正式接管为后台被控端时异步预探测硬件编解码能力（对齐 rc-ui 与 macOS rc-host-agent）：
+        // 1) 让位给主界面期间不触发，避免与主界面同时拉起两个 rc-cli probe-caps 子进程争抢 GPU 与写盘；
+        // 2) 在首个远控会话到来前的空闲期完成探测并预热内存缓存，避免建连竞态及推流并发压低测速。
+        if !self.hw_caps_probe_triggered {
+            self.hw_caps_probe_triggered = true;
+            let _ = rc_client_core::codec_selector::trigger_default_hardware_caps_probe();
+        }
         diag_log!(
             "已接管：信令已启动，被控服务{}",
             if self.host_enabled {

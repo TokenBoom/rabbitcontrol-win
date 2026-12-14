@@ -34,15 +34,100 @@ pub const fn codec_to_mfx(codec: Codec) -> u32 {
     }
 }
 
+/// Intel PCI Vendor ID（oneVPL 硬件实现校验与回退匹配用）。
+pub const VENDOR_INTEL: u32 = 0x8086;
+
 /// `mfxExtendedDeviceId::DeviceLUID`（Windows `LUID` 小端：`LowPart` + `HighPart`）打包为与
 /// `rc_d3d11::AdapterInfo::luid` 同口径的 `(HighPart << 32) | LowPart`。
 pub const fn luid_from_bytes(bytes: [u8; 8]) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+/// 解析 `mfxDeviceDescription::DeviceID`（如 `"4688/0"`、`"4688"`、`"0x4688"`）中的十六进制 PCI Device ID。
+pub fn parse_device_id_hex(raw: &[u8]) -> Option<u32> {
+    let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let text = std::str::from_utf8(&raw[..nul]).ok()?.trim();
+    let head = text.split('/').next()?.trim();
+    let hex = head
+        .strip_prefix("0x")
+        .or_else(|| head.strip_prefix("0X"))
+        .unwrap_or(head);
+    if hex.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok().filter(|&v| v != 0)
+}
+
+/// 适配器匹配结果分级：
+/// - `ExactLuid`：驱动返回 `LUIDValid != 0` 且 `DeviceLUID` 与目标 `adapter_luid` 逐字节一致（最高优先级）；
+/// - `IntelFallback`：驱动未提供有效 LUID（`DEVICE_ID_EXTENDED` 缺失或 `LUIDValid == 0`），
+///   但确认为 Intel 硬件实现（`VendorID == 0x8086`）且 PCI Device ID 兼容；
+/// - `Reject`：`adapter_luid == 0`、非 Intel 实现、Device ID 不匹配，或驱动明确给出了**另一个**有效 LUID。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdapterMatch {
+    /// 精确匹配目标适配器 LUID。
+    ExactLuid,
+    /// 驱动缺失有效 LUID 元数据时的 Intel 硬件实现回退（上层仍会经 `MFXVideoCORE_SetHandle` 强绑目标 D3D11 设备）。
+    IntelFallback,
+    /// 明确拒绝（LUID 指向他卡 / 非 Intel / Device ID 不匹配 / `adapter_luid == 0`）。
+    Reject,
+}
+
 /// 设备描述是否属于目标 LUID：必须 `LUIDValid != 0` 且 LUID 逐字节一致（`luid == 0` 恒不匹配）。
 pub fn device_matches_luid(dev: &mfxExtendedDeviceId, luid: u64) -> bool {
     luid != 0 && dev.LUIDValid != 0 && luid_from_bytes(dev.DeviceLUID) == luid
+}
+
+/// 综合评估一条硬件 D3D11 oneVPL 实现是否匹配目标适配器 `(adapter_luid, adapter_device_id)`。
+///
+/// 纪律：
+/// - `adapter_luid == 0` 恒返回 [`AdapterMatch::Reject`]；
+/// - 若 `ext` 返回了 `LUIDValid != 0`：与目标 LUID 一致则 [`AdapterMatch::ExactLuid`]，否则立即 [`AdapterMatch::Reject`]
+///   （绝不误落到另一张有效 LUID 的显卡）；
+/// - 仅当 `ext` 不可用或 `LUIDValid == 0`、且调用方提供了非零 `adapter_device_id` 时，
+///   才对严格 Intel 硬件实现（任一非零 vendor 均为 `0x8086` 且至少一方声明 `0x8086`）允许 [`AdapterMatch::IntelFallback`]：
+///   若实现报告了非零 PCI Device ID，则必须与 `adapter_device_id` 一致。
+pub fn classify_adapter_match(
+    head_vendor_id: u32,
+    head_device_id_str: &[u8],
+    ext: Option<&mfxExtendedDeviceId>,
+    adapter_luid: u64,
+    adapter_device_id: u32,
+) -> AdapterMatch {
+    if adapter_luid == 0 {
+        return AdapterMatch::Reject;
+    }
+    if let Some(dev) = ext {
+        if dev.LUIDValid != 0 {
+            return if luid_from_bytes(dev.DeviceLUID) == adapter_luid {
+                AdapterMatch::ExactLuid
+            } else {
+                AdapterMatch::Reject
+            };
+        }
+    }
+    // 未知目标 PCI Device ID（旧 `(luid)` 单参入口）时禁止回退，避免混合显卡上把非 Intel 或不存在的 LUID 误配到 Intel 实现。
+    if adapter_device_id == 0 {
+        return AdapterMatch::Reject;
+    }
+    let head_vendor = (head_vendor_id != 0).then_some(head_vendor_id);
+    let ext_vendor = ext.map(|d| u32::from(d.VendorID)).filter(|&v| v != 0);
+    if head_vendor.is_some_and(|v| v != VENDOR_INTEL)
+        || ext_vendor.is_some_and(|v| v != VENDOR_INTEL)
+        || (head_vendor != Some(VENDOR_INTEL) && ext_vendor != Some(VENDOR_INTEL))
+    {
+        return AdapterMatch::Reject;
+    }
+    let reported_did = ext
+        .map(|d| u32::from(d.DeviceID))
+        .filter(|&v| v != 0)
+        .or_else(|| parse_device_id_hex(head_device_id_str));
+    if let Some(did) = reported_did {
+        if did != adapter_device_id {
+            return AdapterMatch::Reject;
+        }
+    }
+    AdapterMatch::IntelFallback
 }
 
 /// 实现描述是否为硬件 + D3D11 加速（拒绝软件实现、其它加速模式及主版本号 < 1 的未知描述）。
@@ -137,13 +222,22 @@ pub unsafe fn caps_from_impl_desc(desc: *const mfxImplDescriptionHead, codec_id:
 /// - 适配器不存在 / LUID 不一致 / 无硬件 D3D11 实现 → `Err(Unsupported)`，**不会**回落到软件实现；
 /// - 适配器存在但不支持该编码 → `Ok(VplCaps { supported: false, .. })`。
 pub fn probe_vpl(codec: Codec, luid: u64) -> Result<VplCaps, VplDecError> {
+    probe_vpl_on_adapter(codec, luid, 0)
+}
+
+/// 同 [`probe_vpl`]，额外携带适配器 PCI `device_id`（用于驱动缺失 `LUIDValid` 元数据时的精确匹配校验）。
+pub fn probe_vpl_on_adapter(
+    codec: Codec,
+    luid: u64,
+    adapter_device_id: u32,
+) -> Result<VplCaps, VplDecError> {
     #[cfg(target_os = "windows")]
     {
-        probe_windows(codec, luid)
+        probe_windows(codec, luid, adapter_device_id)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (codec, luid);
+        let _ = (codec, luid, adapter_device_id);
         Err(VplDecError::Unsupported(
             "非 Windows 平台无 oneVPL 解码".into(),
         ))
@@ -151,14 +245,14 @@ pub fn probe_vpl(codec: Codec, luid: u64) -> Result<VplCaps, VplDecError> {
 }
 
 #[cfg(target_os = "windows")]
-fn probe_windows(codec: Codec, luid: u64) -> Result<VplCaps, VplDecError> {
+fn probe_windows(codec: Codec, luid: u64, adapter_device_id: u32) -> Result<VplCaps, VplDecError> {
     use crate::error::check;
-    use crate::loader::{lib, open_d3d11_session_for_codec, ImplDescGuard};
+    use crate::loader::{lib, open_d3d11_session_for_adapter, ImplDescGuard};
 
     let codec_id = codec_to_mfx(codec);
     // 会话（含 loader）在本函数内创建并由 RAII 守卫在所有路径（含 `?` 提前返回）释放。
     // 按目标 codec 择优，与解码器构造路径选中的实现完全一致。
-    let sess = open_d3d11_session_for_codec(luid, codec)?;
+    let sess = open_d3d11_session_for_adapter(luid, adapter_device_id, Some(codec))?;
     let l = lib()?;
 
     let desc = ImplDescGuard::acquire(&sess, MFX_IMPLCAPS_IMPLDESCSTRUCTURE)?;

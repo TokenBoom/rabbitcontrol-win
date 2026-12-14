@@ -211,3 +211,133 @@ fn codec_mapping() {
     assert_eq!(codec_to_mfx(Codec::Hevc), MFX_CODEC_HEVC);
     assert_eq!(codec_to_mfx(Codec::Av1), MFX_CODEC_AV1);
 }
+
+#[test]
+fn parse_device_id_hex_handles_intel_formats() {
+    assert_eq!(parse_device_id_hex(b"4688/0\0"), Some(0x4688));
+    assert_eq!(parse_device_id_hex(b"4688\0"), Some(0x4688));
+    assert_eq!(parse_device_id_hex(b"0x4688/1\0"), Some(0x4688));
+    assert_eq!(parse_device_id_hex(b"0000/0\0"), None);
+    assert_eq!(parse_device_id_hex(b"\0"), None);
+    assert_eq!(parse_device_id_hex(b"not-hex\0"), None);
+}
+
+#[test]
+fn classify_adapter_match_prefers_exact_luid_rejects_other_valid_luid_and_allows_intel_fallback() {
+    let target_luid = 0x0000_0000_0001_ac7f;
+    let other_luid = 0x0000_0000_0002_beef;
+
+    // 1) luid == 0 恒拒绝
+    assert_eq!(
+        classify_adapter_match(VENDOR_INTEL, b"4688/0\0", None, 0, 0x4688),
+        AdapterMatch::Reject
+    );
+
+    // 2) LUIDValid != 0 且匹配 → ExactLuid
+    let exact = ext_dev(target_luid, 1);
+    assert_eq!(
+        classify_adapter_match(VENDOR_INTEL, b"4688/0\0", Some(&exact), target_luid, 0x4688),
+        AdapterMatch::ExactLuid
+    );
+
+    // 3) LUIDValid != 0 但指向另一张卡 → 明确 Reject（绝不因 VendorID/DeviceID 误回退）
+    let mut wrong_valid = ext_dev(other_luid, 1);
+    wrong_valid.VendorID = VENDOR_INTEL as u16;
+    wrong_valid.DeviceID = 0x4688;
+    assert_eq!(
+        classify_adapter_match(
+            VENDOR_INTEL,
+            b"4688/0\0",
+            Some(&wrong_valid),
+            target_luid,
+            0x4688
+        ),
+        AdapterMatch::Reject
+    );
+
+    // 4) LUIDValid == 0 且 Intel + DeviceID 一致 → IntelFallback
+    let mut no_luid = ext_dev(0, 0);
+    no_luid.VendorID = VENDOR_INTEL as u16;
+    no_luid.DeviceID = 0x4688;
+    assert_eq!(
+        classify_adapter_match(
+            VENDOR_INTEL,
+            b"4688/0\0",
+            Some(&no_luid),
+            target_luid,
+            0x4688
+        ),
+        AdapterMatch::IntelFallback
+    );
+
+    // 5) LUIDValid == 0 但 DeviceID 不匹配（多张 Intel 核显/独显）→ Reject
+    no_luid.DeviceID = 0x56A0;
+    assert_eq!(
+        classify_adapter_match(
+            VENDOR_INTEL,
+            b"56a0/0\0",
+            Some(&no_luid),
+            target_luid,
+            0x4688
+        ),
+        AdapterMatch::Reject
+    );
+
+    // 6) DEVICE_ID_EXTENDED 不可用（None）但 head 报 Intel + 匹配 DeviceID → IntelFallback
+    assert_eq!(
+        classify_adapter_match(VENDOR_INTEL, b"4688/0\0", None, target_luid, 0x4688),
+        AdapterMatch::IntelFallback
+    );
+
+    // 7) 非 Intel 厂商 → Reject
+    assert_eq!(
+        classify_adapter_match(0x10DE, b"249c/0\0", None, target_luid, 0x249c),
+        AdapterMatch::Reject
+    );
+
+    // 8) 双 vendor 字段冲突（head=Intel 但 ext=NVIDIA）→ Reject
+    let mut conflict = ext_dev(0, 0);
+    conflict.VendorID = 0x10DE;
+    conflict.DeviceID = 0x4688;
+    assert_eq!(
+        classify_adapter_match(
+            VENDOR_INTEL,
+            b"4688/0\0",
+            Some(&conflict),
+            target_luid,
+            0x4688
+        ),
+        AdapterMatch::Reject
+    );
+
+    // 9) 双 vendor 均为空（0 / None）→ Reject
+    assert_eq!(
+        classify_adapter_match(0, b"4688/0\0", None, target_luid, 0x4688),
+        AdapterMatch::Reject
+    );
+
+    // 10) ext.DeviceID == 0 时回退解析 head.Dev.DeviceID，不匹配 → Reject
+    let mut zero_ext_did = ext_dev(0, 0);
+    zero_ext_did.VendorID = VENDOR_INTEL as u16;
+    zero_ext_did.DeviceID = 0;
+    assert_eq!(
+        classify_adapter_match(
+            VENDOR_INTEL,
+            b"56a0/0\0",
+            Some(&zero_ext_did),
+            target_luid,
+            0x4688
+        ),
+        AdapterMatch::Reject
+    );
+
+    // 11) adapter_device_id == 0（旧单参 LUID 入口）禁止进入 IntelFallback → Reject（仍允许 ExactLuid）
+    assert_eq!(
+        classify_adapter_match(VENDOR_INTEL, b"4688/0\0", None, target_luid, 0),
+        AdapterMatch::Reject
+    );
+    assert_eq!(
+        classify_adapter_match(VENDOR_INTEL, b"4688/0\0", Some(&exact), target_luid, 0),
+        AdapterMatch::ExactLuid
+    );
+}

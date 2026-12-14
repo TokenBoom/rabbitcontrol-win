@@ -22,7 +22,8 @@ use windows::Win32::System::LibraryLoader::{
 use crate::abi_dec::*;
 use crate::error::{check, status_name, VplDecError};
 use crate::probe::{
-    caps_from_impl_desc, codec_to_mfx, device_matches_luid, impl_is_hw_d3d11, select_impl_index,
+    caps_from_impl_desc, classify_adapter_match, codec_to_mfx, impl_is_hw_d3d11, luid_from_bytes,
+    select_impl_index, AdapterMatch,
 };
 
 /// 候选 DLL 列表（名称沿用编码侧顺序）。
@@ -327,7 +328,7 @@ fn set_filter_u32(
 ///
 /// 如需在同 LUID 多实现场景下按目标编码择优，请用 [`open_d3d11_session_for_codec`]。
 pub fn open_d3d11_session(adapter_luid: u64) -> Result<VplSession, VplDecError> {
-    open_d3d11_session_impl(adapter_luid, None)
+    open_d3d11_session_impl(adapter_luid, 0, None)
 }
 
 /// 在 `adapter_luid` 所指适配器上创建 oneVPL **硬件 D3D11** 会话，并优先选择
@@ -338,20 +339,30 @@ pub fn open_d3d11_session(adapter_luid: u64) -> Result<VplSession, VplDecError> 
 /// 2. 逐个 `MFXEnumImplementations`：
 ///    - 先查 `MFX_IMPLCAPS_IMPLDESCSTRUCTURE`：仅此调用返回 `MFX_ERR_NOT_FOUND` 表示下标越界并终止枚举；
 ///      校验 `Version.Major >= 1`、`Impl == HARDWARE` 且 `AccelerationMode == VIA_D3D11`；
-///    - 再查 `MFX_IMPLCAPS_DEVICE_ID_EXTENDED`：该调用返回 `MFX_ERR_NOT_FOUND` 等错误仅跳过当前项（不中断枚举）；
-///      核对 `LUIDValid` 与 `DeviceLUID`；
+///    - 再查 `MFX_IMPLCAPS_DEVICE_ID_EXTENDED`：按 [`classify_adapter_match`] 分级，优先精确 LUID 匹配；
+///      当旧版 `libvpl.dll` 未填充 `LUIDValid` 或不支持扩展设备 ID 且调用方提供了非零 `adapter_device_id` 时，
+///      仅允许严格匹配 Intel `VendorID` 与 `DeviceID` 的硬件候选进入回退池再按 `select_impl_index` 择优；
+///      若驱动明确返回了另一张卡的有效 LUID 则直接拒绝。
 /// 3. 按 `select_impl_index` 择优后调用 `MFXCreateSession`。无匹配 → `Unsupported`，**不回落到软件实现、不回落到 `MFXInitEx`**。
-///
-/// 不使用 `DeviceLUID` 过滤属性，而是枚举后自行核对：权威头文件未规定该过滤属性名，核对结果才可信。
 pub fn open_d3d11_session_for_codec(
     adapter_luid: u64,
     codec: Codec,
 ) -> Result<VplSession, VplDecError> {
-    open_d3d11_session_impl(adapter_luid, Some(codec_to_mfx(codec)))
+    open_d3d11_session_impl(adapter_luid, 0, Some(codec_to_mfx(codec)))
+}
+
+/// 同 [`open_d3d11_session_for_codec`]，额外传入 PCI `adapter_device_id` 以收紧无 `LUIDValid` 驱动上的回退校验。
+pub fn open_d3d11_session_for_adapter(
+    adapter_luid: u64,
+    adapter_device_id: u32,
+    codec: Option<Codec>,
+) -> Result<VplSession, VplDecError> {
+    open_d3d11_session_impl(adapter_luid, adapter_device_id, codec.map(codec_to_mfx))
 }
 
 fn open_d3d11_session_impl(
     adapter_luid: u64,
+    adapter_device_id: u32,
     preferred_codec_id: Option<u32>,
 ) -> Result<VplSession, VplDecError> {
     if adapter_luid == 0 {
@@ -380,7 +391,8 @@ fn open_d3d11_session_impl(
         MFX_ACCEL_MODE_VIA_D3D11,
     )?;
 
-    let mut candidates: Vec<(u32, bool)> = Vec::new();
+    let mut exact_candidates: Vec<(u32, bool)> = Vec::new();
+    let mut fallback_candidates: Vec<(u32, bool)> = Vec::new();
     for i in 0..MAX_IMPLS {
         // 先枚举 IMPLDESCSTRUCTURE：仅此处的 MFX_ERR_NOT_FOUND 表示下标超界。
         let desc =
@@ -401,6 +413,8 @@ fn open_d3d11_session_impl(
             tracing::debug!(index = i, "跳过非硬件+D3D11 或版本不合规的 oneVPL 实现");
             continue;
         }
+        let head_vendor_id = head.VendorID;
+        let head_device_id = head.Dev.DeviceID;
         let covers_codec = match preferred_codec_id {
             // SAFETY: `desc` 存活期内 `head` 及其内部指针均有效。
             Some(cid) => unsafe { caps_from_impl_desc(head, cid) }.supported,
@@ -408,34 +422,83 @@ fn open_d3d11_session_impl(
         };
         drop(desc);
 
-        // 再查 DEVICE_ID_EXTENDED：单项缺扩展设备 ID 时 `MFX_ERR_NOT_FOUND` 仅跳过本项，不终止枚举。
-        let ext =
-            match ImplDescGuard::acquire_from_loader(&guard, i, MFX_IMPLCAPS_DEVICE_ID_EXTENDED) {
-                Ok(g) => g,
-                Err(e) => {
-                    tracing::debug!(index = i, "枚举 oneVPL 扩展设备 ID 失败，跳过本项：{e}");
-                    continue;
-                }
-            };
-        // SAFETY: `ext` 是 `DEVICE_ID_EXTENDED` 返回的 `mfxExtendedDeviceId`，守卫存活期内有效。
-        let dev = unsafe { &*(ext.as_ptr() as *const mfxExtendedDeviceId) };
-        let matched = device_matches_luid(dev, adapter_luid);
-        drop(ext);
-        if !matched {
-            continue;
-        }
+        // 再查 DEVICE_ID_EXTENDED：按精确 LUID / Intel 回退 / 拒绝三级判定。
+        let ext_guard =
+            ImplDescGuard::acquire_from_loader(&guard, i, MFX_IMPLCAPS_DEVICE_ID_EXTENDED);
+        let match_tier = match &ext_guard {
+            Ok(ext) => {
+                // SAFETY: `ext` 是 `DEVICE_ID_EXTENDED` 返回的 `mfxExtendedDeviceId`，守卫存活期内有效。
+                let dev = unsafe { &*(ext.as_ptr() as *const mfxExtendedDeviceId) };
+                let tier = classify_adapter_match(
+                    head_vendor_id,
+                    &head_device_id,
+                    Some(dev),
+                    adapter_luid,
+                    adapter_device_id,
+                );
+                tracing::debug!(
+                    index = i,
+                    head_vendor = format_args!("0x{head_vendor_id:04x}"),
+                    ext_vendor = format_args!("0x{:04x}", dev.VendorID),
+                    ext_device = format_args!("0x{:04x}", dev.DeviceID),
+                    luid_valid = dev.LUIDValid,
+                    dev_luid = format_args!("0x{:016x}", luid_from_bytes(dev.DeviceLUID)),
+                    target_luid = format_args!("0x{adapter_luid:016x}"),
+                    covers_codec,
+                    ?tier,
+                    "oneVPL 解码实现适配器核对"
+                );
+                tier
+            }
+            Err(e) => {
+                let tier = classify_adapter_match(
+                    head_vendor_id,
+                    &head_device_id,
+                    None,
+                    adapter_luid,
+                    adapter_device_id,
+                );
+                tracing::debug!(
+                    index = i,
+                    head_vendor = format_args!("0x{head_vendor_id:04x}"),
+                    covers_codec,
+                    ?tier,
+                    "枚举 oneVPL 扩展设备 ID 失败（{e}），按 Vendor/DeviceID 判定"
+                );
+                tier
+            }
+        };
+        drop(ext_guard);
 
-        candidates.push((i, covers_codec));
-        if covers_codec {
-            break;
+        match match_tier {
+            AdapterMatch::ExactLuid => {
+                exact_candidates.push((i, covers_codec));
+                if covers_codec {
+                    break;
+                }
+            }
+            AdapterMatch::IntelFallback => {
+                fallback_candidates.push((i, covers_codec));
+            }
+            AdapterMatch::Reject => {}
         }
     }
 
-    let Some(chosen) = select_impl_index(&candidates) else {
+    let chosen =
+        select_impl_index(&exact_candidates).or_else(|| select_impl_index(&fallback_candidates));
+    let Some(chosen) = chosen else {
         return Err(VplDecError::Unsupported(format!(
             "未找到 LUID 0x{adapter_luid:016x} 上的 oneVPL 硬件 D3D11 实现"
         )));
     };
+    if exact_candidates.is_empty() {
+        tracing::info!(
+            impl_index = chosen,
+            target_luid = format_args!("0x{adapter_luid:016x}"),
+            target_device = format_args!("0x{adapter_device_id:04x}"),
+            "oneVPL 运行时未提供有效 LUID，回退选用 Intel 硬件 D3D11 实现（后续由 SetHandle 强绑目标设备）"
+        );
+    }
 
     let mut session: mfxSession = std::ptr::null_mut();
     // SAFETY: `loader` 有效；`session` 为有效输出槽；`chosen` 为刚核对过的实现下标。

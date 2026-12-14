@@ -1,4 +1,4 @@
-//! probe-caps：跑一次真编解码探测并把结果写进磁盘缓存（hardware-caps-cache.json）。
+//! probe-caps：跑一次真编解码探测并把结果写进磁盘缓存（`hardware-caps-win-v3.json` 与 `hardware-caps-cache.json`）。
 //!
 //! 主界面在缓存缺失时以子进程方式调用本命令：真探测要在显卡驱动 / MFT 里
 //! 跑 3-6 秒并留下几百 MB 的驻留堆，放进子进程跑完即退，主进程只读缓存、
@@ -17,7 +17,7 @@ pub(crate) fn run() -> ExitCode {
         caps.encode.len(),
         caps.decode.len(),
         if saved {
-            "已写入 hardware-caps-win-v2.json"
+            "已写入 hardware-caps-win-v3.json"
         } else {
             "已跳过写缓存（非 Auto 编码覆盖或写盘失败）"
         }

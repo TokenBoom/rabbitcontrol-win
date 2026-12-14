@@ -31,6 +31,7 @@ use rc_client_core::codec_selector::{
     default_hardware_caps_cache_path, load_hardware_caps_cache, save_hardware_caps_cache,
     HardwareCapsCacheEntry, HardwareCapsCacheKey,
 };
+use rc_client_core::config_paths::{acquire_file_lock, FileLockGuard};
 use rc_encode::Encoder;
 use rc_encode_amf::{probe_amf, AmfEncoder};
 use rc_encode_nvenc::{probe_nvenc, NvencEncoder};
@@ -57,23 +58,50 @@ pub struct MediaCaps {
 
 static CAPS: OnceLock<MediaCaps> = OnceLock::new();
 
-/// 升级迁移一次性清理：当 `hardware-caps-win-v2.json` 尚不存在时删除旧版 `hardware-caps-cache.json`，
-/// 确保在 `rc-client-core` 首次读取默认缓存前即失效老 MF 能力表（由 `register_all()` 最早阶段调用）。
+/// 跨进程缓存文件 I/O 短锁等待上限（毫秒级原子读写/迁移清旧，不阻塞主线程）。
+const CACHE_IO_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// 跨进程 GPU 探测长锁等待上限（严格短于 Core `HARDWARE_CAPS_PROBE_LEASE_TIMEOUT = 20s`）。
+const PROBE_CROSS_PROC_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(14);
+
+/// 获取跨进程缓存文件 I/O 短锁（内层锁；严格锁序：`probe.lock` → `io.lock`，绝不反向）。
+fn acquire_cache_io_lock() -> Option<FileLockGuard> {
+    let marker = win_caps_cache_path().with_file_name("hardware-caps-win-v3.io");
+    acquire_file_lock(&marker, CACHE_IO_LOCK_TIMEOUT)
+}
+
+/// 获取跨进程硬件探测互斥锁（外层锁；仅在后台探测线程缓存未命中慢路径获取，绝不由子进程或 `register_all` 获取）。
+fn acquire_probe_cross_proc_lock() -> Option<FileLockGuard> {
+    let marker = win_caps_cache_path().with_file_name("hardware-caps-win-v3.probe");
+    acquire_file_lock(&marker, PROBE_CROSS_PROC_LOCK_TIMEOUT)
+}
+
+/// 升级迁移一次性清理：当 `hardware-caps-win-v3.json` 尚不存在时删除旧版 `hardware-caps-win-v2.json`
+/// 与 `hardware-caps-cache.json`，确保在 `rc-client-core` 首次读取默认缓存前即失效陈旧能力表
+/// （由 `register_all()` 最早阶段调用）。
+///
+/// 全程持有短周期 `io.lock`，彻底消除多进程并发启动时误删刚落盘新缓存的 TOCTOU 竞态；
+/// 若未拿到 `io.lock`，保守跳过清理以防误删。
 pub(crate) fn invalidate_legacy_cache_if_migrating() {
-    if crate::active_encoder_backend_choice() == EncoderBackendChoice::Auto
-        && load_hardware_caps_cache(&win_caps_cache_path(), &win_caps_cache_key()).is_none()
-    {
-        let _ = std::fs::remove_file(default_hardware_caps_cache_path());
+    if crate::active_encoder_backend_choice() != EncoderBackendChoice::Auto {
+        return;
+    }
+    let Some(_io_guard) = acquire_cache_io_lock() else {
+        return;
+    };
+    if load_hardware_caps_cache(&win_caps_cache_path(), &win_caps_cache_key()).is_none() {
+        let core_path = default_hardware_caps_cache_path();
+        let _ = std::fs::remove_file(core_path.with_file_name("hardware-caps-win-v2.json"));
+        let _ = std::fs::remove_file(core_path);
     }
 }
 
-/// Windows 原生编码架构（`win-enc-v2`）独立磁盘缓存路径。
+/// Windows 硬件编解码能力探测（`win-caps-v3`）独立磁盘缓存路径。
 ///
 /// 刻意与 `rc-client-core` 自身读写的 `hardware-caps-cache.json` 隔离，
-/// 避免双方缓存键不一致引起反复覆盖抖动；首次从老版本迁移且 `win-enc-v2` 缓存缺失时，
-/// 同步清理旧 `hardware-caps-cache.json`，确保 `rc-client-core` 不会命中过期 MF 能力表。
+/// 避免双方缓存键不一致引起反复覆盖抖动；首次从老版本迁移且 `win-caps-v3` 缓存缺失时，
+/// 同步清理旧 `hardware-caps-win-v2.json` 与 `hardware-caps-cache.json`，确保不会命中过期能力表。
 fn win_caps_cache_path() -> std::path::PathBuf {
-    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v2.json")
+    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v3.json")
 }
 
 /// 构造带 Windows 原生编码架构代次指纹与主显示适配器标识的能力缓存键。
@@ -92,7 +120,7 @@ fn win_caps_cache_key() -> HardwareCapsCacheKey {
     key
 }
 
-/// 从 Windows 原生能力磁盘缓存（`hardware-caps-win-v2.json`）读出能力表：命中说明之前的
+/// 从 Windows 原生能力磁盘缓存（`hardware-caps-win-v3.json`）读出能力表：命中说明之前的
 /// 探测（本进程兜底或探测子进程）已经完成，直接复用——主进程不再加载媒体栈
 /// （显卡驱动用户态堆与 MFT 是待机内存的大头）。
 ///
@@ -102,21 +130,22 @@ fn load_caps_from_core_cache() -> Option<MediaCaps> {
     if crate::active_encoder_backend_choice() != EncoderBackendChoice::Auto {
         return None;
     }
+    let _io_guard = acquire_cache_io_lock();
     let path = win_caps_cache_path();
     let entry: HardwareCapsCacheEntry = load_hardware_caps_cache(&path, &win_caps_cache_key())?;
     Some(MediaCaps {
         encode: entry.encode_caps,
         decode: entry.decode_caps,
         notes: vec![format!(
-            "来自磁盘缓存（hardware-caps-win-v2.json · {WIN_ENCODER_CACHE_EPOCH}）"
+            "来自磁盘缓存（hardware-caps-win-v3.json · {WIN_ENCODER_CACHE_EPOCH}）"
         )],
     })
 }
 
 /// 把探测结果写进磁盘缓存（供下次启动直接读、免探测）；返回是否实际写入。
 ///
-/// 同步刷新 `hardware-caps-win-v2.json` 与 `rc-client-core` 的默认缓存文件，
-/// 保证两层缓存版本一致、不发生互相覆盖抖动。
+/// 同步刷新 `hardware-caps-win-v3.json` 与 `rc-client-core` 的默认缓存文件，
+/// 在 `io.lock` 保护下成对落盘，消除多进程并发 `rename` 冲突与迁移清理 TOCTOU。
 pub fn save_caps_to_core_cache(caps: &MediaCaps) -> bool {
     if crate::active_encoder_backend_choice() != EncoderBackendChoice::Auto {
         return false;
@@ -133,6 +162,7 @@ pub fn save_caps_to_core_cache(caps: &MediaCaps) -> bool {
         caps.decode.clone(),
         rc_pipeline::platform_refinement_capability(),
     );
+    let _io_guard = acquire_cache_io_lock();
     let ok_win = save_hardware_caps_cache(&win_caps_cache_path(), &win_entry).is_ok();
     let _ = save_hardware_caps_cache(&default_hardware_caps_cache_path(), &core_entry);
     ok_win
@@ -220,10 +250,6 @@ const SOFTWARE_MAX: Resolution = Resolution::new(1920, 1080);
 const DECODE_HW_PIXEL_RATE: [u64; 3] = [280_000_000, 750_000_000, 400_000_000];
 /// 软件解码档的保守吞吐上限（px/s，约 1080p30）。
 const DECODE_SW_PIXEL_RATE: u64 = 62_000_000;
-/// 实测解码用的码流规格：720p、60 帧。帧数要够多——线程的 CPU 时间按系统时钟节拍记账
-/// （十几毫秒一跳），解得太少，显卡解码和软件解码在数字上分不开。
-const DECODE_PROBE_SIZE: Resolution = Resolution::new(1280, 720);
-const DECODE_PROBE_FRAMES: u8 = 60;
 
 fn codec_index(codec: rc_encode::Codec) -> usize {
     match codec {
@@ -258,11 +284,22 @@ pub fn probed_or_probe() -> &'static MediaCaps {
         // 命中磁盘缓存就复用：主进程不加载媒体栈（显卡驱动与 MFT 是待机内存的
         // 大头），真探测挪到探测子进程（rc-cli probe-caps）里跑完即退。
         load_caps_from_core_cache().unwrap_or_else(|| {
-            // 首次从旧 MF 升级至 win-enc-v2 且新缓存不存在时，清除陈旧的 core 默认缓存防止命中旧表。
+            let is_auto = crate::active_encoder_backend_choice() == EncoderBackendChoice::Auto;
+            // 慢路径获取跨进程探测外层锁（rc-ui 与 rc-host-agent 并发冷启时串行化 GPU 探测），
+            // 持锁后执行 Double-Checked Locking：若兄弟进程已写盘则直接复用，避免双 rc-cli 抢 GPU。
+            let _probe_guard = if is_auto {
+                acquire_probe_cross_proc_lock()
+            } else {
+                None
+            };
+            if is_auto {
+                if let Some(caps) = load_caps_from_core_cache() {
+                    return caps;
+                }
+            }
+            // 首次从旧版本升级至 win-caps-v3 且新缓存不存在时，清除陈旧缓存防止命中旧表。
             invalidate_legacy_cache_if_migrating();
-            if crate::active_encoder_backend_choice() == EncoderBackendChoice::Auto
-                && spawn_probe_child_and_wait()
-            {
+            if is_auto && spawn_probe_child_and_wait() {
                 if let Some(caps) = load_caps_from_core_cache() {
                     return caps;
                 }
@@ -275,28 +312,42 @@ pub fn probed_or_probe() -> &'static MediaCaps {
     })
 }
 
-/// 本机的 HEVC 硬件路径是不是两头都通：**编码和解码都有硬件档**才算。
+/// 本机作为**被控端**是否具备 HEVC 硬件编码能力（只读已探测快照，不阻塞）。
+pub fn supports_hevc_encode() -> bool {
+    probed().is_some_and(has_hardware_hevc_encode)
+}
+
+/// 本机作为**控制端**是否具备 HEVC 硬件解码能力（只读已探测快照，不阻塞）。
+pub fn supports_hevc_decode() -> bool {
+    probed().is_some_and(has_hardware_hevc_decode)
+}
+
+/// 兼容旧对称接口：编码和解码**两头都具备 HEVC 硬件档**才返回 `true`（只读已探测快照，不阻塞）。
 ///
-/// core 只有这一个布尔值，却在两种角色里含义不同：被控端拿它当「能不能按请求出 HEVC」
-/// （响应 `SetCodec` / `SetStream` 里的 hevc、给菜单加 HiDPI 预设），控制端拿它当「能不能收
-/// HEVC」（参与 `client_supports_hevc`：超出 H.264 高刷甜点区时自动切 HEVC、手动选 HEVC）。
-/// 所以只能有一头的机器必须说「不支持」——开发机就是能硬编 HEVC、解码却在 CPU 上，要是
-/// 只看编码就报支持，它做控制端时会在高分辨率高帧率下自动切到 HEVC，然后落在 CPU 上解码。
-///
-/// 说「不支持」在被控端那头只影响按请求切换和 HiDPI 预设：会话开始时 core 按双方能力表
-/// 自动选型（`select_codec_plan`）走的是另一条路，不看这个值，能硬解 HEVC 的对端照样用得上
-/// 本机的 HEVC 硬编。
+/// 新版 `rc-pipeline` / `rc-client-core` 已按角色拆分为 [`supports_hevc_encode`] 与
+/// [`supports_hevc_decode`]，被控端仅受硬编能力约束、控制端仅受硬解能力约束。
 pub fn supports_hevc() -> bool {
     probed().is_some_and(has_hardware_hevc)
 }
 
+fn has_hardware_hevc_in(caps: &[CodecCapability]) -> bool {
+    caps.iter()
+        .any(|cap| cap.codec == rc_encode::Codec::Hevc && cap.hardware)
+}
+
+/// 这份能力表里 HEVC 是否具备硬件编码档。
+pub(crate) fn has_hardware_hevc_encode(caps: &MediaCaps) -> bool {
+    has_hardware_hevc_in(&caps.encode)
+}
+
+/// 这份能力表里 HEVC 是否具备硬件解码档。
+pub(crate) fn has_hardware_hevc_decode(caps: &MediaCaps) -> bool {
+    has_hardware_hevc_in(&caps.decode)
+}
+
 /// 这份能力表里 HEVC 是不是编码、解码都有硬件档。
-fn has_hardware_hevc(caps: &MediaCaps) -> bool {
-    let hardware_hevc = |caps: &[CodecCapability]| {
-        caps.iter()
-            .any(|cap| cap.codec == rc_encode::Codec::Hevc && cap.hardware)
-    };
-    hardware_hevc(&caps.encode) && hardware_hevc(&caps.decode)
+pub(crate) fn has_hardware_hevc(caps: &MediaCaps) -> bool {
+    has_hardware_hevc_encode(caps) && has_hardware_hevc_decode(caps)
 }
 
 /// 探测本机编解码能力（会真建编码器、真编几帧、真配解码器，要几百毫秒到几秒）。
@@ -677,8 +728,10 @@ fn probe_decode(
             let per_frame =
                 |total: std::time::Duration| rc_win32core::per_call_ms(total, measure.calls);
             caps.notes.push(format!(
-                "{codec:?} 解码实测（{} 解 {} 帧）：CPU {:.2} ms/帧 · 墙钟 {:.2} ms/帧 → {}",
+                "{codec:?} 解码实测（{} 解 {} 帧，DXGI {}/{}）：CPU {:.2} ms/帧 · 墙钟(含GPU) {:.2} ms/帧 → {}",
                 info.mft,
+                measure.calls,
+                measure.dxgi_frames,
                 measure.calls,
                 per_frame(measure.cpu),
                 per_frame(measure.wall),
@@ -720,14 +773,13 @@ fn probe_decode(
     caps.decode.push(cap);
 }
 
-/// 实测解码：编一段测试码流、真解一遍，返回量出来的数。编不出测试码流、或者一帧都解不出，
-/// 返回原因。
+/// 实测解码：使用与本机编码器彻底解耦的内嵌标准 720p 60 帧测试码流真解一遍，返回量出来的数。
 fn decode_in_practice(
     codec: rc_encode::Codec,
 ) -> std::result::Result<rc_decode_mf::DecodeMeasure, String> {
-    let stream = rc_encode_mf::encode_test_stream(codec, DECODE_PROBE_SIZE, DECODE_PROBE_FRAMES)
-        .map_err(|err| format!("本机编不出 {:?} 测试码流（{err}）", codec))?;
-    rc_decode_mf::measure_decode(codec, DECODE_PROBE_SIZE, &stream)
+    let (size, stream) = crate::probe_streams::decode_probe_stream(codec)
+        .map_err(|err| format!("内嵌 {:?} 解码测试码流解析失败（{err}）", codec))?;
+    rc_decode_mf::measure_decode(codec, size, &stream)
         .map_err(|err| format!("测试码流解不出来（{err}）"))
 }
 
@@ -840,98 +892,5 @@ pub fn describe(caps: &MediaCaps) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rc_encode::Codec;
-
-    fn decode(
-        codec: Codec,
-        decoder: Option<(u32, u32)>,
-        gpu: Option<(u32, u32)>,
-    ) -> Option<CodecCapability> {
-        let size = |pair: Option<(u32, u32)>| pair.map(|(w, h)| Resolution::new(w, h));
-        decide_decode(codec, size(decoder), size(gpu))
-    }
-
-    #[test]
-    fn decode_is_hardware_only_when_the_gpu_can_do_it_at_a_size_the_decoder_accepts() {
-        // GTX 970 的样子：解码器配到 5K，显卡硬解只到 4K → 硬件档、上限 4K
-        let cap = decode(Codec::Hevc, Some((5120, 2880)), Some((4096, 2304))).unwrap();
-        assert!(cap.hardware);
-        assert_eq!((cap.max_width, cap.max_height), (4096, 2304));
-        // HEVC 硬件解码档 750M：和 core 的默认能力表一致（core v0.2.15 的高刷预算）
-        assert_eq!(cap.max_pixel_rate, 750_000_000);
-        assert_eq!(cap.latency_tier, LatencyTier::UltraLow);
-        // 显卡能到 5K，解码器只配得起 4K → 上限取低的那个
-        let cap = decode(Codec::Hevc, Some((4096, 2304)), Some((5120, 2880))).unwrap();
-        assert!(cap.hardware);
-        assert_eq!((cap.max_width, cap.max_height), (4096, 2304));
-        // AV1 硬解的延迟档
-        let cap = decode(Codec::Av1, Some((4096, 2304)), Some((3840, 2160))).unwrap();
-        assert!(cap.hardware);
-        assert_eq!(cap.latency_tier, LatencyTier::Low);
-        assert_eq!(cap.max_pixel_rate, 400_000_000);
-    }
-
-    #[test]
-    fn decode_falls_back_to_software_capped_at_1080p() {
-        // 没有 AV1 解码档的显卡 + 装了 AV1 解码扩展：软件档
-        let cap = decode(Codec::Av1, Some((4096, 2304)), None).unwrap();
-        assert!(!cap.hardware);
-        assert_eq!((cap.max_width, cap.max_height), (1920, 1080));
-        assert_eq!(cap.max_pixel_rate, DECODE_SW_PIXEL_RATE);
-        assert_eq!(cap.latency_tier, LatencyTier::Normal);
-        // 解码器本身只配得起 720p：按 720p，不往上抬
-        let cap = decode(Codec::H264, Some((1280, 720)), None).unwrap();
-        assert_eq!((cap.max_width, cap.max_height), (1280, 720));
-        // 显卡能硬解 4K，但解码器只认 1080p：硬解按 1080p 算
-        let cap = decode(Codec::H264, Some((1920, 1080)), Some((4096, 2304))).unwrap();
-        assert!(cap.hardware);
-        assert_eq!((cap.max_width, cap.max_height), (1920, 1080));
-        // 解码器根本没有：不列
-        assert!(decode(Codec::H264, None, Some((1920, 1080))).is_none());
-        assert!(decode(Codec::H264, None, None).is_none());
-    }
-
-    #[test]
-    fn ladders_start_high_and_av1_encode_is_capped_below_4k() {
-        assert_eq!(encode_ladder(Codec::H264)[0], Resolution::new(4096, 2304));
-        assert_eq!(encode_ladder(Codec::Av1)[0], Resolution::new(3840, 2160));
-        // H.264 规范上到不了 5K，解码阶梯不探 5K；HEVC / AV1 探
-        assert_eq!(decode_ladder(Codec::H264)[0], Resolution::new(4096, 2304));
-        assert_eq!(decode_ladder(Codec::Hevc)[0], Resolution::new(5120, 2880));
-        assert_eq!(decode_ladder(Codec::Av1).len(), 4);
-    }
-
-    /// 拼一条能力项（硬件档、4K，像素率无所谓）。
-    fn tier(codec: Codec, hardware: bool) -> CodecCapability {
-        let mut cap = decode(codec, Some((4096, 2304)), None).unwrap();
-        cap.hardware = hardware;
-        cap
-    }
-
-    #[test]
-    fn hevc_counts_as_supported_only_when_both_sides_have_a_hardware_tier() {
-        let mut caps = MediaCaps::default();
-        assert!(!has_hardware_hevc(&caps), "空的当然不算");
-        // 只有软件档：不算
-        caps.encode.push(tier(Codec::Hevc, false));
-        caps.decode.push(tier(Codec::Hevc, false));
-        assert!(!has_hardware_hevc(&caps));
-        // 开发机的样子：能硬编、不能硬解。控制端会拿这个值当「能收 HEVC」，所以不能报支持
-        caps.encode.push(tier(Codec::Hevc, true));
-        assert!(!has_hardware_hevc(&caps), "只有编码一头是硬件档，不算");
-        // 只有解码一头是硬件档：被控端会拿这个值当「能按请求出 HEVC」，同样不算
-        caps.encode.pop();
-        caps.decode.push(tier(Codec::Hevc, true));
-        assert!(!has_hardware_hevc(&caps));
-        // 两头都有：算
-        caps.encode.push(tier(Codec::Hevc, true));
-        assert!(has_hardware_hevc(&caps));
-        // 别的 codec 的硬件档不掺和
-        caps.encode.retain(|cap| cap.codec == Codec::H264);
-        caps.decode.push(tier(Codec::Av1, true));
-        caps.decode.push(tier(Codec::H264, true));
-        assert!(!has_hardware_hevc(&caps));
-    }
-}
+#[path = "media_caps_tests.rs"]
+mod tests;
