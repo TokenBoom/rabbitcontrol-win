@@ -250,10 +250,7 @@ pub fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             let _ = mem_probe::run();
             Ok(ExitCode::SUCCESS)
         }
-        Command::ProbeCaps => {
-            let _ = probe_caps::run();
-            Ok(ExitCode::SUCCESS)
-        }
+        Command::ProbeCaps => Ok(probe_caps::run()),
         Command::CaptureProbe {
             duration,
             settle,

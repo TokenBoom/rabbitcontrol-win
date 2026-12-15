@@ -485,8 +485,17 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
             if !is_idle {
                 return Response::ok(json!({ "reloaded": false, "idle": false }));
             }
-            let core_ok = rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
+            // 先用 150ms 短锁重载 Windows 规范缓存（并自愈可能被诊断覆盖的 hardware-caps-cache.json），
+            // 再经 `sync_core_caps_after_win_cache_hit()` 同步 Core 缓存并在竞态覆写时自愈重试一次，
+            // 最后无锁清除 `FORCE_REPROBE_PENDING`（避免二次重复持 `io.lock`）。
             let win_ok = rc_platform_win::media_caps::reload_from_disk_if_present();
+            let core_ok = if win_ok {
+                rc_platform_win::media_caps::sync_core_caps_after_win_cache_hit()
+            } else {
+                let ok = rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
+                rc_platform_win::media_caps::clear_forced_reprobe_pending();
+                ok
+            };
             return Response::ok(json!({ "reloaded": core_ok || win_ok, "idle": true }));
         }
         Request::RequestConnect {
@@ -569,6 +578,21 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
                 Err(err) => Response::err(err),
             };
         }
+        Request::ReloadPrefs => {
+            let should_reload_gpu = {
+                let mut engine = ctx.engine.lock().unwrap_or_else(|e| e.into_inner());
+                let events = engine.reload_prefs();
+                let is_prelogin = engine.is_prelogin();
+                ctx.sink.publish(engine.tray_view(), engine.snapshot());
+                ctx.sink.push(events);
+                !is_prelogin
+            };
+            // 在释放 `ctx.engine` 锁之后再执行显卡偏好与磁盘能力缓存重载，杜绝长时间持引擎锁做 DXGI/文件 I/O。
+            if should_reload_gpu {
+                crate::engine::reload_gpu_prefs_and_caps();
+            }
+            return Response::ok(serde_json::Value::Null);
+        }
         _ => {}
     }
 
@@ -621,9 +645,7 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
             Response::ok(json!({ "matched": matched }))
         }
         Request::ReloadPrefs => {
-            let events = engine.reload_prefs();
-            publish(&engine, events);
-            Response::ok(serde_json::Value::Null)
+            unreachable!("ReloadPrefs 已在上方无引擎锁分段处理")
         }
         Request::RotateTempCode => match engine.rotate_temp_code() {
             Ok(code) => {

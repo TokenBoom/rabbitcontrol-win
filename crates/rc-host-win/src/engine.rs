@@ -1040,41 +1040,6 @@ impl Engine {
         rc_client_core::debug_log::set_debug_log_enabled(self.prefs.debug_log_enabled);
         rc_client_core::proxy::set_global_proxy_config(self.prefs.proxy.clone());
 
-        if !self.is_prelogin() {
-            let local = rc_appcore::local_prefs::LocalPrefs::load_from(
-                &rc_appcore::local_prefs::LocalPrefs::path(),
-            );
-            let to_sel = |sel: Option<&rc_appcore::local_prefs::GpuSelector>| {
-                sel.map(|s| rc_platform_win::AdapterSelector {
-                    vendor_id: s.vendor_id,
-                    device_id: s.device_id,
-                    sub_sys_id: s.sub_sys_id,
-                    revision: s.revision,
-                    description: s.description.clone(),
-                    ordinal: s.ordinal,
-                })
-            };
-            let (enc_chg, dec_chg, cache_hit) = rc_platform_win::apply_gpu_preferences(
-                to_sel(local.encode_gpu.as_ref()),
-                to_sel(local.decode_gpu.as_ref()),
-            );
-            if enc_chg.effective_gpu_changed() || dec_chg.effective_gpu_changed() {
-                diag_log!(
-                    "热重载显卡偏好：encode 0x{:016x}→0x{:016x}，decode 0x{:016x}→0x{:016x}（cache_hit={}）",
-                    enc_chg.previous_luid,
-                    enc_chg.resolved_luid,
-                    dec_chg.previous_luid,
-                    dec_chg.resolved_luid,
-                    cache_hit
-                );
-                if cache_hit {
-                    let _ =
-                        rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
-                    let _ = rc_platform_win::media_caps::reload_from_disk_if_present();
-                }
-            }
-        }
-
         if self.is_active() {
             if proxy_changed {
                 let _ = self.runtime.set_proxy(self.prefs.proxy.clone());
@@ -1434,6 +1399,59 @@ impl Engine {
             last_check: now,
         };
         vec![EngineEvent::StateChanged]
+    }
+}
+
+/// 专用于串行化 `reload_gpu_prefs_and_caps()` 的独立叶级外锁：
+/// 与 `ctx.engine` 锁完全解耦（仅在释放 `ctx.engine` 锁后获取，内部绝不回拿 `ctx.engine` 锁），
+/// 确保 8 线程 IPC 池在快速连续切卡（A → B → C）时严格按序收敛到磁盘最新 `ui-prefs.json`，杜绝乱序回滚。
+static GPU_PREFS_RELOAD_LOCK: Mutex<()> = Mutex::new(());
+
+/// 在不持有 `Engine` 互斥锁的前提下串行热重载本地显卡偏好并同步 Windows / Core 能力缓存。
+///
+/// 当目标显卡发生实质变更时：
+/// - 命中多卡磁盘仓（`cache_hit == true`）：经 `sync_core_caps_after_win_cache_hit()` 立即同步 Core 快照（含旧卡在途写盘竞态自愈）；
+/// - 未命中（`cache_hit == false`）：仍调 `reload_default_hardware_caps_from_disk()` 清掉 Core 内存里的旧卡陈旧缓存，
+///   防止 UI 处于 `RC_DECODER=mf` 诊断覆盖未发 `ReloadMediaCaps` 时后台代理继续误报旧卡能力。
+pub fn reload_gpu_prefs_and_caps() {
+    if rc_win32core::is_prelogin_mode() {
+        return;
+    }
+    let _serial = GPU_PREFS_RELOAD_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let local = rc_appcore::local_prefs::LocalPrefs::load_from(
+        &rc_appcore::local_prefs::LocalPrefs::path(),
+    );
+    let to_sel = |sel: Option<&rc_appcore::local_prefs::GpuSelector>| {
+        sel.map(|s| rc_platform_win::AdapterSelector {
+            vendor_id: s.vendor_id,
+            device_id: s.device_id,
+            sub_sys_id: s.sub_sys_id,
+            revision: s.revision,
+            description: s.description.clone(),
+            ordinal: s.ordinal,
+        })
+    };
+    let (enc_chg, dec_chg, cache_hit) = rc_platform_win::apply_gpu_preferences(
+        to_sel(local.encode_gpu.as_ref()),
+        to_sel(local.decode_gpu.as_ref()),
+    );
+    if enc_chg.effective_gpu_changed() || dec_chg.effective_gpu_changed() {
+        diag_log!(
+            "热重载显卡偏好：encode 0x{:016x}→0x{:016x}，decode 0x{:016x}→0x{:016x}（cache_hit={}）",
+            enc_chg.previous_luid,
+            enc_chg.resolved_luid,
+            dec_chg.previous_luid,
+            dec_chg.resolved_luid,
+            cache_hit
+        );
+        if cache_hit {
+            let _ = rc_platform_win::media_caps::sync_core_caps_after_win_cache_hit();
+        } else {
+            let _ = rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
+            rc_platform_win::media_caps::clear_forced_reprobe_pending();
+        }
     }
 }
 

@@ -9,7 +9,7 @@
 //!   经 `AMFCaps` / `AMFIOCaps` 探测 H.264 / HEVC / AV1 的 NV12 + D3D11 硬件解码能力；
 //! - [`diag`] / [`state_machine`]：跨平台纯逻辑（诊断计数、低延迟环境变量、双重有界同步循环与无孤儿收口、
 //!   子资源与 NV12 裁剪框校验）；
-//! - `surface` / `decoder`（仅 Windows）：[`AmfDecoder`] 实现同步 `rc_decode::Decoder`（opt-in，仅 `RC_DECODER=native`）；
+//! - `surface` / `decoder`（仅 Windows）：[`AmfDecoder`] 实现同步 `rc_decode::Decoder`（默认原厂优先接入工厂，MF 兜底）；
 //! - [`is_available`]：非 Windows / 无运行时恒 `false`，不 panic。
 //!
 //! unsafe 仅局部出现在 `abi_dec` / `loader` / `probe` / `surface` / `decoder` 中，并附带 `SAFETY` 说明。

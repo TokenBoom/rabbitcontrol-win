@@ -6,7 +6,7 @@
 //! - [`probe_nvdec`]：校验适配器 LUID 并用 `cuvidGetDecoderCaps` 探测 H.264/HEVC/AV1 能力；
 //! - [`is_available`]：本机能否使用 NVDEC（非 Windows / 无 NVIDIA 驱动恒为 `false`，不 panic）。
 //!
-//! D2b 增加 `decoder`（仅 Windows）：[`NvdecDecoder`] 实现 `rc_decode::Decoder`（同步后端，暂未接入工厂），
+//! D2b 增加 `decoder`（仅 Windows）：[`NvdecDecoder`] 实现 `rc_decode::Decoder`（同步后端，默认原厂优先接入工厂，MF 兜底），
 //! 以及与平台无关的纯逻辑 `rc_decode_sync::output_queue`（一进一出状态机）与 [`interop`]（CUDA→D3D11 拷贝规划）。
 //!
 //! unsafe 仅出现在 `abi` / `loader` / `probe` / `decoder` / `callbacks` / `cuda_util` / `frame_copy` 模块内（局部 `allow`），其余为安全 Rust。

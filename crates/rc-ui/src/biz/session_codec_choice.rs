@@ -341,6 +341,11 @@ pub fn notify_host_agent_reload_media_caps_async(rev_before: u64) {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
+    // 诊断覆盖模式（如 RC_DECODER=mf / RC_ENCODER=mf）绝不触发后台正常代理重载缓存，避免跨进程状态扰动。
+    if !rc_platform_win::media_caps::is_default_production_routing() {
+        return;
+    }
+
     struct ReloadCoalesceState {
         in_flight: bool,
         pending_rev: Option<u64>,

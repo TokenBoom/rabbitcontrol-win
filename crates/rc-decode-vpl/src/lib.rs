@@ -6,7 +6,7 @@
 //!   [`open_d3d11_session`] / [`open_d3d11_session_for_codec`]（按 LUID 选卡并按目标编码择优，**不回落软件**）；
 //! - [`probe_vpl`]：用 `mfxDecoderDescription` + `MFXVideoDECODE_Query` 探测 H.264/HEVC/AV1 能力；
 //! - [`diag`] / [`state_machine`]：平台无关纯逻辑（诊断计数、调参环境变量、解码循环有界状态机、可见尺寸计算）；
-//! - `decoder` / `surface`（仅 Windows）：[`VplDecoder`] 实现同步 `rc_decode::Decoder`（已 opt-in 接入工厂）；
+//! - `decoder` / `surface`（仅 Windows）：[`VplDecoder`] 实现同步 `rc_decode::Decoder`（默认原厂优先接入工厂，MF 兜底）；
 //! - [`is_available`]：非 Windows / 无运行时恒 `false`，不 panic。
 //!
 //! unsafe 仅出现在 `abi_dec` / `probe` / `loader` / `surface` / `decoder` 内（局部 `allow`）。

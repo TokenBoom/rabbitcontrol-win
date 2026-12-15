@@ -1,10 +1,10 @@
-//! Windows 编解码能力证据聚合（MF + 同适配器原厂候选解耦、诚实加速归属与快照构造）。
+//! Windows 编解码能力证据聚合（同适配器原厂硬解优先 + MF 兜底、诚实加速归属与快照构造）。
 //!
 //! 职责：
-//! - 将 MF 枚举与同适配器原厂硬解探测（NVDEC / oneVPL，AMF 仅限 `RC_DECODER=native`）解耦，
-//!   避免 MF 全部尺寸配置失败或仅存在软解时掩盖同卡可用原厂硬解；
-//! - 保持旧 `caps.decode` 与默认 Auto MF 路由完全一致，同卡原厂硬解候选经 [`CodecEvidenceSnapshot`]
-//!   随磁盘缓存持久化并在手动尝试路径中开放；
+//! - 将同适配器原厂硬解轻量探测（NVIDIA NVDEC / Intel oneVPL / AMD AMF）与 MF+DXVA 兜底解耦，
+//!   避免未装微软商店扩展或 MF 仅存在软解时掩盖同卡可用原厂硬解；
+//! - 保持 `caps.decode` 与默认原厂优先解码路由 100% 镜像一致，结构化证据经 [`CodecEvidenceSnapshot`]
+//!   随磁盘缓存持久化并在协商与手动切换路径中复用；
 //! - 按编码/解码方向分别输出 [`CodecEvidenceSnapshot`]，区分 `Probing`、`Supported` 与 `Unsupported`。
 
 use rc_encode::Codec;
@@ -33,15 +33,16 @@ pub struct NativeDecodeProbeHit {
 /// 在与 `device` 同一块硬件 GPU 上轻量探测原厂硬解候选（零跨卡、严守 `RC_DECODER` 语义）。
 ///
 /// - `DecoderPreference::Mf` 时直接跳过原厂探测；
-/// - NVIDIA 查 `rc_decode_nvdec::probe_nvdec(codec, luid)`；
-/// - Intel 查 `rc_decode_vpl::probe_vpl_on_adapter(codec, luid, device_id)`；
-/// - AMD 严格仅在 `DecoderPreference::Native` 时查 `rc_decode_amf::probe_amf_decode(codec, dev)`。
+/// - `Auto` / `Native` 下三厂对称探测：
+///   - NVIDIA 查 `rc_decode_nvdec::probe_nvdec(codec, luid)`；
+///   - Intel 查 `rc_decode_vpl::probe_vpl_on_adapter(codec, luid, device_id)`；
+///   - AMD 查 `rc_decode_amf::probe_amf_decode(codec, dev)`。
 pub(crate) fn probe_same_adapter_native_decode(
     codec: Codec,
     device: Option<&rc_d3d11::SharedDevice>,
     pref: DecoderPreference,
 ) -> Option<NativeDecodeProbeHit> {
-    if pref == DecoderPreference::Mf {
+    if !pref.is_native_first() {
         return None;
     }
     let dev = device.filter(|d| d.kind() == rc_d3d11::DeviceKind::Hardware)?;
@@ -70,7 +71,7 @@ pub(crate) fn probe_same_adapter_native_decode(
                 max_resolution: Resolution::new(caps.max_width, caps.max_height),
             })
         }
-        rc_d3d11::VENDOR_AMD if pref == DecoderPreference::Native => {
+        rc_d3d11::VENDOR_AMD => {
             let caps = rc_decode_amf::probe_amf_decode(codec, dev).ok()?;
             if !caps.supported || caps.max_width == 0 || caps.max_height == 0 {
                 return None;
@@ -130,10 +131,13 @@ fn build_direction_evidence(
             continue;
         }
 
-        // 2) 解码方向：即使 MF 不可用或仅探测出软解，若同适配器原厂硬解（NVDEC/oneVPL）可用
+        // 2) 解码方向：即使 MF 不可用或仅探测出软解，若同适配器原厂硬解（NVDEC / oneVPL / AMF）可用
         // （本进程现探命中或磁盘缓存恢复的已验证硬解证据），仍向上层报告可尝试的硬件支持！
         if direction == CodecDirection::Decode {
-            if let Some(hit) = probed_media.and_then(|m| m.native_decode_for(codec)) {
+            if let Some(cap) = probed_media
+                .and_then(|m| m.native_decode_for(codec))
+                .and_then(crate::media_caps::native_decode_hit_to_capability)
+            {
                 out.push(
                     CodecEvidence::supported(
                         direction,
@@ -141,7 +145,7 @@ fn build_direction_evidence(
                         CodecAccelerationEvidence::VerifiedHardware,
                         revision,
                     )
-                    .with_confirmed_max_dims(hit.max_resolution.width, hit.max_resolution.height),
+                    .with_confirmed_max_dims(cap.max_width, cap.max_height),
                 );
                 continue;
             }

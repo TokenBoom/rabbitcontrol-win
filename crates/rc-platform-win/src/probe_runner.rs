@@ -1,8 +1,9 @@
 //! Windows 能力探测子进程运行器（统一截止时间、无黑窗与 Job Object 强回收）。
 //!
-//! - 统一约束在 Core 20s 租约以内：外锁等待 ≤ 2s，子进程总运行窗口 ≤ 17s，留足回收与写盘余量；
+//! - 统一约束在 Core 20s 租约以内：强制重检外锁等待 ≤ 2s（非强制冷启动被动等待 ≤ 12s），子进程总运行窗口 ≤ 17s，留足回收与写盘余量；
 //! - 传 `CREATE_NO_WINDOW` 避免后台重检弹出闪烁控制台黑窗；
-//! - 清除 `RC_ENCODER` 与 `RC_DECODER` 环境变量防止诊断覆盖污染正式缓存，并置 `RC_CLI_PROBE_CAPS=1`
+//! - 清除 `RC_ENCODER` 与 `RC_DECODER` 环境变量确保子进程始终以规范生产策略（编码 Auto + 解码原厂优先）
+//!   落盘正式 `v6` 缓存（与父进程未设或 `auto`/`native` 100% 一致），并置 `RC_CLI_PROBE_CAPS=1`
 //!   跳过子进程重复执行迁移清旧；
 //! - 挂载 [`rc_win32core::job::ChildJobGuard`] 确保父进程崩溃或超时时整棵子进程树被立即回收；
 //! - 明确区分 `CliMissing`（仅此时允许在开发/单测环境退回本进程探测）与 `FailedOrTimedOut`
@@ -15,11 +16,18 @@ use std::time::{Duration, Instant};
 /// Win32 `CREATE_NO_WINDOW` 创建标志：禁止后台探测子进程闪现控制台窗口。
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// 跨进程缓存文件 I/O 短锁等待上限（与 Plan §4.3 对齐）。
+/// 跨进程缓存文件 I/O 短锁等待上限（后台探测与落盘路径）。
 pub(crate) const CACHE_IO_LOCK_BUDGET: Duration = Duration::from_secs(2);
 
-/// 跨进程 GPU 探测外锁等待上限（严格 ≤ 2s，避免抢占 Core 20s 租约）。
+/// 跨进程缓存文件 I/O 交互式快速等待上限（UI 线程切卡与 500ms IPC 重载路径，防阻塞）。
+pub(crate) const CACHE_IO_LOCK_FAST_BUDGET: Duration = Duration::from_millis(150);
+
+/// 跨进程 GPU 探测外锁等待上限（强制重检 `force == true`，严格 ≤ 2s）。
 pub(crate) const PROBE_LOCK_BUDGET: Duration = Duration::from_secs(2);
+
+/// 跨进程 GPU 探测外锁被动等待上限（非强制冷启动 `force == false`，允许等待同机另一进程
+/// 3–6s 的 `rc-cli probe-caps` 完成并直接复用其结果，防双进程并发启动误触 Core 熔断）。
+pub(crate) const PROBE_LOCK_PASSIVE_BUDGET: Duration = Duration::from_secs(12);
 
 /// 单轮能力探测从起点算起的绝对预算（17s，为回收与发布留 3s 余量，严格短于 Core 20s 租约）。
 pub(crate) const PROBE_TOTAL_BUDGET: Duration = Duration::from_secs(17);

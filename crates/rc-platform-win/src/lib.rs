@@ -395,6 +395,21 @@ pub fn create_encoder_for_config_on_device(
     Ok((created.encoder, created.label))
 }
 
+/// 在指定共享 D3D11 设备上按统一解码路由（三厂原厂硬解优先 + 运行期 MF 兜底）创建解码器，
+/// 供单应用窗口模式等独立流复用，避免硬编码 Media Foundation 导致缺少商店扩展时黑屏。
+pub fn create_decoder_on_device(
+    codec: rc_encode::Codec,
+    frame_size: Resolution,
+    shared: Arc<rc_d3d11::SharedDevice>,
+) -> Result<(Box<dyn Decoder>, &'static str)> {
+    decoder_factory::create_decoder_on_device(
+        codec,
+        frame_size,
+        shared,
+        decoder_factory::preference_from_env(),
+    )
+}
+
 struct WinMediaProvider;
 
 impl PlatformMediaProvider for WinMediaProvider {
@@ -444,7 +459,7 @@ impl PlatformMediaProvider for WinMediaProvider {
     }
 
     fn create_decoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>, &'static str)> {
-        // 兼容旧 trait 入口；实际会话使用下方 `create_decoder_for_attempt`（Auto 下 MF 优先、回退同卡 NVDEC/oneVPL）。
+        // 与 `create_decoder_for_attempt` 共用统一路由（Auto / Native 均为三厂原厂优先 + MF 运行期兜底）。
         decoder_factory::create_decoder_via_factory(cfg, decoder_factory::preference_from_env())
     }
 

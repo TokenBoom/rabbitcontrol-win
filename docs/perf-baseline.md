@@ -82,5 +82,5 @@
 ### 6.2 1920×1080 画质与渲染器双 SRV 回归（`--frames 150 --resize 1280x720`，完整回读 + PSNR）
 
 - **HEVC（225 帧）**：NVDEC / oneVPL / MF 三后端 PSNR 逐位一致——PSNR-Y 最小/平均 **`50.31 / 59.20 dB`**，PSNR-UV 最小/平均 **`53.38 / 58.59 dB`**，首帧均立即产出，顺序/尺寸/SRV 错全 `0`，resize 恢复 `75/75`。
-- **说明**：当前默认 `RC_DECODER=auto` 维持 100% 走 MF（零退化）；显式设 `RC_DECODER=native` 按适配器厂商启用 NVDEC / oneVPL（AMF 仅在 AMD 机 opt-in），失败均自动降级 MF。
+- **说明**：当前默认策略（`RC_DECODER` 未设 / `auto` / `native`）统一为三厂原厂硬解优先（NVIDIA NVDEC / Intel oneVPL / AMD AMF），创建失败或运行期硬件错误均单向自动兜底至 Media Foundation（含单应用窗口模式）；能力探测原厂命中时跳过 MF 探测并落盘 `win-caps-v6` 缓存；保留 `RC_DECODER=mf` 用于故障排查与 A/B 对照（缓存键策略隔离）。
 

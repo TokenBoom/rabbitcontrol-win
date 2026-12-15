@@ -291,8 +291,7 @@ impl App {
             self.chrome.gpu_reprobe_pending = false;
             let rev_before = rc_client_core::codec_selector::default_hardware_caps_revision();
             if rc_platform_win::media_caps::reload_from_disk_if_present() {
-                let _ = rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
-                let _ = rc_platform_win::media_caps::reload_from_disk_if_present();
+                let _ = rc_platform_win::media_caps::sync_core_caps_after_win_cache_hit();
                 crate::biz::session_codec_choice::notify_host_agent_reload_media_caps_async(
                     rev_before,
                 );
@@ -392,10 +391,9 @@ impl App {
 
         if enc_chg.effective_gpu_changed() || dec_chg.effective_gpu_changed() {
             if cache_hit {
-                // 0ms 命中多显卡历史缓存：立即同步 Core 内存快照，并清除 forced 标记与待重探队列
+                // 0ms 命中多显卡历史缓存：立即同步 Core 内存快照（遇旧卡在途写盘竞态自动自愈重试一次），并清除待重探队列
                 self.chrome.gpu_reprobe_pending = false;
-                let _ = rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
-                let _ = rc_platform_win::media_caps::reload_from_disk_if_present();
+                let _ = rc_platform_win::media_caps::sync_core_caps_after_win_cache_hit();
                 crate::biz::session_codec_choice::notify_host_agent_reload_media_caps_async(
                     rev_before,
                 );
