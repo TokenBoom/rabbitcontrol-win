@@ -81,8 +81,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
     ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_RESOURCE_MISC_SHARED, D3D11_TEX2D_VPIV,
-    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
@@ -98,6 +98,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
 };
 
+use crate::cross_gpu::{FrameRelay, SameGpuRelay};
 use crate::dirty::{self, Change, RawMove, RawRect};
 use crate::dxgi_recovery::{HelperReturnDebounce, RecoveryAction, RecoveryBackoff};
 use crate::helper_client::{
@@ -149,64 +150,41 @@ fn output_size(negotiated: Option<Resolution>, width: u32, height: u32) -> (u32,
     }
 }
 
-/// 跨设备中转纹理：采集专用设备写、共享设备读。
+/// 跨设备中转纹理：采集专用设备写、目标编码设备读（自检与 WGC 同卡复用）。
 pub(crate) struct Relay {
     /// 采集专用设备上的写端。
     pub(crate) writer: ID3D11Texture2D,
-    /// 共享设备上的读端。
+    /// 共享/编码设备上的读端。
     pub(crate) reader: ID3D11Texture2D,
 }
 
 impl Relay {
-    /// 在 `device` 上建一张可共享的 BGRA 纹理，并在共享设备上打开它。
-    pub(crate) fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
-        let mut writer = None;
-        unsafe {
-            device.CreateTexture2D(
-                &D3D11_TEXTURE2D_DESC {
-                    Width: width,
-                    Height: height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
-                },
-                None,
-                Some(&mut writer),
-            )
-        }
-        .map_err(|e| Error::InvalidConfig(format!("创建中转纹理失败：{e}")))?;
-        let writer = writer.ok_or_else(|| Error::InvalidConfig("中转纹理未返回".into()))?;
-        let resource: IDXGIResource = writer
-            .cast()
-            .map_err(|e| Error::InvalidConfig(format!("中转纹理取共享接口失败：{e}")))?;
-        let handle = unsafe { resource.GetSharedHandle() }
-            .map_err(|e| Error::InvalidConfig(format!("取中转纹理共享句柄失败：{e}")))?;
-        let reader = SharedDevice::get()
-            .map_err(Error::InvalidConfig)?
-            .open_shared_texture(handle)
-            .map_err(Error::InvalidConfig)?;
-        Ok(Self { writer, reader })
+    /// 在 `device` 上建一张可共享的 BGRA 纹理，并在指定 `encode_device` 上打开它。
+    pub(crate) fn new_on(
+        device: &ID3D11Device,
+        encode_device: &SharedDevice,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let inner = SameGpuRelay::new(device, encode_device, width, height)?;
+        Ok(Self {
+            writer: inner.writer,
+            reader: inner.reader,
+        })
     }
 }
 
-/// 桌面复制源：独立的采集专用设备 + duplication + 中转纹理。
+/// 桌面复制源：显示器所属 GPU 的采集专用设备 + duplication + 同卡/跨卡中转桥。
 struct DuplicationSource {
     display: u32,
+    same_gpu: bool,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
     duplication: IDXGIOutputDuplication,
     desc: DXGI_OUTDUPL_DESC,
-    /// 中转纹理（随桌面尺寸重建）。
-    relay: Option<Relay>,
+    /// 中转桥（同卡零拷贝共享纹理 / 跨卡双 Staging 桥，随桌面尺寸重建）。
+    relay: Option<FrameRelay>,
     /// 用来等本设备 GPU 工作做完的事件查询。
     done_query: ID3D11Query,
     /// 变化区域的元数据缓冲（脏矩形 / 移动矩形），逐帧复用。
@@ -235,34 +213,57 @@ struct PointerSample {
 }
 
 impl DuplicationSource {
-    /// 在独立设备上打开目标显示器的输出并创建 duplication。
-    fn new(display: u32) -> Result<Self> {
+    /// 在目标显示器实际所属 GPU 上建立独立采集设备并创建 duplication；
+    /// 当显示器所属 GPU 与 `encode_device` 一致时走零拷贝共享纹理，不一致时自动启用跨卡 Staging 桥接。
+    fn new(display: u32, encode_device: &Arc<SharedDevice>) -> Result<Self> {
         if rc_win32core::is_prelogin_mode() {
             return Err(recoverable(
                 "登录前受限模式禁止 Direct 桌面直采，必须经 desktop-helper 采集",
             ));
         }
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
-        let device = shared
-            .open_isolated_device()
-            .map_err(Error::InvalidConfig)?;
-        let context = unsafe { device.GetImmediateContext() }
-            .map_err(|e| Error::InvalidConfig(format!("取采集设备上下文失败：{e}")))?;
-        let output = crate::displays::open_output(display)?;
+        let (output, output_luid) = crate::displays::open_output_with_luid(display)?;
+        let encode_luid = encode_device.adapter_info().luid;
+        let same_gpu = encode_device.kind() == rc_d3d11::DeviceKind::Hardware
+            && output_luid != 0
+            && output_luid == encode_luid;
+        let (device, context) = if same_gpu {
+            let device = encode_device
+                .open_isolated_device()
+                .map_err(Error::InvalidConfig)?;
+            let context = unsafe { device.GetImmediateContext() }
+                .map_err(|e| Error::InvalidConfig(format!("取采集设备上下文失败：{e}")))?;
+            (device, context)
+        } else {
+            let display_index = display;
+            tracing::info!(
+                display_id = display_index,
+                capture_luid = format_args!("0x{output_luid:016x}"),
+                encode_luid = format_args!("0x{encode_luid:016x}"),
+                encode_gpu = %encode_device.adapter_info().description,
+                "[capture] 显示器与目标编码显卡不在同一 GPU，启用跨显卡 Staging 帧桥接"
+            );
+            rc_d3d11::open_isolated_device_by_luid(output_luid).map_err(Error::InvalidConfig)?
+        };
         let duplication = unsafe { output.DuplicateOutput(&device) }
             .map_err(|e| Error::InvalidConfig(format!("DuplicateOutput 失败：{e}")))?;
         let desc = unsafe { duplication.GetDesc() };
         // 变量名不能叫 `display`：`tracing` 宏把它当成自己的 `field::display` 简写
         let display_index = display;
         tracing::info!(
-            "[capture] DXGI duplication 已建立：{}x{}（显示器 {}）",
+            "[capture] DXGI duplication 已建立：{}x{}（显示器 {}，{}）",
             desc.ModeDesc.Width,
             desc.ModeDesc.Height,
-            display_index
+            display_index,
+            if same_gpu {
+                "同卡零拷贝"
+            } else {
+                "跨卡桥接"
+            }
         );
         let done_query = rc_d3d11::create_event_query(&device).map_err(Error::InvalidConfig)?;
         Ok(Self {
             display,
+            same_gpu,
             device,
             context,
             output,
@@ -281,25 +282,41 @@ impl DuplicationSource {
         self.desc
     }
 
-    /// 确保中转纹理与桌面尺寸一致。
-    fn ensure_relay(&mut self, width: u32, height: u32) -> Result<()> {
+    /// 确保中转桥与桌面尺寸一致。
+    fn ensure_relay(
+        &mut self,
+        encode_device: &Arc<SharedDevice>,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
         if self
             .relay
             .as_ref()
-            .is_some_and(|relay| texture_size(&relay.writer) == (width, height))
+            .is_some_and(|relay| relay.size() == (width, height))
         {
             return Ok(());
         }
-        self.relay = Some(Relay::new(&self.device, width, height)?);
+        self.relay = Some(FrameRelay::new(
+            &self.device,
+            encode_device,
+            self.same_gpu,
+            width,
+            height,
+        )?);
         Ok(())
     }
 
-    /// 中转纹理在共享设备上的读端（调用前须已成功 [`Self::acquire_into_relay`]）。
-    fn relay_reader(&self) -> Result<ID3D11Texture2D> {
-        self.relay
+    /// 将当前中转桥中的最新桌面帧搬入编码设备的 `dst_bgra`（同卡零拷贝 / 跨卡双 Staging）。
+    fn transfer_relay_to_bgra(
+        &self,
+        encode_device: &SharedDevice,
+        dst_bgra: &ID3D11Texture2D,
+    ) -> Result<()> {
+        let relay = self
+            .relay
             .as_ref()
-            .map(|relay| relay.reader.clone())
-            .ok_or_else(|| Error::InvalidConfig("中转纹理尚未创建".into()))
+            .ok_or_else(|| Error::InvalidConfig("中转纹理尚未创建".into()))?;
+        relay.transfer_to_encode_bgra(&self.context, encode_device, dst_bgra)
     }
 
     /// 等到下一帧桌面更新并搬进中转纹理。返回桌面尺寸、这一帧的变化区域和指针状态。
@@ -310,6 +327,7 @@ impl DuplicationSource {
     /// `Ok(None)`：超时、无内容更新，或访问丢失（此时置 `invalidation`）。
     fn acquire_into_relay(
         &mut self,
+        encode_device: &Arc<SharedDevice>,
         timeout: Duration,
         invalidation: &mut Option<InvalidationReason>,
         pointer_frames: bool,
@@ -345,7 +363,7 @@ impl DuplicationSource {
         // 变化区域的元数据只在这一帧释放之前读得到
         let change = self.read_change(&info);
         // 铁律 2：无内容更新（鼠标-only）不产帧——除非要跟着画指针
-        let copied = self.copy_to_relay(resource.as_ref(), &info);
+        let copied = self.copy_to_relay(encode_device, resource.as_ref(), &info);
         // duplication 帧必须立即释放（契约：句柄仅到下一次采集）
         let _ = unsafe { self.duplication.ReleaseFrame() };
         let Some(size) = copied? else {
@@ -360,7 +378,7 @@ impl DuplicationSource {
                 return Ok(None);
             };
             return Ok(Some(AcquiredFrame {
-                size: texture_size(&relay.writer),
+                size: relay.size(),
                 change: Change::Known(Vec::new()),
                 desktop_updated: false,
                 pointer,
@@ -442,6 +460,7 @@ impl DuplicationSource {
     /// 把 duplication 交出的桌面帧拷进中转纹理，返回桌面尺寸；无内容更新返回 `Ok(None)`。
     fn copy_to_relay(
         &mut self,
+        encode_device: &Arc<SharedDevice>,
         resource: Option<&IDXGIResource>,
         info: &DXGI_OUTDUPL_FRAME_INFO,
     ) -> Result<Option<(u32, u32)>> {
@@ -453,7 +472,7 @@ impl DuplicationSource {
             .cast()
             .map_err(|e| recoverable(format!("DXGI 桌面帧非纹理：{e}")))?;
         let (width, height) = texture_size(&desktop);
-        self.ensure_relay(width, height)?;
+        self.ensure_relay(encode_device, width, height)?;
         let relay = self
             .relay
             .as_ref()
@@ -462,14 +481,14 @@ impl DuplicationSource {
             .cast()
             .map_err(|e| recoverable(format!("DXGI 桌面帧转资源失败：{e}")))?;
         let dst: ID3D11Resource = relay
-            .writer
+            .capture_writer()
             .cast()
             .map_err(|e| recoverable(format!("中转纹理转资源失败：{e}")))?;
         unsafe { self.context.CopyResource(&dst, &src) };
         Ok(Some((width, height)))
     }
 
-    /// 等本设备的 GPU 工作做完：中转纹理写完，共享设备那侧才能读（复用 `rc_d3d11::wait_gpu_query`）。
+    /// 等本设备的 GPU 工作做完：中转纹理写完，编码设备那侧才能读（复用 `rc_d3d11::wait_gpu_query`）。
     fn wait_gpu(&self) -> Result<()> {
         unsafe {
             self.context.End(&self.done_query);
@@ -480,7 +499,7 @@ impl DuplicationSource {
     }
 
     /// 丢弃旧 duplication 重新建立；独立设备不可用时整个源一起重建（幂等，契约 C5）。
-    fn rebuild(&mut self) -> Result<()> {
+    fn rebuild(&mut self, encode_device: &Arc<SharedDevice>) -> Result<()> {
         // 新的 duplication：下一帧的变化区域又按全屏算（两条重建路径都要）
         self.frames_served = 0;
         match unsafe { self.output.DuplicateOutput(&self.device) } {
@@ -492,7 +511,7 @@ impl DuplicationSource {
             }
             Err(err) => {
                 tracing::warn!("[capture] 重建 duplication 失败，重建采集设备：{err}");
-                *self = Self::new(self.display)?;
+                *self = Self::new(self.display, encode_device)?;
                 Ok(())
             }
         }
@@ -717,6 +736,10 @@ pub struct DxgiBackend {
     recovery: RecoveryBackoff,
     /// `Helper → Direct` 300 ms 稳定防抖器（防 UAC/锁屏切换期抖动震荡）。
     return_debounce: HelperReturnDebounce,
+    /// 本次被控会话锁定的编码 D3D11 设备（声明在纹理/转换器之后，保证 COM 析构顺序安全）。
+    encode_device: Arc<SharedDevice>,
+    /// 会话级编码设备代际引用计数守卫（Drop 在全部 GPU 资源释放之后执行）。
+    _encode_pin: rc_d3d11::EncodeDevicePinGuard,
 }
 
 impl DxgiBackend {
@@ -725,6 +748,8 @@ impl DxgiBackend {
     /// - 锁屏 / UAC：优先连接 Session N `desktop-helper` 立即以真实硬编管线出帧；无服务便携模式回退 `Suspended`；
     /// - 正常桌面：直接建本进程 `DuplicationSource`（0.00 ms 额外开销）。
     pub fn new(cfg: DxgiConfig) -> Result<Self> {
+        let encode_pin = rc_d3d11::pin_encode_device().map_err(Error::InvalidConfig)?;
+        let encode_device = Arc::clone(encode_pin.device());
         let (source, display, invalidation) = if rc_win32core::display_is_asleep() {
             let info = crate::displays::display_info_for(cfg.display).unwrap_or(DisplayInfo {
                 id: DisplayId(cfg.display),
@@ -739,7 +764,7 @@ impl DxgiBackend {
                 Some(InvalidationReason::SessionLocked),
             )
         } else if rc_win32core::is_prelogin_mode() || rc_win32core::is_secure_desktop_or_locked() {
-            match HelperCaptureClient::connect(cfg.display, cfg.shows_cursor) {
+            match HelperCaptureClient::connect(cfg.display, cfg.shows_cursor, &encode_device) {
                 Ok(helper) => {
                     let info = DisplayInfo {
                         id: DisplayId(cfg.display),
@@ -773,7 +798,7 @@ impl DxgiBackend {
                 }
             }
         } else {
-            match DuplicationSource::new(cfg.display) {
+            match DuplicationSource::new(cfg.display, &encode_device) {
                 Ok(src) => {
                     let desc = src.desc();
                     let info = DisplayInfo {
@@ -789,7 +814,11 @@ impl DxgiBackend {
                         || rc_win32core::is_secure_desktop_or_locked() =>
                 {
                     // 启动瞬间恰好切入锁屏/UAC（绕过 50 ms 微缓存实时复检）：自动切换 Helper 或便携挂起，绝不降级假后端
-                    match HelperCaptureClient::connect(cfg.display, cfg.shows_cursor) {
+                    match HelperCaptureClient::connect(
+                        cfg.display,
+                        cfg.shows_cursor,
+                        &encode_device,
+                    ) {
                         Ok(helper) => {
                             let info = DisplayInfo {
                                 id: DisplayId(cfg.display),
@@ -842,6 +871,8 @@ impl DxgiBackend {
             diag: Arc::new(CaptureDiagCounters::default()),
             recovery: RecoveryBackoff::new(),
             return_debounce: HelperReturnDebounce::new(),
+            encode_device,
+            _encode_pin: encode_pin,
         })
     }
 
@@ -864,17 +895,17 @@ impl DxgiBackend {
         self.change_chain_ok = false;
     }
 
-    /// 确保 BGRA 拷贝纹理 / NV12 帧纹理环 / 视频处理器与当前桌面尺寸一致。
-    fn ensure_pools(&mut self, width: u32, height: u32) -> Result<()> {
+    /// 确保 BGRA 拷贝纹理 / NV12 帧纹理环 / 视频处理器与当前桌面尺寸一致；返回是否发生了重建。
+    fn ensure_pools(&mut self, width: u32, height: u32) -> Result<bool> {
         let size_ok = self
             .bgra_copy
             .as_ref()
             .is_some_and(|texture| texture_size(texture) == (width, height));
         if size_ok {
-            return Ok(());
+            return Ok(false);
         }
         self.drop_frame_resources();
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let shared = Arc::clone(&self.encode_device);
         let device = shared.device();
         let mut bgra = None;
         unsafe {
@@ -965,10 +996,10 @@ impl DxgiBackend {
         self.nv12_ring = Some(nv12_ring);
         self.converter = Some(converter);
         self.shader_converter = shader_converter;
-        Ok(())
+        Ok(true)
     }
 
-    /// 共享设备上：将已经写入 `self.bgra_copy` 的桌面帧（加上可选指针）转换并缩放至下一张 NV12 帧纹理。
+    /// 编码设备上：将已经写入 `self.bgra_copy` 的桌面帧（加上可选指针）转换并缩放至下一张 NV12 帧纹理。
     ///
     /// 若全部 8 个环槽位均仍在邮箱/编码队列/编码器在途中，返回 `Ok(None)` 跳过本帧，绝不覆写活跃 GPU 纹理。
     fn convert_bgra_to_nv12(
@@ -981,7 +1012,7 @@ impl DxgiBackend {
         let Some(ring) = self.nv12_ring.as_mut() else {
             return Err(Error::InvalidConfig("NV12 帧纹理环缺失".into()));
         };
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let shared = &self.encode_device;
         let Some((index, guard)) = ring.acquire_free(shared.in_flight_textures()) else {
             return Ok(None);
         };
@@ -1034,7 +1065,7 @@ impl DxgiBackend {
                         .converter
                         .as_ref()
                         .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
-                    let (view, srv) = upload_pointer(converter, &image)?;
+                    let (view, srv) = upload_pointer(&self.encode_device, converter, &image)?;
                     self.overlay =
                         Some((shape_id, view, srv, (image.width, image.height), hotspot));
                 }
@@ -1055,7 +1086,7 @@ impl DxgiBackend {
                     .converter
                     .as_ref()
                     .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
-                let (view, srv) = upload_pointer(converter, &fallback)?;
+                let (view, srv) = upload_pointer(&self.encode_device, converter, &fallback)?;
                 let size = (fallback.width, fallback.height);
                 self.overlay = Some((shape_id, view.clone(), srv.clone(), size, hotspot));
                 (shape_id, view, srv, size, hotspot)
@@ -1078,7 +1109,7 @@ impl DxgiBackend {
                         .converter
                         .as_ref()
                         .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
-                    let (view, srv) = upload_pointer(converter, &image)?;
+                    let (view, srv) = upload_pointer(&self.encode_device, converter, &image)?;
                     let size = (image.width, image.height);
                     self.overlay = Some((shape_id, view.clone(), srv.clone(), size, hotspot));
                     (shape_id, view, srv, size, hotspot)
@@ -1151,7 +1182,7 @@ impl DxgiBackend {
         else {
             return Err(Error::InvalidConfig("抓静止快照的资源没建齐".into()));
         };
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let shared = Arc::clone(&self.encode_device);
         let readback = unsafe {
             converter.context.VideoProcessorSetOutputColorSpace1(
                 &converter.processor,
@@ -1182,8 +1213,7 @@ impl DxgiBackend {
             .converter
             .as_ref()
             .ok_or_else(|| Error::InvalidConfig("视频处理器缺失".into()))?;
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
-        let device = shared.device();
+        let device = self.encode_device.device();
         let output = create_bgra_texture(&device, width, height, 0)?;
         let mut staging = None;
         unsafe {
@@ -1429,15 +1459,15 @@ pub(crate) unsafe fn create_converter(
     })
 }
 
-/// 把指针图像传上显卡，建好视频处理器的输入视图（之后每帧把它当第二路输入叠在桌面上）。
+/// 把指针图像传上目标编码显卡，建好视频处理器的输入视图（之后每帧把它当第二路输入叠在桌面上）。
 fn upload_pointer(
+    shared: &SharedDevice,
     converter: &VideoConverter,
     image: &rc_win32core::cursor::CursorImage,
 ) -> Result<(ID3D11VideoProcessorInputView, ID3D11ShaderResourceView)> {
     if image.width == 0 || image.height == 0 {
         return Err(Error::InvalidConfig("指针图像是空的".into()));
     }
-    let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
     let device = shared.device();
     let texture = create_bgra_texture(&device, image.width, image.height, 0)?;
     let resource: ID3D11Resource = texture
@@ -1498,6 +1528,7 @@ impl CaptureBackend for DxgiBackend {
             CaptureSource::Direct(source) => {
                 let mut access_lost = None;
                 let acquired = source.acquire_into_relay(
+                    &self.encode_device,
                     timeout,
                     &mut access_lost,
                     self.cfg.shows_cursor,
@@ -1521,8 +1552,8 @@ impl CaptureBackend for DxgiBackend {
                 };
                 let change_chain_ok = self.change_chain_ok;
                 self.change_chain_ok = false;
-                let (relay, desktop) = match &self.source {
-                    CaptureSource::Direct(s) => (s.relay_reader()?, s.desc()),
+                let desktop = match &self.source {
+                    CaptureSource::Direct(s) => s.desc(),
                     _ => return Ok(None),
                 };
                 if desktop_updated
@@ -1534,11 +1565,16 @@ impl CaptureBackend for DxgiBackend {
                 if desktop_updated {
                     self.still.discard();
                 }
-                self.ensure_pools(width, height)?;
+                let pools_recreated = self.ensure_pools(width, height)?;
                 let Some(bgra) = self.bgra_copy.as_ref() else {
                     return Err(Error::InvalidConfig("BGRA 拷贝纹理缺失".into()));
                 };
-                copy_resource(&relay, bgra)?;
+                // 仅桌面实际更新（或池刚重建）时搬运帧，纯指针移动零跨卡 PCIe 传输
+                if desktop_updated || pools_recreated {
+                    if let CaptureSource::Direct(s) = &self.source {
+                        s.transfer_relay_to_bgra(&self.encode_device, bgra)?;
+                    }
+                }
                 self.finish_frame_from_bgra(
                     width,
                     height,
@@ -1555,8 +1591,8 @@ impl CaptureBackend for DxgiBackend {
                     CaptureSource::Helper(h) => (h.width(), h.height()),
                     _ => return Ok(None),
                 };
-                self.ensure_pools(surf_w, surf_h)?;
-                let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+                let _ = self.ensure_pools(surf_w, surf_h)?;
+                let shared = Arc::clone(&self.encode_device);
                 let Some(bgra) = self.bgra_copy.as_ref() else {
                     return Err(Error::InvalidConfig("BGRA 拷贝纹理缺失".into()));
                 };
@@ -1681,7 +1717,11 @@ impl CaptureBackend for DxgiBackend {
         // 2. 锁屏 / UAC 安全桌面 / 登录前受限模式：优先接入 Session N desktop-helper；不可达时保持挂起绝不回落 Direct
         if rc_win32core::is_prelogin_mode() || rc_win32core::is_secure_desktop_or_locked() {
             self.source = CaptureSource::Suspended;
-            match HelperCaptureClient::connect(self.cfg.display, self.cfg.shows_cursor) {
+            match HelperCaptureClient::connect(
+                self.cfg.display,
+                self.cfg.shows_cursor,
+                &self.encode_device,
+            ) {
                 Ok(helper) => {
                     self.display.resolution = Resolution::new(helper.width(), helper.height());
                     tracing::info!(
@@ -1716,11 +1756,11 @@ impl CaptureBackend for DxgiBackend {
             CaptureSource::Helper(_) | CaptureSource::Suspended => None,
         };
         let rebuilt = match existing_direct {
-            Some(mut src) => match src.rebuild() {
+            Some(mut src) => match src.rebuild(&self.encode_device) {
                 Ok(()) => Ok(src),
                 Err(err) => Err(err),
             },
-            None => DuplicationSource::new(self.cfg.display),
+            None => DuplicationSource::new(self.cfg.display, &self.encode_device),
         };
         match rebuilt {
             Ok(src) => {
@@ -1740,9 +1780,11 @@ impl CaptureBackend for DxgiBackend {
                 if rc_win32core::desktop::input_desktop_is_not_default()
                     || rc_win32core::is_secure_desktop_or_locked()
                 {
-                    if let Ok(helper) =
-                        HelperCaptureClient::connect(self.cfg.display, self.cfg.shows_cursor)
-                    {
+                    if let Ok(helper) = HelperCaptureClient::connect(
+                        self.cfg.display,
+                        self.cfg.shows_cursor,
+                        &self.encode_device,
+                    ) {
                         self.display.resolution = Resolution::new(helper.width(), helper.height());
                         self.source = CaptureSource::Helper(helper);
                         self.invalidation = None;
@@ -1811,21 +1853,19 @@ pub use self_check::{
     conversion_gpu_ms, pointer_overlay_self_check, relay_self_check, still_snapshot_self_check,
 };
 
-/// 在设备之间 / 设备内整张拷贝 BGRA 纹理。
-pub(crate) fn copy_resource(src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
+/// 在指定共享设备上下文上整张拷贝 BGRA 纹理。
+pub(crate) fn copy_resource_on(
+    shared: &SharedDevice,
+    src: &ID3D11Texture2D,
+    dst: &ID3D11Texture2D,
+) -> Result<()> {
     let src: ID3D11Resource = src
         .cast()
         .map_err(|e| Error::InvalidConfig(format!("源纹理转资源失败：{e}")))?;
     let dst: ID3D11Resource = dst
         .cast()
         .map_err(|e| Error::InvalidConfig(format!("目标纹理转资源失败：{e}")))?;
-    // 拷贝走共享设备的上下文：两个纹理都在共享设备上（中转纹理的读端也是）
-    unsafe {
-        SharedDevice::get()
-            .map_err(Error::InvalidConfig)?
-            .context()
-            .CopyResource(&dst, &src)
-    };
+    unsafe { shared.context().CopyResource(&dst, &src) };
     Ok(())
 }
 

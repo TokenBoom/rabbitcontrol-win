@@ -247,11 +247,46 @@ fn software_tier_accepts(size: Resolution) -> bool {
     size.width <= SW_MAX_RESOLUTION.width && size.height <= SW_MAX_RESOLUTION.height
 }
 
-/// 这个 codec 在本机有哪些编码 MFT（「NV12 进、该 codec 出」），硬件在前、软件在后。
+/// 按目标编码卡 `LUID` 枚举「NV12 进、该 codec 出」的编码 MFT（硬件在前、软件在后）。
 ///
-/// 是异步还是同步不在这里分：建的时候问 MFT 自己（`MF_TRANSFORM_ASYNC`），枚举标志只用来
-/// 把两边都枚举出来。稳定分组保住系统给的排序（T-rating 优先）。
-fn encoder_candidates(codec: Codec) -> std::result::Result<Vec<(MftInfo, IMFActivate)>, String> {
+/// - 当 `adapter_luid` 为有效硬件 LUID 时，硬件档通过 `MFTEnum2(MFT_ENUM_ADAPTER_LUID)` 精准绑定到目标显卡，
+///   彻底杜绝双卡环境下枚举并激活另一张卡的硬件编码 MFT；
+/// - 软件兜底档不绑定硬件 LUID，单独追加在硬件候选之后；
+/// - 若 `MFTEnum2` 失败或无有效 LUID，平滑回退全量 `enumerate_transforms`。
+fn encoder_candidates_for_luid(
+    codec: Codec,
+    adapter_luid: Option<u64>,
+) -> std::result::Result<Vec<(MftInfo, IMFActivate)>, String> {
+    use windows::Win32::Media::MediaFoundation::{
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT,
+    };
+    if let Some(luid) = adapter_luid.filter(|&v| v != 0) {
+        let hw_flags = MFT_ENUM_FLAG_HARDWARE
+            | MFT_ENUM_FLAG_ASYNCMFT
+            | MFT_ENUM_FLAG_SYNCMFT
+            | MFT_ENUM_FLAG_SORTANDFILTER;
+        if let Ok(mut hw) = rc_win32core::mf::enumerate_hardware_transforms_for_luid(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            Some(MFVideoFormat_NV12),
+            Some(output_subtype(codec)),
+            hw_flags,
+            luid,
+        ) {
+            hw.retain(|(info, _)| info.hardware);
+            let sw_flags =
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+            if let Ok(sw) = rc_win32core::mf::enumerate_transforms(
+                MFT_CATEGORY_VIDEO_ENCODER,
+                Some(MFVideoFormat_NV12),
+                Some(output_subtype(codec)),
+                sw_flags,
+            ) {
+                hw.extend(sw.into_iter().filter(|(info, _)| !info.hardware));
+            }
+            return Ok(hw);
+        }
+    }
     let mut candidates = rc_win32core::mf::enumerate_transforms(
         MFT_CATEGORY_VIDEO_ENCODER,
         Some(MFVideoFormat_NV12),
@@ -472,31 +507,66 @@ fn measured() -> &'static Mutex<HashMap<(Codec, String), Measured>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn measured_key(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
+    codec: Codec,
+    mft: &str,
+) -> (Codec, String) {
+    (
+        codec,
+        crate::reject_policy::mft_policy_key_for_adapter(adapter, mft),
+    )
+}
+
 /// 这台编码器的突发上限方案；没测过是 [`BurstPlan::Unchecked`]（按默认码控走）。
 pub fn burst_plan(codec: Codec, mft: &str) -> BurstPlan {
+    burst_plan_for_adapter(None, codec, mft)
+}
+
+fn burst_plan_for_adapter(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
+    codec: Codec,
+    mft: &str,
+) -> BurstPlan {
     measured()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&(codec, mft.to_string()))
+        .get(&measured_key(adapter, codec, mft))
         .map(|measured| measured.burst)
         .unwrap_or(BurstPlan::Unchecked)
 }
 
 /// 这台硬件编码器按码流核出来的 GOP 构成（能力探测时量的）；没量过是 `None`。
 pub fn gop_summary(codec: Codec, mft: &str) -> Option<GopSummary> {
+    gop_summary_for_adapter(None, codec, mft)
+}
+
+fn gop_summary_for_adapter(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
+    codec: Codec,
+    mft: &str,
+) -> Option<GopSummary> {
     measured()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&(codec, mft.to_string()))
+        .get(&measured_key(adapter, codec, mft))
         .and_then(|measured| measured.gop)
 }
 
 /// 这台硬件编码器实测出来的吞吐上限（px/s，留过余量；能力探测时量的）；没量过是 `None`。
 pub fn measured_throughput(codec: Codec, mft: &str) -> Option<u64> {
+    measured_throughput_for_adapter(None, codec, mft)
+}
+
+fn measured_throughput_for_adapter(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
+    codec: Codec,
+    mft: &str,
+) -> Option<u64> {
     measured()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&(codec, mft.to_string()))
+        .get(&measured_key(adapter, codec, mft))
         .and_then(|measured| measured.throughput)
 }
 
@@ -538,24 +608,31 @@ impl MftHealth {
     }
 }
 
-/// 记录硬件编码 MFT 在指定分辨率自测通过。
-fn record_hw_mft_pass(codec: Codec, mft: &str, resolution: Resolution) {
-    crate::reject_policy::record_pass(codec, mft, resolution);
+/// 记录硬件编码 MFT 在指定适配器与分辨率下自测通过。
+fn record_hw_mft_pass(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
+    codec: Codec,
+    mft: &str,
+    resolution: Resolution,
+) {
+    crate::reject_policy::record_pass_for_adapter(adapter, codec, mft, resolution);
 }
 
-/// 记录硬件编码 MFT 在指定分辨率按分类自测失败（区分正确性缺陷与瞬时/性能失败）。
+/// 记录硬件编码 MFT 在指定适配器与分辨率下按分类自测失败（区分正确性缺陷与瞬时/性能失败）。
 fn record_hw_mft_fail_kind(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
     codec: Codec,
     mft: &str,
     resolution: Resolution,
     kind: crate::reject_policy::MftRejectKind,
 ) {
-    crate::reject_policy::record_fail(codec, mft, resolution, kind);
+    crate::reject_policy::record_fail_for_adapter(adapter, codec, mft, resolution, kind);
 }
 
-/// 判断硬件编码 MFT 在目标分辨率是否应被跳过：`Correctness` 缺陷对 `Auto` 与 `Hardware` 均生效，
+/// 判断硬件编码 MFT 在指定适配器与目标分辨率是否应被跳过：`Correctness` 缺陷对 `Auto` 与 `Hardware` 均生效，
 /// `TransientOrPerf` 仅在 `Auto` 下规避，避免手动尝试被单次性能/忙碌锁死（仅单次查询适配器键与表锁）。
 fn is_hw_mft_rejected(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
     selection: Selection<'_>,
     codec: Codec,
     mft: &str,
@@ -566,7 +643,8 @@ fn is_hw_mft_rejected(
         Selection::Tier(EncoderTier::Auto | EncoderTier::Hardware)
     );
     let check_transient = matches!(selection, Selection::Tier(EncoderTier::Auto));
-    crate::reject_policy::is_rejected_for_selection(
+    crate::reject_policy::is_rejected_for_selection_on_adapter(
+        adapter,
         codec,
         mft,
         resolution,
@@ -608,12 +686,12 @@ fn burst_window_passes(sample: &BurstSample, default: &BurstSample, bitrate_bps:
     idr_kept && frame_ok && rate_ok
 }
 
-/// 给一台硬件编码器做实测（能力探测时调，结果记进 [`burst_plan`] / [`gop_summary`] /
-/// [`measured_throughput`] 的表）。
+/// 给一台硬件编码器做实测（能力探测时调，结果按目标适配器隔离记进 [`burst_plan`] /
+/// [`gop_summary`] / [`measured_throughput`] 的表）。
 ///
 /// 调用方必须已经持有 MFT 建立锁。返回这一次（或之前）量出来的突发上限方案。
-pub(crate) fn probe_burst(codec: Codec, mft: &str) -> BurstPlan {
-    let key = (codec, mft.to_string());
+pub(crate) fn probe_burst(shared: &Arc<SharedDevice>, codec: Codec, mft: &str) -> BurstPlan {
+    let key = measured_key(Some(shared.adapter_info()), codec, mft);
     {
         let mut table = measured().lock().unwrap_or_else(|e| e.into_inner());
         // 测过就不重测；没测过先占个位（中途出错也留下「默认」，不让每次探测都重跑）
@@ -629,7 +707,7 @@ pub(crate) fn probe_burst(codec: Codec, mft: &str) -> BurstPlan {
             },
         );
     }
-    let Some(result) = measure_burst(codec, mft) else {
+    let Some(result) = measure_burst(shared, codec, mft) else {
         return BurstPlan::Default;
     };
     let throughput = result
@@ -687,7 +765,7 @@ impl BurstRun {
 /// - **吞吐**：噪声帧是编码最慢的画面，拿中位耗时折算 px/s。一次只有一帧在编，和会话里
 ///   一样（这个编码器不支持流水线编码）。开发机实测这个数比按封顶能报的小得多：GTX 970
 ///   的 HEVC 封顶 750M px/s，量出来只有 272M——不量就会虚报近两倍。
-fn measure_burst(codec: Codec, mft: &str) -> Option<Measured> {
+fn measure_burst(shared: &Arc<SharedDevice>, codec: Codec, mft: &str) -> Option<Measured> {
     const WIDTH: u32 = BURST_PROBE_WIDTH;
     const HEIGHT: u32 = BURST_PROBE_HEIGHT;
     const BITRATE: u32 = BURST_PROBE_BITRATE;
@@ -697,7 +775,6 @@ fn measure_burst(codec: Codec, mft: &str) -> Option<Measured> {
     /// 噪声画面备几张轮着用：生成一张 1080p 噪声在调试构建下要几百毫秒。
     const NOISE_FRAMES: u8 = 4;
 
-    let shared = SharedDevice::get().ok()?;
     let source = shared.create_nv12_texture(WIDTH, HEIGHT).ok()?;
     let resource: ID3D11Resource = source.clone().cast().ok()?;
     let noise: Vec<Vec<u8>> = (0..NOISE_FRAMES)
@@ -714,14 +791,19 @@ fn measure_burst(codec: Codec, mft: &str) -> Option<Measured> {
     // 按方案建编码器，编一个关键帧加一串噪声帧
     let run = |plan: BurstPlan| -> Option<BurstRun> {
         upload_nv12(
-            &shared,
+            shared,
             &resource,
             WIDTH,
             HEIGHT,
             &desktop_nv12(WIDTH, HEIGHT),
         );
-        let mut encoder =
-            MfEncoder::with_selection_locked(cfg, Selection::Named(mft), Some(plan)).ok()?;
+        let mut encoder = MfEncoder::with_selection_locked(
+            cfg,
+            Selection::Named(mft),
+            Some(plan),
+            Some(Arc::clone(shared)),
+        )
+        .ok()?;
         let mut frame = CapturedFrame {
             texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
             timestamp: Timestamp(1),
@@ -750,7 +832,7 @@ fn measure_burst(codec: Codec, mft: &str) -> Option<Measured> {
         for index in 0..HARD_FRAMES {
             frame.timestamp = Timestamp(ts.next());
             upload_nv12(
-                &shared,
+                shared,
                 &resource,
                 WIDTH,
                 HEIGHT,
@@ -901,13 +983,26 @@ impl MfEncoder {
     /// 枚举、建立、配置期间持有全进程的 MFT 建立锁（后台能力探测和会话的编码器不撞车，见
     /// [`rc_win32core::mf::lock_transform_setup`]）。
     pub fn with_tier(cfg: EncoderConfig, tier: EncoderTier) -> Result<Self> {
+        Self::with_tier_on_device(cfg, tier, SharedDevice::for_encode().ok())
+    }
+
+    /// 在指定 `SharedDevice` 上构造指定档位的编码器（按目标 GPU LUID 过滤硬件 MFT，防双卡串台）。
+    pub fn with_tier_on_device(
+        cfg: EncoderConfig,
+        tier: EncoderTier,
+        shared: Option<Arc<SharedDevice>>,
+    ) -> Result<Self> {
         let _setup = rc_win32core::mf::lock_transform_setup();
-        Self::with_tier_locked(cfg, tier)
+        Self::with_tier_locked(cfg, tier, shared)
     }
 
     /// [`MfEncoder::with_tier`] 的本体，调用方必须已经持有 MFT 建立锁（探测全程持锁时用）。
-    pub(crate) fn with_tier_locked(cfg: EncoderConfig, tier: EncoderTier) -> Result<Self> {
-        Self::with_selection_locked(cfg, Selection::Tier(tier), None)
+    pub(crate) fn with_tier_locked(
+        cfg: EncoderConfig,
+        tier: EncoderTier,
+        shared: Option<Arc<SharedDevice>>,
+    ) -> Result<Self> {
+        Self::with_selection_locked(cfg, Selection::Tier(tier), None, shared)
     }
 
     /// 本体：候选里挑哪一个由 `selection` 定，码控方案由 `plan` 定。
@@ -918,17 +1013,23 @@ impl MfEncoder {
         cfg: EncoderConfig,
         selection: Selection<'_>,
         plan: Option<BurstPlan>,
+        shared: Option<Arc<SharedDevice>>,
     ) -> Result<Self> {
         cfg.validate()?;
         ensure_com();
-        let shared = SharedDevice::get().ok();
+        let hw_shared = shared
+            .as_ref()
+            .filter(|d| d.kind() == rc_d3d11::DeviceKind::Hardware);
+        let adapter_info = hw_shared.map(|d| d.adapter_info());
+        let adapter_luid = adapter_info.map(|i| i.luid);
 
-        let candidates = encoder_candidates(cfg.codec).map_err(|err| {
+        let candidates = encoder_candidates_for_luid(cfg.codec, adapter_luid).map_err(|err| {
             Error::InvalidConfig(format!("{:?} 编码 MFT 枚举失败：{err}", cfg.codec))
         })?;
         tracing::debug!(
-            "[encoder] {:?} 候选编码 MFT：{}",
+            "[encoder] {:?} 候选编码 MFT（LUID {:?}）：{}",
             cfg.codec,
+            adapter_luid,
             candidates
                 .iter()
                 .map(|(info, _)| info.friendly_name.as_str())
@@ -941,7 +1042,13 @@ impl MfEncoder {
                 continue;
             }
             if info.hardware
-                && is_hw_mft_rejected(selection, cfg.codec, &info.friendly_name, cfg.resolution)
+                && is_hw_mft_rejected(
+                    adapter_info,
+                    selection,
+                    cfg.codec,
+                    &info.friendly_name,
+                    cfg.resolution,
+                )
             {
                 tracing::info!(
                     "[encoder] 跳过自测未通过的硬件编码 MFT：{}（{:?} {}×{}）",
@@ -976,7 +1083,7 @@ impl MfEncoder {
             let name = mft.info.friendly_name.clone();
             let plan = plan.unwrap_or_else(|| {
                 if info.hardware {
-                    burst_plan(cfg.codec, &info.friendly_name)
+                    burst_plan_for_adapter(adapter_info, cfg.codec, &info.friendly_name)
                 } else {
                     BurstPlan::Default
                 }
@@ -1786,7 +1893,12 @@ impl MfEncoder {
         let mft = self.info.mft.clone();
         let plan = self.burst_plan;
         let _setup = rc_win32core::mf::lock_transform_setup();
-        let fresh = MfEncoder::with_selection_locked(cfg, Selection::Named(&mft), Some(plan))?;
+        let fresh = MfEncoder::with_selection_locked(
+            cfg,
+            Selection::Named(&mft),
+            Some(plan),
+            self.shared.clone(),
+        )?;
         let old_bps = self.cfg.bitrate_bps;
         *self = fresh;
         self.idr_pending = true;
@@ -2268,12 +2380,23 @@ fn require_closed_gop(info: &EncoderInfo, gop: &GopSummary) -> Result<()> {
 /// 上限量出来（[`probe_burst`]，每台只量一次），GOP 也是在那十几帧上核的。
 /// 探测用合成纹理，不经过采集，锁屏 / 熄屏时也能跑。
 pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderProbe> {
+    let shared = SharedDevice::for_encode().map_err(Error::InvalidConfig)?;
+    probe_encoder_on_device(cfg, tier, shared)
+}
+
+/// 在指定 `SharedDevice` 上真建编码器并真编自测（供分卡能力探测显式绑卡使用）。
+pub fn probe_encoder_on_device(
+    cfg: EncoderConfig,
+    tier: EncoderTier,
+    shared: Arc<SharedDevice>,
+) -> Result<EncoderProbe> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
         .map_err(Error::InvalidConfig)?;
     // 整个探测期间持有 MFT 建立锁（建 → 自测 → 量 → 销毁）：探测在建 / 在销毁的编码器
     // 和会话自己的编码器撞上会坏。守卫声明在最前面，最后才释放。
     let _setup = rc_win32core::mf::lock_transform_setup();
-    let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+    let adapter_info =
+        (shared.kind() == rc_d3d11::DeviceKind::Hardware).then(|| shared.adapter_info().clone());
     let (width, height) = (cfg.resolution.width, cfg.resolution.height);
     let source = shared
         .create_nv12_texture(width, height)
@@ -2290,7 +2413,7 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
         &synthetic_nv12(width, height, 0),
     );
 
-    let mut encoder = MfEncoder::with_tier_locked(cfg, tier)?;
+    let mut encoder = MfEncoder::with_tier_locked(cfg, tier, Some(Arc::clone(&shared)))?;
     let mut frame = CapturedFrame {
         texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
         timestamp: Timestamp(1),
@@ -2309,6 +2432,7 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
         Err(err) => {
             if is_hw {
                 record_hw_mft_fail_kind(
+                    adapter_info.as_ref(),
                     cfg.codec,
                     &mft_name,
                     cfg.resolution,
@@ -2321,6 +2445,7 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
     if first.data.is_empty() {
         if is_hw {
             record_hw_mft_fail_kind(
+                adapter_info.as_ref(),
                 cfg.codec,
                 &mft_name,
                 cfg.resolution,
@@ -2335,6 +2460,7 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
     if detected != Some(true) {
         if is_hw {
             record_hw_mft_fail_kind(
+                adapter_info.as_ref(),
                 cfg.codec,
                 &mft_name,
                 cfg.resolution,
@@ -2350,11 +2476,12 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
     if info.hardware {
         // 自测过了：把会话让出来，再量这台编码器的突发上限、吞吐和 GOP（要再建几个编码器）
         drop(encoder);
-        let burst = probe_burst(cfg.codec, &info.mft);
-        let gop = gop_summary(cfg.codec, &info.mft);
+        let burst = probe_burst(&shared, cfg.codec, &info.mft);
+        let gop = gop_summary_for_adapter(adapter_info.as_ref(), cfg.codec, &info.mft);
         if let Some(gop) = &gop {
             if let Err(err) = require_closed_gop(&info, gop) {
                 record_hw_mft_fail_kind(
+                    adapter_info.as_ref(),
                     cfg.codec,
                     &info.mft,
                     cfg.resolution,
@@ -2363,8 +2490,9 @@ pub fn probe_encoder(cfg: EncoderConfig, tier: EncoderTier) -> Result<EncoderPro
                 return Err(err);
             }
         }
-        record_hw_mft_pass(cfg.codec, &info.mft, cfg.resolution);
-        let measured_pixel_rate = measured_throughput(cfg.codec, &info.mft);
+        record_hw_mft_pass(adapter_info.as_ref(), cfg.codec, &info.mft, cfg.resolution);
+        let measured_pixel_rate =
+            measured_throughput_for_adapter(adapter_info.as_ref(), cfg.codec, &info.mft);
         return Ok(EncoderProbe {
             pixel_rate: hardware_pixel_rate(&info, measured_pixel_rate),
             measured_pixel_rate,
@@ -2428,7 +2556,7 @@ pub fn encode_test_stream(
         .map_err(Error::InvalidConfig)?;
     // 整段编码期间持有 MFT 建立锁（和探测一样）；守卫声明在最前面，最后才释放
     let _setup = rc_win32core::mf::lock_transform_setup();
-    let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+    let shared = SharedDevice::for_encode().map_err(Error::InvalidConfig)?;
     let (width, height) = (resolution.width, resolution.height);
     let source = shared
         .create_nv12_texture(width, height)
@@ -2453,6 +2581,7 @@ pub fn encode_test_stream(
             ..EncoderConfig::default()
         },
         EncoderTier::Auto,
+        Some(Arc::clone(&shared)),
     )?;
     let mut frame = CapturedFrame {
         texture: rc_capture::FrameTexture::D3D11(Interface::as_raw(&source)),
@@ -3824,6 +3953,7 @@ mod tests {
                         config,
                         Selection::Named(&probe.info.mft),
                         Some(plan),
+                        Some(Arc::clone(&shared)),
                     )
                 }
                 .expect("建编码器");
@@ -4554,7 +4684,12 @@ mod tests {
         });
         let mut encoder = {
             let _setup = rc_win32core::mf::lock_transform_setup();
-            MfEncoder::with_selection_locked(config, Selection::Named(mft), Some(plan))
+            MfEncoder::with_selection_locked(
+                config,
+                Selection::Named(mft),
+                Some(plan),
+                SharedDevice::get().ok(),
+            )
         }
         .expect("建编码器");
         LIGHT_LOAD_PEAK_VBR.with(|cell| cell.set(None));

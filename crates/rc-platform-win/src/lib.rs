@@ -63,6 +63,26 @@ pub fn set_encoder_backend_override(choice: EncoderBackendChoice) {
     ENCODER_BACKEND_OVERRIDE.store(code, Ordering::Release);
 }
 
+pub use rc_d3d11::{AdapterSelector, GpuTargetChange, HardwareAdapterDesc};
+
+/// 应用被控端编码显卡与控制端解码显卡偏好；若实际生效的目标硬件卡发生变化，
+/// 立即清掉陈旧内存能力快照并尝试从多显卡磁盘仓 0ms 命中新组合缓存。
+///
+/// 返回 `(编码卡变更, 解码卡变更, 是否已 0ms 命中磁盘缓存)`。
+pub fn apply_gpu_preferences(
+    encode: Option<rc_d3d11::AdapterSelector>,
+    decode: Option<rc_d3d11::AdapterSelector>,
+) -> (rc_d3d11::GpuTargetChange, rc_d3d11::GpuTargetChange, bool) {
+    let enc_change = rc_d3d11::set_encode_gpu_selector(encode);
+    let dec_change = rc_d3d11::set_decode_gpu_selector(decode);
+    let cache_hit = if enc_change.effective_gpu_changed() || dec_change.effective_gpu_changed() {
+        media_caps::on_gpu_preference_changed()
+    } else {
+        media_caps::probed().is_some()
+    };
+    (enc_change, dec_change, cache_hit)
+}
+
 /// 读取当前生效的编码后端偏好（进程覆盖优先于 `RC_ENCODER` 环境变量）。
 pub fn active_encoder_backend_choice() -> EncoderBackendChoice {
     match ENCODER_BACKEND_OVERRIDE.load(Ordering::Acquire) {
@@ -76,8 +96,15 @@ pub fn active_encoder_backend_choice() -> EncoderBackendChoice {
 }
 
 /// 构造软件 Media Foundation 兜底编码器（窗口流硬编配额满或驱动限流时平滑降级）。
-fn create_sw_mf_guarded(enc_cfg: EncoderConfig) -> Result<(Box<dyn Encoder>, &'static str)> {
-    let enc = rc_encode_mf::MfEncoder::with_tier(enc_cfg, rc_encode_mf::EncoderTier::Software)?;
+fn create_sw_mf_guarded(
+    enc_cfg: EncoderConfig,
+    shared: Option<Arc<rc_d3d11::SharedDevice>>,
+) -> Result<(Box<dyn Encoder>, &'static str)> {
+    let enc = rc_encode_mf::MfEncoder::with_tier_on_device(
+        enc_cfg,
+        rc_encode_mf::EncoderTier::Software,
+        shared,
+    )?;
     Ok((
         Box::new(GuardedEncoder::new(enc, None)),
         "mediafoundation-sw",
@@ -87,14 +114,18 @@ fn create_sw_mf_guarded(enc_cfg: EncoderConfig) -> Result<(Box<dyn Encoder>, &'s
 /// 按 GPU 厂商路由、并发硬编配额与跨端码流卫兵统一构造 Windows 编码器。
 ///
 /// - `PrimaryDesktop`：主桌面流永久保底硬编（不受窗口流配额挤占）；
-/// - `WindowMode`：遵守 `SessionBudget` 并发配额，超限或命中消费卡驱动会话上限时
+/// - `WindowMode`：遵守按目标卡 LUID 隔离的 `SessionBudget` 并发配额，超限或命中消费卡驱动会话上限时
 ///   平滑回落至软件 MF 编码，避免限流风暴或打断主桌面会话；
 /// - 全部后端输出均经 [`GuardedEncoder`] 统一执行 M1–M7 跨端（macOS VT）码流卫兵校验。
 pub fn create_encoder_for_config(
     enc_cfg: EncoderConfig,
     priority: SessionPriority,
 ) -> Result<(Box<dyn Encoder>, &'static str)> {
-    create_encoder_for_config_on_device(rc_d3d11::SharedDevice::get().ok(), enc_cfg, priority)
+    create_encoder_for_config_on_device(
+        rc_d3d11::SharedDevice::for_encode().ok(),
+        enc_cfg,
+        priority,
+    )
 }
 
 /// 在指定 `SharedDevice` 上按统一厂商路由与单会话尝试策略创建编码器，并返回结构化硬件加速证据。
@@ -112,8 +143,9 @@ pub fn create_encoder_for_attempt_on_device(
         .filter(|d| d.kind() == rc_d3d11::DeviceKind::Hardware)
         .cloned();
     let vendor_id = hw_shared.as_ref().map_or(0, |d| d.adapter_info().vendor_id);
+    let adapter_luid = hw_shared.as_ref().map_or(0, |d| d.adapter_info().luid);
 
-    let budget = SessionBudget::global();
+    let budget = SessionBudget::for_luid(adapter_luid);
     let mut permit: Option<SessionPermit> = match priority {
         SessionPriority::PrimaryDesktop => budget.try_acquire(SessionPriority::PrimaryDesktop),
         SessionPriority::WindowMode => {
@@ -125,7 +157,7 @@ pub fn create_encoder_for_attempt_on_device(
                     limit = budget.effective_limit(),
                     "窗口流并发硬件编码配额已满，平滑回落软件 MF 编码"
                 );
-                let (encoder, label) = create_sw_mf_guarded(enc_cfg)?;
+                let (encoder, label) = create_sw_mf_guarded(enc_cfg, shared.clone())?;
                 return Ok(CreatedEncoder {
                     encoder,
                     label,
@@ -173,7 +205,7 @@ pub fn create_encoder_for_attempt_on_device(
                             && choice == EncoderBackendChoice::Auto
                             && !policy.require_hardware
                         {
-                            let (encoder, label) = create_sw_mf_guarded(enc_cfg)?;
+                            let (encoder, label) = create_sw_mf_guarded(enc_cfg, shared.clone())?;
                             return Ok(CreatedEncoder {
                                 encoder,
                                 label,
@@ -221,7 +253,7 @@ pub fn create_encoder_for_attempt_on_device(
                             && choice == EncoderBackendChoice::Auto
                             && !policy.require_hardware
                         {
-                            let (encoder, label) = create_sw_mf_guarded(enc_cfg)?;
+                            let (encoder, label) = create_sw_mf_guarded(enc_cfg, shared.clone())?;
                             return Ok(CreatedEncoder {
                                 encoder,
                                 label,
@@ -267,7 +299,7 @@ pub fn create_encoder_for_attempt_on_device(
                             && choice == EncoderBackendChoice::Auto
                             && !policy.require_hardware
                         {
-                            let (encoder, label) = create_sw_mf_guarded(enc_cfg)?;
+                            let (encoder, label) = create_sw_mf_guarded(enc_cfg, shared.clone())?;
                             return Ok(CreatedEncoder {
                                 encoder,
                                 label,
@@ -288,7 +320,7 @@ pub fn create_encoder_for_attempt_on_device(
                 } else {
                     rc_encode_mf::EncoderTier::Auto
                 };
-                match rc_encode_mf::MfEncoder::with_tier(enc_cfg, tier) {
+                match rc_encode_mf::MfEncoder::with_tier_on_device(enc_cfg, tier, shared.clone()) {
                     Ok(enc) => {
                         let is_hw = enc.info().hardware;
                         if policy.require_hardware && !is_hw {
@@ -337,7 +369,7 @@ pub fn create_encoder_for_attempt_on_device(
         && choice == EncoderBackendChoice::Auto
         && !policy.require_hardware
     {
-        if let Ok((encoder, label)) = create_sw_mf_guarded(enc_cfg) {
+        if let Ok((encoder, label)) = create_sw_mf_guarded(enc_cfg, shared) {
             return Ok(CreatedEncoder {
                 encoder,
                 label,
@@ -405,7 +437,7 @@ impl PlatformMediaProvider for WinMediaProvider {
         policy: &CodecAttemptPolicy,
     ) -> Result<CreatedEncoder> {
         create_encoder_for_attempt_on_device(
-            rc_d3d11::SharedDevice::get().ok(),
+            rc_d3d11::SharedDevice::for_encode().ok(),
             rc_pipeline::default_encoder_config(cfg),
             SessionPriority::PrimaryDesktop,
             policy,

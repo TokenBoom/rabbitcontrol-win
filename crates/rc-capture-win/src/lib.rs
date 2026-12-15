@@ -28,6 +28,7 @@ pub mod dxgi;
 pub mod probe;
 pub mod wgc;
 
+mod cross_gpu;
 mod csc;
 mod dirty;
 mod dxgi_recovery;

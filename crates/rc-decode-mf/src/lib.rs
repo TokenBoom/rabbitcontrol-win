@@ -235,19 +235,24 @@ fn picture_size_of(media_type: &IMFMediaType) -> Option<(u32, u32)> {
 }
 
 impl MfDecoder {
-    /// 构造解码器。
+    /// 构造解码器（使用当前控制端解码设备）。
     pub fn new(cfg: MfDecoderConfig) -> Result<Self> {
+        let shared = SharedDevice::for_decode().map_err(Error::InvalidConfig)?;
+        Self::new_on(cfg, shared)
+    }
+
+    /// 在指定 `SharedDevice` 上构造解码器（供工厂与分卡探测显式绑卡使用）。
+    pub fn new_on(cfg: MfDecoderConfig, shared: Arc<SharedDevice>) -> Result<Self> {
         rc_win32core::enable_high_res_timer();
         let _setup = rc_win32core::mf::lock_transform_setup();
-        Self::new_locked(cfg)
+        Self::new_locked_on(cfg, shared)
     }
 
     /// 构造解码器本体（调用方需已持有建立锁）。
-    pub(crate) fn new_locked(cfg: MfDecoderConfig) -> Result<Self> {
+    pub(crate) fn new_locked_on(cfg: MfDecoderConfig, shared: Arc<SharedDevice>) -> Result<Self> {
         let input_subtype = input_subtype(cfg.codec);
         ensure_com();
         let mf_guard = rc_win32core::mf::MfGuard::startup().map_err(Error::InvalidConfig)?;
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
         let _ = cfg.max_resolution;
 
         let candidates = rc_win32core::mf::enumerate_transforms(
@@ -849,9 +854,14 @@ impl Decoder for MfDecoder {
     }
 }
 
-/// 构造解码器。
+/// 构造解码器（使用当前控制端解码设备）。
 pub fn new_decoder(cfg: MfDecoderConfig) -> Result<MfDecoder> {
     MfDecoder::new(cfg)
+}
+
+/// 在指定 `SharedDevice` 上构造解码器（供工厂与窗口镜像流严格同卡使用）。
+pub fn new_decoder_on(cfg: MfDecoderConfig, shared: Arc<SharedDevice>) -> Result<MfDecoder> {
+    MfDecoder::new_on(cfg, shared)
 }
 
 /// 这个 codec 在本机能不能解码：把解码器真正配起来（选 MFT、设类型、绑设备）再拆掉。
@@ -864,15 +874,28 @@ pub fn probe_decoder(codec: Codec) -> Result<DecoderInfo> {
 
 /// 同 [`probe_decoder`]，按指定的画面尺寸去配——能力探测用它从高档往低档逐级试。
 pub fn probe_decoder_at(codec: Codec, frame_size: Resolution) -> Result<DecoderInfo> {
+    let shared = SharedDevice::for_decode().map_err(Error::InvalidConfig)?;
+    probe_decoder_at_on(codec, frame_size, shared)
+}
+
+/// 在指定 `SharedDevice` 上按画面尺寸探测 MF 解码器是否可配起（供分卡能力探测使用）。
+pub fn probe_decoder_at_on(
+    codec: Codec,
+    frame_size: Resolution,
+    shared: Arc<SharedDevice>,
+) -> Result<DecoderInfo> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
         .map_err(Error::InvalidConfig)?;
     // 整个探测期间持有 MFT 建立锁（建 → 配 → 销毁）：守卫声明在最前面，最后才释放
     let _setup = rc_win32core::mf::lock_transform_setup();
-    let decoder = MfDecoder::new_locked(MfDecoderConfig {
-        codec,
-        frame_size,
-        ..MfDecoderConfig::default()
-    })?;
+    let decoder = MfDecoder::new_locked_on(
+        MfDecoderConfig {
+            codec,
+            frame_size,
+            ..MfDecoderConfig::default()
+        },
+        shared,
+    )?;
     Ok(decoder.info().clone())
 }
 
@@ -953,21 +976,34 @@ pub fn measure_decode(
     frame_size: Resolution,
     stream: &[(Vec<u8>, bool)],
 ) -> Result<DecodeMeasure> {
+    let shared = SharedDevice::for_decode().map_err(Error::InvalidConfig)?;
+    measure_decode_on(codec, frame_size, stream, shared)
+}
+
+/// 在指定 `SharedDevice` 上真解标准测试码流，实测该目标显卡是否真正走硬件解码。
+pub fn measure_decode_on(
+    codec: Codec,
+    frame_size: Resolution,
+    stream: &[(Vec<u8>, bool)],
+    shared: Arc<SharedDevice>,
+) -> Result<DecodeMeasure> {
     let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
         .map_err(Error::InvalidConfig)?;
     // 局部高精度定时器守卫（析构自动归还）：将批末单次 GPU 排空等待的睡眠量化误差压至 ≤ 1 ms。
     let _timer_guard = rc_win32core::HighResTimerGuard::new(1);
     // 整段解码期间持有 MFT 建立锁；守卫声明在最前面，最后才释放
     let _setup = rc_win32core::mf::lock_transform_setup();
-    let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
     let gpu_query = rc_d3d11::create_event_query(&shared.device()).map_err(Error::InvalidConfig)?;
     let context = shared.context();
-    let mut decoder = MfDecoder::new_locked(MfDecoderConfig {
-        codec,
-        frame_size,
-        single_thread: true,
-        ..MfDecoderConfig::default()
-    })?;
+    let mut decoder = MfDecoder::new_locked_on(
+        MfDecoderConfig {
+            codec,
+            frame_size,
+            single_thread: true,
+            ..MfDecoderConfig::default()
+        },
+        shared,
+    )?;
     let mut measure = DecodeMeasure::default();
     let batch_wall_started = Instant::now();
     for (data, keyframe) in stream {

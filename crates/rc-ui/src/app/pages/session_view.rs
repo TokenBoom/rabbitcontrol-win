@@ -304,7 +304,7 @@ impl App {
     fn session_surface(&mut self) -> Result<PreallocatedRenderSurface> {
         let panel: SwapChainPanel = self.find("SessionPanel")?;
         let initial_geom = self.stage_panel_geometry();
-        let (surface, ui_handle) =
+        let (surface, ui_handle, fallback_notice) =
             crate::media::graphics::session_render_surface(&panel, initial_geom).map_err(
                 |err| {
                     windows::core::Error::new(
@@ -313,6 +313,9 @@ impl App {
                     )
                 },
             )?;
+        if let Some(notice) = fallback_notice {
+            let _ = self.show_toast(&notice);
+        }
         let notifier = self.events.notifier;
         ui_handle
             .state()

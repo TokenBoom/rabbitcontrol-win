@@ -165,7 +165,10 @@ impl RendererWin {
                 "受管面板表面未在注册表中找到或已失效，拒绝回退".into(),
             ));
         };
-        let shared = rc_d3d11::SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let shared = match state.shared_device() {
+            Some(dev) => dev,
+            None => rc_d3d11::SharedDevice::for_decode().map_err(Error::InvalidConfig)?,
+        };
         let raw_ptr = raw as *mut core::ffi::c_void;
         let panel_chain = unsafe { IDXGISwapChain1::from_raw_borrowed(&raw_ptr) }
             .ok_or_else(|| Error::InvalidConfig("受管面板交换链指针无效".into()))?

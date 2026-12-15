@@ -29,7 +29,8 @@ pub mod reject_policy;
 pub use bitstream::{GopInspector, GopSummary, Picture, RandomAccess, SliceCounts};
 pub use encoder::{
     burst_plan, encode_test_stream, gop_summary, measured_throughput, pacer_byte_cap,
-    probe_encoder, vbv_buffer_bytes, BurstPlan, EncoderInfo, EncoderProbe, EncoderTier, MfEncoder,
+    probe_encoder, probe_encoder_on_device, vbv_buffer_bytes, BurstPlan, EncoderInfo, EncoderProbe,
+    EncoderTier, MfEncoder,
 };
 pub use reject_policy::{
     clear_transient_mft_rejections, export_correctness_rejections, import_correctness_rejections,

@@ -2,9 +2,9 @@
 
 /// Windows 编解码能力探测缓存代次指纹。
 ///
-/// 当编码架构或解码 GPU 实测口径发生重大修复时递增此标签，
-/// 防止老版本 `hardware-caps-cache.json` / `hardware-caps-win-v2.json` 残留错误能力表污染协商。
-pub const WIN_ENCODER_CACHE_EPOCH: &str = "win-caps-v3";
+/// 当编码架构、双方向独立选卡指纹或解码 GPU 实测口径发生重大变更时递增此标签，
+/// 防止老版本 `hardware-caps-cache.json` / `hardware-caps-win-v3.json` 残留错误能力表污染协商。
+pub const WIN_ENCODER_CACHE_EPOCH: &str = "win-caps-v4";
 
 /// NVIDIA PCI Vendor ID。
 pub const VENDOR_NVIDIA: u32 = 0x10DE;

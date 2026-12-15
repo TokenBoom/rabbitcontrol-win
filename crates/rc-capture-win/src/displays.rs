@@ -94,6 +94,7 @@ struct CurrentMode {
 /// 接入桌面的 DXGI 输出（枚举的中间结果，[`list_online_displays`] 与 [`open_output`] 共用）。
 struct AttachedOutput {
     output: IDXGIOutput,
+    adapter_luid: u64,
     device_name: String,
     is_main: bool,
 }
@@ -166,6 +167,11 @@ fn enumerate_attached() -> Result<Vec<AttachedOutput>> {
                 )));
             }
         };
+        let adapter_luid = unsafe { adapter.GetDesc1() }
+            .map(|d| {
+                ((d.AdapterLuid.HighPart as u32 as u64) << 32) | (d.AdapterLuid.LowPart as u64)
+            })
+            .unwrap_or(0);
         adapter_index += 1;
         let mut output_index = 0u32;
         loop {
@@ -190,6 +196,7 @@ fn enumerate_attached() -> Result<Vec<AttachedOutput>> {
             let device_name = wide_to_string(&desc.DeviceName);
             attached.push(AttachedOutput {
                 output,
+                adapter_luid,
                 is_main: primary.as_deref() == Some(device_name.as_str()),
                 device_name,
             });
@@ -452,11 +459,10 @@ pub fn list_online_displays() -> Vec<OnlineDisplay> {
         .collect()
 }
 
-/// 按显示器 ID 打开 DXGI 输出（[`crate::dxgi`] 与 `desktop-helper` 在它上面建桌面复制）。
+/// 按显示器 ID 打开 DXGI 输出并返回其所属 GPU 适配器的 `LUID`。
 ///
 /// `display` 为 `0` 时取主显示器，否则取 [`list_online_displays`] 里同一 ID 的那个。
-/// 找不到（ID 不存在，或者还没有任何显示器接入桌面）时返回 `Err`。
-pub fn open_output(display: u32) -> Result<IDXGIOutput1> {
+pub fn open_output_with_luid(display: u32) -> Result<(IDXGIOutput1, u64)> {
     let attached = enumerate_attached()?;
     let ids = assign_ids(
         &attached
@@ -483,10 +489,20 @@ pub fn open_output(display: u32) -> Result<IDXGIOutput1> {
             "找不到 ID 为 {display} 的显示器"
         )));
     };
-    target
+    let luid = target.adapter_luid;
+    let output1 = target
         .output
         .cast::<IDXGIOutput1>()
-        .map_err(|e| Error::InvalidConfig(format!("输出不支持 duplication：{e}")))
+        .map_err(|e| Error::InvalidConfig(format!("输出不支持 duplication：{e}")))?;
+    Ok((output1, luid))
+}
+
+/// 按显示器 ID 打开 DXGI 输出（[`crate::dxgi`] 与 `desktop-helper` 在它上面建桌面复制）。
+///
+/// `display` 为 `0` 时取主显示器，否则取 [`list_online_displays`] 里同一 ID 的那个。
+/// 找不到（ID 不存在，或者还没有任何显示器接入桌面）时返回 `Err`。
+pub fn open_output(display: u32) -> Result<IDXGIOutput1> {
+    open_output_with_luid(display).map(|(output, _)| output)
 }
 
 /// 主显示器当前显示模式的位置与尺寸（锁屏等 `MonitorFromPoint` 失败场景自动回退 `EnumDisplaySettingsW(None, ...)`）。

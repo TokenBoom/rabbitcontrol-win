@@ -324,6 +324,10 @@ pub(crate) enum Action {
     AppPickerCloseApp(String),
     /// 设置页：默认画质偏好变更。
     DefaultCodecPrefChanged,
+    /// 设置页：编码显卡选择变更。
+    EncodeGpuChanged,
+    /// 设置页：解码显卡选择变更。
+    DecodeGpuChanged,
     /// 设置页：保持唤醒时长模式变更。
     KeepAwakeChanged,
     /// 设置页：关闭主窗口策略变更（隐藏托盘 / 退出应用）。
@@ -600,6 +604,8 @@ impl Action {
                 | Action::AutoStartToggled(_)
                 | Action::QualityChanged
                 | Action::DefaultCodecPrefChanged
+                | Action::EncodeGpuChanged
+                | Action::DecodeGpuChanged
                 | Action::KeepAwakeChanged
                 | Action::CloseWindowPolicyChanged
                 | Action::ChooseFileTransferDir

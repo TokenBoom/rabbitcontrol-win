@@ -421,30 +421,27 @@ struct SwapchainOutcome {
     waitable: Option<HANDLE>,
 }
 
-/// 探测当前适配器与工厂是否支持无垂直同步撕裂呈现，结果进程级缓存。
+/// 探测指定设备所在适配器与工厂是否支持无垂直同步撕裂呈现（按具体设备直查，绝不跨显卡全局缓存）。
 pub fn supports_allow_tearing(device: &ID3D11Device) -> bool {
-    static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        let Ok(dxgi) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() else {
-            return false;
-        };
-        let Ok(adapter) = (unsafe { dxgi.GetAdapter() }) else {
-            return false;
-        };
-        let Ok(factory) = (unsafe { adapter.GetParent::<IDXGIFactory5>() }) else {
-            return false;
-        };
-        let mut allow: BOOL = FALSE;
-        let ok = unsafe {
-            factory.CheckFeatureSupport(
-                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                (&mut allow as *mut BOOL).cast(),
-                std::mem::size_of::<BOOL>() as u32,
-            )
-        }
-        .is_ok();
-        ok && allow.as_bool()
-    })
+    let Ok(dxgi) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() else {
+        return false;
+    };
+    let Ok(adapter) = (unsafe { dxgi.GetAdapter() }) else {
+        return false;
+    };
+    let Ok(factory) = (unsafe { adapter.GetParent::<IDXGIFactory5>() }) else {
+        return false;
+    };
+    let mut allow: BOOL = FALSE;
+    let ok = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&mut allow as *mut BOOL).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    }
+    .is_ok();
+    ok && allow.as_bool()
 }
 
 /// 缓存解码纹理环槽位的着色器视图上限（覆盖单倍及重建过渡槽位）。
@@ -537,7 +534,7 @@ impl RendererWin {
     /// - `swapchain_raw`：UI 预分配的 `IDXGISwapChain1` COM 指针；
     ///   `None` 时自建 composition 交换链（诊断/测试路径）。
     pub fn new(swapchain_raw: Option<usize>) -> Result<Self> {
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let shared = SharedDevice::for_decode().map_err(Error::InvalidConfig)?;
         let device = shared.device();
 
         let (outcome, control) = match swapchain_raw {
@@ -563,7 +560,17 @@ impl RendererWin {
 
     /// 为指定原生 Win32 窗口创建关联的 HWND 交换链与渲染器（单应用镜像使用私有控制句柄，绝不与桌面会话互串）。
     pub fn from_hwnd(hwnd: usize, width: u32, height: u32) -> Result<Self> {
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let shared = SharedDevice::for_decode().map_err(Error::InvalidConfig)?;
+        Self::from_hwnd_on(hwnd, width, height, shared)
+    }
+
+    /// 在指定 `SharedDevice` 上为原生 Win32 窗口创建绑定到 `HWND` 的渲染器（供窗口流与解码器严格同卡使用）。
+    pub fn from_hwnd_on(
+        hwnd: usize,
+        width: u32,
+        height: u32,
+        shared: Arc<SharedDevice>,
+    ) -> Result<Self> {
         let device = shared.device();
         let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
         let outcome = create_hwnd_swapchain(&device, hwnd, width.max(1), height.max(1))?;
@@ -1742,6 +1749,17 @@ impl D3d11Renderer {
     pub fn from_hwnd(hwnd: usize, cfg: D3d11RendererConfig) -> Result<Self> {
         Ok(Self {
             inner: RendererWin::from_hwnd(hwnd, cfg.size.0, cfg.size.1)?,
+        })
+    }
+
+    /// 在指定 `SharedDevice` 上为原生 Win32 窗口创建绑定到 `HWND` 的渲染器。
+    pub fn from_hwnd_on(
+        hwnd: usize,
+        cfg: D3d11RendererConfig,
+        shared: Arc<SharedDevice>,
+    ) -> Result<Self> {
+        Ok(Self {
+            inner: RendererWin::from_hwnd_on(hwnd, cfg.size.0, cfg.size.1, shared)?,
         })
     }
 

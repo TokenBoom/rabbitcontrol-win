@@ -49,6 +49,33 @@ fn main() {
 
 fn run(args: &[String]) -> Result<(), String> {
     let _com = app::init_com()?;
+    let local_prefs = rc_appcore::local_prefs::LocalPrefs::load_from(
+        &rc_appcore::local_prefs::LocalPrefs::path(),
+    );
+    let _ = rc_platform_win::apply_gpu_preferences(
+        local_prefs
+            .encode_gpu
+            .as_ref()
+            .map(|s| rc_platform_win::AdapterSelector {
+                vendor_id: s.vendor_id,
+                device_id: s.device_id,
+                sub_sys_id: s.sub_sys_id,
+                revision: s.revision,
+                description: s.description.clone(),
+                ordinal: s.ordinal,
+            }),
+        local_prefs
+            .decode_gpu
+            .as_ref()
+            .map(|s| rc_platform_win::AdapterSelector {
+                vendor_id: s.vendor_id,
+                device_id: s.device_id,
+                sub_sys_id: s.sub_sys_id,
+                revision: s.revision,
+                description: s.description.clone(),
+                ordinal: s.ordinal,
+            }),
+    );
     rc_platform_win::register_all();
     rc_appcore::updater::register_win_update_hooks();
     let engine = Engine::new()?;

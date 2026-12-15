@@ -81,7 +81,7 @@ unsafe impl Send for NvdecDecoder {}
 impl NvdecDecoder {
     /// 创建解码器：校验适配器 LUID 与 NVDEC 能力，建独占 CUDA 上下文/流/parser（解码器本体在首个序列头到来时创建）。
     pub fn new(cfg: NvdecConfig) -> Result<Self> {
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let shared = SharedDevice::for_decode().map_err(Error::InvalidConfig)?;
         Self::new_on(cfg, shared)
     }
 

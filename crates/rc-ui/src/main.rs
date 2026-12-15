@@ -257,6 +257,32 @@ fn run() -> Result<(), Box<dyn Error>> {
     let proxy_mode = resolve_startup_proxy_mode(no_handshake);
     ui::shell::set_proxy_mode(proxy_mode);
 
+    let startup_local_prefs =
+        biz::local_prefs::LocalPrefs::load_from(&biz::local_prefs::LocalPrefs::path());
+    let _ = rc_platform_win::apply_gpu_preferences(
+        startup_local_prefs
+            .encode_gpu
+            .as_ref()
+            .map(|s| rc_platform_win::AdapterSelector {
+                vendor_id: s.vendor_id,
+                device_id: s.device_id,
+                sub_sys_id: s.sub_sys_id,
+                revision: s.revision,
+                description: s.description.clone(),
+                ordinal: s.ordinal,
+            }),
+        startup_local_prefs
+            .decode_gpu
+            .as_ref()
+            .map(|s| rc_platform_win::AdapterSelector {
+                vendor_id: s.vendor_id,
+                device_id: s.device_id,
+                sub_sys_id: s.sub_sys_id,
+                revision: s.revision,
+                description: s.description.clone(),
+                ordinal: s.ordinal,
+            }),
+    );
     rc_platform_win::register_all();
     rc_appcore::updater::register_win_update_hooks();
     // 后台预热硬件能力缓存：编解码能力探测要枚举 MFT，放到启动时不挡界面

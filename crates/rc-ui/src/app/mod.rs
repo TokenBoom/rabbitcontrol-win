@@ -933,6 +933,16 @@ impl App {
         ] {
             self.combo_changed(name, action)?;
         }
+        for (name, action) in [
+            ("EncodeGpuBox", Action::EncodeGpuChanged),
+            ("DecodeGpuBox", Action::DecodeGpuChanged),
+        ] {
+            self.combo_changed_suppressed(
+                name,
+                action,
+                std::sync::Arc::clone(&self.chrome.gpu_combo_suppress),
+            )?;
+        }
         self.click("ChooseFileTransferDirBtn", Action::ChooseFileTransferDir)?;
         self.click("ResetFileTransferDirBtn", Action::ResetFileTransferDir)?;
         self.click("SettingsQuitAppBtn", Action::QuitApp)?;
@@ -1236,6 +1246,26 @@ impl App {
         selector.SelectionChanged(
             windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
                 sender.send(Event::Click(action.clone()));
+                Ok(())
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn combo_changed_suppressed(
+        &self,
+        name: &str,
+        action: Action,
+        suppress: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let sender = self.sender();
+        let selector: windows::UI::Xaml::Controls::Primitives::Selector =
+            self.find::<ComboBox>(name)?.cast()?;
+        selector.SelectionChanged(
+            windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
+                if !suppress.load(std::sync::atomic::Ordering::Acquire) {
+                    sender.send(Event::Click(action.clone()));
+                }
                 Ok(())
             }),
         )?;
@@ -2079,6 +2109,7 @@ impl App {
         self.poll_session_stage_sync();
         if self.tick.is_multiple_of(20) {
             let _ = self.tick_keep_awake();
+            let _ = self.tick_gpu_caps_caption();
             if self.session_host.is_some() {
                 let _ = self.sync_session_timer();
             }
@@ -3794,6 +3825,8 @@ impl App {
             }
             Action::SessionUpgradeToDesktop => self.upgrade_current_session_to_desktop(None),
             Action::DefaultCodecPrefChanged => self.on_default_codec_pref_changed(),
+            Action::EncodeGpuChanged => self.on_encode_gpu_changed(),
+            Action::DecodeGpuChanged => self.on_decode_gpu_changed(),
             Action::KeepAwakeChanged => self.on_keep_awake_changed(),
             Action::CloseWindowPolicyChanged => self.on_close_window_policy_changed(),
             Action::ChooseFileTransferDir => self.on_choose_file_transfer_dir(),

@@ -265,6 +265,24 @@ pub(crate) struct Chrome {
     pub toolbar: Toolbar,
     /// 设备信息弹窗的「复制信息」纯文本（打开弹窗时按当前数据组装）。
     pub device_info_copy_text: Option<String>,
+    /// 设置页最近一次纯 DXGI 枚举到的物理硬件显卡列表。
+    pub gpu_adapters: Vec<rc_d3d11::HardwareAdapterDesc>,
+    /// 「编码显卡」下拉框已同步的下标（用于回填回声去重）。
+    pub encode_gpu_synced_idx: Option<usize>,
+    /// 「解码显卡」下拉框已同步的下标（用于回填回声去重）。
+    pub decode_gpu_synced_idx: Option<usize>,
+    /// 编码显卡是否处于「上次所选卡离线、临时回退主显示卡」状态。
+    pub encode_gpu_fallback: bool,
+    /// 解码显卡是否处于「上次所选卡离线、临时回退主显示卡」状态。
+    pub decode_gpu_fallback: bool,
+    /// 程序同步填充/回填显卡下拉框时置 `true`，阻止 `SelectionChanged` 闭包投递误操作事件。
+    pub gpu_combo_suppress: Arc<AtomicBool>,
+    /// 上一次刷新设置页显卡副标题时的 Core 硬件能力修订号。
+    pub gpu_caps_last_rev: u64,
+    /// 上一次刷新设置页显卡副标题时后台探测是否正在进行。
+    pub gpu_caps_last_probing: bool,
+    /// 快速连续切卡时若前一次硬件探测仍在途，记录一次合并待重探标记，待在途探测落盘后自动补发。
+    pub gpu_reprobe_pending: bool,
 }
 
 impl Chrome {

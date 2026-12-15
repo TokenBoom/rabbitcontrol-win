@@ -8,6 +8,7 @@ pub mod chrome;
 pub mod client_lock;
 pub mod devices;
 pub mod favorites;
+pub mod gpu_settings;
 pub mod log_settings;
 pub mod login;
 pub mod proxy_sync;
@@ -57,6 +58,7 @@ impl App {
         }
         if page == Page::Settings {
             self.settings_tab_current()?;
+            self.sync_gpu_settings_ui()?;
         }
         // 切到哪个页面，哪个页面淡入
         let root = match page {

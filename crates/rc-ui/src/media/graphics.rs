@@ -170,7 +170,8 @@ impl UiPanelSurfaceHandle {
     }
 }
 
-/// 会话渲染表面守卫：保活 0.58 世界交换链 COM 引用直至会话结束，并按代次注销弱引用表条目。
+/// 会话渲染表面守卫：保活 0.58 世界交换链 COM 引用与会话级解码设备锁定直至会话结束，
+/// 并按代次注销弱引用表条目。
 ///
 /// 绝不在 `Drop` 中接触任何 XAML 对象（守卫可能在会话后台线程析构）。
 struct SessionSurfaceGuard {
@@ -178,6 +179,7 @@ struct SessionSurfaceGuard {
     chain_raw: usize,
     surface_gen: u64,
     _state: Arc<PanelSurfaceState>,
+    _decode_pin: rc_d3d11::DecodeDevicePinGuard,
 }
 
 impl Drop for SessionSurfaceGuard {
@@ -190,21 +192,20 @@ impl Drop for SessionSurfaceGuard {
 unsafe impl Send for SessionSurfaceGuard {}
 unsafe impl Sync for SessionSurfaceGuard {}
 
-/// 会话渲染表面：**共享设备**上的 composition 交换链（零拷贝前提），创建后立即写入逆缩放矩阵、
-/// 绑定 `SwapChainPanel` 并登记逐链 [`PanelSurfaceState`]，分别返回给会话线程的预分配表面与 UI 句柄。
-///
-/// - `initial_geometry` 为 `Some` 时按真实物理像素创建并立即应用逆缩放矩阵（含 100% 单位矩阵）；
-/// - `initial_geometry` 为 `None`（面板尚未布局）时按 `1280×720` 占位创建，布局完成后由尺寸通路重采样。
-pub fn session_render_surface(
+/// 在指定 `SharedDevice` 上创建并绑定 composition 交换链到 `SwapChainPanel`。
+fn create_and_bind_composition_chain(
+    shared: &Arc<rc_d3d11::SharedDevice>,
     panel: &SwapChainPanel,
+    width: u32,
+    height: u32,
     initial_geometry: Option<PanelGeometry>,
-) -> std::result::Result<(PreallocatedRenderSurface, UiPanelSurfaceHandle), String> {
-    let (width, height) = initial_geometry
-        .map(|g| g.physical_size)
-        .unwrap_or((1280, 720));
-    let (width, height) = (width.max(1), height.max(1));
-
-    let shared = rc_d3d11::SharedDevice::get()?;
+) -> std::result::Result<
+    (
+        windows58::Win32::Graphics::Dxgi::IDXGISwapChain1,
+        Option<InverseScaleMatrix>,
+    ),
+    String,
+> {
     let device = shared.device();
     let mut desc = windows58::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
@@ -247,9 +248,68 @@ pub fn session_render_surface(
     };
 
     bind_chain_to_panel(panel, &chain)?;
+    Ok((chain, applied_matrix))
+}
 
+/// 会话渲染表面：**解码/渲染共享设备**上的 composition 交换链（零拷贝前提），创建后立即写入逆缩放矩阵、
+/// 绑定 `SwapChainPanel` 并登记逐链 [`PanelSurfaceState`]，同时按代际锁定本次会话解码设备。
+///
+/// 若用户指定的副卡在当前驱动上无法绑定 `SwapChainPanel`，自动安全回退主显示卡并返回回退提示文案，
+/// 绝不导致白屏或阻断连接。
+pub fn session_render_surface(
+    panel: &SwapChainPanel,
+    initial_geometry: Option<PanelGeometry>,
+) -> std::result::Result<
+    (
+        PreallocatedRenderSurface,
+        UiPanelSurfaceHandle,
+        Option<String>,
+    ),
+    String,
+> {
+    let (width, height) = initial_geometry
+        .map(|g| g.physical_size)
+        .unwrap_or((1280, 720));
+    let (width, height) = (width.max(1), height.max(1));
+
+    let preferred = rc_d3d11::SharedDevice::for_decode_unpinned()?;
+    let (shared, chain, applied_matrix, fallback_notice) = match create_and_bind_composition_chain(
+        &preferred,
+        panel,
+        width,
+        height,
+        initial_geometry,
+    ) {
+        Ok((chain, matrix)) => (preferred, chain, matrix, None),
+        Err(first_err) => {
+            let primary = rc_d3d11::SharedDevice::get()?;
+            if primary.adapter_info().luid == preferred.adapter_info().luid {
+                return Err(first_err);
+            }
+            tracing::warn!(
+                preferred = %preferred.adapter_info().description,
+                fallback = %primary.adapter_info().description,
+                "[render] 选定解码显卡创建或绑定 SwapChainPanel 失败，自动回退主显示卡：{first_err}"
+            );
+            let (chain, matrix) = create_and_bind_composition_chain(
+                &primary,
+                panel,
+                width,
+                height,
+                initial_geometry,
+            )?;
+            let notice = format!(
+                "所选解码显卡 {} 暂不支持直接呈现，本次会话已回退主显示卡 {}",
+                preferred.adapter_info().description,
+                primary.adapter_info().description
+            );
+            (primary, chain, matrix, Some(notice))
+        }
+    };
+
+    let decode_pin = rc_d3d11::pin_decode_device(Arc::clone(&shared));
     let raw = windows58::core::Interface::as_raw(&chain) as usize;
-    let state = PanelSurfaceState::new(raw, (width, height), applied_matrix);
+    let state = PanelSurfaceState::new_with_device(raw, (width, height), applied_matrix, shared);
     register_panel_surface(&state);
     let surface_gen = state.surface_gen();
 
@@ -264,7 +324,8 @@ pub fn session_render_surface(
             chain_raw: raw,
             surface_gen,
             _state: state,
+            _decode_pin: decode_pin,
         },
     );
-    Ok((preallocated, ui_handle))
+    Ok((preallocated, ui_handle, fallback_notice))
 }

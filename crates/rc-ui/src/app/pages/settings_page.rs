@@ -219,6 +219,7 @@ impl App {
         self.sync_host_password_box(custom_pw.as_deref())?;
         self.show_host_verify_mode(verify_mode)?;
         self.sync_log_settings_ui()?;
+        self.sync_gpu_settings_ui()?;
         self.refresh_cert_status()
     }
 
@@ -856,7 +857,7 @@ fn keep_awake_duration(mode: &str) -> Option<std::time::Duration> {
 }
 
 /// 异步通知后台托管代理热重载偏好文件（无代理或超时时静默忽略）。
-fn notify_agent_reload_prefs() {
+pub(crate) fn notify_agent_reload_prefs() {
     std::thread::spawn(|| {
         let _ = rc_appcore::agent_ipc::call(&rc_appcore::agent_ipc::Request::ReloadPrefs, 800);
     });

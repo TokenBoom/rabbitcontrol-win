@@ -117,14 +117,17 @@ pub(crate) struct HelperCaptureClient {
 
 impl HelperCaptureClient {
     /// 连接当前会话的 `desktop-helper` 并建立 3 槽只读 NT 共享纹理（失败自动以 `force_shm = true` 兜底）。
-    pub(crate) fn connect(display_id: u32, shows_cursor: bool) -> Result<Self> {
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+    pub(crate) fn connect(
+        display_id: u32,
+        shows_cursor: bool,
+        shared: &SharedDevice,
+    ) -> Result<Self> {
         let pipe_name = desktop_pipe_name(current_session_id());
         let pipe = PersistentPipeClient::connect(&pipe_name, HELPER_CONNECT_TIMEOUT_MS)
             .map_err(|e| recoverable(format!("连接桌面辅助器管道 {pipe_name} 失败：{e}")))?;
 
         let luid = shared.adapter_info().luid;
-        match Self::start_on_pipe(&pipe, &shared, display_id, luid, shows_cursor, false) {
+        match Self::start_on_pipe(&pipe, shared, display_id, luid, shows_cursor, false) {
             Ok((generation, width, height, surface)) => Ok(Self {
                 pipe,
                 generation,
@@ -137,7 +140,7 @@ impl HelperCaptureClient {
                     "[capture] 客户端打开辅助器 NT 共享纹理失败，自动以 force_shm=true 降级重试：{reason}"
                 );
                 let (generation, width, height, surface) =
-                    Self::start_on_pipe(&pipe, &shared, display_id, luid, shows_cursor, true)
+                    Self::start_on_pipe(&pipe, shared, display_id, luid, shows_cursor, true)
                         .map_err(StartFailure::into_error)?;
                 Ok(Self {
                     pipe,

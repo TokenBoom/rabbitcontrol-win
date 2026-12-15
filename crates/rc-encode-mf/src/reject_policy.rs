@@ -95,16 +95,27 @@ fn str_to_codec(s: &str) -> Option<Codec> {
 }
 
 /// 构造按持久化适配器型号与 UMD 驱动版本隔离的 MFT 唯一键（避免子进程/重启后 LUID 变化失效）。
-pub(crate) fn mft_policy_key(mft_friendly_name: &str) -> String {
+pub(crate) fn mft_policy_key_for_adapter(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
+    mft_friendly_name: &str,
+) -> String {
+    if let Some(info) = adapter {
+        return format!("{}|{mft_friendly_name}", info.persistent_fingerprint());
+    }
     match rc_d3d11::probe::primary_adapter_persistent_fingerprint() {
         Some(fp) => format!("{fp}|{mft_friendly_name}"),
         None => mft_friendly_name.to_string(),
     }
 }
 
-/// 记录硬件编码 MFT 在指定分辨率自测通过。
-pub(crate) fn record_pass(codec: Codec, mft_name: &str, resolution: Resolution) {
-    let key = (codec, mft_policy_key(mft_name));
+/// 记录硬件编码 MFT 在指定适配器与分辨率下自测通过。
+pub(crate) fn record_pass_for_adapter(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
+    codec: Codec,
+    mft_name: &str,
+    resolution: Resolution,
+) {
+    let key = (codec, mft_policy_key_for_adapter(adapter, mft_name));
     record_pass_with_key(key, resolution);
 }
 
@@ -116,14 +127,15 @@ fn record_pass_with_key(key: (Codec, String), resolution: Resolution) {
     entry.transient.record_pass(pixels);
 }
 
-/// 记录硬件编码 MFT 在指定分辨率按分类失败。
-pub(crate) fn record_fail(
+/// 记录硬件编码 MFT 在指定适配器与分辨率下按分类失败。
+pub(crate) fn record_fail_for_adapter(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
     codec: Codec,
     mft_name: &str,
     resolution: Resolution,
     kind: MftRejectKind,
 ) {
-    let key = (codec, mft_policy_key(mft_name));
+    let key = (codec, mft_policy_key_for_adapter(adapter, mft_name));
     record_fail_with_key(key, resolution, kind);
 }
 
@@ -137,11 +149,12 @@ fn record_fail_with_key(key: (Codec, String), resolution: Resolution, kind: MftR
     }
 }
 
-/// 一次性评估 MFT 在当前选择档位与分辨率下是否应被跳过（仅查询一次适配器指纹与表锁）。
+/// 一次性评估 MFT 在指定适配器、选择档位与分辨率下是否应被跳过（仅查询一次适配器键与表锁）。
 ///
 /// - `check_correctness`：对 `Auto` 与显式 `Hardware` 均为 `true`；
 /// - `check_transient`：仅对 `Auto` 为 `true`，`Hardware` 手动尝试不被瞬时/性能失败拦截。
-pub(crate) fn is_rejected_for_selection(
+pub(crate) fn is_rejected_for_selection_on_adapter(
+    adapter: Option<&rc_d3d11::AdapterInfo>,
     codec: Codec,
     mft_name: &str,
     resolution: Resolution,
@@ -151,7 +164,7 @@ pub(crate) fn is_rejected_for_selection(
     if !check_correctness && !check_transient {
         return false;
     }
-    let key = (codec, mft_policy_key(mft_name));
+    let key = (codec, mft_policy_key_for_adapter(adapter, mft_name));
     is_rejected_for_key(&key, resolution, check_correctness, check_transient)
 }
 

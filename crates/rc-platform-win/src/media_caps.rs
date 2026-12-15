@@ -35,7 +35,7 @@ use rc_client_core::codec_selector::{
 use rc_client_core::config_paths::{acquire_file_lock, FileLockGuard};
 use rc_encode::Encoder;
 use rc_encode_amf::{probe_amf, AmfEncoder};
-use rc_encode_nvenc::{probe_nvenc, NvencEncoder};
+use rc_encode_nvenc::{probe_nvenc_with_device, NvencEncoder};
 use rc_encode_vpl::{probe_vpl, VplEncoder};
 use rc_encode_win::{
     select_backend_order, validate_access_unit, BackendKind, EncoderBackendChoice, GopInspector,
@@ -85,18 +85,18 @@ const FAILED_PROBE_COALESCE_US: u64 = 2_000_000;
 
 /// 获取跨进程缓存文件 I/O 短锁（内层锁；严格锁序：`probe.lock` → `io.lock`，绝不反向）。
 fn acquire_cache_io_lock() -> Option<FileLockGuard> {
-    let marker = win_caps_cache_path().with_file_name("hardware-caps-win-v3.io");
+    let marker = win_caps_cache_path().with_file_name("hardware-caps-win-v4.io");
     acquire_file_lock(&marker, crate::probe_runner::CACHE_IO_LOCK_BUDGET)
 }
 
 /// 获取跨进程硬件探测互斥锁（外层锁；等待严格 ≤ 2s，绝不侵占 Core 20s 租约）。
 fn acquire_probe_cross_proc_lock() -> Option<FileLockGuard> {
-    let marker = win_caps_cache_path().with_file_name("hardware-caps-win-v3.probe");
+    let marker = win_caps_cache_path().with_file_name("hardware-caps-win-v4.probe");
     acquire_file_lock(&marker, crate::probe_runner::PROBE_LOCK_BUDGET)
 }
 
-/// 升级迁移一次性清理：当 `hardware-caps-win-v3.json` 尚不存在时删除旧版 `hardware-caps-win-v2.json`
-/// 与 `hardware-caps-cache.json`，确保在 `rc-client-core` 首次读取默认缓存前即失效陈旧能力表
+/// 升级迁移一次性清理：当 `hardware-caps-win-v4.json` 尚不存在时删除旧版 `v2`/`v3` 与默认缓存，
+/// 确保在 `rc-client-core` 首次读取默认缓存前即失效陈旧能力表
 /// （由 `register_all()` 在注册 `WinMediaProvider` 后调用）。
 pub(crate) fn invalidate_legacy_cache_if_migrating() {
     if std::env::var_os("RC_CLI_PROBE_CAPS").is_some() {
@@ -111,42 +111,66 @@ pub(crate) fn invalidate_legacy_cache_if_migrating() {
     if load_hardware_caps_cache(&win_caps_cache_path(), &win_caps_cache_key()).is_none() {
         let core_path = default_hardware_caps_cache_path();
         let _ = std::fs::remove_file(core_path.with_file_name("hardware-caps-win-v2.json"));
+        let _ = std::fs::remove_file(core_path.with_file_name("hardware-caps-win-v3.json"));
+        let _ = std::fs::remove_file(core_path.with_file_name("hardware-caps-win-v3-mft.json"));
         let _ = std::fs::remove_file(core_path);
     }
 }
 
-/// Windows 硬件编解码能力探测（`win-caps-v3`）独立磁盘缓存路径。
+/// Windows 硬件编解码能力探测（`win-caps-v4`）独立磁盘缓存路径。
 fn win_caps_cache_path() -> std::path::PathBuf {
-    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v3.json")
+    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v4.json")
 }
 
-/// MFT 正确性拒绝跨进程持久化伴随文件路径（仅保存 `Correctness` 缺陷，与 `win-caps-v3` 共用 `io.lock`）。
+/// 多显卡组合历史能力缓存仓（最多保留 8 组，切回历史选过的显卡组合 0ms 瞬切免重探）。
+fn win_caps_store_path() -> std::path::PathBuf {
+    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v4-store.json")
+}
+
+/// MFT 正确性拒绝跨进程持久化伴随文件路径（仅保存 `Correctness` 缺陷，与 `win-caps-v4` 共用 `io.lock`）。
 fn win_mft_correctness_path() -> std::path::PathBuf {
-    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v3-mft.json")
+    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v4-mft.json")
+}
+
+const MAX_STORED_GPU_COMBOS: usize = 8;
+
+/// 将单张硬件适配器身份归一化为跨重启持久的 `(gpu_id, driver_version)` 对。
+fn adapter_fingerprint_parts(adapter: Option<&rc_d3d11::AdapterInfo>) -> (String, String) {
+    match adapter {
+        Some(a) => (
+            format!("{:04x}:{:04x}:{}", a.vendor_id, a.device_id, a.description),
+            a.driver_version_string()
+                .unwrap_or_else(|| "drv-unknown".to_string()),
+        ),
+        None => ("warp-or-none".to_string(), "drv-none".to_string()),
+    }
+}
+
+/// 组合编码与解码双方向适配器指纹（纯函数，便于单测验证同卡与跨卡键隔离）。
+pub(crate) fn compose_dual_gpu_fingerprint(
+    encode: Option<&rc_d3d11::AdapterInfo>,
+    decode: Option<&rc_d3d11::AdapterInfo>,
+) -> (String, String) {
+    let (enc_id, enc_drv) = adapter_fingerprint_parts(encode);
+    let (dec_id, dec_drv) = adapter_fingerprint_parts(decode);
+    if enc_id == dec_id && enc_drv == dec_drv {
+        (enc_id, format!("{enc_drv}|{WIN_ENCODER_CACHE_EPOCH}"))
+    } else {
+        (
+            format!("enc={enc_id}|dec={dec_id}"),
+            format!("enc={enc_drv}|dec={dec_drv}|{WIN_ENCODER_CACHE_EPOCH}"),
+        )
+    }
 }
 
 /// 返回供 `PlatformMediaProvider::hardware_cache_fingerprint` 使用的跨重启持久 `(gpu_id, driver_version)` 指纹。
 ///
 /// 刻意不含开机随机生成的 `AdapterLuid`，防止 Windows 重启后缓存大面积失配；
-/// 在无硬件显卡的 WARP / 无头虚拟机环境中同样返回带 `WIN_ENCODER_CACHE_EPOCH` 的稳定指纹，
-/// 保证 `HardwareCapsCacheKey::current_default()` 与 `win_caps_cache_key()` 始终字节一致。
+/// 按当前配置的编码/解码目标显卡分别解析（纯 DXGI 零 UMD 唤醒），双方向不同卡时自动组合指纹隔离缓存。
 pub fn hardware_cache_fingerprint() -> Option<(String, String)> {
-    match rc_d3d11::probe::probe_primary_adapter_info() {
-        Some(adapter) => {
-            let gpu_id = format!(
-                "{:04x}:{:04x}:{}",
-                adapter.vendor_id, adapter.device_id, adapter.description
-            );
-            let drv = adapter
-                .driver_version_string()
-                .unwrap_or_else(|| "drv-unknown".to_string());
-            Some((gpu_id, format!("{drv}|{WIN_ENCODER_CACHE_EPOCH}")))
-        }
-        None => Some((
-            "warp-or-none".to_string(),
-            format!("drv-none|{WIN_ENCODER_CACHE_EPOCH}"),
-        )),
-    }
+    let enc = rc_d3d11::resolve_encode_adapter_info();
+    let dec = rc_d3d11::resolve_decode_adapter_info();
+    Some(compose_dual_gpu_fingerprint(enc.as_ref(), dec.as_ref()))
 }
 
 /// 构造唯一规范的能力缓存键（与注册后的 `HardwareCapsCacheKey::current_default()` 字节级一致，绝不重复拼接）。
@@ -187,15 +211,53 @@ fn save_persisted_mft_correctness_locked() {
     }
 }
 
-/// 从 Windows 原生能力磁盘缓存（`hardware-caps-win-v3.json`）读出能力表并导入子进程发现的 MFT 正确性拒绝。
+fn load_entry_from_store_locked(key: &HardwareCapsCacheKey) -> Option<HardwareCapsCacheEntry> {
+    let bytes = std::fs::read(win_caps_store_path()).ok()?;
+    let entries = serde_json::from_slice::<Vec<HardwareCapsCacheEntry>>(&bytes).ok()?;
+    entries.into_iter().find(|e| &e.key == key)
+}
+
+fn upsert_entry_in_store_locked(entry: &HardwareCapsCacheEntry) {
+    let path = win_caps_store_path();
+    let mut entries = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Vec<HardwareCapsCacheEntry>>(&b).ok())
+        .unwrap_or_default();
+    entries.retain(|e| e.key != entry.key);
+    entries.insert(0, entry.clone());
+    entries.truncate(MAX_STORED_GPU_COMBOS);
+    if let Ok(bytes) = serde_json::to_vec(&entries) {
+        let tmp = path.with_extension(format!(
+            "json.tmp.{}.{}",
+            std::process::id(),
+            rc_win32core::host_time_us()
+        ));
+        if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// 从 Windows 原生能力磁盘缓存（`hardware-caps-win-v4.json` 或多显卡历史仓）读出能力表，
+/// 并导入子进程发现的 MFT 正确性拒绝。
 fn load_caps_from_core_cache() -> Option<MediaCaps> {
     if crate::active_encoder_backend_choice() != EncoderBackendChoice::Auto {
         return None;
     }
     let _io_guard = acquire_cache_io_lock();
     load_persisted_mft_correctness_locked();
+    let key = win_caps_cache_key();
     let path = win_caps_cache_path();
-    let entry: HardwareCapsCacheEntry = load_hardware_caps_cache(&path, &win_caps_cache_key())?;
+    let entry: HardwareCapsCacheEntry = match load_hardware_caps_cache(&path, &key) {
+        Some(found) => found,
+        None => {
+            let from_store = load_entry_from_store_locked(&key)?;
+            // 命中多显卡历史仓：同步刷新主缓存与 Core 缓存，确保 0ms 瞬切且跨进程一致
+            let _ = save_hardware_caps_cache(&path, &from_store);
+            let _ = save_hardware_caps_cache(&default_hardware_caps_cache_path(), &from_store);
+            from_store
+        }
+    };
     let probed_evidence = (!entry.encode_evidence.is_empty() || !entry.decode_evidence.is_empty())
         .then_some(rc_pipeline::CodecEvidenceSnapshot {
             encode: entry.encode_evidence,
@@ -208,7 +270,7 @@ fn load_caps_from_core_cache() -> Option<MediaCaps> {
         native_decode_hits: Vec::new(),
         probed_evidence,
         notes: vec![format!(
-            "来自磁盘缓存（hardware-caps-win-v3.json · {WIN_ENCODER_CACHE_EPOCH}）"
+            "来自磁盘缓存（hardware-caps-win-v4.json · {WIN_ENCODER_CACHE_EPOCH}）"
         )],
     })
 }
@@ -218,6 +280,19 @@ fn load_caps_from_core_cache() -> Option<MediaCaps> {
 pub fn mark_forced_reprobe_pending() {
     LAST_FAILED_PROBE_US.store(0, Ordering::Release);
     FORCE_REPROBE_PENDING.store(true, Ordering::Release);
+}
+
+/// 显卡偏好发生实质切换时调用：立即作废旧卡内存快照防止探测空窗期误报旧卡能力，
+/// 并立即尝试从多卡磁盘仓 0ms 命中新组合缓存；未命中则保持 `None` 等待后台重探。
+pub fn on_gpu_preference_changed() -> bool {
+    LAST_FAILED_PROBE_US.store(0, Ordering::Release);
+    FORCE_REPROBE_PENDING.store(false, Ordering::Release);
+    rc_encode_mf::clear_transient_mft_rejections();
+    let cached = load_caps_from_core_cache();
+    let hit = cached.is_some();
+    let mut guard = CAPS.write().unwrap_or_else(|e| e.into_inner());
+    *guard = cached.map(Arc::new);
+    hit
 }
 
 /// 非阻塞从磁盘重载已落盘的新版能力缓存并原子更新进程内快照（供后台 `rc-host-agent` IPC 重载调用）。
@@ -233,8 +308,8 @@ pub fn reload_from_disk_if_present() -> bool {
 
 /// 把探测结果（含同卡原厂硬解结构化证据与 MFT 正确性拒绝）写进磁盘缓存；返回是否实际写入。
 ///
-/// 同步刷新 `hardware-caps-win-v3.json`、`hardware-caps-cache.json` 与 `hardware-caps-win-v3-mft.json`，
-/// 在 `io.lock` 保护下成对落盘。
+/// 同步刷新 `hardware-caps-win-v4.json`、`hardware-caps-win-v4-store.json`、
+/// `hardware-caps-cache.json` 与 `hardware-caps-win-v4-mft.json`，在 `io.lock` 保护下成对落盘。
 pub fn save_caps_to_core_cache(caps: &MediaCaps) -> bool {
     if crate::active_encoder_backend_choice() != EncoderBackendChoice::Auto {
         return false;
@@ -264,6 +339,7 @@ pub fn save_caps_to_core_cache(caps: &MediaCaps) -> bool {
     );
     let _io_guard = acquire_cache_io_lock();
     save_persisted_mft_correctness_locked();
+    upsert_entry_in_store_locked(&win_entry);
     let ok_win = save_hardware_caps_cache(&win_caps_cache_path(), &win_entry).is_ok();
     let _ = save_hardware_caps_cache(&default_hardware_caps_cache_path(), &core_entry);
     ok_win
@@ -485,21 +561,30 @@ pub(crate) fn has_hardware_hevc(caps: &MediaCaps) -> bool {
     has_hardware_hevc_encode(caps) && has_hardware_hevc_decode(caps)
 }
 
-/// 探测本机编解码能力（会真建编码器、真编几帧、真配解码器，要几百毫秒到几秒）。
+/// 探测本机编解码能力（按当前配置的编码显卡与解码显卡分别真建、真编、真解，要几百毫秒到几秒）。
 pub fn probe() -> MediaCaps {
     let mut caps = MediaCaps::default();
-    let device = rc_d3d11::SharedDevice::get().ok();
-    caps.notes.push(match device.as_ref() {
+    let encode_device = rc_d3d11::SharedDevice::for_encode_unpinned().ok();
+    let decode_device = rc_d3d11::SharedDevice::for_decode_unpinned().ok();
+    caps.notes.push(match encode_device.as_ref() {
         Some(device) => format!(
-            "D3D11 设备：{:?}（{:?} 是软件光栅化，没有硬件编解码）",
+            "编码 D3D11 设备：{:?}（{}）",
             device.kind(),
-            rc_d3d11::DeviceKind::Warp
+            device.adapter_info().description
         ),
-        None => "没有 D3D11 设备：只能软件档".to_string(),
+        None => "没有编码 D3D11 设备：只能软件档".to_string(),
+    });
+    caps.notes.push(match decode_device.as_ref() {
+        Some(device) => format!(
+            "解码 D3D11 设备：{:?}（{}）",
+            device.kind(),
+            device.adapter_info().description
+        ),
+        None => "没有解码 D3D11 设备：只能软件档".to_string(),
     });
     for codec in CODECS {
-        probe_encode(codec, device.as_ref(), &mut caps);
-        probe_decode(codec, device.as_deref(), &mut caps);
+        probe_encode(codec, encode_device.as_ref(), &mut caps);
+        probe_decode(codec, decode_device.as_ref(), &mut caps);
     }
     caps
 }
@@ -553,7 +638,9 @@ fn probe_native_encode(
 ) -> bool {
     let ladder_top = encode_ladder(codec)[0];
     let probed_max = match backend {
-        BackendKind::Nvenc => probe_nvenc(codec).ok().map(|p| (p.max_width, p.max_height)),
+        BackendKind::Nvenc => probe_nvenc_with_device(device, codec)
+            .ok()
+            .map(|p| (p.max_width, p.max_height)),
         BackendKind::Vpl => probe_vpl(device, codec).map(|p| (p.max_width, p.max_height)),
         BackendKind::Amf => probe_amf(device, codec).map(|p| (p.max_width, p.max_height)),
         BackendKind::MediaFoundation => None,
@@ -572,7 +659,7 @@ fn probe_native_encode(
     let cfg = probe_config(codec, test_size);
 
     let mut enc: Box<dyn Encoder> = match backend {
-        BackendKind::Nvenc => match NvencEncoder::try_new(cfg) {
+        BackendKind::Nvenc => match NvencEncoder::try_new_with_device(Arc::clone(device), cfg) {
             Ok(e) => Box::new(GuardedEncoder::new(e, None)),
             Err(err) => {
                 caps.notes
@@ -761,10 +848,17 @@ fn probe_encode(
         return;
     }
     for size in encode_ladder(codec) {
-        let result = rc_encode_mf::probe_encoder(
-            probe_config(codec, *size),
-            rc_encode_mf::EncoderTier::Hardware,
-        );
+        let result = match device {
+            Some(dev) => rc_encode_mf::probe_encoder_on_device(
+                probe_config(codec, *size),
+                rc_encode_mf::EncoderTier::Hardware,
+                Arc::clone(dev),
+            ),
+            None => rc_encode_mf::probe_encoder(
+                probe_config(codec, *size),
+                rc_encode_mf::EncoderTier::Hardware,
+            ),
+        };
         match result {
             Ok(probe) => {
                 caps.encode.push(CodecCapability {
@@ -802,10 +896,17 @@ fn probe_encode(
             }
         }
     }
-    let result = rc_encode_mf::probe_encoder(
-        probe_config(codec, SOFTWARE_MAX),
-        rc_encode_mf::EncoderTier::Software,
-    );
+    let result = match device {
+        Some(dev) => rc_encode_mf::probe_encoder_on_device(
+            probe_config(codec, SOFTWARE_MAX),
+            rc_encode_mf::EncoderTier::Software,
+            Arc::clone(dev),
+        ),
+        None => rc_encode_mf::probe_encoder(
+            probe_config(codec, SOFTWARE_MAX),
+            rc_encode_mf::EncoderTier::Software,
+        ),
+    };
     match result {
         Ok(probe) => {
             caps.encode.push(CodecCapability {
@@ -834,15 +935,18 @@ fn probe_encode(
 
 fn probe_decode(
     codec: rc_encode::Codec,
-    device: Option<&rc_d3d11::SharedDevice>,
+    device: Option<&Arc<rc_d3d11::SharedDevice>>,
     caps: &mut MediaCaps,
 ) {
     let ladder = decode_ladder(codec);
     let dec_pref = crate::decoder_factory::preference_from_env();
     // 与 MF 解耦探测同适配器原厂硬解候选（NVDEC / oneVPL；AMF 严格仅 RC_DECODER=native），
     // 确保 MF 全尺寸失败时不会掩盖同卡真实可用的原厂硬解实现。
-    let native_hit =
-        crate::codec_evidence::probe_same_adapter_native_decode(codec, device, dec_pref);
+    let native_hit = crate::codec_evidence::probe_same_adapter_native_decode(
+        codec,
+        device.map(Arc::as_ref),
+        dec_pref,
+    );
     if let Some(ref hit) = native_hit {
         caps.notes.push(format!(
             "{codec:?} 解码·同卡原厂({})：支持最高 {}×{}",
@@ -854,7 +958,11 @@ fn probe_decode(
     // MF 解码器配得起来的最高一档
     let mut configured = None;
     for size in ladder {
-        match rc_decode_mf::probe_decoder_at(codec, *size) {
+        let probed_res = match device {
+            Some(dev) => rc_decode_mf::probe_decoder_at_on(codec, *size, Arc::clone(dev)),
+            None => rc_decode_mf::probe_decoder_at(codec, *size),
+        };
+        match probed_res {
             Ok(info) => {
                 configured = Some((*size, info));
                 break;
@@ -897,8 +1005,8 @@ fn probe_decode(
             .push(format!("{codec:?} 解码：本机没有可用的 MF 解码器"));
         return;
     };
-    // 实测：真解一段有分量的码流，看解码是不是真走显卡
-    let measured_on_gpu = match decode_in_practice(codec) {
+    // 实测：真解一段有分量的码流，看解码是不是真走目标显卡
+    let measured_on_gpu = match decode_in_practice(codec, device) {
         Ok(measure) => {
             let per_frame =
                 |total: std::time::Duration| rc_win32core::per_call_ms(total, measure.calls);
@@ -948,14 +1056,18 @@ fn probe_decode(
     caps.decode.push(cap);
 }
 
-/// 实测解码：使用与本机编码器彻底解耦的内嵌标准 720p 60 帧测试码流真解一遍，返回量出来的数。
+/// 实测解码：使用与本机编码器彻底解耦的内嵌标准 720p 60 帧测试码流在目标解码设备上真解一遍。
 fn decode_in_practice(
     codec: rc_encode::Codec,
+    device: Option<&Arc<rc_d3d11::SharedDevice>>,
 ) -> std::result::Result<rc_decode_mf::DecodeMeasure, String> {
     let (size, stream) = crate::probe_streams::decode_probe_stream(codec)
         .map_err(|err| format!("内嵌 {:?} 解码测试码流解析失败（{err}）", codec))?;
-    rc_decode_mf::measure_decode(codec, size, &stream)
-        .map_err(|err| format!("测试码流解不出来（{err}）"))
+    match device {
+        Some(dev) => rc_decode_mf::measure_decode_on(codec, size, &stream, Arc::clone(dev)),
+        None => rc_decode_mf::measure_decode(codec, size, &stream),
+    }
+    .map_err(|err| format!("测试码流解不出来（{err}）"))
 }
 
 /// 解码档怎么定：`decoder_max` 是解码器配得起来的最高一档，`gpu_max` 是显卡能硬解的最高一档

@@ -1040,6 +1040,41 @@ impl Engine {
         rc_client_core::debug_log::set_debug_log_enabled(self.prefs.debug_log_enabled);
         rc_client_core::proxy::set_global_proxy_config(self.prefs.proxy.clone());
 
+        if !self.is_prelogin() {
+            let local = rc_appcore::local_prefs::LocalPrefs::load_from(
+                &rc_appcore::local_prefs::LocalPrefs::path(),
+            );
+            let to_sel = |sel: Option<&rc_appcore::local_prefs::GpuSelector>| {
+                sel.map(|s| rc_platform_win::AdapterSelector {
+                    vendor_id: s.vendor_id,
+                    device_id: s.device_id,
+                    sub_sys_id: s.sub_sys_id,
+                    revision: s.revision,
+                    description: s.description.clone(),
+                    ordinal: s.ordinal,
+                })
+            };
+            let (enc_chg, dec_chg, cache_hit) = rc_platform_win::apply_gpu_preferences(
+                to_sel(local.encode_gpu.as_ref()),
+                to_sel(local.decode_gpu.as_ref()),
+            );
+            if enc_chg.effective_gpu_changed() || dec_chg.effective_gpu_changed() {
+                diag_log!(
+                    "热重载显卡偏好：encode 0x{:016x}→0x{:016x}，decode 0x{:016x}→0x{:016x}（cache_hit={}）",
+                    enc_chg.previous_luid,
+                    enc_chg.resolved_luid,
+                    dec_chg.previous_luid,
+                    dec_chg.resolved_luid,
+                    cache_hit
+                );
+                if cache_hit {
+                    let _ =
+                        rc_client_core::codec_selector::reload_default_hardware_caps_from_disk();
+                    let _ = rc_platform_win::media_caps::reload_from_disk_if_present();
+                }
+            }
+        }
+
         if self.is_active() {
             if proxy_changed {
                 let _ = self.runtime.set_proxy(self.prefs.proxy.clone());

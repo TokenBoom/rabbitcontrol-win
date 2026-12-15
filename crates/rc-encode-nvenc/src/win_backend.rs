@@ -269,16 +269,24 @@ fn supports_codec_guid(
     Ok(guids[..valid_len].contains(&want))
 }
 
-/// 探测本机 NVIDIA GPU 是否支持指定 `codec` 的 NVENC 硬编与硬件能力上限。
+/// 探测当前编码 NVIDIA GPU 是否支持指定 `codec` 的 NVENC 硬编与硬件能力上限。
 pub fn probe_nvenc(codec: Codec) -> std::result::Result<NvencProbeInfo, NvencErr> {
-    let shared = SharedDevice::get().map_err(NvencErr::Unsupported)?;
+    let shared = SharedDevice::for_encode().map_err(NvencErr::Unsupported)?;
+    probe_nvenc_with_device(&shared, codec)
+}
+
+/// 在指定 `SharedDevice` 上探测 NVIDIA GPU 是否支持 `codec` 的 NVENC 硬编与硬件能力上限。
+pub fn probe_nvenc_with_device(
+    shared: &Arc<SharedDevice>,
+    codec: Codec,
+) -> std::result::Result<NvencProbeInfo, NvencErr> {
     if shared.adapter_info().vendor_id != rc_d3d11::VENDOR_NVIDIA {
         return Err(NvencErr::Unsupported(
             "当前共享 D3D11 设备非 NVIDIA 显卡".into(),
         ));
     }
     let lib = load_library()?;
-    let session = open_session(lib, &shared)?;
+    let session = open_session(lib, shared)?;
     let guid = codec_guid(codec);
     let result = (|| {
         if !supports_codec_guid(lib, session, guid)? {
@@ -345,7 +353,7 @@ unsafe impl Send for WinNvencOps {}
 
 impl WinNvencOps {
     fn create(cfg: EncoderConfig) -> std::result::Result<Self, NvencErr> {
-        let shared = SharedDevice::get().map_err(NvencErr::Unsupported)?;
+        let shared = SharedDevice::for_encode().map_err(NvencErr::Unsupported)?;
         Self::create_with_device(shared, cfg)
     }
 

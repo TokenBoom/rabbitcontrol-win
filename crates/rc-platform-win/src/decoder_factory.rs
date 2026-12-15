@@ -15,6 +15,9 @@
 //! 约束：工厂可重入，**无 static / 会话级缓存、不持锁**。core 会在会话中途
 //! （`codec_swap`）重新调用 `create_decoder`，每次都必须重新取适配器信息并重新路由。
 
+use std::sync::Arc;
+
+use rc_d3d11::SharedDevice;
 use rc_decode::Decoder;
 use rc_pipeline::{CodecAccelerationEvidence, CodecAttemptPolicy, CreatedDecoder, PipelineConfig};
 use rc_types::{Error, Resolution, Result};
@@ -138,61 +141,73 @@ pub(crate) fn select_available(
         .collect()
 }
 
-fn create_mf(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
+fn create_mf(cfg: &PipelineConfig, shared: Arc<SharedDevice>) -> Result<Box<dyn Decoder>> {
     // H.264 / HEVC / AV1 都按本机实际有的解码 MFT 来（硬件在前、软件兜底）；声明尺寸
     // 取协商出来的画面尺寸——商店的解码扩展认死理，不带尺寸配不起来
-    let dec = rc_decode_mf::new_decoder(rc_decode_mf::MfDecoderConfig {
-        codec: cfg.codec,
-        frame_size: cfg.resolution.to_even(),
-        max_resolution: Resolution::new(
-            cfg.resolution.width.max(4096),
-            cfg.resolution.height.max(4096),
-        ),
-        // 会话里的解码器按默认线程数跑；单线程只是能力探测时为了量得准
-        single_thread: false,
-    })?;
+    let dec = rc_decode_mf::new_decoder_on(
+        rc_decode_mf::MfDecoderConfig {
+            codec: cfg.codec,
+            frame_size: cfg.resolution.to_even(),
+            max_resolution: Resolution::new(
+                cfg.resolution.width.max(4096),
+                cfg.resolution.height.max(4096),
+            ),
+            // 会话里的解码器按默认线程数跑；单线程只是能力探测时为了量得准
+            single_thread: false,
+        },
+        shared,
+    )?;
     Ok(Box::new(dec))
 }
 
-fn create_nvdec(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
+fn create_nvdec(cfg: &PipelineConfig, shared: Arc<SharedDevice>) -> Result<Box<dyn Decoder>> {
     // probe 判定 unsupported（codec 不支持 / LUID 不匹配 / 声明尺寸超限）也经 `Error` 返回，
     // 由调用方降级到 MF。
-    let dec = rc_decode_nvdec::NvdecDecoder::new(rc_decode_nvdec::NvdecConfig {
-        codec: cfg.codec,
-        frame_size: cfg.resolution.to_even(),
-        max_resolution: Resolution::new(
-            cfg.resolution.width.max(4096),
-            cfg.resolution.height.max(4096),
-        ),
-    })?;
+    let dec = rc_decode_nvdec::NvdecDecoder::new_on(
+        rc_decode_nvdec::NvdecConfig {
+            codec: cfg.codec,
+            frame_size: cfg.resolution.to_even(),
+            max_resolution: Resolution::new(
+                cfg.resolution.width.max(4096),
+                cfg.resolution.height.max(4096),
+            ),
+        },
+        shared,
+    )?;
     Ok(Box::new(dec))
 }
 
-fn create_vpl(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
+fn create_vpl(cfg: &PipelineConfig, shared: Arc<SharedDevice>) -> Result<Box<dyn Decoder>> {
     // probe 判定 unsupported（codec 不支持 / LUID 不匹配 / 声明尺寸超限）也经 `Error` 返回，
     // 由调用方降级到 MF。
-    let dec = rc_decode_vpl::VplDecoder::new(rc_decode_vpl::VplDecoderConfig {
-        codec: cfg.codec,
-        frame_size: cfg.resolution.to_even(),
-        max_resolution: Resolution::new(
-            cfg.resolution.width.max(4096),
-            cfg.resolution.height.max(4096),
-        ),
-    })?;
+    let dec = rc_decode_vpl::VplDecoder::new_on(
+        rc_decode_vpl::VplDecoderConfig {
+            codec: cfg.codec,
+            frame_size: cfg.resolution.to_even(),
+            max_resolution: Resolution::new(
+                cfg.resolution.width.max(4096),
+                cfg.resolution.height.max(4096),
+            ),
+        },
+        shared,
+    )?;
     Ok(Box::new(dec))
 }
 
-fn create_amf(cfg: &PipelineConfig) -> Result<Box<dyn Decoder>> {
+fn create_amf(cfg: &PipelineConfig, shared: Arc<SharedDevice>) -> Result<Box<dyn Decoder>> {
     // probe 判定 unsupported（非 AMD 适配器 / codec 不支持 / 声明尺寸超限）也经 `Error` 返回，
     // 由调用方 warn 并降级到 MF。
-    let dec = rc_decode_amf::AmfDecoder::new(rc_decode_amf::AmfDecoderConfig {
-        codec: cfg.codec,
-        frame_size: cfg.resolution.to_even(),
-        max_resolution: Resolution::new(
-            cfg.resolution.width.max(4096),
-            cfg.resolution.height.max(4096),
-        ),
-    })?;
+    let dec = rc_decode_amf::AmfDecoder::new_on(
+        rc_decode_amf::AmfDecoderConfig {
+            codec: cfg.codec,
+            frame_size: cfg.resolution.to_even(),
+            max_resolution: Resolution::new(
+                cfg.resolution.width.max(4096),
+                cfg.resolution.height.max(4096),
+            ),
+        },
+        shared,
+    )?;
     Ok(Box::new(dec))
 }
 
@@ -262,17 +277,21 @@ fn mf_decoder_acceleration_evidence(
 
 fn create_mf_with_evidence(
     cfg: &PipelineConfig,
+    shared: Arc<SharedDevice>,
     require_hardware: bool,
 ) -> Result<(Box<dyn Decoder>, CodecAccelerationEvidence)> {
-    let dec = rc_decode_mf::new_decoder(rc_decode_mf::MfDecoderConfig {
-        codec: cfg.codec,
-        frame_size: cfg.resolution.to_even(),
-        max_resolution: Resolution::new(
-            cfg.resolution.width.max(4096),
-            cfg.resolution.height.max(4096),
-        ),
-        single_thread: false,
-    })?;
+    let dec = rc_decode_mf::new_decoder_on(
+        rc_decode_mf::MfDecoderConfig {
+            codec: cfg.codec,
+            frame_size: cfg.resolution.to_even(),
+            max_resolution: Resolution::new(
+                cfg.resolution.width.max(4096),
+                cfg.resolution.height.max(4096),
+            ),
+            single_thread: false,
+        },
+        shared,
+    )?;
     let accel = mf_decoder_acceleration_evidence(cfg.codec, dec.info());
     if require_hardware && accel == CodecAccelerationEvidence::Software {
         return Err(Error::Decoder(format!(
@@ -290,6 +309,8 @@ pub(crate) fn create_decoder_for_attempt(
     pref: DecoderPreference,
     policy: &CodecAttemptPolicy,
 ) -> Result<CreatedDecoder> {
+    let shared = SharedDevice::for_decode().map_err(Error::InvalidConfig)?;
+
     // 严格遵守用户禁用硬件解码偏好（cfg.prefer_hardware == false）：不路由至纯硬解原厂后端。
     if !cfg.prefer_hardware {
         if policy.require_hardware {
@@ -298,7 +319,7 @@ pub(crate) fn create_decoder_for_attempt(
                 cfg.codec
             )));
         }
-        let (decoder, acceleration) = create_mf_with_evidence(cfg, false)?;
+        let (decoder, acceleration) = create_mf_with_evidence(cfg, shared, false)?;
         return Ok(CreatedDecoder {
             decoder,
             label: DecoderBackendKind::MfHardware.name(),
@@ -306,11 +327,11 @@ pub(crate) fn create_decoder_for_attempt(
         });
     }
 
-    let vendor_id = rc_d3d11::SharedDevice::get()
-        .ok()
-        .filter(|d| d.kind() == rc_d3d11::DeviceKind::Hardware)
-        .map(|d| d.adapter_info().vendor_id)
-        .unwrap_or(0);
+    let vendor_id = if shared.kind() == rc_d3d11::DeviceKind::Hardware {
+        shared.adapter_info().vendor_id
+    } else {
+        0
+    };
     let allow_native_fallback = policy.bypass_soft_probe_cache || policy.require_hardware;
     let routed = route_candidates_for_attempt(vendor_id, cfg.codec, pref, allow_native_fallback);
     let candidates = select_available(&routed, implemented);
@@ -326,7 +347,7 @@ pub(crate) fn create_decoder_for_attempt(
                 // 手动尝试且后续有同卡原厂硬解候选时，若 MF 实测为 CPU/软件则暂存并优先尝试同卡原厂硬解。
                 let defer_sw =
                     !policy.require_hardware && allow_native_fallback && has_native_after_mf;
-                match create_mf_with_evidence(cfg, policy.require_hardware) {
+                match create_mf_with_evidence(cfg, Arc::clone(&shared), policy.require_hardware) {
                     Ok((decoder, CodecAccelerationEvidence::Software)) if defer_sw => {
                         deferred_sw_mf = Some(CreatedDecoder {
                             decoder,
@@ -338,15 +359,12 @@ pub(crate) fn create_decoder_for_attempt(
                     other => other,
                 }
             }
-            DecoderBackendKind::Nvdec => {
-                create_nvdec(cfg).map(|d| (d, CodecAccelerationEvidence::VerifiedHardware))
-            }
-            DecoderBackendKind::Vpl => {
-                create_vpl(cfg).map(|d| (d, CodecAccelerationEvidence::VerifiedHardware))
-            }
-            DecoderBackendKind::Amf => {
-                create_amf(cfg).map(|d| (d, CodecAccelerationEvidence::VerifiedHardware))
-            }
+            DecoderBackendKind::Nvdec => create_nvdec(cfg, Arc::clone(&shared))
+                .map(|d| (d, CodecAccelerationEvidence::VerifiedHardware)),
+            DecoderBackendKind::Vpl => create_vpl(cfg, Arc::clone(&shared))
+                .map(|d| (d, CodecAccelerationEvidence::VerifiedHardware)),
+            DecoderBackendKind::Amf => create_amf(cfg, Arc::clone(&shared))
+                .map(|d| (d, CodecAccelerationEvidence::VerifiedHardware)),
         };
         match res {
             Ok((decoder, acceleration)) => {
@@ -375,16 +393,19 @@ pub(crate) fn create_decoder_via_factory(
     cfg: &PipelineConfig,
     pref: DecoderPreference,
 ) -> Result<(Box<dyn Decoder>, &'static str)> {
-    let vendor_id = rc_d3d11::SharedDevice::get()
-        .map(|d| d.adapter_info().vendor_id)
-        .unwrap_or(0);
+    let shared = SharedDevice::for_decode().map_err(Error::InvalidConfig)?;
+    let vendor_id = if shared.kind() == rc_d3d11::DeviceKind::Hardware {
+        shared.adapter_info().vendor_id
+    } else {
+        0
+    };
     let routed = route_candidates(vendor_id, cfg.codec, pref);
     let candidates = select_available(&routed, implemented);
     try_candidates(&candidates, |kind| match kind {
-        DecoderBackendKind::MfHardware => create_mf(cfg),
-        DecoderBackendKind::Nvdec => create_nvdec(cfg),
-        DecoderBackendKind::Vpl => create_vpl(cfg),
-        DecoderBackendKind::Amf => create_amf(cfg),
+        DecoderBackendKind::MfHardware => create_mf(cfg, Arc::clone(&shared)),
+        DecoderBackendKind::Nvdec => create_nvdec(cfg, Arc::clone(&shared)),
+        DecoderBackendKind::Vpl => create_vpl(cfg, Arc::clone(&shared)),
+        DecoderBackendKind::Amf => create_amf(cfg, Arc::clone(&shared)),
     })
 }
 

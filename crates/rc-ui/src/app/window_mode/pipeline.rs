@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rc_d3d11::SharedDevice;
 use rc_decode::{DecodeOutput, Decoder};
-use rc_decode_mf::{new_decoder, MfDecoder, MfDecoderConfig};
+use rc_decode_mf::{new_decoder_on, MfDecoder, MfDecoderConfig};
 use rc_encode::Codec;
 use rc_render::Renderer;
 use rc_render_win::{D3d11Renderer, D3d11RendererConfig};
@@ -42,25 +44,32 @@ struct StreamSlot {
     codec: Option<Codec>,
     decoder: Option<MfDecoder>,
     renderer: Option<D3d11Renderer>,
+    /// 本窗口流锁定使用的 D3D11 解码/渲染设备（置于 decoder/renderer 之后，确保最后释放）。
+    device: Option<Arc<SharedDevice>>,
     awaiting_idr: bool,
     last_idr_req: Option<Instant>,
 }
 
 impl StreamSlot {
     fn new(hwnd: usize, width: u32, height: u32) -> Self {
-        let renderer = D3d11Renderer::from_hwnd(
-            hwnd,
-            D3d11RendererConfig {
-                size: (width.max(1), height.max(1)),
-                vsync: false,
-                session_start: None,
-                cursor_compositing: false,
-            },
-        )
-        .ok();
+        let device = SharedDevice::for_decode().ok();
+        let renderer = device.as_ref().and_then(|dev| {
+            D3d11Renderer::from_hwnd_on(
+                hwnd,
+                D3d11RendererConfig {
+                    size: (width.max(1), height.max(1)),
+                    vsync: false,
+                    session_start: None,
+                    cursor_compositing: false,
+                },
+                Arc::clone(dev),
+            )
+            .ok()
+        });
         Self {
             hwnd,
             size: (width.max(1), height.max(1)),
+            device,
             codec: None,
             decoder: None,
             renderer,
@@ -205,8 +214,14 @@ fn handle_frame(
     let Some(slot) = slots.get_mut(&frame.stream_id) else {
         return;
     };
+    if slot.device.is_none() {
+        slot.device = SharedDevice::for_decode().ok();
+    }
+    let Some(device) = slot.device.as_ref().map(Arc::clone) else {
+        return;
+    };
     if slot.renderer.is_none() {
-        slot.renderer = D3d11Renderer::from_hwnd(
+        slot.renderer = D3d11Renderer::from_hwnd_on(
             slot.hwnd,
             D3d11RendererConfig {
                 size: slot.size,
@@ -214,16 +229,20 @@ fn handle_frame(
                 session_start: None,
                 cursor_compositing: false,
             },
+            Arc::clone(&device),
         )
         .ok();
     }
     if slot.codec != Some(frame.codec) {
-        slot.decoder = new_decoder(MfDecoderConfig {
-            codec: frame.codec,
-            frame_size: Resolution::new(1280, 720),
-            max_resolution: Resolution::new(4096, 4096),
-            single_thread: false,
-        })
+        slot.decoder = new_decoder_on(
+            MfDecoderConfig {
+                codec: frame.codec,
+                frame_size: Resolution::new(1280, 720),
+                max_resolution: Resolution::new(4096, 4096),
+                single_thread: false,
+            },
+            device,
+        )
         .ok();
         slot.codec = Some(frame.codec);
         slot.awaiting_idr = true;

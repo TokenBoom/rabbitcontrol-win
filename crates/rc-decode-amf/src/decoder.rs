@@ -104,7 +104,7 @@ unsafe impl Send for AmfDecoder {}
 impl AmfDecoder {
     /// 在进程共享 D3D11 设备上创建 AMD AMF 硬件解码器。
     pub fn new(cfg: AmfDecoderConfig) -> Result<Self> {
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let shared = SharedDevice::for_decode().map_err(Error::InvalidConfig)?;
         Self::new_on(cfg, shared)
     }
 

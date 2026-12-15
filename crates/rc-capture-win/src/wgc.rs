@@ -43,8 +43,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindow};
 
 use crate::dxgi::{
-    blt_to, copy_resource, create_converter, texture_size, Nv12Ring, Relay, VideoConverter,
-    NV12_RING,
+    blt_to, create_converter, texture_size, Nv12Ring, Relay, VideoConverter, NV12_RING,
 };
 use crate::WindowCaptureConfigWin;
 
@@ -114,6 +113,8 @@ pub struct WgcWindowBackend {
     invalidation: Option<InvalidationReason>,
     seq: u64,
     diag: Arc<CaptureDiagCounters>,
+    encode_device: Arc<SharedDevice>,
+    _encode_pin: rc_d3d11::EncodeDevicePinGuard,
 }
 
 unsafe impl Send for WgcWindowBackend {}
@@ -130,8 +131,9 @@ impl WgcWindowBackend {
         let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
             .map_err(Error::InvalidConfig)?;
 
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
-        let iso_device = shared
+        let encode_pin = rc_d3d11::pin_encode_device().map_err(Error::InvalidConfig)?;
+        let encode_device = Arc::clone(encode_pin.device());
+        let iso_device = encode_device
             .open_isolated_device()
             .map_err(Error::InvalidConfig)?;
         let iso_context = unsafe { iso_device.GetImmediateContext() }
@@ -253,6 +255,8 @@ impl WgcWindowBackend {
             invalidation: None,
             seq: 0,
             diag: Arc::new(CaptureDiagCounters::default()),
+            encode_device,
+            _encode_pin: encode_pin,
         })
     }
 
@@ -284,7 +288,12 @@ impl WgcWindowBackend {
         {
             return Ok(());
         }
-        self.relay = Some(Relay::new(&self.iso_device, width, height)?);
+        self.relay = Some(Relay::new_on(
+            &self.iso_device,
+            &self.encode_device,
+            width,
+            height,
+        )?);
         Ok(())
     }
 
@@ -296,7 +305,7 @@ impl WgcWindowBackend {
         self.nv12_ring = None;
         self.bgra_copy = None;
 
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let shared = Arc::clone(&self.encode_device);
         let device = shared.device();
         let mut bgra = None;
         unsafe {
@@ -477,14 +486,14 @@ impl CaptureBackend for WgcWindowBackend {
         else {
             return Err(Error::InvalidConfig("WGC 视频处理器缺失".into()));
         };
-        let shared = SharedDevice::get().map_err(Error::InvalidConfig)?;
+        let shared = Arc::clone(&self.encode_device);
         let Some(ring) = self.nv12_ring.as_mut() else {
             return Err(Error::InvalidConfig("WGC NV12 环缺失".into()));
         };
         let Some((index, guard)) = ring.acquire_free(shared.in_flight_textures()) else {
             return Ok(None);
         };
-        copy_resource(&relay_reader, bgra)?;
+        crate::dxgi::copy_resource_on(&shared, &relay_reader, bgra)?;
         blt_to(converter, index, None)?;
         // 非阻塞 Flush 建立 3D/VP 队列到独立视频编码引擎的内核跨引擎 fence。
         unsafe {

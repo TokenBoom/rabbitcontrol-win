@@ -11,6 +11,7 @@ name = "rc-cli"
 path = "src/main.rs"
 
 [dependencies]
+rc-appcore = { path = "../rc-appcore" }
 rc-platform-win = { path = "../rc-platform-win" }
 rc-types.workspace = true
 rc-client-core.workspace = true

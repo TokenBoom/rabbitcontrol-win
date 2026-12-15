@@ -18,9 +18,10 @@
 
 use windows::core::{GUID, PWSTR};
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFTransform, MFShutdown, MFStartup, MFTEnumEx, MFT_ENUM_HARDWARE_URL_Attribute,
-    MFT_FRIENDLY_NAME_Attribute, MFSTARTUP_LITE, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MF_VERSION,
+    IMFActivate, IMFAttributes, IMFTransform, MFCreateAttributes, MFShutdown, MFStartup, MFTEnum2,
+    MFTEnumEx, MFT_ENUM_HARDWARE_URL_Attribute, MFT_FRIENDLY_NAME_Attribute, MFSTARTUP_LITE,
+    MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MF_VERSION,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -131,6 +132,67 @@ pub fn enumerate_transforms(
     for index in 0..count as usize {
         // 数组槽位是 COM 指针：按值移出（所有权转移），之后数组内存整体 CoTaskMemFree、
         // 不再对元素做任何事。之前这里 Clone 一份却不释放数组里原有的那份，激活对象全漏了。
+        let slot = unsafe { act_ptr.add(index) };
+        let Some(activate) = (unsafe { std::ptr::read(slot) }) else {
+            continue;
+        };
+        out.push((activate_info(&activate), activate));
+    }
+    unsafe { CoTaskMemFree(Some(act_ptr.cast())) };
+    Ok(out)
+}
+
+/// 按目标 GPU `AdapterLuid`（小端打包 `(HighPart << 32) | LowPart`）枚举硬件视频 MFT（`MFTEnum2`）。
+///
+/// 仅适用于绑定特定硬件适配器的 IHV 硬件编码 MFT（如 NVIDIA / Intel / AMD 硬件编码器）；
+/// 微软自带通用解码器（`Microsoft H264 Video Decoder MFT`、`HEVCVideoExtension` 等）不绑定单卡 LUID，
+/// 不得使用本接口过滤，应继续使用 [`enumerate_transforms`] 并在激活后经 `IMFDXGIDeviceManager` 绑卡。
+pub fn enumerate_hardware_transforms_for_luid(
+    category: GUID,
+    input_subtype: Option<GUID>,
+    output_subtype: Option<GUID>,
+    flags: MFT_ENUM_FLAG,
+    adapter_luid: u64,
+) -> std::result::Result<Vec<(MftInfo, IMFActivate)>, String> {
+    if adapter_luid == 0 {
+        return enumerate_transforms(category, input_subtype, output_subtype, flags);
+    }
+    use windows::Win32::Media::MediaFoundation::{MFMediaType_Video, MFT_REGISTER_TYPE_INFO};
+    let register = |subtype| {
+        Some(MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: subtype,
+        })
+    };
+    let input = input_subtype.and_then(register);
+    let output = output_subtype.and_then(register);
+    let mut attrs: Option<IMFAttributes> = None;
+    unsafe { MFCreateAttributes(&mut attrs, 1) }
+        .map_err(|e| format!("MFCreateAttributes 失败：{e:?}"))?;
+    let attrs = attrs.ok_or_else(|| "MFCreateAttributes 未返回属性对象".to_string())?;
+    unsafe { attrs.SetUINT64(&MFT_ENUM_ADAPTER_LUID, adapter_luid) }
+        .map_err(|e| format!("设置 MFT_ENUM_ADAPTER_LUID 失败：{e:?}"))?;
+    let mut act_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    let hr = unsafe {
+        MFTEnum2(
+            category,
+            flags,
+            input.as_ref().map(|info| info as *const _),
+            output.as_ref().map(|info| info as *const _),
+            &attrs,
+            &mut act_ptr,
+            &mut count,
+        )
+    };
+    if let Err(e) = hr {
+        return Err(format!("MFTEnum2(LUID=0x{adapter_luid:016x}) 失败：{e:?}"));
+    }
+    if act_ptr.is_null() || count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
         let slot = unsafe { act_ptr.add(index) };
         let Some(activate) = (unsafe { std::ptr::read(slot) }) else {
             continue;

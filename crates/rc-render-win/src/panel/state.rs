@@ -170,11 +170,23 @@ impl std::fmt::Debug for UiWakerSlot {
     }
 }
 
+struct SharedDeviceSlot(Option<Arc<rc_d3d11::SharedDevice>>);
+
+impl std::fmt::Debug for SharedDeviceSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(dev) => write!(f, "SharedDevice(0x{:016x})", dev.adapter_info().luid),
+            None => f.write_str("None"),
+        }
+    }
+}
+
 /// 每条 XAML 组合交换链独占的跨线程共享状态（UI 与渲染器共用，彻底隔离单应用镜像与离屏诊断）。
 #[derive(Debug)]
 pub struct PanelSurfaceState {
     surface_gen: u64,
     chain_raw: usize,
+    shared_device: SharedDeviceSlot,
     control: Arc<RenderControl>,
     waker: UiWakerSlot,
     pending_wake: AtomicBool,
@@ -190,10 +202,30 @@ impl PanelSurfaceState {
         initial_size: (u32, u32),
         initial_matrix: Option<InverseScaleMatrix>,
     ) -> Arc<Self> {
+        Self::new_inner(chain_raw, initial_size, initial_matrix, None)
+    }
+
+    /// 创建并初始化一条绑定到指定解码/渲染 `SharedDevice` 的共享表面状态（生产路径专用，彻底消除建连期选卡 TOCTOU）。
+    pub fn new_with_device(
+        chain_raw: usize,
+        initial_size: (u32, u32),
+        initial_matrix: Option<InverseScaleMatrix>,
+        shared_device: Arc<rc_d3d11::SharedDevice>,
+    ) -> Arc<Self> {
+        Self::new_inner(chain_raw, initial_size, initial_matrix, Some(shared_device))
+    }
+
+    fn new_inner(
+        chain_raw: usize,
+        initial_size: (u32, u32),
+        initial_matrix: Option<InverseScaleMatrix>,
+        shared_device: Option<Arc<rc_d3d11::SharedDevice>>,
+    ) -> Arc<Self> {
         let surface_gen = NEXT_SURFACE_GEN.fetch_add(1, Ordering::Relaxed);
         Arc::new(Self {
             surface_gen,
             chain_raw,
+            shared_device: SharedDeviceSlot(shared_device),
             control: Arc::new(RenderControl::default()),
             waker: UiWakerSlot(Mutex::new(None)),
             pending_wake: AtomicBool::new(false),
@@ -213,6 +245,11 @@ impl PanelSurfaceState {
                 released_hwnd_gens: Vec::new(),
             }),
         })
+    }
+
+    /// 返回创建该交换链时绑定的 `SharedDevice`（零锁只读，供 `from_registered_panel` 严格复用同卡设备）。
+    pub fn shared_device(&self) -> Option<Arc<rc_d3d11::SharedDevice>> {
+        self.shared_device.0.as_ref().map(Arc::clone)
     }
 
     /// 注册/清除 UI 线程无锁唤醒回调（渲染端在锁外通知重绑、HWND 释放与首帧提交）。

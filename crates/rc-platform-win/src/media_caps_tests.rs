@@ -108,3 +108,32 @@ fn hevc_role_separated_and_legacy_symmetric_checks() {
     assert!(has_hardware_hevc_decode(&caps));
     assert!(!has_hardware_hevc(&caps));
 }
+
+#[test]
+fn dual_gpu_fingerprint_distinguishes_same_and_split_adapters() {
+    let intel = rc_d3d11::AdapterInfo {
+        vendor_id: 0x8086,
+        device_id: 0xA7A0,
+        description: "Intel Iris Xe".to_string(),
+        driver_version: Some((31u64 << 48) | (101u64 << 16) | 5000),
+        ..Default::default()
+    };
+    let nvidia = rc_d3d11::AdapterInfo {
+        vendor_id: 0x10DE,
+        device_id: 0x28E0,
+        description: "RTX 4060".to_string(),
+        driver_version: Some((32u64 << 48) | (15u64 << 16) | 5550),
+        ..Default::default()
+    };
+    let same = compose_dual_gpu_fingerprint(Some(&intel), Some(&intel));
+    assert_eq!(same.0, "8086:a7a0:Intel Iris Xe");
+    assert!(same.1.ends_with(WIN_ENCODER_CACHE_EPOCH));
+
+    let split_a = compose_dual_gpu_fingerprint(Some(&nvidia), Some(&intel));
+    let split_b = compose_dual_gpu_fingerprint(Some(&intel), Some(&nvidia));
+    assert_ne!(split_a, split_b, "编码卡与解码卡互换必须产生不同缓存指纹");
+    assert!(split_a
+        .0
+        .starts_with("enc=10de:28e0:RTX 4060|dec=8086:a7a0:Intel Iris Xe"));
+    assert!(split_a.1.ends_with(WIN_ENCODER_CACHE_EPOCH));
+}

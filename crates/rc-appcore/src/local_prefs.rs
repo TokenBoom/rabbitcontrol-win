@@ -2,7 +2,7 @@
 //!
 //! 与 `prefs.json` 同目录的 `ui-prefs.json`；读取一律容错（缺失或损坏按默认值处理），
 //! 写入走临时文件 + 重命名。放在 `rc-appcore` 是因为后台被控进程也要读同一份
-//! （比如日志设置：主界面上改了，后台进程下次启动时照着来）。
+//! （比如日志与显卡设置：主界面上改了，后台进程读同一份配置并按需热重载）。
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +12,27 @@ use crate::app_log::{LogConfig, LogLevel, DEFAULT_RETENTION_DAYS};
 
 /// 文件名（位于配置根目录）。
 const FILE: &str = "ui-prefs.json";
+
+/// 跨重启持久化的物理 GPU 适配器选择器（严禁持久化开机随机生成的 `AdapterLuid`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuSelector {
+    /// PCI Vendor ID（如 NVIDIA `0x10DE` / Intel `0x8086` / AMD `0x1002`）。
+    pub vendor_id: u32,
+    /// PCI Device ID。
+    pub device_id: u32,
+    /// PCI Subsystem ID（区分同芯片不同板卡）。
+    #[serde(default)]
+    pub sub_sys_id: u32,
+    /// PCI Revision。
+    #[serde(default)]
+    pub revision: u32,
+    /// 适配器描述名称（UTF-8）。
+    pub description: String,
+    /// 同型号多卡下的稳定枚举序号（从 0 起）。
+    #[serde(default)]
+    pub ordinal: u32,
+}
 
 /// 客户端自己的偏好（键名与 `prefs.json` 一样用 camelCase）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +51,10 @@ pub struct LocalPrefs {
     /// 「更多工具」的显示顺序（工具键列表）：同时决定弹层顺序与详情页工具条的顺序。
     /// 空表 = 默认顺序；缺的键按默认序补齐，多余的键忽略。
     pub more_tools_order: Vec<String>,
+    /// 被控端编码显卡偏好（`None` = 从未指定，自动跟随当前主显示硬件卡）。
+    pub encode_gpu: Option<GpuSelector>,
+    /// 控制端解码与渲染显卡偏好（`None` = 从未指定，自动跟随当前主显示硬件卡）。
+    pub decode_gpu: Option<GpuSelector>,
 }
 
 /// 更多工具的键与默认顺序（预览台工具条只显示前四个的相对顺序）。
@@ -46,6 +71,8 @@ impl Default for LocalPrefs {
             log_retention_days: DEFAULT_RETENTION_DAYS,
             audio_muted: false,
             more_tools_order: Vec::new(),
+            encode_gpu: None,
+            decode_gpu: None,
         }
     }
 }
@@ -104,9 +131,17 @@ impl LocalPrefs {
     /// 写入指定路径（原子替换）。
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         let data = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!(
+            "json.tmp.{}.{}",
+            std::process::id(),
+            rc_win32core::host_time_us()
+        ));
         std::fs::write(&tmp, &data).map_err(|e| format!("写入界面偏好失败：{e}"))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("替换界面偏好失败：{e}"))
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("替换界面偏好失败：{err}"));
+        }
+        Ok(())
     }
 
     /// 日志设置（给 [`crate::app_log`] 用）。
@@ -120,89 +155,5 @@ impl LocalPrefs {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_or_broken_file_means_defaults() {
-        let dir = std::env::temp_dir().join(format!("rc-ui-prefs-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(
-            LocalPrefs::load_from(&dir.join("none.json")),
-            LocalPrefs::default()
-        );
-        assert!(
-            LocalPrefs::default().auto_check_update,
-            "默认要自动检查更新"
-        );
-        let defaults = LocalPrefs::default();
-        assert!(
-            defaults.log_enabled && defaults.log_level == LogLevel::Info,
-            "日志默认开着、级别是信息"
-        );
-        assert_eq!(defaults.log_retention_days, 7, "默认保留 7 天");
-        std::fs::write(dir.join("bad.json"), b"{ broken").unwrap();
-        assert_eq!(
-            LocalPrefs::load_from(&dir.join("bad.json")),
-            LocalPrefs::default()
-        );
-        // 认识的字段照常读出来，多出来的未知字段不碍事；旧版本留下的文件没有日志相关的键，也按默认
-        std::fs::write(
-            dir.join("extra.json"),
-            br#"{"autoCheckUpdate":false,"future":1,"logLevel":"debug","logRetentionDays":30,"audioMuted":true}"#,
-        )
-        .unwrap();
-        let prefs = LocalPrefs::load_from(&dir.join("extra.json"));
-        assert!(!prefs.auto_check_update);
-        assert!(prefs.log_enabled);
-        assert_eq!(prefs.log_level, LogLevel::Debug);
-        assert_eq!(prefs.log_retention_days, 30);
-        assert!(prefs.audio_muted, "静音偏好要读得出来");
-        assert!(!defaults.audio_muted, "默认不静音");
-        // 日志级别写了不认识的值：按默认，别的字段不受影响
-        std::fs::write(
-            dir.join("odd.json"),
-            br#"{"autoCheckUpdate":false,"logLevel":"verbose"}"#,
-        )
-        .unwrap();
-        let prefs = LocalPrefs::load_from(&dir.join("odd.json"));
-        assert!(!prefs.auto_check_update);
-        assert_eq!(prefs.log_level, LogLevel::Info);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn prefs_round_trip_through_disk() {
-        let dir = std::env::temp_dir().join(format!("rc-ui-prefs-save-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("ui-prefs.json");
-        let prefs = LocalPrefs {
-            auto_check_update: false,
-            log_enabled: false,
-            log_level: LogLevel::Warn,
-            log_retention_days: 0,
-            audio_muted: true,
-            more_tools_order: Vec::new(),
-        };
-        prefs.save_to(&path).unwrap();
-        assert_eq!(LocalPrefs::load_from(&path), prefs);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn dropdown_indexes_follow_the_saved_values() {
-        assert_eq!(level_index(LogLevel::Error), 0);
-        assert_eq!(level_index(LogLevel::Debug), 3);
-        assert_eq!(retention_index(7), 1);
-        assert_eq!(retention_index(0), 5, "永久保留排在最后");
-        assert_eq!(
-            retention_index(1234),
-            retention_index(DEFAULT_RETENTION_DAYS)
-        );
-        assert_eq!(retention_label(0), "永久保留");
-        assert_eq!(retention_label(14), "14 天");
-        assert_eq!(LogLevel::Debug.label(), "调试");
-    }
-}
+#[path = "local_prefs_tests.rs"]
+mod tests;

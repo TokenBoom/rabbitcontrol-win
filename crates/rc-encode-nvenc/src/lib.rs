@@ -16,4 +16,4 @@ pub mod win_backend;
 
 pub use engine::{NvencErr, NvencProbeInfo};
 #[cfg(target_os = "windows")]
-pub use win_backend::{probe_nvenc, NvencEncoder};
+pub use win_backend::{probe_nvenc, probe_nvenc_with_device, NvencEncoder};

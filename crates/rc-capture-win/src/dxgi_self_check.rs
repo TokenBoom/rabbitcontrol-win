@@ -309,7 +309,7 @@ pub fn pointer_overlay_self_check() -> std::result::Result<[u8; 4], String> {
         hotspot_y: 0,
         bgra,
     };
-    let (view, srv) = upload_pointer(&converter, &image).map_err(|e| e.to_string())?;
+    let (view, srv) = upload_pointer(&shared, &converter, &image).map_err(|e| e.to_string())?;
     let placement = pointer_placement(
         (8, 8),
         (0, 0),
@@ -393,7 +393,8 @@ pub fn relay_self_check() -> std::result::Result<(u8, u8), String> {
     const HEIGHT: u32 = 180;
     const GRAY: u8 = 128;
 
-    let mut source = DuplicationSource::new(0).map_err(|e| e.to_string())?;
+    let shared = SharedDevice::for_encode().map_err(|e| e.to_string())?;
+    let mut source = DuplicationSource::new(0, &shared).map_err(|e| e.to_string())?;
     let src = create_bgra_texture(&source.device, WIDTH, HEIGHT, 0).map_err(|e| e.to_string())?;
     let pixels: Vec<u8> = [GRAY, GRAY, GRAY, 255u8]
         .iter()
@@ -413,27 +414,25 @@ pub fn relay_self_check() -> std::result::Result<(u8, u8), String> {
         )
     };
     source
-        .ensure_relay(WIDTH, HEIGHT)
+        .ensure_relay(&shared, WIDTH, HEIGHT)
         .map_err(|e| e.to_string())?;
     let writer = source
         .relay
         .as_ref()
         .ok_or("中转纹理尚未创建")?
-        .writer
+        .capture_writer()
         .clone();
-    // 与真实帧一样：在采集专用设备上拷进中转纹理，等它写完，再交给共享设备
+    // 与真实帧一样：在采集专用设备上拷进中转纹理，等它写完，再交给编码设备
     let writer_resource: ID3D11Resource = writer.cast().map_err(|e| e.to_string())?;
     unsafe { source.context.CopyResource(&writer_resource, &src_resource) };
     source.wait_gpu().map_err(|e| e.to_string())?;
-    let reader = source.relay_reader().map_err(|e| e.to_string())?;
 
-    let shared = SharedDevice::get().map_err(|e| e.to_string())?;
     let device = shared.device();
     let context = shared.context();
     let bgra = create_bgra_texture(&device, WIDTH, HEIGHT, 0).map_err(|e| e.to_string())?;
-    let reader_resource: ID3D11Resource = reader.cast().map_err(|e| e.to_string())?;
-    let bgra_resource: ID3D11Resource = bgra.cast().map_err(|e| e.to_string())?;
-    unsafe { context.CopyResource(&bgra_resource, &reader_resource) };
+    source
+        .transfer_relay_to_bgra(&shared, &bgra)
+        .map_err(|e| e.to_string())?;
     let nv12 = shared
         .create_nv12_texture(WIDTH, HEIGHT)
         .map_err(|e| e.to_string())?;

@@ -9,8 +9,9 @@
 //!   [`SessionPermit::reject_for_driver_limit`] **先归还自身占槽、再用剩余活跃数收紧上限**，
 //!   杜绝差一 Bug 引起的持续限流失败风暴。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// 编码会话优先级。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +30,7 @@ pub struct SessionBudget {
 }
 
 static GLOBAL_BUDGET: OnceLock<Arc<SessionBudget>> = OnceLock::new();
+static PER_LUID_BUDGETS: OnceLock<Mutex<HashMap<u64, Arc<SessionBudget>>>> = OnceLock::new();
 
 impl SessionBudget {
     /// 默认并发硬件会话软上限（覆盖新驱动 8 路，保守留余量给探测/瞬时重建）。
@@ -37,6 +39,22 @@ impl SessionBudget {
     /// 获取进程级全局配额表。
     pub fn global() -> Arc<Self> {
         Arc::clone(GLOBAL_BUDGET.get_or_init(|| Arc::new(Self::new(Self::DEFAULT_HW_LIMIT))))
+    }
+
+    /// 按适配器 `LUID` 获取独立并发硬件编码配额表（防止双卡切换时不同显卡的驱动会话限流串台）。
+    ///
+    /// `luid == 0`（无硬件卡 / WARP）时回退至 [`Self::global`]。
+    pub fn for_luid(luid: u64) -> Arc<Self> {
+        if luid == 0 {
+            return Self::global();
+        }
+        let table = PER_LUID_BUDGETS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(luid)
+                .or_insert_with(|| Arc::new(Self::new(Self::DEFAULT_HW_LIMIT))),
+        )
     }
 
     /// 构造指定初始硬编并发上限的配额表（上限至少为 1，确保主桌面始终可用）。
@@ -141,62 +159,5 @@ impl Drop for SessionPermit {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn primary_always_acquires_while_window_respects_limit() {
-        let budget = Arc::new(SessionBudget::new(2));
-        let p0 = budget
-            .try_acquire(SessionPriority::PrimaryDesktop)
-            .expect("primary");
-        let w1 = budget
-            .try_acquire(SessionPriority::WindowMode)
-            .expect("window 1");
-        assert!(
-            budget.try_acquire(SessionPriority::WindowMode).is_none(),
-            "window 2 exceeds limit 2"
-        );
-        let p1 = budget
-            .try_acquire(SessionPriority::PrimaryDesktop)
-            .expect("primary 2");
-        assert_eq!(budget.active_count(), 3);
-
-        drop(p1);
-        drop(w1);
-        assert_eq!(budget.active_count(), 1);
-        let w2 = budget
-            .try_acquire(SessionPriority::WindowMode)
-            .expect("window slot recovered");
-        drop(w2);
-        drop(p0);
-        assert_eq!(budget.active_count(), 0);
-    }
-
-    #[test]
-    fn reject_for_driver_limit_avoids_off_by_one_storm() {
-        let budget = Arc::new(SessionBudget::new(6));
-        let p0 = budget
-            .try_acquire(SessionPriority::PrimaryDesktop)
-            .expect("p0");
-        let w1 = budget.try_acquire(SessionPriority::WindowMode).expect("w1");
-        let w2 = budget.try_acquire(SessionPriority::WindowMode).expect("w2");
-        // 第 4 路窗口占槽后撞驱动 3 路硬上限
-        let w3_failed = budget.try_acquire(SessionPriority::WindowMode).expect("w3");
-        assert_eq!(budget.active_count(), 4);
-
-        w3_failed.reject_for_driver_limit();
-        // 归还失败槽后真实活跃数为 3，effective_limit 精准收紧到 3（而非 4）
-        assert_eq!(budget.active_count(), 3);
-        assert_eq!(budget.effective_limit(), 3);
-        // 后续窗口申请立即返回 None，彻底止住限流失败风暴
-        assert!(budget.try_acquire(SessionPriority::WindowMode).is_none());
-
-        budget.reset_effective_limit();
-        assert_eq!(budget.effective_limit(), 6);
-        drop(w2);
-        drop(w1);
-        drop(p0);
-        assert_eq!(budget.active_count(), 0);
-    }
-}
+#[path = "budget_tests.rs"]
+mod tests;
