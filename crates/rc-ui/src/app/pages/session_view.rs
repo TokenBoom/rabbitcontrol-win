@@ -676,13 +676,28 @@ impl App {
         if on == self.prefs.lock().unwrap().still_refinement_enabled {
             return Ok(());
         }
+        if self
+            .find_opt::<windows::UI::Xaml::Controls::ToggleSwitch>("RefineToggle")
+            .and_then(|t| t.IsOn().ok())
+            .is_some_and(|live| live != on)
+        {
+            return Ok(());
+        }
+        self.apply_user_still_refinement_toggle(on)?;
+        self.sync_quality_menu()
+    }
+
+    /// 显式执行用户手动切换「静止画面无损文字锐化」（不走设置页回填防抖门卫）：
+    /// 持久化并置 `still_refinement_user_override = true`，同步当前会话状态与被控端开关。
+    pub(crate) fn apply_user_still_refinement_toggle(&mut self, on: bool) -> Result<()> {
         self.save_prefs_patch(|prefs| {
             prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
                 still_refinement_enabled: Some(on),
                 ..Default::default()
             })
         })?;
-        if let Some(active) = self.session.as_ref() {
+        if let Some(active) = self.session.as_mut() {
+            active.still_refinement_enabled = on;
             tracing::info!(
                 "[session] 静止画面无损文字锐化：SetStillRefinementEnabled {{ enabled: {on} }}"
             );
@@ -943,10 +958,34 @@ impl App {
                     active.handle.set_watch_only(watch_only);
                 }
             }
-            let still_refinement = self.prefs.lock().unwrap().still_refinement_enabled;
-            if !still_refinement {
-                active.handle.set_still_refinement_enabled(false);
-            }
+            let still_refinement = {
+                let prefs = self.prefs.lock().unwrap();
+                if prefs.still_refinement_user_override {
+                    prefs.still_refinement_enabled
+                } else {
+                    let effective_bps = if prefs.bitrate_preset == "auto" && !active.watch_only {
+                        if active.auto_bitrate_sent_bps > 0 {
+                            active.auto_bitrate_sent_bps
+                        } else if self.quality.width > 0
+                            && self.quality.height > 0
+                            && self.quality.fps > 0
+                        {
+                            sess::recommended_auto_bitrate(
+                                self.quality.width,
+                                self.quality.height,
+                                self.quality.fps,
+                            )
+                        } else {
+                            sess::auto_start_bitrate_bps()
+                        }
+                    } else {
+                        sess::bitrate_preset_to_bps(&prefs.bitrate_preset)
+                    };
+                    rc_client_core::app_prefs::default_still_refinement_for_bitrate(effective_bps)
+                }
+            };
+            active.still_refinement_enabled = still_refinement;
+            active.handle.set_still_refinement_enabled(still_refinement);
             active.handle.upgrade_to_desktop(Some(surface));
         }
         // 退出只读观看 / 纯工具：锁定态此刻就对齐一次（MediaResumed 到达后还会再对齐；
@@ -1040,9 +1079,10 @@ impl App {
         self.peer_watch_only = watch_only;
         let (bitrate_preset, still_refinement_enabled, codec_selection_pref, connection_mode) = {
             let prefs = self.prefs.lock().unwrap();
+            let still_refine = Self::resolve_initial_still_refinement(&prefs);
             (
                 prefs.bitrate_preset.clone(),
-                prefs.still_refinement_enabled,
+                still_refine,
                 prefs.codec_selection_pref,
                 prefs.connection_mode,
             )
@@ -1260,6 +1300,7 @@ impl App {
                     attempt_id,
                     tools_only,
                     watch_only: params.watch_only,
+                    still_refinement_enabled: params.still_refinement_enabled,
                 }),
                 String::new(),
                 String::new(),
@@ -1857,11 +1898,23 @@ impl App {
                     } else {
                         preset.bps
                     };
+                    let user_override = self.prefs.lock().unwrap().still_refinement_user_override;
                     tracing::info!(
                         "[session] 画质菜单 → 码率 {}：SetBitrate {{ bps: {bps} }}",
                         preset.name
                     );
                     handle.send(SessionCommand::SetBitrate { bps });
+                    if !user_override {
+                        let next_still =
+                            rc_client_core::app_prefs::default_still_refinement_for_bitrate(bps);
+                        if active.still_refinement_enabled != next_still {
+                            active.still_refinement_enabled = next_still;
+                            tracing::info!(
+                                "[session] 画质菜单码率联动文字锐化：{bps} bps → SetStillRefinementEnabled {{ enabled: {next_still} }}"
+                            );
+                            handle.set_still_refinement_enabled(next_still);
+                        }
+                    }
                     // 自适应：记住这次下发的值，流变了只补发差值；固定档：清掉，切回自适应时重发
                     active.auto_bitrate_sent_bps = if is_auto { bps } else { 0 };
                     auto_bps = if is_auto { bps } else { 0 };
@@ -1930,6 +1983,10 @@ impl App {
                     ..Default::default()
                 })
             })?;
+            let saved_still = self.prefs.lock().unwrap().still_refinement_enabled;
+            let _ =
+                self.set_quality_box_silently(index.min(sess::BITRATE_PRESETS.len() - 1) as i32);
+            let _ = self.set_refine_toggle_silently(saved_still);
         }
         if stream_changed {
             self.sync_auto_bitrate()?;

@@ -175,17 +175,23 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
     let start_fps: u32 = flag_value(args, "--fps")
         .and_then(|value| value.parse().ok())
         .unwrap_or(60);
+    let init_bps = sess::bitrate_preset_to_bps("14m");
+    let mut still_refinement_enabled = if prefs.still_refinement_user_override {
+        prefs.still_refinement_enabled
+    } else {
+        rc_client_core::app_prefs::default_still_refinement_for_bitrate(init_bps)
+    };
     let params = sess::ConnectParams {
         password: None,
         watch_only: false,
-        bitrate_bps: sess::bitrate_preset_to_bps("14m"),
+        bitrate_bps: init_bps,
         fps: start_fps,
         lan_direct: None,
         lan_direct_addrs: Vec::new(),
         signal_client: runtime.signal_client(),
         self_device_id: runtime.snapshot().and_then(|s| s.device_id),
         self_device_name: sess::local_device_name(),
-        still_refinement_enabled: prefs.still_refinement_enabled,
+        still_refinement_enabled,
         codec_selection_pref: prefs.codec_selection_pref,
         connection_mode: prefs.connection_mode,
         tools_only: false,
@@ -318,6 +324,17 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
                             auto_sent_bps = bps;
                             eprintln!("[probe] 自适应码率：{width}×{height}@{fps} → SetBitrate {{ bps: {bps} }}");
                             handle.send(SessionCommand::SetBitrate { bps });
+                            if !prefs.still_refinement_user_override {
+                                let next_still =
+                                    rc_client_core::app_prefs::default_still_refinement_for_bitrate(
+                                        bps,
+                                    );
+                                if still_refinement_enabled != next_still {
+                                    still_refinement_enabled = next_still;
+                                    eprintln!("[probe] 自适应码率联动文字锐化：{bps} bps → SetStillRefinementEnabled {{ enabled: {next_still} }}");
+                                    handle.set_still_refinement_enabled(next_still);
+                                }
+                            }
                         }
                     }
                 }

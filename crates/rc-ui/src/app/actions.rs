@@ -445,6 +445,8 @@ pub(crate) struct SessionLaunchOutcome {
     pub(crate) tools_only: bool,
     /// 本次连接是否处于仅观看模式。
     pub(crate) watch_only: bool,
+    /// 本次连接初始传入 `UiSessionConfig` 的静止画面无损文字锐化开关状态。
+    pub(crate) still_refinement_enabled: bool,
 }
 
 /// 会话舞台鼠标事件（纯值，入队时携带目标代次、已显示几何快照与按压序号，§4.2 / R02 / R06）。

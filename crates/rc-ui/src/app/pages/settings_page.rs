@@ -140,13 +140,11 @@ impl App {
             .iter()
             .position(|preset| preset.name == prefs.bitrate_preset.as_str())
             .unwrap_or(0);
-        self.set_combo_index("QualityBox", index as i32)?;
+        self.set_quality_box_silently(index as i32)?;
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("HudToggle") {
             toggle.SetIsOn(prefs.show_hud)?;
         }
-        if let Some(toggle) = self.find_opt::<ToggleSwitch>("RefineToggle") {
-            toggle.SetIsOn(prefs.still_refinement_enabled)?;
-        }
+        self.set_refine_toggle_silently(prefs.still_refinement_enabled)?;
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("LockOnExitToggle") {
             toggle.SetIsOn(prefs.lock_on_exit)?;
         }

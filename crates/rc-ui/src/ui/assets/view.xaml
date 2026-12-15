@@ -912,7 +912,7 @@
                 </Grid.ColumnDefinitions>
                 <StackPanel Spacing="2">
                   <TextBlock Text="静止画面无损文字锐化" Style="{StaticResource BodyText}"/>
-                  <TextBlock Text="画面静止约半秒后把文字和界面细节换成无损的；对端不支持时自动不生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                  <TextBlock Text="画面静止约半秒后把文字和界面细节换成无损的（码率低于 30 Mbps 默认开启，30 Mbps 及以上默认关闭）；对端不支持时自动不生效" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
                 </StackPanel>
                 <ToggleSwitch x:Name="RefineToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
               </Grid>

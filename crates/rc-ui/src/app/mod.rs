@@ -80,6 +80,8 @@ struct ActiveSession {
     target_id: String,
     /// 「自适应」码率最近一次下发的值（0 = 这次会话还没下发过）：和推荐值一样就不重复下发。
     auto_bitrate_sent_bps: u32,
+    /// 当前会话生效的静止画面无损文字锐化状态（自适应高码率联动时可与全局偏好独立）。
+    still_refinement_enabled: bool,
 }
 
 pub struct App {
@@ -903,7 +905,11 @@ impl App {
         self.settings_tab("TabGeneral", 0)?;
         self.settings_tab("TabSecurity", 1)?;
         self.settings_tab("TabNetwork", 2)?;
-        self.combo_changed("QualityBox", Action::QualityChanged)?;
+        self.combo_changed_suppressed(
+            "QualityBox",
+            Action::QualityChanged,
+            std::sync::Arc::clone(&self.chrome.quality_combo_suppress),
+        )?;
         // 设置：日志（开关 / 帧级调试日志 / 级别 / 保留时间 / 打开目录 / 导出 / 清空）
         self.switch_toggled("LogToggle", Action::LogToggled(true))?;
         self.switch_toggled("DebugLogToggle", Action::DebugLogToggled(true))?;
@@ -913,7 +919,11 @@ impl App {
         self.click("ExportLogButton", Action::ExportLog)?;
         self.click("ClearLogButton", Action::ClearLog)?;
         self.switch_toggled("HudToggle", Action::HudToggled(true))?;
-        self.switch_toggled("RefineToggle", Action::RefineToggled(true))?;
+        self.switch_toggled_suppressed(
+            "RefineToggle",
+            Action::RefineToggled(true),
+            std::sync::Arc::clone(&self.chrome.refine_toggle_suppress),
+        )?;
         self.switch_toggled("LockOnExitToggle", Action::LockOnExitToggled(true))?;
         self.switch_toggled("HostSwitch", Action::HostToggle(true))?;
         self.switch_toggled("AutoStartToggle", Action::AutoStartToggled(true))?;
@@ -1221,6 +1231,88 @@ impl App {
             }
             Ok(())
         }))?;
+        Ok(())
+    }
+
+    fn switch_toggled_suppressed(
+        &self,
+        name: &str,
+        action: Action,
+        suppress: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let sender = self.sender();
+        let toggle: ToggleSwitch = self.find(name)?;
+        let toggle_ref = toggle.clone();
+        if Action::from_switch(&action, false).is_none() {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                format!("switch_toggled_suppressed({name})：传入的 Action 不是开关类操作").into(),
+            ));
+        }
+        toggle.Toggled(RoutedEventHandler::new(move |_, _| {
+            if !suppress.load(std::sync::atomic::Ordering::Acquire) {
+                let on = toggle_ref.IsOn().unwrap_or(false);
+                if let Some(event_action) = Action::from_switch(&action, on) {
+                    sender.send(Event::Click(event_action));
+                }
+            }
+            Ok(())
+        }))?;
+        Ok(())
+    }
+
+    /// 统一解析新会话/升级桌面时的初始静止画面无损文字锐化状态（`build_connect_params` /
+    /// `Event::SessionLaunched` / `upgrade_current_session_to_desktop` 共用同一口径）。
+    pub(crate) fn resolve_initial_still_refinement(prefs: &AppPrefs) -> bool {
+        if prefs.still_refinement_user_override {
+            prefs.still_refinement_enabled
+        } else {
+            let bitrate_bps = sess::bitrate_preset_to_bps(&prefs.bitrate_preset);
+            rc_client_core::app_prefs::default_still_refinement_for_bitrate(bitrate_bps)
+        }
+    }
+
+    /// 静默回填设置页「静止画面无损文字锐化」开关：值未变直接跳过，变化时以 RAII 抑制标记
+    /// 屏蔽同步 `Toggled` 回声，避免快速切码率误置 `user_override` 或在锁屏态误弹解锁窗。
+    pub(crate) fn set_refine_toggle_silently(&self, on: bool) -> Result<()> {
+        struct Guard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        if let Some(toggle) = self.find_opt::<ToggleSwitch>("RefineToggle") {
+            if toggle.IsOn().ok() == Some(on) {
+                return Ok(());
+            }
+            self.chrome
+                .refine_toggle_suppress
+                .store(true, std::sync::atomic::Ordering::Release);
+            let _guard = Guard(&self.chrome.refine_toggle_suppress);
+            toggle.SetIsOn(on)?;
+        }
+        Ok(())
+    }
+
+    /// 静默回填设置页「画质偏好」下拉框：下标未变直接跳过，变化时以 RAII 抑制标记屏蔽同步回声。
+    pub(crate) fn set_quality_box_silently(&self, index: i32) -> Result<()> {
+        struct Guard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        if let Some(combo) = self.find_opt::<ComboBox>("QualityBox") {
+            let selector: windows::UI::Xaml::Controls::Primitives::Selector = combo.cast()?;
+            if selector.SelectedIndex().ok() == Some(index) {
+                return Ok(());
+            }
+            self.chrome
+                .quality_combo_suppress
+                .store(true, std::sync::atomic::Ordering::Release);
+            let _guard = Guard(&self.chrome.quality_combo_suppress);
+            selector.SetSelectedIndex(index)?;
+        }
         Ok(())
     }
 
@@ -1609,11 +1701,21 @@ impl App {
                             let tool_perms = handle.tool_permissions();
                             self.ensure_session_window(&target_name)?;
                             // 按设备加载单应用窗口显示方案偏好（core v0.2.66；device_key = 9 位设备码）
-                            {
+                            let current_prefs_still = {
                                 let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
                                 self.window_mode
                                     .load_display_scheme_for_device(&prefs, &target_id);
-                            }
+                                Self::resolve_initial_still_refinement(&prefs)
+                            };
+                            let initial_still_refinement =
+                                if current_prefs_still != launch.still_refinement_enabled {
+                                    if !launch.tools_only {
+                                        handle.set_still_refinement_enabled(current_prefs_still);
+                                    }
+                                    current_prefs_still
+                                } else {
+                                    launch.still_refinement_enabled
+                                };
                             self.window_mode.on_session_attached(&handle, watch_only);
                             self.session = Some(ActiveSession {
                                 handle,
@@ -1623,6 +1725,7 @@ impl App {
                                 target_name,
                                 target_id,
                                 auto_bitrate_sent_bps: 0,
+                                still_refinement_enabled: initial_still_refinement,
                             });
                             self.tool_perms = tool_perms;
                             self.session_view = SessionView::Connecting(if launch.tools_only {
@@ -1904,28 +2007,48 @@ impl App {
     /// 「自适应」码率：流的尺寸或帧率变了，按像素率重算推荐码率并下发（与 macOS 的
     /// `maybeSyncAutoBitrate` 同一语义，用的是 core 里同一张表）。固定档位不动。
     fn sync_auto_bitrate(&mut self) -> Result<()> {
-        let preset = self.prefs.lock().unwrap().bitrate_preset.clone();
-        let Some(active) = self.session.as_mut() else {
-            return Ok(());
+        let (preset, user_override) = {
+            let p = self.prefs.lock().unwrap();
+            (p.bitrate_preset.clone(), p.still_refinement_user_override)
         };
-        if preset != "auto" || active.watch_only {
-            return Ok(());
+        let mut still_changed = false;
+        {
+            let Some(active) = self.session.as_mut() else {
+                return Ok(());
+            };
+            if preset != "auto" || active.watch_only {
+                return Ok(());
+            }
+            let (width, height, fps) = (self.quality.width, self.quality.height, self.quality.fps);
+            if width == 0 || height == 0 || fps == 0 {
+                return Ok(());
+            }
+            let bps = sess::recommended_auto_bitrate(width, height, fps);
+            if bps != active.auto_bitrate_sent_bps {
+                active.auto_bitrate_sent_bps = bps;
+                tracing::info!(
+                    "[session] 自适应码率：{width}×{height}@{fps} → SetBitrate {{ bps: {bps} }}"
+                );
+                active
+                    .handle
+                    .send(rc_client_core::session_bridge::SessionCommand::SetBitrate { bps });
+            }
+            if !user_override {
+                let next_still =
+                    rc_client_core::app_prefs::default_still_refinement_for_bitrate(bps);
+                if active.still_refinement_enabled != next_still {
+                    active.still_refinement_enabled = next_still;
+                    tracing::info!(
+                        "[session] 自适应码率联动文字锐化：{bps} bps → SetStillRefinementEnabled {{ enabled: {next_still} }}"
+                    );
+                    active.handle.set_still_refinement_enabled(next_still);
+                    still_changed = true;
+                }
+            }
         }
-        let (width, height, fps) = (self.quality.width, self.quality.height, self.quality.fps);
-        if width == 0 || height == 0 || fps == 0 {
-            return Ok(());
+        if still_changed {
+            self.sync_quality_menu()?;
         }
-        let bps = sess::recommended_auto_bitrate(width, height, fps);
-        if bps == active.auto_bitrate_sent_bps {
-            return Ok(());
-        }
-        active.auto_bitrate_sent_bps = bps;
-        tracing::info!(
-            "[session] 自适应码率：{width}×{height}@{fps} → SetBitrate {{ bps: {bps} }}"
-        );
-        active
-            .handle
-            .send(rc_client_core::session_bridge::SessionCommand::SetBitrate { bps });
         Ok(())
     }
 
@@ -2480,6 +2603,16 @@ impl App {
                     active.tools_only = false;
                     active.video = Some((*width, *height));
                 }
+                if self.quality.width == 0 && *width > 0 {
+                    self.quality.width = *width;
+                }
+                if self.quality.height == 0 && *height > 0 {
+                    self.quality.height = *height;
+                }
+                if self.quality.fps == 0 && *fps > 0 {
+                    self.quality.fps = *fps;
+                }
+                self.sync_auto_bitrate()?;
                 self.stage_sync.bump_stream_gen();
                 self.sync_pointer_context();
                 // 纯工具会话原地热升级出画面：渲染器是这一刻新建的，舞台尺寸要补发
@@ -3293,12 +3426,18 @@ impl App {
             Action::QualityChanged => {
                 let index = self.combo_index("QualityBox").unwrap_or(0);
                 let preset = sess::BITRATE_PRESETS[index % sess::BITRATE_PRESETS.len()];
+                if self.prefs.lock().unwrap().bitrate_preset == preset.name {
+                    return Ok(());
+                }
                 self.save_prefs_patch(|prefs| {
                     prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
                         bitrate_preset: Some(preset.name.to_string()),
                         ..Default::default()
                     })
-                })
+                })?;
+                let saved_still = self.prefs.lock().unwrap().still_refinement_enabled;
+                let _ = self.set_refine_toggle_silently(saved_still);
+                Ok(())
             }
             // 设置页「日志」
             Action::LogToggled(on) => self.on_log_toggled(on),
@@ -3606,9 +3745,14 @@ impl App {
             Action::SessionCodecReprobe => self.on_codec_reprobe(),
             Action::SessionConnectionModePicked(mode) => self.switch_session_connection_mode(mode),
             Action::SessionStillRefinementToggle => {
-                let next = !self.prefs.lock().unwrap().still_refinement_enabled;
-                self.on_refine_toggled(next)?;
-                let _ = self.set_switch_on("RefineToggle", next);
+                let current = self
+                    .session
+                    .as_ref()
+                    .map(|s| s.still_refinement_enabled)
+                    .unwrap_or_else(|| self.prefs.lock().unwrap().still_refinement_enabled);
+                let next = !current;
+                self.apply_user_still_refinement_toggle(next)?;
+                let _ = self.set_refine_toggle_silently(next);
                 self.sync_quality_menu()?;
                 self.show_session_toast(if next {
                     "已开启静止画面无损清晰增强"

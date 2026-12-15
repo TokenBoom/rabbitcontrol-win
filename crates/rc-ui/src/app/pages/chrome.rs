@@ -277,6 +277,10 @@ pub(crate) struct Chrome {
     pub decode_gpu_fallback: bool,
     /// 程序同步填充/回填显卡下拉框时置 `true`，阻止 `SelectionChanged` 闭包投递误操作事件。
     pub gpu_combo_suppress: Arc<AtomicBool>,
+    /// 程序同步回填「静止画面无损文字锐化」开关时置 `true`，阻止 `Toggled` 闭包投递误操作/锁屏误触发事件。
+    pub refine_toggle_suppress: Arc<AtomicBool>,
+    /// 程序同步回填设置页「画质偏好」下拉框时置 `true`，阻止 `SelectionChanged` 闭包投递误操作事件。
+    pub quality_combo_suppress: Arc<AtomicBool>,
     /// 上一次刷新设置页显卡副标题时的 Core 硬件能力修订号。
     pub gpu_caps_last_rev: u64,
     /// 上一次刷新设置页显卡副标题时后台探测是否正在进行。

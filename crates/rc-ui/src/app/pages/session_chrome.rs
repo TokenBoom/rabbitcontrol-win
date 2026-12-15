@@ -223,7 +223,7 @@ impl App {
         let (
             bitrate_preset,
             show_hud,
-            still_refine,
+            prefs_still_refine,
             codec_pref,
             conn_mode,
             lock_on_exit,
@@ -240,6 +240,11 @@ impl App {
                 prefs.send_system_shortcuts,
             )
         };
+        let still_refine = self
+            .session
+            .as_ref()
+            .map(|s| s.still_refinement_enabled)
+            .unwrap_or(prefs_still_refine);
         let watch_only = self.session.as_ref().is_some_and(|s| s.watch_only);
         let groups = sess::setting_groups(
             &self.quality,
