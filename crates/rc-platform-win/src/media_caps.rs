@@ -1,22 +1,13 @@
-//! 本机编解码能力：真建、真编、真配出来的多档能力表。
+//! 本机硬件编解码能力轻量探测（零帧编码/解码性能测速）。
 //!
-//! core 选 codec 时问的就是这里上报的清单（`encode_capabilities` / `decode_capabilities`），
-//! 所以每一项都必须是本机验证过的，不按型号猜、不照搬别的平台：
-//!
-//! - **编码**（被控端用）：对 AV1 / HEVC / H.264 各探两档。硬件档按分辨率阶梯从高档往低档
-//!   试，每一级都真建编码器、真编一帧、认得出关键帧、码流是闭合 GOP 没有重排才算过，第一个
-//!   过的高档就是这一档的上限；过不了的 codec 不列。软件档另量十几帧的耗时。
-//! - **编码档的吞吐上限按实测报**：两档都拿「1080p 噪声帧、一次一帧」的中位耗时折算 px/s
-//!   （留两成余量）。硬件档再和驱动自报、按 codec 的封顶取小——封顶和 core 的默认能力表一致
-//!   （H.264 280M、HEVC 750M），只是封顶；开发机 GTX 970 的 HEVC 实测只有封顶的三分之一多，
-//!   照封顶报 core 会给它选编不过来的高刷档。
-//! - **编码档有就不列软件档**：core 选型时同一 codec 只看最好的一档，硬件档在，软件档永远
-//!   轮不上；没有硬件档才探软件档、把它列出来兜底。
-//! - **解码**（控制端用）：解码器按尺寸真配起来，取配得起来的最高一档。「是不是硬解」以
-//!   **实测**为准——真解一段有分量的码流，量调用线程的 CPU 时间占墙钟时间的比例，走显卡时
-//!   CPU 几乎不干活。不看 MFT 的注册标记（微软自家的解码器全标「软件」），也不能只问显卡
-//!   （实测里 HEVC 扩展解码器明明显卡支持，却在 CPU 上解）。实测走显卡，再问显卡能硬解到
-//!   多大的尺寸；实测走 CPU、或者本机编不出测试码流验证不了，一律报软件档。
+//! core 选 codec 时消费这里上报的清单（`encode_capabilities` / `decode_capabilities`）与结构化证据：
+//! - **编码**（被控端用）：按 `AV1 / HEVC / H.264` 顺序仅查询本机硬件编码能力：
+//!   原厂后端调用驱动轻量能力 API（NVENC `nvEncGetEncodeGUIDs`/`nvEncGetEncodeCaps`、
+//!   oneVPL `MFXVideoENCODE_Query`、AMF `probe_amf`），MF 兜底通过零帧 `probe_hardware_encoder_lightweight_on_device`
+//!   验证目标显卡存在硬件 MFT；彻底移除 12/16 帧噪声吞吐测速与软件编码入表。
+//! - **解码**（控制端用）：结合同卡原厂硬解轻量查询（NVDEC / oneVPL；AMF 严格仅 `RC_DECODER=native`）
+//!   与 `MF Decoder MFT (d3d11_aware)` + `ID3D11VideoDevice` DXVA Profile 硬件校验；
+//!   彻底移除 60 帧测试码流解码测速与软件解码入表（无任何硬件支持时由 core 末位兜底 H.264 软编/软解）。
 //!
 //! 探测结果进程内以可刷新快照缓存（`RwLock<Option<Arc<MediaCaps>>>`），core 另有磁盘缓存。
 //! 建连热路径只读已算好的结果（[`supports_hevc`]），探测没做完就当不支持，绝不在这里等——那是后台线程的活。
@@ -27,33 +18,30 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-use rc_capture::{CapturedFrame, FrameTexture};
 use rc_client_core::codec_selector::{
     default_hardware_caps_cache_path, load_hardware_caps_cache, save_hardware_caps_cache,
     HardwareCapsCacheEntry, HardwareCapsCacheKey,
 };
 use rc_client_core::config_paths::{acquire_file_lock, FileLockGuard};
-use rc_encode::Encoder;
-use rc_encode_amf::{probe_amf, AmfEncoder};
-use rc_encode_nvenc::{probe_nvenc_with_device, NvencEncoder};
-use rc_encode_vpl::{probe_vpl, VplEncoder};
+use rc_encode_amf::probe_amf;
+use rc_encode_nvenc::probe_nvenc_with_device;
+use rc_encode_vpl::probe_vpl;
 use rc_encode_win::{
-    select_backend_order, validate_access_unit, BackendKind, EncoderBackendChoice, GopInspector,
-    GuardedEncoder, WIN_ENCODER_CACHE_EPOCH,
+    select_backend_order, BackendKind, EncoderBackendChoice, WIN_ENCODER_CACHE_EPOCH,
 };
 use rc_pipeline::{ChromaSubsampling, CodecCapability, LatencyTier};
-use rc_types::{CaptureSeq, FrameKind, Resolution, Timestamp};
-use windows::core::Interface;
+use rc_types::Resolution;
 
 /// 一次探测的结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MediaCaps {
-    /// 被控端用的编码能力：按 AV1 / HEVC / H.264 的顺序，每种一档（有硬件档就是硬件档，
-    /// 没有才是软件档）。
+    /// 被控端用的硬件编码能力：按 AV1 / HEVC / H.264 顺序，仅收录硬件编码档。
     pub encode: Vec<CodecCapability>,
-    /// 控制端用的解码能力：每种 codec 一档（仅反映默认 Auto 路由可达的 MF / 显式 Native 能力）。
+    /// 控制端用的硬件解码能力：按 AV1 / HEVC / H.264 顺序，仅收录硬件解码档（MF+DXVA 或同卡原厂硬解）。
     pub decode: Vec<CodecCapability>,
-    /// 同适配器原厂硬解候选命中表（即使 MF 全尺寸失败或仅软解也保留 NVDEC / oneVPL 证据，供手动尝试）。
+    /// 本进程实测确认 MF + DXVA 硬件解码可用的格式清单（用于精准区分 MF 硬解与仅原厂硬解）。
+    pub mf_hw_decode_codecs: Vec<rc_encode::Codec>,
+    /// 同适配器原厂硬解候选命中表（NVDEC / oneVPL；AMF 仅 `RC_DECODER=native`）。
     pub native_decode_hits: Vec<crate::codec_evidence::NativeDecodeProbeHit>,
     /// 磁盘缓存恢复或探测期生成的结构化双方向证据快照（确保同卡原厂硬解跨重启/跨进程不丢失）。
     pub probed_evidence: Option<rc_pipeline::CodecEvidenceSnapshot>,
@@ -85,24 +73,31 @@ const FAILED_PROBE_COALESCE_US: u64 = 2_000_000;
 
 /// 获取跨进程缓存文件 I/O 短锁（内层锁；严格锁序：`probe.lock` → `io.lock`，绝不反向）。
 fn acquire_cache_io_lock() -> Option<FileLockGuard> {
-    let marker = win_caps_cache_path().with_file_name("hardware-caps-win-v4.io");
+    let marker = win_caps_cache_path().with_file_name("hardware-caps-win-v5.io");
     acquire_file_lock(&marker, crate::probe_runner::CACHE_IO_LOCK_BUDGET)
 }
 
 /// 获取跨进程硬件探测互斥锁（外层锁；等待严格 ≤ 2s，绝不侵占 Core 20s 租约）。
 fn acquire_probe_cross_proc_lock() -> Option<FileLockGuard> {
-    let marker = win_caps_cache_path().with_file_name("hardware-caps-win-v4.probe");
+    let marker = win_caps_cache_path().with_file_name("hardware-caps-win-v5.probe");
     acquire_file_lock(&marker, crate::probe_runner::PROBE_LOCK_BUDGET)
 }
 
-/// 升级迁移一次性清理：当 `hardware-caps-win-v4.json` 尚不存在时删除旧版 `v2`/`v3` 与默认缓存，
+/// 当前编码与解码后端偏好是否均为默认 `Auto`（仅此时读写共享磁盘缓存，防止 `RC_ENCODER`/`RC_DECODER` 诊断覆盖污染默认缓存）。
+fn is_default_auto_routing() -> bool {
+    crate::active_encoder_backend_choice() == EncoderBackendChoice::Auto
+        && crate::decoder_factory::preference_from_env()
+            == crate::decoder_factory::DecoderPreference::Auto
+}
+
+/// 升级迁移一次性清理：当 `hardware-caps-win-v5.json` 尚不存在时删除旧版 `v2`/`v3`/`v4` 与默认缓存，
 /// 确保在 `rc-client-core` 首次读取默认缓存前即失效陈旧能力表
 /// （由 `register_all()` 在注册 `WinMediaProvider` 后调用）。
 pub(crate) fn invalidate_legacy_cache_if_migrating() {
     if std::env::var_os("RC_CLI_PROBE_CAPS").is_some() {
         return;
     }
-    if crate::active_encoder_backend_choice() != EncoderBackendChoice::Auto {
+    if !is_default_auto_routing() {
         return;
     }
     let Some(_io_guard) = acquire_cache_io_lock() else {
@@ -113,23 +108,26 @@ pub(crate) fn invalidate_legacy_cache_if_migrating() {
         let _ = std::fs::remove_file(core_path.with_file_name("hardware-caps-win-v2.json"));
         let _ = std::fs::remove_file(core_path.with_file_name("hardware-caps-win-v3.json"));
         let _ = std::fs::remove_file(core_path.with_file_name("hardware-caps-win-v3-mft.json"));
+        let _ = std::fs::remove_file(core_path.with_file_name("hardware-caps-win-v4.json"));
+        let _ = std::fs::remove_file(core_path.with_file_name("hardware-caps-win-v4-store.json"));
+        let _ = std::fs::remove_file(core_path.with_file_name("hardware-caps-win-v4-mft.json"));
         let _ = std::fs::remove_file(core_path);
     }
 }
 
-/// Windows 硬件编解码能力探测（`win-caps-v4`）独立磁盘缓存路径。
+/// Windows 硬件编解码能力探测（`win-caps-v5`）独立磁盘缓存路径。
 fn win_caps_cache_path() -> std::path::PathBuf {
-    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v4.json")
+    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v5.json")
 }
 
 /// 多显卡组合历史能力缓存仓（最多保留 8 组，切回历史选过的显卡组合 0ms 瞬切免重探）。
 fn win_caps_store_path() -> std::path::PathBuf {
-    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v4-store.json")
+    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v5-store.json")
 }
 
-/// MFT 正确性拒绝跨进程持久化伴随文件路径（仅保存 `Correctness` 缺陷，与 `win-caps-v4` 共用 `io.lock`）。
+/// MFT 正确性拒绝跨进程持久化伴随文件路径（仅保存 `Correctness` 缺陷，与 `win-caps-v5` 共用 `io.lock`）。
 fn win_mft_correctness_path() -> std::path::PathBuf {
-    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v4-mft.json")
+    default_hardware_caps_cache_path().with_file_name("hardware-caps-win-v5-mft.json")
 }
 
 const MAX_STORED_GPU_COMBOS: usize = 8;
@@ -238,10 +236,10 @@ fn upsert_entry_in_store_locked(entry: &HardwareCapsCacheEntry) {
     }
 }
 
-/// 从 Windows 原生能力磁盘缓存（`hardware-caps-win-v4.json` 或多显卡历史仓）读出能力表，
+/// 从 Windows 原生能力磁盘缓存（`hardware-caps-win-v5.json` 或多显卡历史仓）读出能力表，
 /// 并导入子进程发现的 MFT 正确性拒绝。
 fn load_caps_from_core_cache() -> Option<MediaCaps> {
-    if crate::active_encoder_backend_choice() != EncoderBackendChoice::Auto {
+    if !is_default_auto_routing() {
         return None;
     }
     let _io_guard = acquire_cache_io_lock();
@@ -267,10 +265,11 @@ fn load_caps_from_core_cache() -> Option<MediaCaps> {
     Some(MediaCaps {
         encode: entry.encode_caps,
         decode: entry.decode_caps,
+        mf_hw_decode_codecs: Vec::new(),
         native_decode_hits: Vec::new(),
         probed_evidence,
         notes: vec![format!(
-            "来自磁盘缓存（hardware-caps-win-v4.json · {WIN_ENCODER_CACHE_EPOCH}）"
+            "来自磁盘缓存（hardware-caps-win-v5.json · {WIN_ENCODER_CACHE_EPOCH}）"
         )],
     })
 }
@@ -308,10 +307,10 @@ pub fn reload_from_disk_if_present() -> bool {
 
 /// 把探测结果（含同卡原厂硬解结构化证据与 MFT 正确性拒绝）写进磁盘缓存；返回是否实际写入。
 ///
-/// 同步刷新 `hardware-caps-win-v4.json`、`hardware-caps-win-v4-store.json`、
-/// `hardware-caps-cache.json` 与 `hardware-caps-win-v4-mft.json`，在 `io.lock` 保护下成对落盘。
+/// 同步刷新 `hardware-caps-win-v5.json`、`hardware-caps-win-v5-store.json`、
+/// `hardware-caps-cache.json` 与 `hardware-caps-win-v5-mft.json`，在 `io.lock` 保护下成对落盘。
 pub fn save_caps_to_core_cache(caps: &MediaCaps) -> bool {
-    if crate::active_encoder_backend_choice() != EncoderBackendChoice::Auto {
+    if !is_default_auto_routing() {
         return false;
     }
     let key = win_caps_cache_key();
@@ -377,15 +376,8 @@ const DECODE_LADDER_5K: [Resolution; 4] = [
     Resolution::new(2560, 1440),
     Resolution::new(1920, 1080),
 ];
-/// 软件档的分辨率封顶（1080p）：CPU 编码扛不动更大的画面，软件解码 4K 同样不现实。
-const SOFTWARE_MAX: Resolution = Resolution::new(1920, 1080);
-/// 硬件解码档的保守吞吐上限（px/s），依次是 H.264 / HEVC / AV1。H.264 280M、HEVC 750M 和
-/// core 的默认能力表一致（HEVC 是 core v0.2.15 的高刷预算——控制端报小了，Retina 主机的
-/// 3K@120 HEVC 流会被按双端较小值降档）；AV1 沿用原值。这是常量不是实测：实测只回答
-/// 「解的时候走不走显卡」，吞吐按「显卡有这种 codec 的硬解就这么快」算。
+/// 硬件解码档的保守吞吐上限（px/s），依次是 H.264 / HEVC / AV1。
 const DECODE_HW_PIXEL_RATE: [u64; 3] = [280_000_000, 750_000_000, 400_000_000];
-/// 软件解码档的保守吞吐上限（px/s，约 1080p30）。
-const DECODE_SW_PIXEL_RATE: u64 = 62_000_000;
 
 fn codec_index(codec: rc_encode::Codec) -> usize {
     match codec {
@@ -446,7 +438,7 @@ pub fn probed_or_probe() -> Arc<MediaCaps> {
     }
 
     let deadline = Instant::now() + crate::probe_runner::PROBE_TOTAL_BUDGET;
-    let is_auto = crate::active_encoder_backend_choice() == EncoderBackendChoice::Auto;
+    let is_auto = is_default_auto_routing();
     let maybe_fresh = if !force {
         load_caps_from_core_cache()
     } else {
@@ -606,31 +598,10 @@ fn probe_config(codec: rc_encode::Codec, size: Resolution) -> rc_encode::Encoder
 
 /// 硬件编码按 codec 的吞吐封顶（px/s，依次为 H.264 / HEVC / AV1，与 core 默认表一致）。
 const ENCODE_HW_PIXEL_RATE_CEILING: [u64; 3] = [280_000_000, 750_000_000, 400_000_000];
-/// 原生编码器真实吞吐探测帧数（含 2 帧预热 + 10 帧采样，防首帧冷启动偏慢失真）。
-const NATIVE_PROBE_FRAMES: usize = 12;
 
-/// 生成确定性伪噪声 NV12 画面（高空间复杂度，迫使硬件编码器真实做满运动/变换工作）。
-fn synth_nv12_noise(width: u32, height: u32, seed: u32) -> Vec<u8> {
-    let y_len = (width as usize) * (height as usize);
-    let uv_len = y_len / 2;
-    let mut buf = vec![128u8; y_len + uv_len];
-    let mut state = seed.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A;
-    for b in &mut buf[..y_len] {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        // 有限范围亮度 16..=235，符合 BT.709 Studio Range
-        *b = 16 + ((state as u8) % 220);
-    }
-    buf
-}
-
-/// 实测原厂原生硬件编码器（NVENC / Intel oneVPL / AMD AMF）：
-/// 1. 先走轻量 `probe_*` 查支持与最大分辨率；
-/// 2. 真建编码器并经 [`GuardedEncoder`] 编 12 帧 1080p 噪声帧；
-/// 3. 核验真实码流（`validate_access_unit` + `GopInspector` 闭合无 B 帧）与中位编码耗时，
-///    折算保守 `max_pixel_rate`（留 20% 余量并与 codec 封顶取小，彻底杜绝 M8 虚高）。
-fn probe_native_encode(
+/// 轻量查询原厂硬件编码器能力（NVENC / Intel oneVPL / AMD AMF）：
+/// 仅查询驱动/硬件能力与最大硬件分辨率，零纹理分配、零噪声帧测速。
+fn probe_native_encode_lightweight(
     backend: BackendKind,
     device: &Arc<rc_d3d11::SharedDevice>,
     codec: rc_encode::Codec,
@@ -645,7 +616,7 @@ fn probe_native_encode(
         BackendKind::Amf => probe_amf(device, codec).map(|p| (p.max_width, p.max_height)),
         BackendKind::MediaFoundation => None,
     };
-    let Some((raw_max_w, raw_max_h)) = probed_max else {
+    let Some((raw_max_w, raw_max_h)) = probed_max.filter(|&(w, h)| w > 0 && h > 0) else {
         caps.notes.push(format!(
             "{codec:?} 编码·原生({}): 驱动/硬件不支持",
             backend.as_str()
@@ -655,160 +626,22 @@ fn probe_native_encode(
 
     let max_w = raw_max_w.min(ladder_top.width);
     let max_h = raw_max_h.min(ladder_top.height);
-    let test_size = Resolution::new(max_w.min(1920), max_h.min(1080)).to_even();
-    let cfg = probe_config(codec, test_size);
-
-    let mut enc: Box<dyn Encoder> = match backend {
-        BackendKind::Nvenc => match NvencEncoder::try_new_with_device(Arc::clone(device), cfg) {
-            Ok(e) => Box::new(GuardedEncoder::new(e, None)),
-            Err(err) => {
-                caps.notes
-                    .push(format!("{codec:?} 编码·原生(nvenc) 真建失败：{err:?}"));
-                return false;
-            }
-        },
-        BackendKind::Vpl => match VplEncoder::new(Arc::clone(device), cfg) {
-            Ok(e) => Box::new(GuardedEncoder::new(e, None)),
-            Err(err) => {
-                caps.notes
-                    .push(format!("{codec:?} 编码·原生(onevpl) 真建失败：{err:?}"));
-                return false;
-            }
-        },
-        BackendKind::Amf => match AmfEncoder::new(Arc::clone(device), cfg) {
-            Ok(e) => Box::new(GuardedEncoder::new(e, None)),
-            Err(err) => {
-                caps.notes
-                    .push(format!("{codec:?} 编码·原生(amf) 真建失败：{err:?}"));
-                return false;
-            }
-        },
-        BackendKind::MediaFoundation => return false,
-    };
-
-    // 创建 2 张交替噪声 NV12 纹理，避免触发同纹理在途拦截。
-    let tex0 = match device.create_nv12_texture_with_data(
-        test_size.width,
-        test_size.height,
-        &synth_nv12_noise(test_size.width, test_size.height, 1),
-    ) {
-        Ok(t) => t,
-        Err(err) => {
-            caps.notes.push(format!(
-                "{codec:?} 编码·原生({}) 探测纹理创建失败：{err}",
-                backend.as_str()
-            ));
-            return false;
-        }
-    };
-    let tex1 = match device.create_nv12_texture_with_data(
-        test_size.width,
-        test_size.height,
-        &synth_nv12_noise(test_size.width, test_size.height, 2),
-    ) {
-        Ok(t) => t,
-        Err(err) => {
-            caps.notes.push(format!(
-                "{codec:?} 编码·原生({}) 探测纹理创建失败：{err}",
-                backend.as_str()
-            ));
-            return false;
-        }
-    };
-
-    let mut gop = GopInspector::new(codec);
-    let mut sample_us = Vec::with_capacity(NATIVE_PROBE_FRAMES);
-    let mut idr_seen = 0u32;
-
-    for idx in 0..NATIVE_PROBE_FRAMES {
-        let tex = if idx.is_multiple_of(2) { &tex0 } else { &tex1 };
-        let ts_us = (idx as u32).saturating_mul(33_333);
-        let frame = CapturedFrame {
-            texture: FrameTexture::D3D11(Interface::as_raw(tex)),
-            timestamp: Timestamp(ts_us),
-            dirty: None,
-            seq: CaptureSeq((idx + 1) as u64),
-            is_repeat: false,
-            resource_guard: None,
-        };
-        let deadline = Timestamp(ts_us.wrapping_add(200_000));
-        let t0 = Instant::now();
-        let encoded = match enc.encode(&frame, idx == 0, deadline) {
-            Ok(f) => f,
-            Err(err) => {
-                caps.notes.push(format!(
-                    "{codec:?} 编码·原生({}) 第 {idx} 帧自测失败：{err}",
-                    backend.as_str()
-                ));
-                return false;
-            }
-        };
-        let elapsed_us = t0.elapsed().as_micros().max(1) as u64;
-        if idx >= 2 {
-            sample_us.push(elapsed_us);
-        }
-        if let Err(err) = validate_access_unit(codec, &encoded.data) {
-            caps.notes.push(format!(
-                "{codec:?} 编码·原生({}) 码流格式非法：{err}",
-                backend.as_str()
-            ));
-            return false;
-        }
-        if encoded.kind == FrameKind::Idr {
-            idr_seen += 1;
-        }
-        gop.feed(&encoded.data);
-    }
-
-    let summary = gop.summary();
-    if idr_seen == 0 || !summary.is_closed() {
-        caps.notes.push(format!(
-            "{codec:?} 编码·原生({}) GOP 核对不通过（idr={idr_seen}, bi={}, cra={}, leading={}, hidden={}）",
-            backend.as_str(),
-            summary.slices.bi,
-            summary.clean_keyframes,
-            summary.leading_slices,
-            summary.hidden_keyframes,
-        ));
-        return false;
-    }
-
-    sample_us.sort_unstable();
-    let median_us = sample_us
-        .get(sample_us.len() / 2)
-        .copied()
-        .unwrap_or(8_000)
-        .max(250);
-    let pixels_per_frame = u64::from(test_size.width) * u64::from(test_size.height);
-    // 实测吞吐留 20% 安全余量，并与 codec 封顶取小（防 M8 过估导致 P 帧 25ms 超时掉帧）
-    let measured_px_s = pixels_per_frame
-        .saturating_mul(800_000)
-        .checked_div(median_us)
-        .unwrap_or(0);
     let ceiling = ENCODE_HW_PIXEL_RATE_CEILING[codec_index(codec)];
-    let pixel_rate = measured_px_s.clamp(62_000_000, ceiling);
-
     caps.encode.push(CodecCapability {
         codec,
         hardware: true,
         max_width: max_w,
         max_height: max_h,
-        max_pixel_rate: pixel_rate,
+        max_pixel_rate: ceiling,
         screen_content_tools: false,
         chroma: ChromaSubsampling::Yuv420,
         latency_tier: LatencyTier::UltraLow,
     });
     caps.notes.push(format!(
-        "{codec:?} 编码·原生({})：{}×{}，中位 {:.2} ms/帧 → 上限 {} px/s（封顶 {}）；闭合 GOP（IDR={}，P={}，B={}）",
+        "{codec:?} 编码·原生({})：支持硬编至 {}×{}（轻量硬件查询）",
         backend.as_str(),
         max_w,
-        max_h,
-        median_us as f64 / 1000.0,
-        pixel_rate,
-        ceiling,
-        idr_seen,
-        summary.slices.inter,
-        summary.slices.bi,
+        max_h
     ));
     true
 }
@@ -828,7 +661,7 @@ fn probe_encode(
         match backend {
             BackendKind::Nvenc | BackendKind::Vpl | BackendKind::Amf => {
                 if let Some(dev) = hw_dev {
-                    if probe_native_encode(backend, dev, codec, caps) {
+                    if probe_native_encode_lightweight(backend, dev, codec, caps) {
                         return;
                     }
                 } else {
@@ -847,90 +680,45 @@ fn probe_encode(
     if !try_mf {
         return;
     }
+    let Some(dev) = hw_dev else {
+        caps.notes.push(format!(
+            "{codec:?} 编码·硬件(MF)：无硬件 D3D11 设备，不支持硬编"
+        ));
+        return;
+    };
     for size in encode_ladder(codec) {
-        let result = match device {
-            Some(dev) => rc_encode_mf::probe_encoder_on_device(
-                probe_config(codec, *size),
-                rc_encode_mf::EncoderTier::Hardware,
-                Arc::clone(dev),
-            ),
-            None => rc_encode_mf::probe_encoder(
-                probe_config(codec, *size),
-                rc_encode_mf::EncoderTier::Hardware,
-            ),
-        };
-        match result {
-            Ok(probe) => {
+        match rc_encode_mf::probe_hardware_encoder_lightweight_on_device(
+            probe_config(codec, *size),
+            Arc::clone(dev),
+        ) {
+            Ok(info) => {
                 caps.encode.push(CodecCapability {
                     codec,
                     hardware: true,
                     max_width: size.width,
                     max_height: size.height,
-                    max_pixel_rate: probe.pixel_rate,
+                    max_pixel_rate: info.pixel_rate(),
                     screen_content_tools: false,
                     chroma: ChromaSubsampling::Yuv420,
                     latency_tier: LatencyTier::UltraLow,
                 });
                 caps.notes.push(format!(
-                    "{codec:?} 编码·硬件：{} @ {}×{}，上限 {} px/s（{}）；{}；{}",
-                    probe.info.mft,
-                    size.width,
-                    size.height,
-                    probe.pixel_rate,
-                    describe_pixel_rate(&probe),
-                    describe_burst_plan(probe.burst),
-                    describe_gop(probe.gop)
+                    "{codec:?} 编码·硬件(MF)：{} @ {}×{}（轻量硬件查询）",
+                    info.mft, size.width, size.height
                 ));
                 return;
             }
             Err(err) => {
-                tracing::warn!(
-                    "[caps] {codec:?} 编码·硬件 {}×{} 自测失败：{err}",
-                    size.width,
-                    size.height
-                );
                 caps.notes.push(format!(
-                    "{codec:?} 编码·硬件 {}×{} 不行：{err}",
+                    "{codec:?} 编码·硬件(MF) {}×{} 不可用：{err}",
                     size.width, size.height
                 ));
             }
         }
     }
-    let result = match device {
-        Some(dev) => rc_encode_mf::probe_encoder_on_device(
-            probe_config(codec, SOFTWARE_MAX),
-            rc_encode_mf::EncoderTier::Software,
-            Arc::clone(dev),
-        ),
-        None => rc_encode_mf::probe_encoder(
-            probe_config(codec, SOFTWARE_MAX),
-            rc_encode_mf::EncoderTier::Software,
-        ),
-    };
-    match result {
-        Ok(probe) => {
-            caps.encode.push(CodecCapability {
-                codec,
-                hardware: false,
-                max_width: SOFTWARE_MAX.width,
-                max_height: SOFTWARE_MAX.height,
-                max_pixel_rate: probe.pixel_rate,
-                screen_content_tools: false,
-                chroma: ChromaSubsampling::Yuv420,
-                latency_tier: LatencyTier::Normal,
-            });
-            caps.notes.push(format!(
-                "{codec:?} 编码·软件：{} @ 1080p，实测上限 {} px/s；{}",
-                probe.info.mft,
-                probe.pixel_rate,
-                describe_gop(probe.gop)
-            ));
-        }
-        Err(err) => {
-            tracing::warn!("[caps] {codec:?} 编码·软件自测失败：{err}");
-            caps.notes.push(format!("{codec:?} 编码·软件不行：{err}"));
-        }
-    }
+    caps.notes.push(format!(
+        "{codec:?} 编码：本机无可用硬件编码器（不将软件编码纳入硬编能力）"
+    ));
 }
 
 fn probe_decode(
@@ -940,8 +728,7 @@ fn probe_decode(
 ) {
     let ladder = decode_ladder(codec);
     let dec_pref = crate::decoder_factory::preference_from_env();
-    // 与 MF 解耦探测同适配器原厂硬解候选（NVDEC / oneVPL；AMF 严格仅 RC_DECODER=native），
-    // 确保 MF 全尺寸失败时不会掩盖同卡真实可用的原厂硬解实现。
+    // 1) 同适配器原厂硬解轻量查询（NVDEC / oneVPL；AMF 严格仅 RC_DECODER=native）
     let native_hit = crate::codec_evidence::probe_same_adapter_native_decode(
         codec,
         device.map(Arc::as_ref),
@@ -949,200 +736,104 @@ fn probe_decode(
     );
     if let Some(ref hit) = native_hit {
         caps.notes.push(format!(
-            "{codec:?} 解码·同卡原厂({})：支持最高 {}×{}",
+            "{codec:?} 解码·同卡原厂({})：支持硬解至 {}×{}",
             hit.backend, hit.max_resolution.width, hit.max_resolution.height
         ));
         caps.native_decode_hits.push(hit.clone());
     }
 
-    // MF 解码器配得起来的最高一档
+    // 2) MF + DXVA 轻量硬件校验（零帧测速）：
+    //    先确认存在可配起的 MF 解码器且 `d3d11_aware`，再经 `ID3D11VideoDevice` 验证 DXVA 硬解档与最大分辨率。
+    let hw_dev = device.filter(|d| d.kind() == rc_d3d11::DeviceKind::Hardware);
     let mut configured = None;
-    for size in ladder {
-        let probed_res = match device {
-            Some(dev) => rc_decode_mf::probe_decoder_at_on(codec, *size, Arc::clone(dev)),
-            None => rc_decode_mf::probe_decoder_at(codec, *size),
-        };
-        match probed_res {
-            Ok(info) => {
-                configured = Some((*size, info));
-                break;
-            }
-            Err(err) => caps.notes.push(format!(
-                "{codec:?} 解码 {}×{} 配不起来：{err}",
-                size.width, size.height
-            )),
-        }
-    }
-    let Some((ceiling, info)) = configured else {
-        // 仅在显式 RC_DECODER=native 时将原厂硬解写入传统 caps.decode（保持默认 Auto 纯 MF 路由一致）；
-        // 默认 Auto 下的同卡原厂命中已记入 `caps.native_decode_hits`，经 `CodecEvidenceSnapshot` 供手动选择。
-        if dec_pref == crate::decoder_factory::DecoderPreference::Native {
-            if let Some(hit) = native_hit {
-                let max_w = hit.max_resolution.width.min(ladder[0].width);
-                let max_h = hit.max_resolution.height.min(ladder[0].height);
-                caps.notes.push(format!(
-                    "{codec:?} 解码·硬件(原厂 {})：MF 不可用，显式 native 可硬解至 {}×{}",
-                    hit.backend, max_w, max_h
-                ));
-                caps.decode.push(CodecCapability {
-                    codec,
-                    hardware: true,
-                    max_width: max_w,
-                    max_height: max_h,
-                    max_pixel_rate: DECODE_HW_PIXEL_RATE[codec_index(codec)],
-                    screen_content_tools: false,
-                    chroma: ChromaSubsampling::Yuv420,
-                    latency_tier: if codec == rc_encode::Codec::Av1 {
-                        LatencyTier::Low
-                    } else {
-                        LatencyTier::UltraLow
-                    },
-                });
-                return;
-            }
-        }
-        caps.notes
-            .push(format!("{codec:?} 解码：本机没有可用的 MF 解码器"));
-        return;
-    };
-    // 实测：真解一段有分量的码流，看解码是不是真走目标显卡
-    let measured_on_gpu = match decode_in_practice(codec, device) {
-        Ok(measure) => {
-            let per_frame =
-                |total: std::time::Duration| rc_win32core::per_call_ms(total, measure.calls);
-            caps.notes.push(format!(
-                "{codec:?} 解码实测（{} 解 {} 帧，DXGI {}/{}）：CPU {:.2} ms/帧 · 墙钟(含GPU) {:.2} ms/帧 → {}",
-                info.mft,
-                measure.calls,
-                measure.dxgi_frames,
-                measure.calls,
-                per_frame(measure.cpu),
-                per_frame(measure.wall),
-                if measure.runs_off_cpu() {
-                    "走显卡"
-                } else {
-                    "走 CPU"
+    if let Some(dev) = hw_dev {
+        for size in ladder {
+            match rc_decode_mf::probe_decoder_at_on(codec, *size, Arc::clone(dev)) {
+                Ok(info) => {
+                    configured = Some((*size, info));
+                    break;
                 }
-            ));
-            measure.runs_off_cpu()
+                Err(err) => caps.notes.push(format!(
+                    "{codec:?} 解码(MF) {}×{} 配不起来：{err}",
+                    size.width, size.height
+                )),
+            }
         }
-        Err(reason) => {
-            caps.notes.push(format!(
-                "{codec:?} 解码：{reason}——验证不了是否走显卡，按软件档报"
-            ));
-            false
-        }
-    };
-    // 实测走显卡，才去问显卡能硬解到多大的尺寸；上限不能超过解码器配得起来的那一档
-    let hardware_max = if measured_on_gpu {
-        device.and_then(|device| rc_decode_mf::gpu_decode_ceiling(codec, &info, device, ladder))
-    } else {
-        None
-    };
-    let Some(cap) = decide_decode(codec, Some(ceiling), hardware_max) else {
-        return;
-    };
-    caps.notes.push(if cap.hardware {
-        format!(
-            "{codec:?} 解码·硬件：{} @ {}×{}",
-            info.mft, cap.max_width, cap.max_height
-        )
-    } else {
-        format!(
-            "{codec:?} 解码·软件：{} @ {}×{}",
-            info.mft, cap.max_width, cap.max_height
-        )
-    });
-    caps.decode.push(cap);
-}
-
-/// 实测解码：使用与本机编码器彻底解耦的内嵌标准 720p 60 帧测试码流在目标解码设备上真解一遍。
-fn decode_in_practice(
-    codec: rc_encode::Codec,
-    device: Option<&Arc<rc_d3d11::SharedDevice>>,
-) -> std::result::Result<rc_decode_mf::DecodeMeasure, String> {
-    let (size, stream) = crate::probe_streams::decode_probe_stream(codec)
-        .map_err(|err| format!("内嵌 {:?} 解码测试码流解析失败（{err}）", codec))?;
-    match device {
-        Some(dev) => rc_decode_mf::measure_decode_on(codec, size, &stream, Arc::clone(dev)),
-        None => rc_decode_mf::measure_decode(codec, size, &stream),
     }
-    .map_err(|err| format!("测试码流解不出来（{err}）"))
+
+    if let Some((ceiling, info)) = configured {
+        let hardware_max = hw_dev
+            .filter(|_| info.d3d11_aware)
+            .and_then(|dev| rc_decode_mf::gpu_decode_ceiling(codec, &info, dev, ladder));
+        if let Some(cap) = decide_decode(codec, Some(ceiling), hardware_max) {
+            caps.mf_hw_decode_codecs.push(codec);
+            caps.notes.push(format!(
+                "{codec:?} 解码·硬件(MF+DXVA)：{} @ {}×{}",
+                info.mft, cap.max_width, cap.max_height
+            ));
+            caps.decode.push(cap);
+            return;
+        }
+        caps.notes.push(format!(
+            "{codec:?} 解码(MF)：{} 不具备 DXVA 硬解能力",
+            info.mft
+        ));
+    }
+
+    // 3) 若 MF 缺失或不支持 DXVA 硬解，但同卡原厂硬解（Auto 下仅 NVDEC/oneVPL，Native 含 AMF）可用，
+    //    则由原厂硬解承接并上报硬件解码能力（与 decoder_factory 默认回退路由 100% 一致）。
+    if let Some(hit) = native_hit {
+        let max_w = hit.max_resolution.width.min(ladder[0].width);
+        let max_h = hit.max_resolution.height.min(ladder[0].height);
+        caps.notes.push(format!(
+            "{codec:?} 解码·硬件(原厂 {})：支持硬解至 {}×{}",
+            hit.backend, max_w, max_h
+        ));
+        caps.decode.push(CodecCapability {
+            codec,
+            hardware: true,
+            max_width: max_w,
+            max_height: max_h,
+            max_pixel_rate: DECODE_HW_PIXEL_RATE[codec_index(codec)],
+            screen_content_tools: false,
+            chroma: ChromaSubsampling::Yuv420,
+            latency_tier: if codec == rc_encode::Codec::Av1 {
+                LatencyTier::Low
+            } else {
+                LatencyTier::UltraLow
+            },
+        });
+        return;
+    }
+
+    caps.notes.push(format!(
+        "{codec:?} 解码：本机无可用硬件解码器（不将软件解码纳入硬解能力）"
+    ));
 }
 
-/// 解码档怎么定：`decoder_max` 是解码器配得起来的最高一档，`gpu_max` 是显卡能硬解的最高一档
-/// （没有就是 `None`）。两样都有 → 硬件档，上限逐边取两者里低的；显卡硬解不了 → 软件档，
-/// 封顶 1080p。解码器都没有就返回 `None`。
+/// 硬件解码能力裁定：`decoder_max` 是 MF 解码器配得起的最高档，`gpu_max` 是显卡 DXVA 硬解最高档。
+/// 两者皆备才返回硬件档（上限逐边取小）；任一缺失即返回 `None`（绝不将软件解码伪报或作为硬解候选）。
 fn decide_decode(
     codec: rc_encode::Codec,
     decoder_max: Option<Resolution>,
     gpu_max: Option<Resolution>,
 ) -> Option<CodecCapability> {
     let decoder_max = decoder_max?;
-    Some(match gpu_max {
-        Some(gpu) => CodecCapability {
-            codec,
-            hardware: true,
-            max_width: gpu.width.min(decoder_max.width),
-            max_height: gpu.height.min(decoder_max.height),
-            max_pixel_rate: DECODE_HW_PIXEL_RATE[codec_index(codec)],
-            screen_content_tools: false,
-            chroma: ChromaSubsampling::Yuv420,
-            // AV1 硬解的延迟比 H.264 / HEVC 略高（和 macOS 侧的上报一致）
-            latency_tier: if codec == rc_encode::Codec::Av1 {
-                LatencyTier::Low
-            } else {
-                LatencyTier::UltraLow
-            },
-        },
-        None => CodecCapability {
-            codec,
-            hardware: false,
-            max_width: decoder_max.width.min(SOFTWARE_MAX.width),
-            max_height: decoder_max.height.min(SOFTWARE_MAX.height),
-            max_pixel_rate: DECODE_SW_PIXEL_RATE,
-            screen_content_tools: false,
-            chroma: ChromaSubsampling::Yuv420,
-            latency_tier: LatencyTier::Normal,
+    let gpu = gpu_max?;
+    Some(CodecCapability {
+        codec,
+        hardware: true,
+        max_width: gpu.width.min(decoder_max.width),
+        max_height: gpu.height.min(decoder_max.height),
+        max_pixel_rate: DECODE_HW_PIXEL_RATE[codec_index(codec)],
+        screen_content_tools: false,
+        chroma: ChromaSubsampling::Yuv420,
+        latency_tier: if codec == rc_encode::Codec::Av1 {
+            LatencyTier::Low
+        } else {
+            LatencyTier::UltraLow
         },
     })
-}
-
-/// 硬件编码档的吞吐上限是怎么来的（探测明细用；规则见 `rc_encode_mf` 的
-/// `hardware_pixel_rate`）：实测、按型号说的（驱动自报与封顶取小）两者再取小。
-fn describe_pixel_rate(probe: &rc_encode_mf::EncoderProbe) -> String {
-    let measured = probe
-        .measured_pixel_rate
-        .map_or("没量到".to_string(), |rate| format!("实测 {rate}"));
-    let reported = probe
-        .info
-        .reported_pixel_rate
-        .map_or("没报".to_string(), |rate| format!("自报 {rate}"));
-    format!(
-        "1080p 噪声帧 {measured}，按型号 {}（驱动{reported}），取小",
-        probe.info.pixel_rate()
-    )
-}
-
-/// 突发上限方案的一句话说明（探测明细用；方案怎么量出来的见 `rc_encode_mf::BurstPlan`）。
-fn describe_burst_plan(plan: rc_encode_mf::BurstPlan) -> String {
-    match plan {
-        rc_encode_mf::BurstPlan::Vbv(window_ms) => format!(
-            "突发上限 VBV {window_ms} ms（实测：首帧不缩、单帧在 Pacer 上限内、码率不比默认差）"
-        ),
-        rc_encode_mf::BurstPlan::Default => "突发上限：默认码控（实测设 VBV 没好处）".to_string(),
-        rc_encode_mf::BurstPlan::Unchecked => "突发上限：没测过，默认码控".to_string(),
-    }
-}
-
-/// GOP 核对的一句话说明（探测明细用；怎么核的见 `rc_encode_mf::GopInspector`）。
-fn describe_gop(gop: Option<rc_encode_mf::GopSummary>) -> String {
-    match gop {
-        Some(gop) if gop.is_closed() => format!("闭合 GOP（实测 {gop}）"),
-        // 探测不放行不闭合的档，这一支只防以后有人改了放行条件
-        Some(gop) => format!("不是闭合 GOP（实测 {gop}）"),
-        None => "GOP 没核对上".to_string(),
-    }
 }
 
 /// 把探测结果写成一行一层的说明（诊断命令行打印用）。

@@ -244,8 +244,8 @@ pub(crate) enum Action {
     SessionFitWindow,
     /// 会话 S3：切换画质模式（自动均衡 / 办公清晰 / 游戏模式）。
     SessionCodecPrefPicked(rc_client_core::codec_selector::CodecSelectionPref),
-    /// 会话 S3：选择视频编码格式（`None` = 自动选择，`Some(codec)` = 手动指定格式；稳定 ID，不依赖列表下标）。
-    SessionCodecChoicePicked(Option<rc_client_core::display_ctrl::StreamCodec>),
+    /// 会话 S3：选择视频编码格式（仅具体格式 AV1 / HEVC / H.264；稳定枚举 ID，不依赖动态列表下标）。
+    SessionCodecChoicePicked(rc_client_core::display_ctrl::StreamCodec),
     /// 会话 S3：主动触发本机硬件编解码能力重新检测。
     SessionCodecReprobe,
     /// 会话 S3 / 舞台：切换连接模式（自动 / 仅 P2P / TCP 中继）并重连。

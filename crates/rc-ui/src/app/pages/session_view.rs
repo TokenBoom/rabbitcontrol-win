@@ -1869,15 +1869,17 @@ impl App {
                     toast_msg = Some(format!("已切换码率上限：{}", preset.label));
                 }
                 StreamSetting::Codec => {
-                    if index == 0 {
-                        let _ = self.on_codec_choice_picked(None);
-                    } else if let Some(codec) = self
-                        .quality
-                        .supported_codecs
-                        .get(index.saturating_sub(1))
-                        .and_then(|raw| rc_client_core::display_ctrl::StreamCodec::parse_lossy(raw))
-                    {
-                        let _ = self.on_codec_choice_picked(Some(codec));
+                    if index > 0 {
+                        if let Some(codec) = self
+                            .quality
+                            .supported_codecs
+                            .get(index.saturating_sub(1))
+                            .and_then(|raw| {
+                                rc_client_core::display_ctrl::StreamCodec::parse_lossy(raw)
+                            })
+                        {
+                            let _ = self.on_codec_choice_picked(codec);
+                        }
                     }
                 }
                 // 鼠标模式：与当前生效一致时跳过，下发后乐观更新本地状态并同步舞台光标

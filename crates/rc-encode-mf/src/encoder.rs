@@ -2372,6 +2372,38 @@ fn require_closed_gop(info: &EncoderInfo, gop: &GopSummary) -> Result<()> {
     )))
 }
 
+/// 零帧轻量硬件编码能力查询：仅枚举并验证目标硬件 MFT 能按指定分辨率完成配置，
+/// 绝不分配测试纹理、不提交编码帧、不运行 16 帧 VBV/吞吐测速。
+pub fn probe_hardware_encoder_lightweight(cfg: EncoderConfig) -> Result<EncoderInfo> {
+    let shared = SharedDevice::for_encode().map_err(Error::InvalidConfig)?;
+    probe_hardware_encoder_lightweight_on_device(cfg, shared)
+}
+
+/// 在指定 `SharedDevice` 上执行零帧轻量硬件编码能力查询（毫秒级，供运行时能力探测使用）。
+pub fn probe_hardware_encoder_lightweight_on_device(
+    cfg: EncoderConfig,
+    shared: Arc<SharedDevice>,
+) -> Result<EncoderInfo> {
+    if shared.kind() != rc_d3d11::DeviceKind::Hardware {
+        return Err(Error::InvalidConfig(
+            "无硬件 D3D11 设备，无法启用硬件编码 MFT".into(),
+        ));
+    }
+    let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
+        .map_err(Error::InvalidConfig)?;
+    let _setup = rc_win32core::mf::lock_transform_setup();
+    let encoder = MfEncoder::with_tier_locked(cfg, EncoderTier::Hardware, Some(shared))?;
+    let info = encoder.info().clone();
+    drop(encoder);
+    if !info.hardware {
+        return Err(Error::InvalidConfig(format!(
+            "{} 非硬件编码 MFT，不满足硬件编码探测要求",
+            info.mft
+        )));
+    }
+    Ok(info)
+}
+
 /// 真建一个编码器、真编几帧，确认这一档在本机真能用。
 ///
 /// 四件事都成立才算过：建得起来、吐得出码流、吐出来的关键帧认得出来（认不出关键帧的

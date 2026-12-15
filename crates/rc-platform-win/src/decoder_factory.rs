@@ -3,14 +3,11 @@
 //! 已实装：Media Foundation（兜底）、NVIDIA NVDEC（`rc-decode-nvdec`）、Intel oneVPL
 //! （`rc-decode-vpl`）与 AMD AMF（`rc-decode-amf`），原厂后端均需 `Native` 偏好才启用。
 //!
-//! **默认策略与红线**：在 A/B 数据证明原厂解码更优之前，`DecoderPreference::Auto` 只选 MF（行为不变），
-//! `Native` 才启用原厂后端。偏好来自环境变量 `RC_DECODER=auto|native|mf`（见 [`preference_from_env`]）。
-//! **AMF 无 AMD 实机验证前，即使未来 D5 打开 `Auto` 也不得将 AMF 放入 `Auto` 默认路径，
-//! 仅限 `RC_DECODER=native` 显式开启。**
+//! **默认策略与红线**：`DecoderPreference::Auto` 优先使用 Media Foundation 硬解；仅当 MF 缺失（未装商店扩展）
+//! 或实测为软件解码时，回退至同卡原厂硬解（NVDEC / oneVPL）。偏好来自环境变量 `RC_DECODER=auto|native|mf`（见 [`preference_from_env`]）。
+//! **AMF 无 AMD 实机验证前，严禁将 AMF 放入 `Auto` 默认路径，仅限 `RC_DECODER=native` 显式开启。**
 //!
-//! **能力探测一致性（方案 §3.1）**：`media_caps` 目前以 MF 为准上报解码能力，Auto 默认 MF 时一致。
-//! 启用 Auto→原厂之前必须把原厂能力并入 `probe_decode`，并保证所选后端能力上限 ≥ 上报 caps。
-//! TODO(D5): 原厂能力并入 `probe_decode` 后才可让 Auto 路由到原厂。
+//! **能力探测一致性**：`media_caps::probe_decode` 与本工厂路由 100% 镜像对齐，仅在 MF+DXVA 或同卡可用原厂硬解命中时上报硬解支持。
 //!
 //! 约束：工厂可重入，**无 static / 会话级缓存、不持锁**。core 会在会话中途
 //! （`codec_swap`）重新调用 `create_decoder`，每次都必须重新取适配器信息并重新路由。
@@ -89,18 +86,15 @@ pub(crate) fn preference_from_env() -> DecoderPreference {
     pref
 }
 
-/// 纯路由函数：给出按优先级排序的候选后端，`MfHardware` 恒在最后且仅出现一次。
-///
-/// 仅 `Native` 启用原厂后端；`Auto` 在 D5 能力并入前与 `Mf` 同样只返回 MF。
+/// 旧版纯路由函数（供 `create_decoder_via_factory` 使用）：仅 `Native` 前置原厂后端，`MfHardware` 在末尾。
+/// 实际会话硬解路由由 `route_candidates_for_attempt` 负责（`Auto` 下 MF 优先并在不可用时回退同卡 NVDEC / oneVPL，严禁 AMF 进入 `Auto`）。
 pub(crate) fn route_candidates(
     vendor_id: u32,
     _codec: rc_encode::Codec,
     pref: DecoderPreference,
 ) -> Vec<DecoderBackendKind> {
     let mut out = Vec::with_capacity(2);
-    // TODO(D5): 原厂能力并入 probe_decode 后，Auto 才可按实机验证结果逐步打开 NVDEC / oneVPL；
-    // 重要红线：AMF 无 AMD 实机验证前，即使未来 D5 打开 Auto 也不得将 AMF 放入 Auto 默认路径，
-    // 仅限 `RC_DECODER=native` 显式开启。
+    // 重要红线：AMF 无 AMD 实机验证前不得放入 Auto 默认路径，仅限 `RC_DECODER=native` 显式开启。
     if pref == DecoderPreference::Native {
         match vendor_id {
             VENDOR_NVIDIA => out.push(DecoderBackendKind::Nvdec),
@@ -231,8 +225,8 @@ pub(crate) fn try_candidates<T>(
 
 /// 纯路由函数：按偏好与单会话尝试策略给出候选后端顺序（无环境变量修改、无跨会话状态）。
 ///
-/// - 默认 `Auto` 且非显式尝试：保持既有纯 MF 路径不变；
-/// - 显式手动尝试（`allow_native_fallback == true`）且 `pref != Mf`：在 MF 之后追加同卡 NVDEC / oneVPL；
+/// - 默认 `Auto` 且 `allow_native_fallback == true`：保持 MF 硬解优先，并在 MF 缺失或纯软解时追加同卡 NVDEC / oneVPL；
+/// - `RC_DECODER=mf` 严格只选 MF；
 /// - AMD AMF 严格遵守红线，仅限 `RC_DECODER=native` 显式开启。
 pub(crate) fn route_candidates_for_attempt(
     vendor_id: u32,
@@ -256,23 +250,29 @@ pub(crate) fn route_candidates_for_attempt(
 fn mf_decoder_acceleration_evidence(
     codec: rc_encode::Codec,
     info: &rc_decode_mf::DecoderInfo,
+    device: &SharedDevice,
 ) -> CodecAccelerationEvidence {
-    // 1) 纯软件 MFT（既非硬件 MFT 也不认 D3D11）直接诚实判为 Software，绝不因历史缓存误报硬解。
+    // 1) 纯软件 MFT（既非硬件 MFT 也不认 D3D11）直接诚实判为 Software。
     if !info.hardware && !info.d3d11_aware {
         return CodecAccelerationEvidence::Software;
     }
-    // 2) 若进程内已有本机 DXGI/CPU 实测结论，严格按实测归属：测得走显卡 → VerifiedHardware，测得走 CPU → Software。
+    // 2) 若本进程探测快照已确认 MF+DXVA 硬解支持该格式，直接回报 VerifiedHardware。
     if let Some(caps) = crate::media_caps::probed() {
-        if let Some(probed_cap) = caps.decode.iter().find(|c| c.codec == codec) {
-            return if probed_cap.hardware {
-                CodecAccelerationEvidence::VerifiedHardware
-            } else {
-                CodecAccelerationEvidence::Software
-            };
+        if caps.mf_hw_decode_codecs.contains(&codec) {
+            return CodecAccelerationEvidence::VerifiedHardware;
         }
     }
-    // 3) 尚无本次 DXGI 实测证据时，绝不伪报 VerifiedHardware。
-    CodecAccelerationEvidence::Unverified
+    // 3) 毫秒级 DXVA Profile 校验（零帧测速，覆盖磁盘缓存重载与首连未探完场景）：
+    //    仅当显卡确认具备对应 DXVA 硬件解码档且 MFT 支持 D3D11 时判定 VerifiedHardware，否则诚实回报 Software。
+    if info.d3d11_aware && device.kind() == rc_d3d11::DeviceKind::Hardware {
+        if rc_decode_mf::gpu_decode_ceiling(codec, info, device, &[Resolution::new(1920, 1080)])
+            .is_some()
+        {
+            return CodecAccelerationEvidence::VerifiedHardware;
+        }
+        return CodecAccelerationEvidence::Software;
+    }
+    CodecAccelerationEvidence::Software
 }
 
 fn create_mf_with_evidence(
@@ -290,9 +290,9 @@ fn create_mf_with_evidence(
             ),
             single_thread: false,
         },
-        shared,
+        Arc::clone(&shared),
     )?;
-    let accel = mf_decoder_acceleration_evidence(cfg.codec, dec.info());
+    let accel = mf_decoder_acceleration_evidence(cfg.codec, dec.info(), &shared);
     if require_hardware && accel == CodecAccelerationEvidence::Software {
         return Err(Error::Decoder(format!(
             "Media Foundation {:?} 仅存在软件/CPU 解码实现（{}），不满足强制硬解策略",
@@ -332,19 +332,26 @@ pub(crate) fn create_decoder_for_attempt(
     } else {
         0
     };
-    let allow_native_fallback = policy.bypass_soft_probe_cache || policy.require_hardware;
+    // 默认 Auto 下保持 MF 硬解优先；当 MF 缺失（未装商店扩展）或仅软解时，允许回退同卡 NVDEC / oneVPL
+    // （AMD AMF 严守红线，Auto 下绝不纳入，仅限 RC_DECODER=native）。
+    let allow_native_fallback = pref != DecoderPreference::Mf;
     let routed = route_candidates_for_attempt(vendor_id, cfg.codec, pref, allow_native_fallback);
     let candidates = select_available(&routed, implemented);
     let has_native_after_mf = candidates
         .iter()
-        .any(|k| !matches!(k, DecoderBackendKind::MfHardware));
+        .position(|k| matches!(k, DecoderBackendKind::MfHardware))
+        .is_some_and(|mf_idx| {
+            candidates[mf_idx + 1..]
+                .iter()
+                .any(|k| !matches!(k, DecoderBackendKind::MfHardware))
+        });
     let mut last_err: Option<Error> = None;
     let mut deferred_sw_mf: Option<CreatedDecoder> = None;
 
     for kind in candidates {
         let res = match kind {
             DecoderBackendKind::MfHardware => {
-                // 手动尝试且后续有同卡原厂硬解候选时，若 MF 实测为 CPU/软件则暂存并优先尝试同卡原厂硬解。
+                // 后续存在同卡原厂硬解候选（NVDEC / oneVPL）时，若 MF 实测为 CPU/软件则暂存并优先尝试同卡原厂硬解。
                 let defer_sw =
                     !policy.require_hardware && allow_native_fallback && has_native_after_mf;
                 match create_mf_with_evidence(cfg, Arc::clone(&shared), policy.require_hardware) {

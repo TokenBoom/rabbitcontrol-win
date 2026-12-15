@@ -31,16 +31,10 @@ fn decode_is_hardware_only_when_the_gpu_can_do_it_at_a_size_the_decoder_accepts(
 }
 
 #[test]
-fn decode_falls_back_to_software_capped_at_1080p() {
-    // 没有 AV1 解码档的显卡 + 装了 AV1 解码扩展：软件档
-    let cap = decode(Codec::Av1, Some((4096, 2304)), None).unwrap();
-    assert!(!cap.hardware);
-    assert_eq!((cap.max_width, cap.max_height), (1920, 1080));
-    assert_eq!(cap.max_pixel_rate, DECODE_SW_PIXEL_RATE);
-    assert_eq!(cap.latency_tier, LatencyTier::Normal);
-    // 解码器本身只配得起 720p：按 720p，不往上抬
-    let cap = decode(Codec::H264, Some((1280, 720)), None).unwrap();
-    assert_eq!((cap.max_width, cap.max_height), (1280, 720));
+fn decode_excludes_software_when_gpu_cannot_hardware_decode() {
+    // 显卡不支持 AV1 硬解（即使装了扩展）：不纳入硬解能力表（返回 None）
+    assert!(decode(Codec::Av1, Some((4096, 2304)), None).is_none());
+    assert!(decode(Codec::H264, Some((1280, 720)), None).is_none());
     // 显卡能硬解 4K，但解码器只认 1080p：硬解按 1080p 算
     let cap = decode(Codec::H264, Some((1920, 1080)), Some((4096, 2304))).unwrap();
     assert!(cap.hardware);
@@ -62,7 +56,7 @@ fn ladders_start_high_and_av1_encode_is_capped_below_4k() {
 
 /// 拼一条能力项（硬件档、4K，像素率无所谓）。
 fn tier(codec: Codec, hardware: bool) -> CodecCapability {
-    let mut cap = decode(codec, Some((4096, 2304)), None).unwrap();
+    let mut cap = decode(codec, Some((4096, 2304)), Some((4096, 2304))).unwrap();
     cap.hardware = hardware;
     cap
 }

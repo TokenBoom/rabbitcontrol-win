@@ -413,7 +413,9 @@ impl App {
                         entry.checked,
                         true,
                         entry.enabled,
-                        Some(Action::SessionCodecChoicePicked(entry.choice)),
+                        entry
+                            .enabled
+                            .then_some(Action::SessionCodecChoicePicked(entry.choice)),
                     )?;
                 }
                 let is_probing = self
@@ -1026,7 +1028,7 @@ impl App {
 
     pub(crate) fn on_codec_choice_picked(
         &mut self,
-        choice: Option<rc_client_core::display_ctrl::StreamCodec>,
+        codec: rc_client_core::display_ctrl::StreamCodec,
     ) -> Result<()> {
         let Some(active) = self.session.as_ref() else {
             return Ok(());
@@ -1034,32 +1036,31 @@ impl App {
         if active.watch_only {
             return self.show_session_toast("观看模式下不可切换视频编码器");
         }
+        // 双重门禁（覆盖 codec_choice == None 首包空窗与界面状态瞬时滞后）：
+        // 统一按当前菜单模型校验目标编码是否可选，不支持双端硬编/硬解一律拦截并提示原因。
+        let menu = crate::biz::session_codec_choice::build_codec_menu_entries(&self.quality);
+        if let Some(entry) = menu.iter().find(|e| e.choice == codec) {
+            if !entry.enabled {
+                let reason = entry.subtitle.as_deref().unwrap_or("不支持硬编/硬解");
+                return self.show_session_toast(&format!(
+                    "{} 暂不可用：{reason}",
+                    crate::biz::session_codec_choice::format_codec_display_name(codec)
+                ));
+            }
+        }
         // 新发起一次切换/重试时清掉上次终态去重键，确保连续重试再次被拒/回退时仍弹提示。
         self.session_codec_feedback_key.clear();
         // 绝不在收到被控端与出画两阶段确认前篡改 self.quality.codec 或伪报成功。
-        match choice {
-            None => {
-                active.handle.send(
-                    rc_client_core::session_bridge::SessionCommand::SetCodecChoice {
-                        mode: rc_client_core::display_ctrl::CodecChoiceMode::Auto,
-                        codec: None,
-                    },
-                );
-                self.show_session_toast("正在切回自动选择视频编码…")
-            }
-            Some(codec) => {
-                active.handle.send(
-                    rc_client_core::session_bridge::SessionCommand::SetCodecChoice {
-                        mode: rc_client_core::display_ctrl::CodecChoiceMode::Manual,
-                        codec: Some(codec),
-                    },
-                );
-                self.show_session_toast(&format!(
-                    "正在尝试切换至 {}…",
-                    crate::biz::session_codec_choice::format_codec_display_name(codec)
-                ))
-            }
-        }
+        active.handle.send(
+            rc_client_core::session_bridge::SessionCommand::SetCodecChoice {
+                mode: rc_client_core::display_ctrl::CodecChoiceMode::Manual,
+                codec: Some(codec),
+            },
+        );
+        self.show_session_toast(&format!(
+            "正在尝试切换至 {}…",
+            crate::biz::session_codec_choice::format_codec_display_name(codec)
+        ))
     }
 
     pub(crate) fn on_codec_reprobe(&mut self) -> Result<()> {

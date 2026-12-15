@@ -37,6 +37,7 @@ fn native_decode_hit_surfaces_verified_hardware_even_when_mf_is_missing_or_softw
     let media = MediaCaps {
         encode: Vec::new(),
         decode: vec![sw_cap(Codec::Hevc)],
+        mf_hw_decode_codecs: Vec::new(),
         native_decode_hits: vec![
             NativeDecodeProbeHit {
                 codec: Codec::Av1,
@@ -75,6 +76,7 @@ fn native_decode_hit_surfaces_verified_hardware_even_when_mf_is_missing_or_softw
     let reloaded = MediaCaps {
         encode: Vec::new(),
         decode: vec![sw_cap(Codec::Hevc)],
+        mf_hw_decode_codecs: Vec::new(),
         native_decode_hits: Vec::new(),
         probed_evidence: Some(snap),
         notes: Vec::new(),

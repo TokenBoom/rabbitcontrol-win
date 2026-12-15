@@ -17,7 +17,6 @@ mod decoder_factory;
 pub mod media_caps;
 mod net_iface_win;
 mod probe_runner;
-pub(crate) mod probe_streams;
 mod window_mode;
 
 use std::any::Any;
@@ -445,7 +444,7 @@ impl PlatformMediaProvider for WinMediaProvider {
     }
 
     fn create_decoder(&self, cfg: &PipelineConfig) -> Result<(Box<dyn Decoder>, &'static str)> {
-        // 偏好来自环境变量 RC_DECODER（缺省 Auto = 只选 MF）；TODO(D5): 接设置项。
+        // 兼容旧 trait 入口；实际会话使用下方 `create_decoder_for_attempt`（Auto 下 MF 优先、回退同卡 NVDEC/oneVPL）。
         decoder_factory::create_decoder_via_factory(cfg, decoder_factory::preference_from_env())
     }
 
