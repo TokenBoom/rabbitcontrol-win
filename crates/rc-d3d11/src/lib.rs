@@ -11,6 +11,7 @@
 #![deny(missing_docs)]
 #![allow(unsafe_code)] // 本 crate 整体为 FFI 边界：unsafe 仅限 windows-rs 投影调用点
 
+mod adapter_filter;
 mod planar;
 pub mod pool;
 pub mod probe;
@@ -62,7 +63,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory5,
-    DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_ADAPTER_DESC1, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
 };
 
 /// NVIDIA PCI Vendor ID。
@@ -299,15 +300,16 @@ impl SharedDevice {
             let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
                 continue;
             };
-            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
-                continue;
-            }
             let adapter_luid = ((desc.AdapterLuid.HighPart as u32 as u64) << 32)
                 | (desc.AdapterLuid.LowPart as u64);
-            if adapter_luid == luid {
-                let (device, context) = Self::try_create_on_adapter(&adapter)?;
-                return Self::finalize_device(DeviceKind::Hardware, device, context).map(Arc::new);
+            if adapter_luid != luid {
+                continue;
             }
+            if !crate::adapter_filter::is_hardware_render_adapter(&desc) {
+                continue;
+            }
+            let (device, context) = Self::try_create_on_adapter(&adapter)?;
+            return Self::finalize_device(DeviceKind::Hardware, device, context).map(Arc::new);
         }
         Err(format!("未找到 LUID 为 0x{luid:016x} 的硬件 D3D11 适配器"))
     }
@@ -325,13 +327,14 @@ impl SharedDevice {
             let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
                 continue;
             };
-            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+            if desc.VendorId != vendor_id {
                 continue;
             }
-            if desc.VendorId == vendor_id {
-                let (device, context) = Self::try_create_on_adapter(&adapter)?;
-                return Self::finalize_device(DeviceKind::Hardware, device, context).map(Arc::new);
+            if !crate::adapter_filter::is_hardware_render_adapter(&desc) {
+                continue;
             }
+            let (device, context) = Self::try_create_on_adapter(&adapter)?;
+            return Self::finalize_device(DeviceKind::Hardware, device, context).map(Arc::new);
         }
         Err(format!("未找到厂商 0x{vendor_id:04x} 的硬件 D3D11 适配器"))
     }
@@ -411,20 +414,24 @@ impl SharedDevice {
 
     fn find_primary_hardware_adapter() -> Option<IDXGIAdapter1> {
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+        let mut first_hw: Option<IDXGIAdapter1> = None;
         let mut idx = 0u32;
         while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
             idx += 1;
             let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
                 continue;
             };
-            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+            if !crate::adapter_filter::is_hardware_render_adapter(&desc) {
                 continue;
             }
             if unsafe { adapter.EnumOutputs(0) }.is_ok() {
                 return Some(adapter);
             }
+            if first_hw.is_none() {
+                first_hw = Some(adapter);
+            }
         }
-        None
+        first_hw
     }
 
     fn try_create_on_adapter(

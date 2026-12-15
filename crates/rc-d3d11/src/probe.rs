@@ -1,7 +1,8 @@
 //! D3D11 / DXGI 硬件适配器轻量枚举与能力探测。
 //!
 //! 关键约束：
-//! - [`list_hardware_adapters`] 仅调用 DXGI `CreateDXGIFactory1` / `EnumAdapters1` / `GetDesc1` / `EnumOutputs(0)`，
+//! - [`list_hardware_adapters`] 仅调用 DXGI `CreateDXGIFactory1` / `EnumAdapters1` / `GetDesc1` / `EnumOutputs(0)`
+//!   与内核只读元数据查询 `D3DKMTQueryAdapterInfo(KMTQAITYPE_ADAPTERTYPE)`（过滤 IddCx 间接虚拟显示适配器与无渲染能力设备），
 //!   **绝不调用 `D3D11CreateDevice`，也绝不遍历调用 `CheckInterfaceSupport`**，避免在双显卡笔记本打开设置页时意外唤醒休眠独显；
 //! - [`probe_adapter_info_for_selector`] 仅对最终选中的那一张目标显卡调用一次 `CheckInterfaceSupport` 取 UMD 驱动版本；
 //! - 安全性：`unsafe` 仅限 windows-rs 投影调用点，输出参数均为栈变量。
@@ -10,6 +11,9 @@
 
 use std::collections::HashMap;
 
+use crate::adapter_filter::{
+    is_hardware_render_adapter, query_adapter_type_bits, should_include_hardware_adapter,
+};
 use crate::{AdapterInfo, DeviceKind};
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
@@ -142,12 +146,81 @@ pub fn match_adapter_index(
     (Some(primary_idx), true)
 }
 
-/// 纯 DXGI 枚举本机所有物理硬件显卡（自动跳过软件渲染器，绝不加载 UMD、不唤醒休眠独显）。
+/// DXGI 原始枚举条目（纯数据结构，用于把过滤、非零 LUID 去重、主卡判定与同型号序号计算抽离为可离线单测的纯逻辑）。
+#[derive(Debug, Clone)]
+pub(crate) struct RawAdapterCandidate {
+    pub(crate) vendor_id: u32,
+    pub(crate) device_id: u32,
+    pub(crate) sub_sys_id: u32,
+    pub(crate) revision: u32,
+    pub(crate) luid: u64,
+    pub(crate) description: String,
+    pub(crate) dedicated_video_memory_bytes: u64,
+    pub(crate) has_outputs: bool,
+    pub(crate) dxgi_flags: u32,
+    pub(crate) d3dkmt_adapter_type: Option<u32>,
+}
+
+/// 纯逻辑：过滤软件与 IddCx/无渲染能力适配器、对非零 LUID 去重（保留同型号不同 LUID 的多张物理卡）、
+/// 标出主显示硬件卡并分配稳定的同型号 `ordinal`。
+pub(crate) fn build_hardware_adapter_descs(
+    candidates: Vec<RawAdapterCandidate>,
+) -> Vec<HardwareAdapterDesc> {
+    let mut deduped: Vec<RawAdapterCandidate> = Vec::with_capacity(candidates.len());
+    let mut luid_to_idx: HashMap<u64, usize> = HashMap::new();
+    for item in candidates {
+        if !should_include_hardware_adapter(item.dxgi_flags, item.d3dkmt_adapter_type) {
+            continue;
+        }
+        if item.luid != 0 {
+            if let Some(&existing_idx) = luid_to_idx.get(&item.luid) {
+                deduped[existing_idx].has_outputs |= item.has_outputs;
+                continue;
+            }
+            luid_to_idx.insert(item.luid, deduped.len());
+        }
+        deduped.push(item);
+    }
+    if deduped.is_empty() {
+        return Vec::new();
+    }
+    let primary_idx = deduped.iter().position(|a| a.has_outputs).unwrap_or(0);
+    let mut counts: HashMap<(u32, u32, u32, u32, String), u32> = HashMap::new();
+    let mut out = Vec::with_capacity(deduped.len());
+    for (i, item) in deduped.into_iter().enumerate() {
+        let key = (
+            item.vendor_id,
+            item.device_id,
+            item.sub_sys_id,
+            item.revision,
+            item.description.clone(),
+        );
+        let entry = counts.entry(key).or_insert(0);
+        let ordinal = *entry;
+        *entry += 1;
+        out.push(HardwareAdapterDesc {
+            vendor_id: item.vendor_id,
+            device_id: item.device_id,
+            sub_sys_id: item.sub_sys_id,
+            revision: item.revision,
+            luid: item.luid,
+            description: item.description,
+            dedicated_video_memory_bytes: item.dedicated_video_memory_bytes,
+            has_outputs: item.has_outputs,
+            is_primary: i == primary_idx,
+            ordinal,
+        });
+    }
+    out
+}
+
+/// 纯 DXGI + D3DKMT 元数据枚举本机所有物理硬件显卡（自动跳过软件渲染器、IddCx 虚拟显示适配器与无渲染能力设备，
+/// 绝不加载 UMD、不唤醒休眠独显）。
 pub fn list_hardware_adapters() -> Vec<HardwareAdapterDesc> {
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return Vec::new();
     };
-    let mut raw: Vec<(DXGI_ADAPTER_DESC1, bool)> = Vec::new();
+    let mut candidates: Vec<RawAdapterCandidate> = Vec::new();
     let mut idx = 0u32;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
         idx += 1;
@@ -157,46 +230,27 @@ pub fn list_hardware_adapters() -> Vec<HardwareAdapterDesc> {
         if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
             continue;
         }
+        let d3dkmt_adapter_type = query_adapter_type_bits(desc.AdapterLuid);
+        if !should_include_hardware_adapter(desc.Flags, d3dkmt_adapter_type) {
+            continue;
+        }
         let has_outputs = unsafe { adapter.EnumOutputs(0) }.is_ok();
-        raw.push((desc, has_outputs));
-    }
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let primary_idx = raw
-        .iter()
-        .position(|(_, has_outputs)| *has_outputs)
-        .unwrap_or(0);
-    let mut counts: HashMap<(u32, u32, u32, u32, String), u32> = HashMap::new();
-    let mut out = Vec::with_capacity(raw.len());
-    for (i, (desc, has_outputs)) in raw.into_iter().enumerate() {
-        let description = rc_win32core::wide_to_string(&desc.Description);
-        let key = (
-            desc.VendorId,
-            desc.DeviceId,
-            desc.SubSysId,
-            desc.Revision,
-            description.clone(),
-        );
-        let entry = counts.entry(key).or_insert(0);
-        let ordinal = *entry;
-        *entry += 1;
         let luid =
             ((desc.AdapterLuid.HighPart as u32 as u64) << 32) | (desc.AdapterLuid.LowPart as u64);
-        out.push(HardwareAdapterDesc {
+        candidates.push(RawAdapterCandidate {
             vendor_id: desc.VendorId,
             device_id: desc.DeviceId,
             sub_sys_id: desc.SubSysId,
             revision: desc.Revision,
             luid,
-            description,
+            description: rc_win32core::wide_to_string(&desc.Description),
             dedicated_video_memory_bytes: desc.DedicatedVideoMemory as u64,
             has_outputs,
-            is_primary: i == primary_idx,
-            ordinal,
+            dxgi_flags: desc.Flags,
+            d3dkmt_adapter_type,
         });
     }
-    out
+    build_hardware_adapter_descs(candidates)
 }
 
 /// D3D11 设备探测结果。
@@ -228,12 +282,12 @@ pub fn probe_adapter_info_by_luid(target_luid: u64) -> Option<AdapterInfo> {
         let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
             continue;
         };
-        if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
-            continue;
-        }
         let luid =
             ((desc.AdapterLuid.HighPart as u32 as u64) << 32) | (desc.AdapterLuid.LowPart as u64);
         if luid != target_luid {
+            continue;
+        }
+        if !is_hardware_render_adapter(&desc) {
             continue;
         }
         return Some(adapter_info_from_dxgi(&adapter, &desc));
@@ -262,7 +316,7 @@ pub fn probe_primary_adapter_info() -> Option<AdapterInfo> {
         let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
             continue;
         };
-        if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+        if !is_hardware_render_adapter(&desc) {
             continue;
         }
         if unsafe { adapter.EnumOutputs(0) }.is_ok() {
