@@ -2076,6 +2076,11 @@ impl App {
             tracing::info!("[session] 本机锁屏：释放按住的键鼠");
             self.release_pressed_input();
         }
+        // 会话窗口失活 → 释放按住的键鼠（本机开始菜单抢走前台后 Win 抬起到不了本窗口，
+        // 不释放的话被控端 Win 一直按着、修饰键位也残留，之后的按键全部失效）
+        if crate::ui::session_window::take_session_deactivated() {
+            self.release_pressed_input();
+        }
         // 会话窗口获得键盘焦点 → 键盘锁定态对齐（core v0.2.76）
         if crate::ui::session_window::take_session_focus_gained() {
             self.sync_lock_state_to_session();
