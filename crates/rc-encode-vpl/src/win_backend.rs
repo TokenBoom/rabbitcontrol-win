@@ -1000,7 +1000,13 @@ impl VplOps for WinVplOps {
         let plan = self
             .sparse_idr
             .peek(now_us, wall_now, self.config.fps, force_idr);
-        let credit = self.prepare_sparse_idr(plan.missed, now_us, wall_now, remaining_budget_us)?;
+        let credit = self.prepare_sparse_idr(
+            plan.missed,
+            plan.allow_hevc_reset,
+            now_us,
+            wall_now,
+            remaining_budget_us,
+        )?;
         let s = self.slots[slot].as_mut();
         unsafe {
             (*s.ext_mid).res = tex_key as *mut c_void;

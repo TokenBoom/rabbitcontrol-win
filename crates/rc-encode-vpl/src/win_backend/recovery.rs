@@ -148,6 +148,7 @@ impl WinVplOps {
     pub(super) fn prepare_sparse_idr(
         &mut self,
         missed: u16,
+        allow_hevc_reset: bool,
         now_us: u32,
         wall_now: Instant,
         remaining_budget_us: i32,
@@ -157,6 +158,9 @@ impl WinVplOps {
         }
         if self.recovery == Recovery::AvcCredit {
             return Ok(missed);
+        }
+        if !allow_hevc_reset {
+            return Ok(0);
         }
         if !has_budget_for_reset(remaining_budget_us) {
             return Ok(0);

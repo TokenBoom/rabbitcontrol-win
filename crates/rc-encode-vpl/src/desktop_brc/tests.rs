@@ -196,3 +196,46 @@ fn slow_reset_guard_and_budget_gate() {
     let mut g2 = SlowResetGuard::default();
     assert!(g2.observe(Duration::from_millis(41)));
 }
+
+#[test]
+fn sustained_6fps_sparse_updates_accumulate_idle_credit_while_motion_resets_it() {
+    let t0 = Instant::now();
+    let mut s = SparseIdr::new(30_000_000, 160);
+    let p0 = s.peek(0, t0, 165, true);
+    s.commit(0, t0, p0);
+
+    // 单帧 166ms（< 250ms）不直接触发，但开始累积真实空闲时间；
+    // 连续 2 帧后总空闲 >= 250ms，第 3 帧恢复 IDR 立即获得满额补偿且消费后归零。
+    let p1 = s.peek(166_666, t0, 165, false);
+    assert_eq!(p1.missed, 0);
+    s.commit(166_666, t0, p1);
+
+    let p2 = s.peek(333_332, t0, 165, true);
+    assert_eq!(p2.missed, 8, "连续 6fps 稀疏更新累积满 250ms 必须给补偿");
+    assert!(
+        !p2.allow_hevc_reset,
+        "多帧 6fps 累积信用仅用于 AVC BRC 补账，不得触发 HEVC 同步 Reset"
+    );
+    s.commit(333_332, t0, p2);
+
+    // 紧接着 166ms 再请求 IDR：单帧不足 250ms 且旧累积已消费，暂不补偿。
+    let p3 = s.peek(499_998, t0, 165, true);
+    assert_eq!(p3.missed, 0);
+    s.commit(499_998, t0, p3);
+
+    // 插入一帧 16ms 动态运动帧（< 50ms）：立即清零此前累积的稀疏空闲，绝不侵入动态热路径。
+    let pm = s.peek(516_000, t0, 165, false);
+    assert_eq!(pm.missed, 0);
+    s.commit(516_000, t0, pm);
+    let p_after_motion = s.peek(682_666, t0, 165, true);
+    assert_eq!(
+        p_after_motion.missed, 0,
+        "动态运动后单帧 166ms 不得继承旧累积信用"
+    );
+
+    // 降码率至弱网 4 Mbps：清除累积并禁用补偿。
+    let ps = s.peek(849_332, t0, 165, false);
+    s.commit(849_332, t0, ps);
+    s.update_bitrate(4_000_000, 160);
+    assert_eq!(s.peek(1_015_998, t0, 165, true).missed, 0);
+}

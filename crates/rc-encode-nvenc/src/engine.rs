@@ -19,6 +19,7 @@ use rc_encode::{BitstreamFormat, Codec, EncodedFrame, Encoder, EncoderCaps, Enco
 use rc_types::{Error, FrameKind, Resolution, Result, Timestamp};
 
 use crate::abi::compute_vbv_bits;
+use crate::desktop_brc::{NvencSparseAction, NvencSparseIdr};
 
 /// 2-deep 异步在途槽位上限（与 `rabbitcontrol-core` 铁律 1 一致）。
 pub const MAX_IN_FLIGHT: usize = 2;
@@ -140,6 +141,19 @@ pub trait NvencOps: Send {
         manual: bool,
     ) -> std::result::Result<(), NvencErr>;
 
+    /// 稀疏桌面恢复/回落专用热重配（仅在 `in_flight == 0` 时调用；严禁改动 `frameRateNum` 与 VUI）。
+    fn reconfigure_sparse(
+        &mut self,
+        bitrate_bps: u32,
+        vbv_bits: u32,
+        manual: bool,
+        reset_encoder: bool,
+        force_idr: bool,
+    ) -> std::result::Result<(), NvencErr> {
+        let _ = (reset_encoder, force_idr);
+        self.reconfigure(bitrate_bps, vbv_bits, manual)
+    }
+
     /// 排空编码器内部队列（`flush` 用）。
     fn flush_eos(&mut self);
 }
@@ -197,12 +211,17 @@ pub struct NvencEngine<O: NvencOps> {
     session_poisoned: bool,
     /// 连续同步编码（`encode()`）或异常路径计数。
     sync_token: u64,
+    /// 稀疏桌面恢复 IDR 码控与慢 Reset 熔断记账器（单线程独占，零锁）。
+    sparse_idr: NvencSparseIdr,
+    /// 动态运动帧到达时若 `in_flight > 0`，延后到队列自然排空后再切回单帧 VBV（绝不阻塞或吞帧）。
+    pending_restore_single_vbv: bool,
 }
 
 impl<O: NvencOps> NvencEngine<O> {
     /// 基于已初始化好的底层 `ops` 与配置构造 2-deep 状态机。
     pub fn new(ops: O, cfg: EncoderConfig) -> Self {
         let dynamic_bitrate_enabled = ops.supports_dynamic_bitrate();
+        let sparse_idr = NvencSparseIdr::new(cfg.codec, cfg.resolution, cfg.bitrate_bps, cfg.fps);
         Self {
             in_flight: VecDeque::with_capacity(MAX_IN_FLIGHT),
             reg_cache: Vec::with_capacity(MAX_REG_CACHE),
@@ -219,6 +238,8 @@ impl<O: NvencOps> NvencEngine<O> {
             dynamic_bitrate_enabled,
             session_poisoned: false,
             sync_token: 0,
+            sparse_idr,
+            pending_restore_single_vbv: false,
         }
     }
 
@@ -286,6 +307,8 @@ impl<O: NvencOps> NvencEngine<O> {
                 self.cfg.bitrate_bps = pending.bitrate_bps;
                 self.manual_qp_active =
                     pending.manual && pending.bitrate_bps <= MANUAL_QP_CLAMP_MAX_BPS;
+                self.sparse_idr.update_bitrate(pending.bitrate_bps);
+                self.pending_restore_single_vbv = false;
                 tracing::debug!(
                     "[rc-encode-nvenc] 零重建热更新码率={} bps, vbv={} bits (manual={})",
                     pending.bitrate_bps,
@@ -295,6 +318,12 @@ impl<O: NvencOps> NvencEngine<O> {
                 Ok(())
             }
             Err(NvencErr::Unsupported(msg)) => {
+                if self.sparse_idr.is_sparse_vbv_active() {
+                    // 硬件当前停留在抬升后的稀疏恢复码率/大 VBV 上，若无法切回目标码率必须毒化会话强制重建，
+                    // 严禁静默留在大码率上继续编码。
+                    self.poison_and_defer_in_flight();
+                    return Err(NvencErr::Unsupported(msg).into_rc_error());
+                }
                 // 锁存不支持动态码率，避免后续 BWE 反复暂停流水线排空。
                 self.dynamic_bitrate_enabled = false;
                 tracing::warn!(
@@ -317,10 +346,40 @@ impl<O: NvencOps> NvencEngine<O> {
         }
     }
 
+    fn maybe_restore_single_frame_vbv(&mut self) -> Result<()> {
+        if !self.pending_restore_single_vbv
+            || !self.sparse_idr.is_sparse_vbv_active()
+            || !self.in_flight.is_empty()
+            || !self.dynamic_bitrate_enabled
+            || self.session_poisoned
+        {
+            return Ok(());
+        }
+        let base_vbv = compute_vbv_bits(self.cfg.bitrate_bps, self.cfg.fps);
+        // 还原真实码率与单帧 VBV 走标准 `reconfigure`：若驱动拒绝（含 Unsupported/InvalidParam），
+        // 严禁静默清除标记把硬件留在高码率/大 VBV 上，必须毒化会话触发安全重建。
+        match self
+            .ops
+            .reconfigure(self.cfg.bitrate_bps, base_vbv, self.manual_qp_active)
+        {
+            Ok(()) => {
+                self.sparse_idr.record_single_frame_restored();
+                self.pending_restore_single_vbv = false;
+                Ok(())
+            }
+            Err(NvencErr::Busy(_)) => Ok(()),
+            Err(err) => {
+                self.poison_and_defer_in_flight();
+                Err(err.into_rc_error())
+            }
+        }
+    }
+
     /// 毒化会话并将尚未确认同步完成的在途守卫移交至 `deferred_guards`（在 `ops` 销毁后再释放）。
     fn poison_and_defer_in_flight(&mut self) {
         self.session_poisoned = true;
         self.pending_reconfig = None;
+        self.pending_restore_single_vbv = false;
         while let Some(slot) = self.in_flight.pop_front() {
             self.ops.unmap_resource(slot.mapped_ptr);
             self.deferred_guards.push(slot._guard);
@@ -353,6 +412,7 @@ impl<O: NvencOps> NvencEngine<O> {
                     // 硬件在 50ms 内未完成：严禁调用阻塞 lock 击穿上限，也不提前释放纹理守卫！
                     self.session_poisoned = true;
                     self.pending_reconfig = None;
+                    self.pending_restore_single_vbv = false;
                     self.ops.unmap_resource(slot.mapped_ptr);
                     self.deferred_guards.push(slot._guard);
                     drain_err.get_or_insert_with(|| {
@@ -362,6 +422,7 @@ impl<O: NvencOps> NvencEngine<O> {
                 Err(err) => {
                     self.session_poisoned = true;
                     self.pending_reconfig = None;
+                    self.pending_restore_single_vbv = false;
                     self.ops.unmap_resource(slot.mapped_ptr);
                     self.deferred_guards.push(slot._guard);
                     drain_err.get_or_insert_with(|| err.into_rc_error());
@@ -461,7 +522,10 @@ impl<O: NvencOps> Encoder for NvencEngine<O> {
         if !self.dynamic_bitrate_enabled || self.session_poisoned {
             return Ok(());
         }
-        if bps == self.cfg.bitrate_bps && !self.manual_qp_active && self.pending_reconfig.is_none()
+        if bps == self.cfg.bitrate_bps
+            && !self.manual_qp_active
+            && self.pending_reconfig.is_none()
+            && !self.sparse_idr.is_sparse_vbv_active()
         {
             return Ok(());
         }
@@ -507,6 +571,7 @@ impl<O: NvencOps> Encoder for NvencEngine<O> {
         if self.pending_reconfig.is_some() {
             self.apply_pending_reconfig()?;
         }
+        self.maybe_restore_single_frame_vbv()?;
         Ok(Vec::new())
     }
 
@@ -527,12 +592,14 @@ impl<O: NvencOps> Encoder for NvencEngine<O> {
         if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
             self.apply_pending_reconfig()?;
         }
+        self.maybe_restore_single_frame_vbv()?;
         let Some(slot_idx) = self.alloc_free_slot() else {
             return Err(Error::EncoderDroppedFrame {
                 msg: "nvenc 2-deep in-flight queue full".into(),
             });
         };
-        if remaining_budget_us(deadline_ts, frame.timestamp) < 0 {
+        let rem_budget_us = remaining_budget_us(deadline_ts, frame.timestamp);
+        if rem_budget_us < 0 {
             return Err(Error::Timeout(Duration::ZERO));
         }
 
@@ -551,6 +618,74 @@ impl<O: NvencOps> Encoder for NvencEngine<O> {
             });
         }
 
+        let submit_instant = Instant::now();
+        let idr = force_idr || self.idr_pending;
+        let sparse_plan =
+            self.sparse_idr
+                .peek(frame.timestamp.0, submit_instant, idr, rem_budget_us);
+        if self.dynamic_bitrate_enabled {
+            match sparse_plan.action {
+                NvencSparseAction::None => {}
+                NvencSparseAction::RestoreSingleFrameVbv => {
+                    self.pending_restore_single_vbv = true;
+                    if let Err(err) = self.maybe_restore_single_frame_vbv() {
+                        drop(owner);
+                        drop(guard);
+                        return Err(err);
+                    }
+                }
+                NvencSparseAction::SparseIdrReset {
+                    vbv_bits,
+                    reset_bitrate_bps,
+                } => {
+                    // 严禁在 in_flight > 0 时同步排空吞帧：仅当队列自然空闲时执行稀疏 RC Reset。
+                    if self.in_flight.is_empty() {
+                        let t0 = Instant::now();
+                        match self.ops.reconfigure_sparse(
+                            reset_bitrate_bps,
+                            vbv_bits,
+                            self.manual_qp_active,
+                            true,
+                            true,
+                        ) {
+                            Ok(()) => {
+                                // 立即挂起还原任务：本帧稀疏 IDR 完成后（含提交失败兜底）由 `recv_encoded` /
+                                // 下次 `submit_encode` 立刻无重置还原真实 `bitrate_bps` + 单帧 VBV，
+                                // 配合 `wants_idle_drain_for_pending_update()` 防止 2-deep 异步连续高刷饿死还原。
+                                self.pending_restore_single_vbv = true;
+                                if self.sparse_idr.record_sparse_reset(
+                                    frame.timestamp.0,
+                                    submit_instant,
+                                    t0.elapsed(),
+                                ) {
+                                    tracing::warn!(
+                                        elapsed_ms = t0.elapsed().as_millis() as u64,
+                                        "[rc-encode-nvenc] 稀疏 IDR RC Reset 耗时超预算，已熔断降级为普通 IDR"
+                                    );
+                                }
+                            }
+                            Err(NvencErr::Unsupported(msg)) => {
+                                self.sparse_idr.disable();
+                                tracing::debug!(
+                                    "[rc-encode-nvenc] 驱动拒绝稀疏 IDR RC Reset，已回退普通 IDR：{msg}"
+                                );
+                            }
+                            Err(NvencErr::Busy(_)) => {}
+                            Err(err) => {
+                                drop(owner);
+                                drop(guard);
+                                self.poison_and_defer_in_flight();
+                                return Err(err.into_rc_error());
+                            }
+                        }
+                    } else if self.sparse_idr.is_sparse_vbv_active() {
+                        // 在途队列非空跳过本次 Reset 时，挂起还原任务，待在途排空后立即恢复真实码率与单帧 VBV。
+                        self.pending_restore_single_vbv = true;
+                    }
+                }
+            }
+        }
+
         let reg_ptr = match self.get_or_register(tex_key, owner) {
             Ok(p) => p,
             Err(err) => {
@@ -567,8 +702,6 @@ impl<O: NvencOps> Encoder for NvencEngine<O> {
             }
         };
 
-        let submit_instant = Instant::now();
-        let idr = force_idr || self.idr_pending;
         let frame_idx = self.frame_idx;
         let res = self.ops.encode_picture(
             slot_idx,
@@ -586,6 +719,8 @@ impl<O: NvencOps> Encoder for NvencEngine<O> {
             return Err(err.into_rc_error());
         }
 
+        self.sparse_idr
+            .commit(frame.timestamp.0, submit_instant, sparse_plan);
         self.frame_idx = self.frame_idx.wrapping_add(1);
         if idr {
             self.idr_pending = false;
@@ -633,10 +768,11 @@ impl<O: NvencOps> Encoder for NvencEngine<O> {
             u32::try_from(slot.submit_instant.elapsed().as_micros()).unwrap_or(u32::MAX);
         let done_ts = Timestamp(slot.frame_ts.0.wrapping_add(elapsed_us));
 
-        // 排空到 in_flight == 0 时立即原子应用挂起的热改码率；若遇 DeviceLost/Fatal 直接上抛会话级错误。
+        // 排空到 in_flight == 0 时立即原子应用挂起的热改码率或单帧 VBV 恢复；若遇 DeviceLost/Fatal 直接上抛会话级错误。
         if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
             self.apply_pending_reconfig()?;
         }
+        self.maybe_restore_single_frame_vbv()?;
 
         let out = match copy_res {
             Ok((data, raw_pic_type)) => {
@@ -661,7 +797,10 @@ impl<O: NvencOps> Encoder for NvencEngine<O> {
     }
 
     fn wants_idle_drain_for_pending_update(&self) -> bool {
-        !self.session_poisoned && self.dynamic_bitrate_enabled && self.pending_reconfig.is_some()
+        !self.session_poisoned
+            && self.dynamic_bitrate_enabled
+            && (self.pending_reconfig.is_some()
+                || (self.pending_restore_single_vbv && self.sparse_idr.is_sparse_vbv_active()))
     }
 }
 
@@ -958,5 +1097,50 @@ mod tests {
         assert_eq!(eng.ops.reconfig_log.len(), 2);
         assert!(eng.ops.reconfig_log[0].2);
         assert!(!eng.ops.reconfig_log[1].2);
+    }
+
+    #[test]
+    fn sparse_idr_reset_triggers_idle_drain_and_restores_single_frame_vbv_on_recv() {
+        let cfg = EncoderConfig {
+            codec: Codec::Hevc,
+            resolution: Resolution::new(2560, 1440),
+            fps: 165,
+            bitrate_bps: 30_000_000,
+            ..Default::default()
+        };
+        let mut eng = NvencEngine::new(MockOps::new(), cfg);
+
+        // 帧 0：初始 IDR，不触发稀疏 Reset
+        eng.submit_encode(
+            1,
+            &fake_d3d_frame(0x1000, 1_000_000),
+            true,
+            Timestamp(1_100_000),
+        )
+        .expect("init idr");
+        assert!(!eng.wants_idle_drain_for_pending_update());
+        let _ = eng.recv_encoded(Duration::from_millis(5)).unwrap().unwrap();
+        assert!(eng.ops.reconfig_log.is_empty());
+
+        // 帧 1：静屏 500 ms 后稀疏恢复 IDR，触发同 Level 60M + 224KB VBV Reset 并要求排空后立即还原
+        eng.submit_encode(
+            2,
+            &fake_d3d_frame(0x2000, 1_500_000),
+            true,
+            Timestamp(1_600_000),
+        )
+        .expect("sparse idr");
+        assert!(eng.wants_idle_drain_for_pending_update());
+        assert_eq!(eng.ops.reconfig_log.len(), 1);
+        assert_eq!(eng.ops.reconfig_log[0], (60_000_000, 1_792_000, false));
+
+        // 稀疏 IDR 完成后立即无重置还原回 30M + 单帧 VBV，解除排空需求
+        let _ = eng.recv_encoded(Duration::from_millis(5)).unwrap().unwrap();
+        assert!(!eng.wants_idle_drain_for_pending_update());
+        assert_eq!(eng.ops.reconfig_log.len(), 2);
+        assert_eq!(
+            eng.ops.reconfig_log[1],
+            (30_000_000, compute_vbv_bits(30_000_000, 165), false)
+        );
     }
 }

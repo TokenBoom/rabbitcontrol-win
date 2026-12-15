@@ -551,6 +551,54 @@ impl WinNvencOps {
             max_resolution: Resolution::new(max_w, max_h),
         })
     }
+
+    fn reconfigure_inner(
+        &mut self,
+        bitrate_bps: u32,
+        vbv_bits: u32,
+        manual: bool,
+        reset_encoder: bool,
+        force_idr: bool,
+        soft_reject_invalid_param: bool,
+    ) -> std::result::Result<(), NvencErr> {
+        let reconf_fn = load_fn!(
+            self.lib,
+            NvEncodeApiFunctionList::OFF_RECONFIGURE_ENCODER,
+            FnReconfigureEncoder,
+            "nvEncReconfigureEncoder"
+        );
+        // 手动切低码率（<= 6 Mbps）时按对应 codec 标度收紧 QP 下限：
+        // H.264/HEVC QP 范围 0..51；AV1 为 qindex 0..255（绝不可套用 44 否则码率爆炸）。
+        let qp_bounds = if manual && bitrate_bps <= 6_000_000 {
+            match self.codec {
+                Codec::H264 | Codec::Hevc => Some((20, 44)),
+                Codec::Av1 => Some((80, 210)),
+            }
+        } else {
+            None
+        };
+        // 先克隆临时配置再下发，防止驱动拒绝时脏写 `self.encode_cfg`；严禁改动 frameRateNum/VUI/Profile。
+        let mut candidate_cfg = self.encode_cfg.clone();
+        candidate_cfg.configure_low_latency_cbr(bitrate_bps, vbv_bits, true, qp_bounds);
+        let mut candidate_init = self.init_params.clone();
+        candidate_init.set_encode_config_ptr(candidate_cfg.as_mut() as *mut NvEncConfig);
+        let mut params = NvEncReconfigureParams::new(&candidate_init, reset_encoder, force_idr);
+        let st = unsafe { reconf_fn(self.session, &mut params) };
+        if st != NV_ENC_SUCCESS {
+            if soft_reject_invalid_param
+                && matches!(st, NV_ENC_ERR_INVALID_PARAM | NV_ENC_ERR_UNSUPPORTED_PARAM)
+            {
+                return Err(NvencErr::Unsupported(format!(
+                    "nvEncReconfigureEncoder(sparse) 不支持（{st}）"
+                )));
+            }
+            return Err(map_status("nvEncReconfigureEncoder", st));
+        }
+        *self.encode_cfg = *candidate_cfg;
+        self.init_params
+            .set_encode_config_ptr(self.encode_cfg.as_mut() as *mut NvEncConfig);
+        Ok(())
+    }
 }
 
 fn destroy_bs(lib: &'static NvencLibrary, session: *mut c_void, bs: usize) {
@@ -865,36 +913,25 @@ impl NvencOps for WinNvencOps {
         vbv_bits: u32,
         manual: bool,
     ) -> std::result::Result<(), NvencErr> {
-        let reconf_fn = load_fn!(
-            self.lib,
-            NvEncodeApiFunctionList::OFF_RECONFIGURE_ENCODER,
-            FnReconfigureEncoder,
-            "nvEncReconfigureEncoder"
-        );
-        // 手动切低码率（<= 6 Mbps）时按对应 codec 标度收紧 QP 下限：
-        // H.264/HEVC QP 范围 0..51；AV1 为 qindex 0..255（绝不可套用 44 否则码率爆炸）。
-        let qp_bounds = if manual && bitrate_bps <= 6_000_000 {
-            match self.codec {
-                Codec::H264 | Codec::Hevc => Some((20, 44)),
-                Codec::Av1 => Some((80, 210)),
-            }
-        } else {
-            None
-        };
-        // 先克隆临时配置再下发，防止驱动拒绝时脏写 `self.encode_cfg`。
-        let mut candidate_cfg = self.encode_cfg.clone();
-        candidate_cfg.configure_low_latency_cbr(bitrate_bps, vbv_bits, true, qp_bounds);
-        let mut candidate_init = self.init_params.clone();
-        candidate_init.set_encode_config_ptr(candidate_cfg.as_mut() as *mut NvEncConfig);
-        let mut params = NvEncReconfigureParams::new(&candidate_init, false, false);
-        let st = unsafe { reconf_fn(self.session, &mut params) };
-        if st != NV_ENC_SUCCESS {
-            return Err(map_status("nvEncReconfigureEncoder", st));
-        }
-        *self.encode_cfg = *candidate_cfg;
-        self.init_params
-            .set_encode_config_ptr(self.encode_cfg.as_mut() as *mut NvEncConfig);
-        Ok(())
+        self.reconfigure_inner(bitrate_bps, vbv_bits, manual, false, false, false)
+    }
+
+    fn reconfigure_sparse(
+        &mut self,
+        bitrate_bps: u32,
+        vbv_bits: u32,
+        manual: bool,
+        reset_encoder: bool,
+        force_idr: bool,
+    ) -> std::result::Result<(), NvencErr> {
+        self.reconfigure_inner(
+            bitrate_bps,
+            vbv_bits,
+            manual,
+            reset_encoder,
+            force_idr,
+            true,
+        )
     }
 
     fn flush_eos(&mut self) {

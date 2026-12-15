@@ -23,8 +23,14 @@ const MAX_RESERVE_KB_H264: u64 = 160;
 /// 防止高初始 VBV 在弱网链路上冲出数百毫秒线速积压或放大恢复循环。
 pub(crate) const MIN_SPARSE_RECOVERY_BITRATE_BPS: u32 = 8_000_000;
 
-/// 判定静屏空闲的最短帧间隔（250 ms）。
+/// 判定单帧静屏空闲的最短帧间隔（250 ms）。
 const MIN_IDLE_GAP_US: u32 = 250_000;
+/// 多帧持续稀疏更新（如 6 fps / 166 ms 闪烁光标）计入空闲累积的最小单帧间隔（66 ms，等效 ≤ 15 fps）。
+const SPARSE_FRAME_GAP_US: u32 = 66_000;
+/// 正常动态运动帧清零稀疏累积的间隔上限（50 ms，等效 ≥ 20 fps），彻底隔离高刷动态热路径。
+const MOTION_RESET_GAP_US: u32 = 50_000;
+/// 稀疏空闲时间累积上限（1 s），防无限累积溢出。
+const MAX_ACCUM_IDLE_US: u64 = 1_000_000;
 /// 首帧变化后紧接恢复 IDR 借用前次空闲的最大间隔（50 ms）。
 const CARRY_WINDOW_US: u32 = 50_000;
 /// 真实墙钟超过 30 分钟视为确定性长静屏，绕开 32 位微秒时钟 35.79 分钟半环回绕歧义。
@@ -70,7 +76,12 @@ pub(crate) fn has_budget_for_reset(remaining_budget_us: i32) -> bool {
 pub(crate) struct SparseIdrPlan {
     /// 本次建议给予的缺帧周期补偿（`0..=8`，0 表示普通编码）。
     pub(crate) missed: u16,
+    /// 本次补偿是否来自多帧持续稀疏累积（66ms..250ms）：仅用于 AVC `SkipFrame=BRC_ONLY`
+    /// 补账，**不得**触发 HEVC 同步 `Reset`（实测 30 Mbps 6 fps 下 HEVC 普通 IDR 可达
+    /// 43–48 dB，Reset 反而把初始 QP 打回 33–36 dB）。
+    pub(crate) allow_hevc_reset: bool,
     next_carry: u16,
+    next_accum_idle_us: u64,
 }
 
 /// 以采集时间戳 + 单调墙钟联合判断空闲的稀疏 IDR 记账器。
@@ -81,6 +92,7 @@ pub(crate) struct SparseIdr {
     previous_us: Option<u32>,
     last_wall: Option<Instant>,
     carry: u16,
+    accum_idle_us: u64,
     last_hevc_reset_ts: Option<u32>,
     last_hevc_reset_wall: Option<Instant>,
 }
@@ -95,6 +107,7 @@ impl SparseIdr {
             previous_us: None,
             last_wall: None,
             carry: 0,
+            accum_idle_us: 0,
             last_hevc_reset_ts: None,
             last_hevc_reset_wall: None,
         }
@@ -120,6 +133,7 @@ impl SparseIdr {
         self.current_bitrate_bps = bitrate_bps;
         self.refill_us = Self::calc_refill_us(bitrate_bps, buffer_kb);
         self.carry = 0;
+        self.accum_idle_us = 0;
     }
 
     /// 只读计算本次输入的补偿计划（不修改内部状态，驱动忙或表面锁定时可安全重试）。
@@ -133,13 +147,17 @@ impl SparseIdr {
         let Some(prev) = self.previous_us else {
             return SparseIdrPlan {
                 missed: 0,
+                allow_hevc_reset: false,
                 next_carry: 0,
+                next_accum_idle_us: 0,
             };
         };
         if !self.allows_recovery() {
             return SparseIdrPlan {
                 missed: 0,
+                allow_hevc_reset: false,
                 next_carry: 0,
+                next_accum_idle_us: 0,
             };
         }
         let wall_long_idle = self
@@ -149,18 +167,75 @@ impl SparseIdr {
             return if idr {
                 SparseIdrPlan {
                     missed: 8,
+                    allow_hevc_reset: true,
                     next_carry: 0,
+                    next_accum_idle_us: 0,
                 }
             } else {
                 SparseIdrPlan {
                     missed: 0,
+                    allow_hevc_reset: false,
                     next_carry: 8,
+                    next_accum_idle_us: 0,
                 }
             };
         }
 
         let delta = now_us.wrapping_sub(prev);
-        if !(MIN_IDLE_GAP_US..=i32::MAX as u32).contains(&delta) {
+        if delta > i32::MAX as u32 {
+            // 时钟回退抖动：保守清零，绝不给补偿。
+            return SparseIdrPlan {
+                missed: 0,
+                allow_hevc_reset: false,
+                next_carry: 0,
+                next_accum_idle_us: 0,
+            };
+        }
+        if delta < MIN_IDLE_GAP_US {
+            // 动态高刷运动帧（< 50 ms，即 > 20 fps）：立即清零累积稀疏空闲，
+            // 仅保留既有首帧运动后 <= 50 ms 的一次性 carry 语义。
+            if delta < MOTION_RESET_GAP_US {
+                let missed = if idr && delta <= CARRY_WINDOW_US {
+                    self.carry
+                } else {
+                    0
+                };
+                return SparseIdrPlan {
+                    missed,
+                    allow_hevc_reset: missed > 0,
+                    next_carry: 0,
+                    next_accum_idle_us: 0,
+                };
+            }
+            // 多帧持续稀疏更新（66 ms..250 ms，且单帧间隔至少 2× 标称帧周期）：
+            // 纯按时间间隔累积真实空闲时长，仅用于 AVC BRC 补账（allow_hevc_reset = false）。
+            let fps_u64 = u64::from(fps.max(1));
+            if delta >= SPARSE_FRAME_GAP_US && u64::from(delta).saturating_mul(fps_u64) >= 2_000_000
+            {
+                let frame_period_us = 1_000_000 / fps_u64;
+                let idle_gain = u64::from(delta).saturating_sub(frame_period_us);
+                let eff_idle = self
+                    .accum_idle_us
+                    .saturating_add(idle_gain)
+                    .min(MAX_ACCUM_IDLE_US);
+                let min_trigger_us = u64::from(MIN_IDLE_GAP_US).max(self.refill_us);
+                if idr && eff_idle >= min_trigger_us {
+                    let periods = eff_idle.saturating_mul(fps_u64) / 1_000_000;
+                    let missed = periods.saturating_sub(1).min(8) as u16;
+                    return SparseIdrPlan {
+                        missed,
+                        allow_hevc_reset: false,
+                        next_carry: 0,
+                        next_accum_idle_us: 0,
+                    };
+                }
+                return SparseIdrPlan {
+                    missed: 0,
+                    allow_hevc_reset: false,
+                    next_carry: 0,
+                    next_accum_idle_us: eff_idle,
+                };
+            }
             let missed = if idr && delta <= CARRY_WINDOW_US {
                 self.carry
             } else {
@@ -168,13 +243,17 @@ impl SparseIdr {
             };
             return SparseIdrPlan {
                 missed,
+                allow_hevc_reset: missed > 0,
                 next_carry: 0,
+                next_accum_idle_us: 0,
             };
         }
         if u64::from(delta) < self.refill_us {
             return SparseIdrPlan {
                 missed: 0,
+                allow_hevc_reset: false,
                 next_carry: 0,
+                next_accum_idle_us: 0,
             };
         }
         let periods = u64::from(delta) * u64::from(fps) / 1_000_000;
@@ -182,21 +261,26 @@ impl SparseIdr {
         if idr {
             SparseIdrPlan {
                 missed,
+                allow_hevc_reset: missed > 0,
                 next_carry: 0,
+                next_accum_idle_us: 0,
             }
         } else {
             SparseIdrPlan {
                 missed: 0,
+                allow_hevc_reset: false,
                 next_carry: missed,
+                next_accum_idle_us: 0,
             }
         }
     }
 
-    /// 编码提交成功后落账当前帧时刻与 `carry`。
+    /// 编码提交成功后落账当前帧时刻、`carry` 与稀疏累积空闲。
     pub(crate) fn commit(&mut self, now_us: u32, wall_now: Instant, plan: SparseIdrPlan) {
         self.previous_us = Some(now_us);
         self.last_wall = Some(wall_now);
         self.carry = plan.next_carry;
+        self.accum_idle_us = plan.next_accum_idle_us;
     }
 
     /// 检查本次是否满足 HEVC 同步 Reset 冷却与弱网门控条件。
