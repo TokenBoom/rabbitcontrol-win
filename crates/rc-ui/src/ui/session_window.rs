@@ -93,6 +93,15 @@ pub fn take_session_focus_gained() -> bool {
     FOCUS_GAINED_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
+/// 会话窗口失活（`WM_ACTIVATE(WA_INACTIVE)`，如本机 Win 键弹出开始菜单、Alt+Tab）：
+/// App 取走后释放按住的键鼠——失活后抬起事件到不了本窗口，不释放的话被控端会一直按着。
+static DEACTIVATED_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 取出并清除「会话窗口失活」标记（App dispatch 每轮调用）。
+pub fn take_session_deactivated() -> bool {
+    DEACTIVATED_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
 /// 唤醒主窗口的 UI 线程（`reason` 只是给日志看的）。
 fn wake_main(reason: usize) {
     if let Some(main) = MAIN_HWND.get() {
@@ -573,6 +582,8 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
         WM_ACTIVATE => {
             if (w.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 super::title_drag::cancel_for_hwnd(hwnd.0);
+                DEACTIVATED_REQUESTED.store(true, Ordering::SeqCst);
+                wake_main(5);
             }
             super::cursor::refresh();
             DefWindowProcW(hwnd, msg, w, l)
