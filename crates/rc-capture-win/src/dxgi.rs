@@ -94,13 +94,16 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+    IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_MOVE_RECT,
 };
 
 use crate::cross_gpu::{FrameRelay, SameGpuRelay};
 use crate::dirty::{self, Change, RawMove, RawRect};
-use crate::dxgi_recovery::{HelperReturnDebounce, RecoveryAction, RecoveryBackoff};
+use crate::dxgi_recovery::{
+    HelperReturnDebounce, RecoveryAction, RecoveryBackoff, SilentHealGate, SilentHealPreconditions,
+};
 use crate::helper_client::{
     default_arrow_cursor_image, HelperCaptureClient, HelperFrameData, HelperFrameOutcome,
 };
@@ -175,18 +178,20 @@ impl Relay {
 }
 
 /// 桌面复制源：显示器所属 GPU 的采集专用设备 + duplication + 同卡/跨卡中转桥。
+///
+/// 字段声明顺序有意将子 COM 对象（`duplication` / `relay` / `done_query`）置于父对象
+/// （`output` / `context` / `device`）之前，确保析构时严格先释放子接口再释放设备。
 struct DuplicationSource {
-    display: u32,
     same_gpu: bool,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    output: IDXGIOutput1,
-    duplication: IDXGIOutputDuplication,
-    desc: DXGI_OUTDUPL_DESC,
+    duplication: Option<IDXGIOutputDuplication>,
     /// 中转桥（同卡零拷贝共享纹理 / 跨卡双 Staging 桥，随桌面尺寸重建）。
     relay: Option<FrameRelay>,
     /// 用来等本设备 GPU 工作做完的事件查询。
     done_query: ID3D11Query,
+    output: IDXGIOutput1,
+    context: ID3D11DeviceContext,
+    device: ID3D11Device,
+    desc: DXGI_OUTDUPL_DESC,
     /// 变化区域的元数据缓冲（脏矩形 / 移动矩形），逐帧复用。
     dirty_meta: Vec<RECT>,
     move_meta: Vec<DXGI_OUTDUPL_MOVE_RECT>,
@@ -262,15 +267,14 @@ impl DuplicationSource {
         );
         let done_query = rc_d3d11::create_event_query(&device).map_err(Error::InvalidConfig)?;
         Ok(Self {
-            display,
             same_gpu,
-            device,
-            context,
-            output,
-            duplication,
-            desc,
+            duplication: Some(duplication),
             relay: None,
             done_query,
+            output,
+            context,
+            device,
+            desc,
             dirty_meta: Vec::new(),
             move_meta: Vec::new(),
             frames_served: 0,
@@ -333,13 +337,15 @@ impl DuplicationSource {
         pointer_frames: bool,
         diag: &CaptureDiagCounters,
     ) -> Result<Option<AcquiredFrame>> {
+        let Some(duplication) = self.duplication.as_ref() else {
+            *invalidation = Some(InvalidationReason::AccessLost);
+            return Ok(None);
+        };
         let timeout_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
-        let acquired = unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
-        };
+        let acquired =
+            unsafe { duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) };
         if let Err(err) = acquired {
             let code = err.code();
             if code == DXGI_ERROR_WAIT_TIMEOUT {
@@ -365,7 +371,9 @@ impl DuplicationSource {
         // 铁律 2：无内容更新（鼠标-only）不产帧——除非要跟着画指针
         let copied = self.copy_to_relay(encode_device, resource.as_ref(), &info);
         // duplication 帧必须立即释放（契约：句柄仅到下一次采集）
-        let _ = unsafe { self.duplication.ReleaseFrame() };
+        if let Some(duplication) = self.duplication.as_ref() {
+            let _ = unsafe { duplication.ReleaseFrame() };
+        }
         let Some(size) = copied? else {
             if !pointer_frames {
                 diag.filtered_empty_dirty.fetch_add(1, Ordering::Relaxed);
@@ -406,6 +414,9 @@ impl DuplicationSource {
         if self.frames_served == 0 {
             return Change::Unknown;
         }
+        let Some(duplication) = self.duplication.as_ref() else {
+            return Change::Unknown;
+        };
         // TotalMetadataBufferSize 是这一帧全部元数据（移动矩形 + 脏矩形 + 指针形状）的字节数，
         // 两次读各给它这么大一定够（微软示例的做法）
         let capacity = info.TotalMetadataBufferSize;
@@ -413,13 +424,13 @@ impl DuplicationSource {
         let (moved, dirty_count) = unsafe {
             (
                 read_meta(
-                    &self.duplication,
+                    duplication,
                     capacity,
                     &mut self.move_meta,
                     IDXGIOutputDuplication::GetFrameMoveRects,
                 ),
                 read_meta(
-                    &self.duplication,
+                    duplication,
                     capacity,
                     &mut self.dirty_meta,
                     IDXGIOutputDuplication::GetFrameDirtyRects,
@@ -498,23 +509,40 @@ impl DuplicationSource {
             .map_err(|e| recoverable(format!("DXGI GPU 写入同步失败：{e}")))
     }
 
-    /// 丢弃旧 duplication 重新建立；独立设备不可用时整个源一起重建（幂等，契约 C5）。
-    fn rebuild(&mut self, encode_device: &Arc<SharedDevice>) -> Result<()> {
-        // 新的 duplication：下一帧的变化区域又按全屏算（两条重建路径都要）
+    /// 检查当前 `IDXGIOutput1` 所属 `IDXGIFactory1` 是否仍为最新显示拓扑（冷路径）。
+    fn is_factory_current(&self) -> bool {
+        let Ok(adapter) = (unsafe { self.output.GetParent::<IDXGIAdapter1>() }) else {
+            return false;
+        };
+        let Ok(factory) = (unsafe { adapter.GetParent::<IDXGIFactory1>() }) else {
+            return false;
+        };
+        unsafe { factory.IsCurrent().as_bool() }
+    }
+
+    /// 先释放旧 duplication 与中转纹理，再在当前设备/输出上原地重建（契约 C5）。
+    ///
+    /// 若 DXGI factory 已过期或原地 `DuplicateOutput` 失败，直接返回 `Err`，由调用方先彻底
+    /// `drop(self)` 再执行 `DuplicationSource::new` 整源重建，杜绝新旧 duplication 并发冲突。
+    fn rebuild_in_place(&mut self) -> Result<()> {
+        // 新的 duplication：下一帧的变化区域又按全屏算，同时先彻底释放旧 duplication 与中转纹理。
         self.frames_served = 0;
-        match unsafe { self.output.DuplicateOutput(&self.device) } {
-            Ok(duplication) => {
-                // 赋值时旧的 duplication 随之释放
-                self.desc = unsafe { duplication.GetDesc() };
-                self.duplication = duplication;
-                Ok(())
-            }
-            Err(err) => {
-                tracing::warn!("[capture] 重建 duplication 失败，重建采集设备：{err}");
-                *self = Self::new(self.display, encode_device)?;
-                Ok(())
-            }
+        self.duplication = None;
+        self.relay = None;
+        if !self.is_factory_current() {
+            return Err(recoverable(
+                "DXGI factory 已过期，需重新枚举输出并重建采集设备",
+            ));
         }
+        let duplication = unsafe { self.output.DuplicateOutput(&self.device) }.map_err(|err| {
+            recoverable(format!(
+                "DuplicateOutput 原地重建失败（0x{:08x}）：{err}",
+                err.code().0 as u32
+            ))
+        })?;
+        self.desc = unsafe { duplication.GetDesc() };
+        self.duplication = Some(duplication);
+        Ok(())
     }
 }
 
@@ -734,8 +762,20 @@ pub struct DxgiBackend {
     diag: Arc<CaptureDiagCounters>,
     /// 重建退避与重复日志折叠器（彻底消除 250/s 访问丢失日志风暴）。
     recovery: RecoveryBackoff,
+    /// 正常桌面瞬态 `ACCESS_LOST` 静默自愈门控（2 秒冷却 + 独立 5 秒日志折叠）。
+    silent_heal: SilentHealGate,
     /// `Helper → Direct` 300 ms 稳定防抖器（防 UAC/锁屏切换期抖动震荡）。
     return_debounce: HelperReturnDebounce,
+    /// 本轮采集源建立后已成功交付的帧数（纯诊断字段，冷路径日志使用）。
+    frames_since_rebuild: u64,
+    /// 本轮采集失效恢复的起点时间（首帧交付后归零并输出 `recovery_ms`）。
+    recovery_started_at: Option<Instant>,
+    /// 本轮采集失效期间的重建尝试次数（首帧交付后归零）。
+    recovery_attempts: u32,
+    /// 最近一次建立采集源的路径标签（纯诊断字段）。
+    last_rebuild_path: &'static str,
+    /// 静默自愈已为新分辨率建好 `Direct` 采集源，仅待 `HostPipeline::rebuild()` 确认并上报 `CapMsg::Rebuilt`。
+    silent_healed_resolution_pending: bool,
     /// 本次被控会话锁定的编码 D3D11 设备（声明在纹理/转换器之后，保证 COM 析构顺序安全）。
     encode_device: Arc<SharedDevice>,
     /// 会话级编码设备代际引用计数守卫（Drop 在全部 GPU 资源释放之后执行）。
@@ -870,7 +910,13 @@ impl DxgiBackend {
             change_chain_ok: false,
             diag: Arc::new(CaptureDiagCounters::default()),
             recovery: RecoveryBackoff::new(),
+            silent_heal: SilentHealGate::new(),
             return_debounce: HelperReturnDebounce::new(),
+            frames_since_rebuild: 0,
+            recovery_started_at: None,
+            recovery_attempts: 0,
+            last_rebuild_path: "init",
+            silent_healed_resolution_pending: false,
             encode_device,
             _encode_pin: encode_pin,
         })
@@ -1266,6 +1312,7 @@ impl DxgiBackend {
         self.state_checked_at_us = Some(now);
         if rc_win32core::display_is_asleep() {
             tracing::info!("[capture] 显示器熄屏：采集挂起并通知上层亮屏唤醒");
+            self.silent_healed_resolution_pending = false;
             self.invalidation = Some(InvalidationReason::SessionLocked);
             return;
         }
@@ -1273,23 +1320,155 @@ impl DxgiBackend {
             && rc_win32core::is_secure_desktop_or_locked()
         {
             tracing::info!("[capture] 检测到锁屏/UAC 安全桌面：触发 0 ms 重建切入 desktop-helper");
+            self.silent_healed_resolution_pending = false;
             self.invalidation = Some(InvalidationReason::AccessLost);
         }
     }
 
-    /// 标记本次失效为 `AccessLost`（若重建后尚未交付首帧，同步通知退避器防风暴并折叠日志）。
+    /// 标记本次失效为 `AccessLost`（若重建后尚未交付首帧或 1 秒内极短命抖动，同步通知退避器防风暴并折叠日志）。
     fn mark_access_lost(&mut self, log_key: &str, message: &str) {
-        if self.awaiting_first_frame {
-            self.recovery.mark_zero_frame_loss();
-        }
-        if let Some(folded) = self.recovery.should_log(log_key, Instant::now()) {
+        let now = Instant::now();
+        self.silent_healed_resolution_pending = false;
+        self.recovery_started_at.get_or_insert(now);
+        self.recovery
+            .mark_loss(now, self.awaiting_first_frame, self.frames_since_rebuild);
+        if let Some(folded) = self.recovery.should_log(log_key, now) {
+            let power = rc_win32core::power::display_power();
+            let locked_or_secure = rc_win32core::is_secure_desktop_or_locked();
+            let desktop_not_default = rc_win32core::desktop::input_desktop_is_not_default();
             if folded > 0 {
-                tracing::info!("[capture] {message}（此前 5 秒已折叠 {folded} 次同类事件）");
+                tracing::info!(
+                    "[capture] {message}（此前 5 秒已折叠 {folded} 次；power={power:?}, locked_or_secure={locked_or_secure}, desktop_not_default={desktop_not_default}, awaiting_first_frame={}, frames_since_rebuild={}）",
+                    self.awaiting_first_frame,
+                    self.frames_since_rebuild
+                );
             } else {
-                tracing::info!("[capture] {message}");
+                tracing::info!(
+                    "[capture] {message}（power={power:?}, locked_or_secure={locked_or_secure}, desktop_not_default={desktop_not_default}, awaiting_first_frame={}, frames_since_rebuild={}）",
+                    self.awaiting_first_frame,
+                    self.frames_since_rebuild
+                );
             }
         }
         self.invalidation = Some(InvalidationReason::AccessLost);
+    }
+
+    /// 正常亮屏桌面突发 `DXGI_ERROR_ACCESS_LOST` 时的单次静默自愈（冷路径，不触发上层 `capture_suspended`）。
+    ///
+    /// 严格门控（经 [`SilentHealGate`] 强制 2 秒冷却且排除熄屏/锁屏/安全桌面/0 帧循环）：
+    /// - 先彻底释放旧 `duplication` 与中转纹理后原地重建；若 factory 过期或原地失败，先 `drop` 旧源再整源重建；
+    /// - 同分辨率重建成功时保持 `invalidation = None`，下一拍立刻输出全屏脏区新帧，彻底消除 670 ms 冻结与误弹「正在唤醒」；
+    /// - 分辨率变化时置 `ResolutionChanged` 通知 `HostPipeline` 更新协商分辨率；
+    /// - 自愈失败或新源 0 帧再次失效时，交回 `HostPipeline` + [`RecoveryBackoff`]，绝不自旋、不阻塞停机。
+    fn try_silent_direct_self_heal(&mut self) -> bool {
+        let now = Instant::now();
+        let display_asleep = rc_win32core::display_is_asleep();
+        let prelogin_mode = rc_win32core::is_prelogin_mode();
+        let locked_or_secure = rc_win32core::is_secure_desktop_or_locked();
+        let desktop_not_default = rc_win32core::desktop::input_desktop_is_not_default();
+        if !self.silent_heal.try_acquire(
+            SilentHealPreconditions {
+                awaiting_first_frame: self.awaiting_first_frame,
+                display_asleep,
+                prelogin_mode,
+                locked_or_secure,
+                desktop_not_default,
+            },
+            now,
+        ) {
+            return false;
+        }
+
+        self.recovery_started_at.get_or_insert(now);
+        self.recovery_attempts = self.recovery_attempts.saturating_add(1);
+        self.recovery.record_rebuild_started(now);
+        let prev_frames = self.frames_since_rebuild;
+        self.return_debounce.reset();
+        self.drop_frame_resources();
+        self.forget_changes();
+
+        let existing_direct = match std::mem::replace(&mut self.source, CaptureSource::Suspended) {
+            CaptureSource::Direct(src) => src,
+            other => {
+                self.source = other;
+                return false;
+            }
+        };
+        let prev_desc = existing_direct.desc();
+        let prev_size = (prev_desc.ModeDesc.Width, prev_desc.ModeDesc.Height);
+        let factory_current = existing_direct.is_factory_current();
+
+        let mut src = existing_direct;
+        let healed = match src.rebuild_in_place() {
+            Ok(()) => Ok((src, "silent_in_place", None)),
+            Err(in_place_err) => {
+                drop(src);
+                // 原地重建失败期间若恰好熄屏或切入锁屏/UAC，立即中止静默自愈，交由正常挂起/Helper 路径处理
+                if rc_win32core::display_is_asleep()
+                    || rc_win32core::is_prelogin_mode()
+                    || rc_win32core::is_secure_desktop_or_locked()
+                    || rc_win32core::desktop::input_desktop_is_not_default()
+                {
+                    return false;
+                }
+                DuplicationSource::new(self.cfg.display, &self.encode_device)
+                    .map(|fresh| (fresh, "silent_fresh", Some(in_place_err.to_string())))
+            }
+        };
+
+        match healed {
+            Ok((fresh_src, path, fallback_reason)) => {
+                let new_desc = fresh_src.desc();
+                let new_size = (new_desc.ModeDesc.Width, new_desc.ModeDesc.Height);
+                self.display.resolution = Resolution::new(new_size.0, new_size.1);
+                self.source = CaptureSource::Direct(fresh_src);
+                self.awaiting_first_frame = true;
+                self.frames_since_rebuild = 0;
+                self.last_rebuild_path = path;
+                if new_size != prev_size {
+                    self.silent_healed_resolution_pending = true;
+                    self.invalidation = Some(InvalidationReason::ResolutionChanged);
+                } else {
+                    self.silent_healed_resolution_pending = false;
+                    self.invalidation = None;
+                }
+                if let Some(folded) = self.silent_heal.should_log(now) {
+                    let power = rc_win32core::power::display_power();
+                    let reason_suffix = fallback_reason
+                        .as_deref()
+                        .map(|r| format!(", fallback_reason={r}"))
+                        .unwrap_or_default();
+                    let fold_suffix = if folded > 0 {
+                        format!("，此前 5 秒已折叠 {folded} 次")
+                    } else {
+                        String::new()
+                    };
+                    tracing::info!(
+                        "[capture] DXGI ACCESS_LOST 静默自愈完成（path={path}, factory_current={factory_current}, power={power:?}, prev_frames={prev_frames}, size={}x{}→{}x{}{reason_suffix}{fold_suffix}）",
+                        prev_size.0,
+                        prev_size.1,
+                        new_size.0,
+                        new_size.1
+                    );
+                }
+                true
+            }
+            Err(err) => {
+                // 正常桌面整源重建也失败：标记 awaiting_first_frame 使随后的 mark_access_lost 进入 25 ms 退避，
+                // 避免 HostPipeline 在 0 ms 后立刻重复锤击 DuplicationSource::new。
+                self.awaiting_first_frame = true;
+                self.frames_since_rebuild = 0;
+                if let Some(folded) = self
+                    .recovery
+                    .should_log("direct_silent_heal_err", Instant::now())
+                {
+                    tracing::info!(
+                        "[capture] DXGI ACCESS_LOST 静默自愈失败，转交管线重建（factory_current={factory_current}, prev_frames={prev_frames}, folded={folded}）：{err}"
+                    );
+                }
+                false
+            }
+        }
     }
 
     /// 统一完成指针叠加、BGRA → NV12 转换、脏区缩放与 `CapturedFrame` 封装（`Direct` 与 `Helper` 共用）。
@@ -1346,6 +1525,8 @@ impl DxgiBackend {
         self.drawn = now_drawn;
         self.last_overlay = overlay;
         self.seq += 1;
+        self.frames_since_rebuild = self.frames_since_rebuild.saturating_add(1);
+        let now_frame = Instant::now();
         if self.awaiting_first_frame {
             self.awaiting_first_frame = false;
             let mode = match &self.source {
@@ -1353,11 +1534,28 @@ impl DxgiBackend {
                 CaptureSource::Helper(_) => "Helper",
                 CaptureSource::Suspended => "Suspended",
             };
-            tracing::info!(
-                "[capture] 首帧[{mode}] {width}x{height} → 编码输入 {out_width}x{out_height}"
-            );
+            if let Some(started) = self.recovery_started_at.take() {
+                let recovery_ms = started.elapsed().as_millis();
+                let attempts = std::mem::take(&mut self.recovery_attempts);
+                let path = self.last_rebuild_path;
+                if let Some(folded) = self.recovery.should_log_recovery_first_frame(now_frame) {
+                    let fold_suffix = if folded > 0 {
+                        format!("，此前 5 秒已折叠 {folded} 次")
+                    } else {
+                        String::new()
+                    };
+                    tracing::info!(
+                        "[capture] 首帧[{mode}] {width}x{height} → 编码输入 {out_width}x{out_height}（恢复耗时 {recovery_ms} ms，路径={path}，尝试 {attempts} 次{fold_suffix}）"
+                    );
+                }
+            } else {
+                tracing::info!(
+                    "[capture] 首帧[{mode}] {width}x{height} → 编码输入 {out_width}x{out_height}"
+                );
+            }
         }
-        self.recovery.record_frame_delivered();
+        self.recovery
+            .record_frame_delivered(now_frame, self.frames_since_rebuild);
         let change = dirty::to_output(&change, (width, height), (out_width, out_height));
         self.last_dirty_rects.clear();
         self.last_dirty_rects.extend_from_slice(change.rects());
@@ -1522,7 +1720,16 @@ impl CaptureBackend for DxgiBackend {
 
         match &mut self.source {
             CaptureSource::Suspended => {
-                self.invalidation = Some(InvalidationReason::SessionLocked);
+                self.invalidation = Some(
+                    if rc_win32core::display_is_asleep()
+                        || rc_win32core::is_prelogin_mode()
+                        || rc_win32core::is_secure_desktop_or_locked()
+                    {
+                        InvalidationReason::SessionLocked
+                    } else {
+                        InvalidationReason::AccessLost
+                    },
+                );
                 Ok(None)
             }
             CaptureSource::Direct(source) => {
@@ -1535,10 +1742,14 @@ impl CaptureBackend for DxgiBackend {
                     &self.diag,
                 );
                 if access_lost.is_some() {
+                    if self.try_silent_direct_self_heal() {
+                        return Ok(None);
+                    }
                     self.mark_access_lost(
                         "direct_access_lost",
                         "duplication 访问丢失（锁屏 / 切换桌面 / 显示模式变化），等待重建",
                     );
+                    return Ok(None);
                 }
                 let Some(AcquiredFrame {
                     size: (width, height),
@@ -1690,13 +1901,35 @@ impl CaptureBackend for DxgiBackend {
     }
 
     fn rebuild(&mut self) -> Result<()> {
+        let now = Instant::now();
+        // 若静默自愈已刚为新分辨率建好 Direct 源，此处直接清零 invalidation 确认给 HostPipeline
+        // （触发 CapMsg::Rebuilt(live_res) + 强制 IDR），避免重复销毁并二次创建 IDXGIOutputDuplication。
+        if std::mem::take(&mut self.silent_healed_resolution_pending)
+            && self.invalidation == Some(InvalidationReason::ResolutionChanged)
+            && matches!(self.source, CaptureSource::Direct(_))
+            && !rc_win32core::display_is_asleep()
+            && !rc_win32core::is_prelogin_mode()
+            && !rc_win32core::is_secure_desktop_or_locked()
+            && !rc_win32core::desktop::input_desktop_is_not_default()
+        {
+            self.invalidation = None;
+            return Ok(());
+        }
+
         let resuming = self.invalidation == Some(InvalidationReason::SessionLocked);
+        let force_fresh_source = self.recovery.has_zero_frame_failure()
+            || matches!(
+                self.invalidation,
+                Some(InvalidationReason::DisplayChanged | InvalidationReason::DeviceRemoved)
+            );
+        self.recovery_started_at.get_or_insert(now);
+        self.recovery_attempts = self.recovery_attempts.saturating_add(1);
         self.return_debounce.reset();
         self.drop_frame_resources();
         self.forget_changes();
 
-        // 防 250/s 风暴：连续 0 帧失败先短睡退避（≤ 300 ms），超 2 次直接交还 HostPipeline 500 ms 可取消退避
-        match self.recovery.on_rebuild_enter() {
+        // 防 250/s 风暴：连续 0 帧或 1 秒内极短命抖动失败先短睡退避（≤ 50 ms），超 2 次交还 HostPipeline 500 ms 可取消退避
+        match self.recovery.on_rebuild_enter(now) {
             RecoveryAction::Immediate => {}
             RecoveryAction::SleepThenRetry(delay) => std::thread::sleep(delay),
             RecoveryAction::HandoverToPipeline => {
@@ -1732,6 +1965,8 @@ impl CaptureBackend for DxgiBackend {
                     self.source = CaptureSource::Helper(helper);
                     self.invalidation = None;
                     self.awaiting_first_frame = true;
+                    self.frames_since_rebuild = 0;
+                    self.last_rebuild_path = "helper";
                     return Ok(());
                 }
                 Err(err) => {
@@ -1750,26 +1985,53 @@ impl CaptureBackend for DxgiBackend {
             }
         }
 
-        // 3. 正常未锁屏桌面：若原在 Direct 态则就地复用隔离设备重建，否则释放 Helper 并新建 Direct 源
+        // 3. 正常未锁屏桌面：若未发生 0 帧失败且原在 Direct 态，则先释放旧 duplication 原地重建；
+        //    原地失败或已出现 0 帧失败时，必须先彻底 drop 旧源再整源重建，杜绝新旧 duplication 冲突与陈旧输出卡死。
         let existing_direct = match std::mem::replace(&mut self.source, CaptureSource::Suspended) {
             CaptureSource::Direct(src) => Some(src),
             CaptureSource::Helper(_) | CaptureSource::Suspended => None,
         };
         let rebuilt = match existing_direct {
-            Some(mut src) => match src.rebuild(&self.encode_device) {
-                Ok(()) => Ok(src),
-                Err(err) => Err(err),
+            Some(mut src) if !force_fresh_source => match src.rebuild_in_place() {
+                Ok(()) => Ok((src, "in_place")),
+                Err(in_place_err) => {
+                    if let Some(folded) = self.recovery.should_log("direct_in_place_fallback", now)
+                    {
+                        if folded > 0 {
+                            tracing::info!(
+                                "[capture] 原地重建 duplication 不可复用，释放旧源后整源重建（此前 5 秒已折叠 {folded} 次）：{in_place_err}"
+                            );
+                        } else {
+                            tracing::info!(
+                                "[capture] 原地重建 duplication 不可复用，释放旧源后整源重建：{in_place_err}"
+                            );
+                        }
+                    }
+                    drop(src);
+                    DuplicationSource::new(self.cfg.display, &self.encode_device)
+                        .map(|s| (s, "fresh_fallback"))
+                }
             },
-            None => DuplicationSource::new(self.cfg.display, &self.encode_device),
+            other => {
+                let path = if force_fresh_source {
+                    "fresh_after_zero_frame"
+                } else {
+                    "fresh_from_other"
+                };
+                drop(other);
+                DuplicationSource::new(self.cfg.display, &self.encode_device).map(|s| (s, path))
+            }
         };
         match rebuilt {
-            Ok(src) => {
+            Ok((src, path)) => {
                 let desc = src.desc();
                 self.display.resolution =
                     Resolution::new(desc.ModeDesc.Width, desc.ModeDesc.Height);
                 self.source = CaptureSource::Direct(src);
                 self.invalidation = None;
                 self.awaiting_first_frame = true;
+                self.frames_since_rebuild = 0;
+                self.last_rebuild_path = path;
                 if resuming {
                     tracing::info!("[capture] 采集恢复：已切回 Direct duplication");
                 }
@@ -1789,6 +2051,8 @@ impl CaptureBackend for DxgiBackend {
                         self.source = CaptureSource::Helper(helper);
                         self.invalidation = None;
                         self.awaiting_first_frame = true;
+                        self.frames_since_rebuild = 0;
+                        self.last_rebuild_path = "helper_race";
                         return Ok(());
                     }
                     self.invalidation = Some(InvalidationReason::SessionLocked);

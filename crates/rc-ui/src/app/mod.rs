@@ -129,8 +129,8 @@ pub struct App {
     session_hud: Option<rc_client_core::hud::HudSnapshot>,
     /// 低频网络与 NAT 诊断快照（独立缓存，不写入 `session_view`，重连或结束会话时清空）。
     session_net_diag: Option<rc_client_core::session_bridge::NetworkDiagnostics>,
-    /// 被控端锁屏 / 熄屏导致画面挂起时的提示；画面正常为 `None`。
-    host_screen_hint: Option<&'static str>,
+    /// 被控端锁屏 / 采集挂起提示状态机（未锁屏瞬态挂起 1 秒防抖 + 活跃帧过期兜底自愈）。
+    host_screen_hint: sess::HostScreenHintTracker,
     /// 被控端的桌面远程解锁能力快照（控 macOS 被控端时才有意义；会话结束清空）。
     host_unlock_caps: Option<sess::HostUnlockCaps>,
     /// 桌面解锁请求在途标记（防重复提交；结果回执到达后清除）。
@@ -525,7 +525,7 @@ impl App {
             session_view: SessionView::Idle,
             session_hud: None,
             session_net_diag: None,
-            host_screen_hint: None,
+            host_screen_hint: sess::HostScreenHintTracker::default(),
             host_unlock_caps: None,
             desktop_unlock_in_flight: false,
             host_verify_mode: None,
@@ -2218,6 +2218,8 @@ impl App {
             }
             if let SessionUpdate::Hud(snap) = &update {
                 self.session_hud = Some(snap.clone());
+                self.host_screen_hint
+                    .on_hud(snap.fps, std::time::Instant::now());
                 hud_dirty = true;
                 self.sync_net_signal_icon();
                 self.sync_immersive_hud();
@@ -2242,6 +2244,7 @@ impl App {
             }
             if matches!(update, SessionUpdate::Reconnecting { .. }) {
                 self.session_net_diag = None;
+                self.host_screen_hint.reset();
                 self.quality.codec_choice = None;
                 self.session_codec_feedback_key.clear();
                 chrome_dirty = true;
@@ -2461,6 +2464,9 @@ impl App {
                 if let Some(active) = self.session.as_mut() {
                     active.tools_only = *paused;
                 }
+                if *paused {
+                    self.host_screen_hint.reset();
+                }
                 chrome_dirty = true;
             }
             if let SessionUpdate::MediaResumed {
@@ -2568,7 +2574,7 @@ impl App {
             }
             if matches!(update, SessionUpdate::Ended { .. }) {
                 session_running = false;
-                self.host_screen_hint = None;
+                self.host_screen_hint.reset();
                 self.host_unlock_caps = None;
                 self.desktop_unlock_in_flight = false;
                 self.quality.codec_choice = None;
@@ -2598,7 +2604,11 @@ impl App {
                 supports_desktop_unlock,
             } = &update
             {
-                self.host_screen_hint = sess::host_screen_hint(*locked, *capture_suspended);
+                self.host_screen_hint.on_host_screen_state(
+                    *locked,
+                    *capture_suspended,
+                    std::time::Instant::now(),
+                );
                 self.host_unlock_caps = Some(sess::HostUnlockCaps {
                     supports: *supports_desktop_unlock,
                     login_window: *login_window,

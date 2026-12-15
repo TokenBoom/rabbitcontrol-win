@@ -1699,10 +1699,25 @@ pub fn connect_phase_text(phase: &rc_client_core::session_bridge::ConnectPhase) 
     }
 }
 
+/// 未锁屏采集挂起（如 DXGI 瞬态重建 / 切换显示模式）在控制端展示遮罩前的防抖时长。
+/// 锁屏挂起（`locked == true`）立即展示；未锁屏瞬态挂起在 1 秒内恢复则完全不打扰用户。
+pub const UNLOCKED_SUSPEND_HINT_DEBOUNCE: std::time::Duration =
+    std::time::Duration::from_millis(1_000);
+
+/// 控制端在收到未锁屏挂起后，若跨过 1 秒在途帧窗口且连续 2 个间隔 `>= 500 ms` 的 HUD 周期
+/// 持续观测到活跃视频帧，自动兜底清除过期挂起提示（防止老被控端或极端队列积压导致恢复通知丢失后提示永久残留）。
+pub const STALE_SUSPEND_HINT_CLEAR_AFTER: std::time::Duration =
+    std::time::Duration::from_millis(2_000);
+
+/// 两次计入过期提示自愈的活跃 HUD 最小时间间隔（防止路径切换等突发双 HUD 在同一统计窗口内重复计数）。
+pub const MIN_HUD_SELF_HEAL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// 被控端画面挂起（没有画面可收）时给用户的提示；画面正常时为 `None`。
 ///
 /// 只在采集挂起时提示：Windows 被控端锁屏后采不到安全桌面，画面真的停了；macOS 被控端
 /// 锁屏期间仍会送锁屏画面、可以直接键鼠解锁，不该拿提示把画面盖住。
+/// 未锁屏时的采集挂起可能源于熄屏唤醒、DXGI 访问丢失重建或显示模式切换，因此使用准确中性的
+/// 恢复提示，不把亮屏下的采集重建误报成「屏幕已熄灭」。
 pub fn host_screen_hint(locked: bool, capture_suspended: bool) -> Option<&'static str> {
     if !capture_suspended {
         return None;
@@ -1710,8 +1725,128 @@ pub fn host_screen_hint(locked: bool, capture_suspended: bool) -> Option<&'stati
     Some(if locked {
         "远端电脑已锁屏，画面已暂停，解锁后自动恢复"
     } else {
-        "远端屏幕已熄灭，正在唤醒…"
+        "远端画面已暂停，正在恢复…"
     })
+}
+
+/// 控制端远端画面挂起提示状态机（单线程 UI 持有，零锁、零定时器、纯逻辑可测）。
+///
+/// - 锁屏挂起（`locked && capture_suspended`）：0 ms 即时提示；
+/// - 未锁屏挂起（`!locked && capture_suspended`）：满 [`UNLOCKED_SUSPEND_HINT_DEBOUNCE`]（1 秒）
+///   才展示提示，彻底避免短时 DXGI/显示模式重建引发遮罩闪烁；
+/// - 过期提示自愈：未锁屏挂起满 1 秒后（与锁屏切回未锁屏后的独立宽限起点对齐），若连续 2 个
+///   间隔 `>= 500 ms` 的 HUD 周期观测到 `fps >= 1.0` 且总时长 `>= 2 秒`，自动清除过期挂起态，
+///   防止恢复通知丢失导致提示残留。
+#[derive(Debug, Clone, Default)]
+pub struct HostScreenHintTracker {
+    locked: bool,
+    capture_suspended: bool,
+    suspended_since: Option<std::time::Instant>,
+    hud_heal_grace_since: Option<std::time::Instant>,
+    last_active_hud_at: Option<std::time::Instant>,
+    post_grace_active_hud_ticks: u32,
+}
+
+impl HostScreenHintTracker {
+    /// 清空状态（新会话、重连中、切纯工具、热升级前、取消连接、会话结束时调用）。
+    pub fn reset(&mut self) {
+        self.locked = false;
+        self.capture_suspended = false;
+        self.suspended_since = None;
+        self.hud_heal_grace_since = None;
+        self.last_active_hud_at = None;
+        self.post_grace_active_hud_ticks = 0;
+    }
+
+    /// 消费一条来自被控端的 `HostScreenState` 状态更新。
+    pub fn on_host_screen_state(
+        &mut self,
+        locked: bool,
+        capture_suspended: bool,
+        now: std::time::Instant,
+    ) {
+        if !capture_suspended {
+            self.locked = locked;
+            self.capture_suspended = false;
+            self.suspended_since = None;
+            self.hud_heal_grace_since = None;
+            self.last_active_hud_at = None;
+            self.post_grace_active_hud_ticks = 0;
+            return;
+        }
+        if !self.capture_suspended || self.suspended_since.is_none() {
+            self.suspended_since = Some(now);
+            self.hud_heal_grace_since = Some(now);
+            self.last_active_hud_at = None;
+            self.post_grace_active_hud_ticks = 0;
+        } else if self.locked != locked {
+            // 锁屏态切换（如解锁瞬间 `true -> false` 仍短暂挂起）：清零历史 HUD 计数并刷新自愈宽限起点，
+            // 保留 `suspended_since` 避免遮罩文案切换瞬间闪烁。
+            self.post_grace_active_hud_ticks = 0;
+            self.last_active_hud_at = None;
+            if self.locked && !locked {
+                self.hud_heal_grace_since = Some(now);
+            }
+        }
+        self.locked = locked;
+        self.capture_suspended = true;
+    }
+
+    /// 消费一条 HUD 快照：仅用于未锁屏挂起提示的过期自愈兜底。
+    pub fn on_hud(&mut self, fps: f64, now: std::time::Instant) {
+        if !self.capture_suspended || self.locked {
+            self.post_grace_active_hud_ticks = 0;
+            self.last_active_hud_at = None;
+            return;
+        }
+        let Some(since) = self.hud_heal_grace_since.or(self.suspended_since) else {
+            return;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < UNLOCKED_SUSPEND_HINT_DEBOUNCE {
+            // 前 1 秒可能包含挂起前已在途的旧视频帧，不计入恢复证明。
+            return;
+        }
+        if fps.is_finite() && fps >= 1.0 {
+            if self.last_active_hud_at.is_some_and(|prev| {
+                now.saturating_duration_since(prev) < MIN_HUD_SELF_HEAL_INTERVAL
+            }) {
+                // 过滤路径切换等场景 500 ms 内突发到达的重复 HUD，防止同一统计窗口重复计数。
+                return;
+            }
+            self.last_active_hud_at = Some(now);
+            self.post_grace_active_hud_ticks = self.post_grace_active_hud_ticks.saturating_add(1);
+            if elapsed >= STALE_SUSPEND_HINT_CLEAR_AFTER && self.post_grace_active_hud_ticks >= 2 {
+                self.capture_suspended = false;
+                self.suspended_since = None;
+                self.hud_heal_grace_since = None;
+                self.last_active_hud_at = None;
+                self.post_grace_active_hud_ticks = 0;
+            }
+        } else {
+            self.post_grace_active_hud_ticks = 0;
+            self.last_active_hud_at = None;
+        }
+    }
+
+    /// 返回当前时刻应当展示的遮罩文案（防抖未满或未挂起时返回 `None`）。
+    pub fn active_hint(&self, now: std::time::Instant) -> Option<&'static str> {
+        if !self.capture_suspended {
+            return None;
+        }
+        if self.locked {
+            return host_screen_hint(true, true);
+        }
+        let elapsed = self
+            .suspended_since
+            .map(|at| now.saturating_duration_since(at))
+            .unwrap_or_default();
+        if elapsed >= UNLOCKED_SUSPEND_HINT_DEBOUNCE {
+            host_screen_hint(false, true)
+        } else {
+            None
+        }
+    }
 }
 
 /// 被控端的桌面远程解锁能力快照（core v0.2.63 `SessionUpdate::HostScreenState` 摘要）。
@@ -1880,11 +2015,116 @@ mod tests {
         );
         assert_eq!(
             host_screen_hint(false, true),
-            Some("远端屏幕已熄灭，正在唤醒…")
+            Some("远端画面已暂停，正在恢复…")
         );
         // 锁屏但画面还在送（macOS 被控端）：不盖住画面
         assert_eq!(host_screen_hint(true, false), None);
         assert_eq!(host_screen_hint(false, false), None);
+    }
+
+    #[test]
+    fn host_screen_hint_tracker_debounces_unlocked_and_self_heals_on_active_hud() {
+        let mut tracker = HostScreenHintTracker::default();
+        let t0 = std::time::Instant::now();
+
+        // 1) 未锁屏瞬态挂起：1 秒内不显示，恢复后清空
+        tracker.on_host_screen_state(false, true, t0);
+        assert_eq!(tracker.active_hint(t0), None);
+        assert_eq!(
+            tracker.active_hint(t0 + std::time::Duration::from_millis(999)),
+            None
+        );
+        tracker.on_host_screen_state(false, false, t0 + std::time::Duration::from_millis(600));
+        assert_eq!(
+            tracker.active_hint(t0 + std::time::Duration::from_millis(1_500)),
+            None
+        );
+
+        // 2) 未锁屏持续挂起满 1 秒后显示中性恢复提示
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        tracker.on_host_screen_state(false, true, t1);
+        assert_eq!(
+            tracker.active_hint(t1 + std::time::Duration::from_millis(1_000)),
+            Some("远端画面已暂停，正在恢复…")
+        );
+        // 前 1 秒内到来的在途帧 HUD（fps > 0）不计入恢复自愈
+        tracker.on_hud(60.0, t1 + std::time::Duration::from_millis(500));
+        assert_eq!(
+            tracker.active_hint(t1 + std::time::Duration::from_millis(1_200)),
+            Some("远端画面已暂停，正在恢复…")
+        );
+        // 满 1 秒后的第 1 次活跃 HUD 尚不足以清除，第 2 次（且满 2 秒）自动自愈清除
+        tracker.on_hud(30.0, t1 + std::time::Duration::from_millis(1_200));
+        assert_eq!(
+            tracker.active_hint(t1 + std::time::Duration::from_millis(1_500)),
+            Some("远端画面已暂停，正在恢复…")
+        );
+        tracker.on_hud(30.0, t1 + std::time::Duration::from_millis(2_200));
+        assert_eq!(
+            tracker.active_hint(t1 + std::time::Duration::from_millis(2_200)),
+            None
+        );
+
+        // 3) 锁屏挂起 0 ms 立即展示，且不被 HUD 误清
+        let t2 = t1 + std::time::Duration::from_secs(5);
+        tracker.on_host_screen_state(true, true, t2);
+        assert_eq!(
+            tracker.active_hint(t2),
+            Some("远端电脑已锁屏，画面已暂停，解锁后自动恢复")
+        );
+        tracker.on_hud(60.0, t2 + std::time::Duration::from_millis(1_500));
+        tracker.on_hud(60.0, t2 + std::time::Duration::from_millis(2_500));
+        assert_eq!(
+            tracker.active_hint(t2 + std::time::Duration::from_millis(2_500)),
+            Some("远端电脑已锁屏，画面已暂停，解锁后自动恢复")
+        );
+
+        // 4) 锁屏切换为未锁屏挂起（true -> false）：刷新自愈宽限起点，不跳过 1 秒在途窗
+        let t3 = t2 + std::time::Duration::from_secs(10);
+        tracker.on_host_screen_state(false, true, t3);
+        assert_eq!(tracker.active_hint(t3), Some("远端画面已暂停，正在恢复…"));
+        tracker.on_hud(60.0, t3 + std::time::Duration::from_millis(500));
+        tracker.on_hud(60.0, t3 + std::time::Duration::from_millis(1_100));
+        // 500 ms 内突发双 HUD（如路径切换）不得重复计次
+        tracker.on_hud(60.0, t3 + std::time::Duration::from_millis(1_300));
+        assert_eq!(
+            tracker.active_hint(t3 + std::time::Duration::from_millis(1_300)),
+            Some("远端画面已暂停，正在恢复…")
+        );
+        // 异常浮点与低帧率归零连续计数
+        tracker.on_hud(f64::NAN, t3 + std::time::Duration::from_millis(1_900));
+        tracker.on_hud(f64::INFINITY, t3 + std::time::Duration::from_millis(2_000));
+        tracker.on_hud(0.99, t3 + std::time::Duration::from_millis(2_100));
+        tracker.on_hud(30.0, t3 + std::time::Duration::from_millis(2_200));
+        assert_eq!(
+            tracker.active_hint(t3 + std::time::Duration::from_millis(2_200)),
+            Some("远端画面已暂停，正在恢复…")
+        );
+        // 间隔 >= 500 ms 的第 2 次活跃 HUD 触发自愈清除
+        tracker.on_hud(30.0, t3 + std::time::Duration::from_millis(2_800));
+        assert_eq!(
+            tracker.active_hint(t3 + std::time::Duration::from_millis(2_800)),
+            None
+        );
+
+        // 5) 自愈清除后再次收到未锁屏挂起必须重新走 1 秒防抖
+        let t4 = t3 + std::time::Duration::from_secs(4);
+        tracker.on_host_screen_state(false, true, t4);
+        assert_eq!(
+            tracker.active_hint(t4 + std::time::Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(
+            tracker.active_hint(t4 + std::time::Duration::from_millis(1_000)),
+            Some("远端画面已暂停，正在恢复…")
+        );
+
+        // 6) 重置清零
+        tracker.reset();
+        assert_eq!(
+            tracker.active_hint(t4 + std::time::Duration::from_millis(3_000)),
+            None
+        );
     }
 
     #[test]

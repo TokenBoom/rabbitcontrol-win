@@ -932,6 +932,7 @@ impl App {
             return Ok(());
         }
         self.release_pressed_input();
+        self.host_screen_hint.reset();
         self.stage_sync
             .switch_target(rc_render_win::panel::RenderTargetKind::Panel);
         let surface = self.session_surface()?;
@@ -1147,7 +1148,7 @@ impl App {
         tools_only: bool,
     ) -> Result<Option<PreallocatedRenderSurface>> {
         // 新会话前清理上一次屏幕挂起与接管标记
-        self.host_screen_hint = None;
+        self.host_screen_hint.reset();
         self.host_unlock_caps = None;
         self.desktop_unlock_in_flight = false;
         self.session_preempted = false;
@@ -1280,6 +1281,7 @@ impl App {
         self.stage_sync.clear_session();
         self.sync_pointer_context();
         // 取消连接：上个会话的冲突队列与占位记录一并作废（#38）
+        self.host_screen_hint.reset();
         self.reset_transfer_conflict_state();
         self.session_ended_busy_controlled = false;
         self.session_view = SessionView::Ended("已取消连接".to_string());
@@ -1376,6 +1378,7 @@ impl App {
         self.session_view = SessionView::Idle;
         self.session_hud = None;
         self.session_net_diag = None;
+        self.host_screen_hint.reset();
         self.session_seen_connected = false;
         self.session_toast_until = None;
         self.render_p2_session_bar()?;
@@ -1699,7 +1702,7 @@ impl App {
                     let _ = self.set_visible("SessionHudPanel", false);
                 } else {
                     let _ = self.set_visible("SessionToolsOnlyCard", false);
-                    match self.host_screen_hint {
+                    match self.host_screen_hint.active_hint(std::time::Instant::now()) {
                         Some(hint) => self.set_session_overlay(hint, false),
                         None => self.set_session_overlay("", false),
                     }
