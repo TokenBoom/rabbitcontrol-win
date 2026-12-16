@@ -321,6 +321,15 @@ pub(crate) struct WinWindowInputRouter {
     cursor_restore: CursorRestoreWorker,
 }
 
+/// 点击前遮挡检测与抬窗放行后解析出的落点信息。
+#[derive(Debug, Clone, Copy)]
+struct ClickTargetReady {
+    px: i32,
+    py: i32,
+    norm_opt: Option<(u16, u16)>,
+    bounds_or_raised: bool,
+}
+
 impl WinWindowInputRouter {
     pub(crate) fn new() -> Result<Self, String> {
         let bridge = rc_input_win::InputBridge::for_main_display().map_err(|e| e.to_string())?;
@@ -428,13 +437,13 @@ impl WinWindowInputRouter {
     }
 
     /// 点击前执行最小化恢复、遮挡检测、三层分级抬窗与有界复核；
-    /// 返回 `Some((px, py, norm_opt, bounds_or_raised))` 表示允许放行注入，`None` 表示拦截。
+    /// 返回 `Some(ClickTargetReady)` 表示允许放行注入，`None` 表示拦截。
     fn ensure_point_uncovered_for_click(
         &mut self,
         window_id: u32,
         hwnd: HWND,
         bounds: &mut (f64, f64, u32, u32),
-    ) -> Option<(i32, i32, Option<(u16, u16)>, bool)> {
+    ) -> Option<ClickTargetReady> {
         let mut raised_or_restored = false;
         let was_iconic = unsafe { IsIconic(hwnd) }.as_bool();
         if was_iconic {
@@ -462,12 +471,22 @@ impl WinWindowInputRouter {
                 if unsafe { GetForegroundWindow() } != hwnd {
                     raise_window_tier1(hwnd);
                 }
-                Some((px, py, norm_opt, raised_or_restored))
+                Some(ClickTargetReady {
+                    px,
+                    py,
+                    norm_opt,
+                    bounds_or_raised: raised_or_restored,
+                })
             }
             PointOcclusion::SameAppOverlay => {
                 // 同应用合法浮层（菜单/下拉/模态框/前景 IME）：绝不抬主窗压掉浮层，直接放行！
                 self.occlusion.clear_mouse_cooldown(window_id);
-                Some((px, py, norm_opt, raised_or_restored))
+                Some(ClickTargetReady {
+                    px,
+                    py,
+                    norm_opt,
+                    bounds_or_raised: raised_or_restored,
+                })
             }
             PointOcclusion::OffScreen if !was_iconic => {
                 if self.occlusion.should_emit_warn(Instant::now()) {
@@ -532,7 +551,12 @@ impl WinWindowInputRouter {
                     return None;
                 }
                 self.occlusion.clear_mouse_cooldown(window_id);
-                Some((px, py, norm_opt, true))
+                Some(ClickTargetReady {
+                    px,
+                    py,
+                    norm_opt,
+                    bounds_or_raised: true,
+                })
             }
             PointOcclusion::OccludedByOtherProcess {
                 occluder_hwnd_raw,
@@ -588,7 +612,12 @@ impl WinWindowInputRouter {
                     return None;
                 }
                 self.occlusion.clear_mouse_cooldown(window_id);
-                Some((px, py, norm_opt, true))
+                Some(ClickTargetReady {
+                    px,
+                    py,
+                    norm_opt,
+                    bounds_or_raised: true,
+                })
             }
             PointOcclusion::OffScreen => {
                 // 最小化刚触发 SW_RESTORE：按有界复核循环等待脱离 Iconic 并重算新矩形再校验遮挡。
@@ -617,7 +646,12 @@ impl WinWindowInputRouter {
                     return None;
                 }
                 self.occlusion.clear_mouse_cooldown(window_id);
-                Some((px, py, norm_opt, true))
+                Some(ClickTargetReady {
+                    px,
+                    py,
+                    norm_opt,
+                    bounds_or_raised: true,
+                })
             }
         }
     }
@@ -842,8 +876,12 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
                 button,
                 pressed: true,
             } => {
-                let Some((px, py, norm_opt, bounds_or_raised)) =
-                    self.ensure_point_uncovered_for_click(window_id, hwnd, &mut bounds)
+                let Some(ClickTargetReady {
+                    px,
+                    py,
+                    norm_opt,
+                    bounds_or_raised,
+                }) = self.ensure_point_uncovered_for_click(window_id, hwnd, &mut bounds)
                 else {
                     self.occlusion.note_suppressed_mouse_down(
                         window_id,
