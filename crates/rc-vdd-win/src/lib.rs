@@ -288,17 +288,15 @@ pub fn create_virtual_display(
                 return Err(err);
             }
             None => {
-                let slot = local_driver().add_display().map_err(|err| {
+                let slot = local_driver().add_display().inspect_err(|_| {
                     invalidate_status_cache();
-                    err
                 })?;
                 (slot, registry::allocate_serial(), false)
             }
         }
     } else {
-        let slot = local_driver().add_display().map_err(|err| {
+        let slot = local_driver().add_display().inspect_err(|_| {
             invalidate_status_cache();
-            err
         })?;
         (slot, registry::allocate_serial(), false)
     };
