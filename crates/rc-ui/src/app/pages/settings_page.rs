@@ -134,7 +134,11 @@ pub(crate) fn format_vdd_status_caption(snap: &rc_vdd_win::types::VddStatusSnaps
         }
         rc_vdd_win::types::VddDriverState::PermissionDenied => {
             let reason = snap.detail.as_deref().unwrap_or("拒绝访问");
-            format!("检测到虚拟显示器驱动但当前权限不足（{reason}），建议开启上方「后台服务」后重新检测")
+            if reason.contains("升级或重启后台服务") {
+                format!("检测到虚拟显示器驱动但当前权限不足：{reason}")
+            } else {
+                format!("检测到虚拟显示器驱动但当前权限不足（{reason}），建议开启上方「后台服务」后重新检测")
+            }
         }
         rc_vdd_win::types::VddDriverState::BusyByOtherApp => {
             "检测到虚拟显示器驱动正被其他程序占用，请释放占用后点击「重新检测」".to_string()

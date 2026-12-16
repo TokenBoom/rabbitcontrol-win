@@ -99,12 +99,18 @@ fn main() {
         Some("--version") | Some("-V") => {
             println!("rc-daemon {}", env!("CARGO_PKG_VERSION"));
         }
-        other => {
-            let invoked = other.unwrap_or("<无参数>");
+        None => {
             println!(
-                "rc-daemon {}（未知/缺省子命令：{invoked}）\n用法：run / desktop-helper --session <id> / install / uninstall / start / stop / setup / teardown [--purge] / status / ping",
+                "rc-daemon {}（缺省子命令）\n用法：run / desktop-helper --session <id> / install / uninstall / start / stop / setup / teardown [--purge] / status / ping",
                 env!("CARGO_PKG_VERSION")
             );
+        }
+        Some(unknown) => {
+            eprintln!(
+                "rc-daemon {}（未知子命令：{unknown}）\n用法：run / desktop-helper --session <id> / install / uninstall / start / stop / setup / teardown [--purge] / status / ping",
+                env!("CARGO_PKG_VERSION")
+            );
+            std::process::exit(2);
         }
     }
 }

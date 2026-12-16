@@ -15,6 +15,7 @@ pub use types::{
 };
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rc_client_core::auth_client::StoredAuthSession;
 use serde_json::Value;
@@ -276,82 +277,172 @@ pub fn prepare_user_takeover() -> Result<(), DaemonAuthError> {
     Ok(())
 }
 
-/// 查询守护服务托管的虚拟显示器驱动状态；守护服务未运行时返回 `None`（供便携回退）。
-/// 守护服务虚拟显示器状态探测超时（毫秒；高于守护侧冷启动首次 IOCTL 探测）。
-const VDD_STATUS_TIMEOUT_MS: u32 = 1_500;
+/// 守护服务虚拟显示器状态探测超时（毫秒；高于守护侧冷启动 SetupAPI + 1000ms 版本 IOCTL 探测）。
+const VDD_STATUS_TIMEOUT_MS: u32 = 2_500;
 /// 守护服务虚拟显示器插拔操作超时（毫秒；高于驱动 3s ADD + 0.8s UPDATE + 排队耗时，杜绝超时遗留幽灵槽位）。
 const VDD_OP_TIMEOUT_MS: u32 = 8_000;
 /// 守护服务虚拟显示器驱动安装/卸载超时（毫秒；严格大于服务端 55s 总 deadline）。
 const VDD_DRIVER_SETUP_TIMEOUT_MS: u32 = 70_000;
 
-/// 查询守护服务侧托管的虚拟显示器驱动状态；仅当守护服务未运行时返回 `None`。
-pub fn vdd_status() -> Option<Result<DaemonVddStatus, String>> {
-    match call_typed::<DaemonVddStatus>(r#"{"op":"vdd-status"}"#, VDD_STATUS_TIMEOUT_MS) {
-        Ok(status) => Some(Ok(status)),
-        Err(DaemonAuthError::NotRunning) => None,
+static LEGACY_VDD_DAEMON_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// 查询守护服务 `vdd-status` 的结构化单次探测结果（无全局侧信道，消除跨 op 污染与 TOCTOU）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VddProbeOutcome {
+    /// 守护服务正常返回虚拟显示器状态快照。
+    Status(DaemonVddStatus),
+    /// 守护服务未运行（可便携回退本地直连）。
+    NotRunning,
+    /// 已运行的旧版守护服务尚不支持 `vdd-status` 协议（不含 `DaemonVddManager`，可安全回退本地直连并提示升级服务）。
+    LegacyUnsupported,
+    /// 新版守护服务运行中，但通信超时或异目录鉴权拒绝（严禁绕过单点仲裁回退本地）。
+    Error(String),
+}
+
+/// 严格按具体 `op` 判定错误是否属于旧版 `rc-daemon` 不认识该 `vdd-*` 请求变体。
+///
+/// 绝不匹配 `DaemonAuthError::Denied`（异目录鉴权拒绝）或 `DaemonAuthError::Network`（管道超时/繁忙），
+/// 严守 P1-4 单点仲裁不变量，防止绕过新版守护服务产生 Parsec VDD 双心跳冲突。
+pub(crate) fn is_unsupported_vdd_op_error(err: &DaemonAuthError, op: &str) -> bool {
+    let DaemonAuthError::Other(msg) = err else {
+        return false;
+    };
+    let needle = format!("unknown variant `{}`", op.to_ascii_lowercase());
+    msg.to_ascii_lowercase().contains(&needle)
+}
+
+fn warn_legacy_vdd_daemon_once(op: &str) {
+    if !LEGACY_VDD_DAEMON_WARNED.swap(true, Ordering::AcqRel) {
+        tracing::warn!(
+            "[daemon-ipc] 已安装的后台守护服务版本较旧，不支持 {op}，将安全回退本地驱动路径；请升级或重启后台服务以启用 SYSTEM 单点托管"
+        );
+    }
+}
+
+pub(crate) fn map_vdd_status_outcome(
+    res: Result<DaemonVddStatus, DaemonAuthError>,
+) -> VddProbeOutcome {
+    match res {
+        Ok(status) => VddProbeOutcome::Status(status),
+        Err(DaemonAuthError::NotRunning) => VddProbeOutcome::NotRunning,
+        Err(err) if is_unsupported_vdd_op_error(&err, "vdd-status") => {
+            warn_legacy_vdd_daemon_once("vdd-status");
+            VddProbeOutcome::LegacyUnsupported
+        }
         Err(err) => {
             tracing::debug!("[daemon-ipc] vdd-status 失败：{err}");
+            VddProbeOutcome::Error(err.to_string())
+        }
+    }
+}
+
+pub(crate) fn map_vdd_slot_op_result<T>(
+    op: &str,
+    res: Result<T, DaemonAuthError>,
+) -> Option<Result<T, String>> {
+    match res {
+        Ok(val) => Some(Ok(val)),
+        Err(DaemonAuthError::NotRunning) => None,
+        Err(err) if is_unsupported_vdd_op_error(&err, op) => {
+            warn_legacy_vdd_daemon_once(op);
+            None
+        }
+        Err(err) => {
+            tracing::debug!("[daemon-ipc] {op} 失败：{err}");
             Some(Err(err.to_string()))
         }
     }
 }
 
-/// 请求守护服务单点分配并插入一个虚拟显示器槽位；守护服务未运行时返回 `None`。
-pub fn vdd_plug_slot() -> Option<Result<DaemonVddSlot, String>> {
-    match call_typed::<DaemonVddSlot>(r#"{"op":"vdd-plug-slot"}"#, VDD_OP_TIMEOUT_MS) {
-        Ok(slot) => Some(Ok(slot)),
+pub(crate) fn map_vdd_driver_setup_result<T>(
+    op: &str,
+    res: Result<T, DaemonAuthError>,
+) -> Option<Result<T, String>> {
+    match res {
+        Ok(val) => Some(Ok(val)),
         Err(DaemonAuthError::NotRunning) => None,
-        Err(err) => Some(Err(err.to_string())),
+        Err(err) if is_unsupported_vdd_op_error(&err, op) => Some(Err(
+            "已安装的后台守护服务版本较旧，暂不支持通过服务自动安装/卸载虚拟显示器驱动；请升级或重启后台服务后再试"
+                .to_string(),
+        )),
+        Err(err) => {
+            tracing::debug!("[daemon-ipc] {op} 失败：{err}");
+            Some(Err(err.to_string()))
+        }
     }
 }
 
-/// 请求守护服务拔除归属本进程的指定虚拟显示器槽位；守护服务未运行时返回 `None`。
+/// 查询守护服务侧托管的虚拟显示器驱动状态（结构化返回值，精确区分未运行、旧版不支持与瞬态/鉴权错误）。
+pub fn vdd_status_outcome() -> VddProbeOutcome {
+    map_vdd_status_outcome(call_typed::<DaemonVddStatus>(
+        r#"{"op":"vdd-status"}"#,
+        VDD_STATUS_TIMEOUT_MS,
+    ))
+}
+
+/// 查询守护服务侧托管的虚拟显示器驱动状态；仅当守护服务未运行或旧版不支持 `vdd-status` 时返回 `None`。
+pub fn vdd_status() -> Option<Result<DaemonVddStatus, String>> {
+    match vdd_status_outcome() {
+        VddProbeOutcome::Status(status) => Some(Ok(status)),
+        VddProbeOutcome::NotRunning | VddProbeOutcome::LegacyUnsupported => None,
+        VddProbeOutcome::Error(err) => Some(Err(err)),
+    }
+}
+
+/// 请求守护服务单点分配并插入一个虚拟显示器槽位；守护服务未运行或旧版不支持 `vdd-plug-slot` 时返回 `None`。
+pub fn vdd_plug_slot() -> Option<Result<DaemonVddSlot, String>> {
+    map_vdd_slot_op_result(
+        "vdd-plug-slot",
+        call_typed::<DaemonVddSlot>(r#"{"op":"vdd-plug-slot"}"#, VDD_OP_TIMEOUT_MS),
+    )
+}
+
+/// 请求守护服务拔除归属本进程的指定虚拟显示器槽位；守护服务未运行或旧版不支持时返回 `None`。
 pub fn vdd_unplug_slot(slot: u32) -> Option<Result<(), String>> {
     let frame = serde_json::json!({
         "op": "vdd-unplug-slot",
         "slot": slot,
     })
     .to_string();
-    match call_typed::<Value>(&frame, VDD_OP_TIMEOUT_MS) {
-        Ok(_) => Some(Ok(())),
-        Err(DaemonAuthError::NotRunning) => None,
-        Err(err) => Some(Err(err.to_string())),
-    }
+    map_vdd_slot_op_result(
+        "vdd-unplug-slot",
+        call_typed::<Value>(&frame, VDD_OP_TIMEOUT_MS).map(|_| ()),
+    )
 }
 
-/// 请求守护服务批量拔除归属本进程的全部虚拟显示器槽位；守护服务未运行时返回 `None`。
+/// 请求守护服务批量拔除归属本进程的全部虚拟显示器槽位；守护服务未运行或旧版不支持时返回 `None`。
 pub fn vdd_unplug_all_owned() -> Option<Result<(), String>> {
-    match call_typed::<Value>(r#"{"op":"vdd-unplug-all-owned"}"#, VDD_OP_TIMEOUT_MS) {
-        Ok(_) => Some(Ok(())),
-        Err(DaemonAuthError::NotRunning) => None,
-        Err(err) => Some(Err(err.to_string())),
-    }
+    map_vdd_slot_op_result(
+        "vdd-unplug-all-owned",
+        call_typed::<Value>(r#"{"op":"vdd-unplug-all-owned"}"#, VDD_OP_TIMEOUT_MS).map(|_| ()),
+    )
 }
 
-/// 请求守护服务隔离拷贝、复核 SHA-256 与 Authenticode 签名并安装官方 Parsec VDD 驱动；守护服务未运行时返回 `None`。
+/// 请求守护服务隔离拷贝、复核 SHA-256 与 Authenticode 签名并安装官方 Parsec VDD 驱动；
+/// 仅当守护服务未运行时返回 `None` 走便携 UAC 路径；若运行中守护服务版本较旧不支持该指令则返回明确错误，
+/// 杜绝绕过在跑守护句柄或旧版 `rc-daemon.exe` 未知子命令假成功。
 pub fn vdd_install_driver(installer_path: &Path) -> Option<Result<DaemonVddOpResult, String>> {
     let frame = serde_json::json!({
         "op": "vdd-install-driver",
         "installer_path": installer_path.to_string_lossy(),
     })
     .to_string();
-    match call_typed::<DaemonVddOpResult>(&frame, VDD_DRIVER_SETUP_TIMEOUT_MS) {
-        Ok(res) => Some(Ok(res)),
-        Err(DaemonAuthError::NotRunning) => None,
-        Err(err) => Some(Err(err.to_string())),
-    }
+    map_vdd_driver_setup_result(
+        "vdd-install-driver",
+        call_typed::<DaemonVddOpResult>(&frame, VDD_DRIVER_SETUP_TIMEOUT_MS),
+    )
 }
 
-/// 请求守护服务清空全部虚拟屏槽位并彻底卸载 Parsec VDD 驱动；守护服务未运行时返回 `None`。
+/// 请求守护服务清空全部虚拟屏槽位并彻底卸载 Parsec VDD 驱动；
+/// 仅当守护服务未运行时返回 `None` 走便携 UAC 路径；旧版在跑守护服务不支持时显式报错拒绝回退。
 pub fn vdd_uninstall_driver() -> Option<Result<DaemonVddOpResult, String>> {
-    match call_typed::<DaemonVddOpResult>(
-        r#"{"op":"vdd-uninstall-driver"}"#,
-        VDD_DRIVER_SETUP_TIMEOUT_MS,
-    ) {
-        Ok(res) => Some(Ok(res)),
-        Err(DaemonAuthError::NotRunning) => None,
-        Err(err) => Some(Err(err.to_string())),
-    }
+    map_vdd_driver_setup_result(
+        "vdd-uninstall-driver",
+        call_typed::<DaemonVddOpResult>(
+            r#"{"op":"vdd-uninstall-driver"}"#,
+            VDD_DRIVER_SETUP_TIMEOUT_MS,
+        ),
+    )
 }
 
 fn simple_op(op: &str) -> Result<(), String> {

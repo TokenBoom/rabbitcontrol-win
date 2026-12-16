@@ -32,12 +32,36 @@ use crate::types::{
 
 /// 快速状态探测结果缓存 TTL（5 秒，防止控制面高频刷新形成 SetupAPI / 管道探测风暴）。
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
+/// 后台刷新负缓存（非 `Ready`）时的最小重探间隔（1 秒，兼顾装完驱动即点刷新立即可见与防连点风暴）。
+const NEGATIVE_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 守护服务单次虚拟显示器状态探测结果（显式区分未运行、旧版不支持与瞬态/鉴权异常，杜绝全局侧信道 TOCTOU）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonProbeResult {
+    /// 守护服务正常返回虚拟显示器状态快照。
+    Status(VddStatusSnapshot),
+    /// 守护服务未运行（允许便携回退本地直连）。
+    NotRunning,
+    /// 已运行的旧版守护服务不支持 `vdd-status` 协议（可安全回退本地直连并提示升级服务）。
+    LegacyUnsupported,
+    /// 守护服务在跑但单次通信异常或异目录鉴权拒绝（短缓存 1 秒防风暴，严禁绕过单点仲裁）。
+    Error(String),
+}
 
 /// 可选的守护服务单点代理接口（由 Stage 2 接入 `rc-daemon` 命名管道实现）。
 pub trait VddDaemonProxy: Send + Sync {
     /// 查询守护服务侧的虚拟显示器驱动状态；
     /// 仅当守护服务未运行时返回 `None` 以允许便携回退；守护服务在跑但单次通信异常时返回 `Some(Err(..))` 防误缓存本地错误。
     fn probe_status(&self) -> Option<Result<VddStatusSnapshot, String>>;
+
+    /// 查询守护服务侧的结构化虚拟显示器驱动状态（默认委托 [`Self::probe_status`]）。
+    fn probe_status_detailed(&self) -> DaemonProbeResult {
+        match self.probe_status() {
+            Some(Ok(snap)) => DaemonProbeResult::Status(snap),
+            Some(Err(err)) => DaemonProbeResult::Error(err),
+            None => DaemonProbeResult::NotRunning,
+        }
+    }
 
     /// 请守护服务单点分配并插入一块驱动虚拟屏，返回 `(driver_slot, serial)`；
     /// 返回 `None` 表示守护服务不可达，交由调用方决定是否回退本地直连。
@@ -50,11 +74,20 @@ pub trait VddDaemonProxy: Send + Sync {
     fn unplug_all_owned(&self) -> Option<Result<(), String>>;
 }
 
+#[derive(Clone)]
+pub(crate) struct CachedStatusEntry {
+    pub(crate) at: Instant,
+    pub(crate) ttl: Duration,
+    pub(crate) seq: u64,
+    pub(crate) snap: VddStatusSnapshot,
+}
+
 static DAEMON_PROXY: OnceLock<Arc<dyn VddDaemonProxy>> = OnceLock::new();
 static LOCAL_DRIVER: OnceLock<ParsecDriverClient> = OnceLock::new();
 static OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static STATUS_CACHE: OnceLock<Mutex<Option<(Instant, VddStatusSnapshot)>>> = OnceLock::new();
+static STATUS_CACHE: OnceLock<Mutex<Option<CachedStatusEntry>>> = OnceLock::new();
 static STATUS_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
+static STATUS_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn local_driver() -> &'static ParsecDriverClient {
     LOCAL_DRIVER.get_or_init(ParsecDriverClient::new)
@@ -64,7 +97,7 @@ fn op_lock() -> &'static Mutex<()> {
     OP_LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn status_cache_lock() -> &'static Mutex<Option<(Instant, VddStatusSnapshot)>> {
+fn status_cache_lock() -> &'static Mutex<Option<CachedStatusEntry>> {
     STATUS_CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -83,39 +116,80 @@ pub fn invalidate_status_cache() {
         .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// 实时探测当前虚拟显示器驱动与通道状态（优先走已注册的 `rc-daemon` 代理，未运行则探测本机）。
+/// 将单次代理探测结果归并为 `(状态快照, 缓存 TTL)`：
+/// - 正常探测与本地回退结果使用 5 秒常规 TTL；
+/// - `DaemonProbeResult::Error`（异目录鉴权拒绝 / 管道超时）使用 1 秒短 TTL，既不长时间锁死瞬态错误又彻底封死高频穿透风暴。
+pub(crate) fn resolve_daemon_probe_outcome<F>(
+    outcome: DaemonProbeResult,
+    active_count: usize,
+    probe_local: F,
+) -> (VddStatusSnapshot, Duration)
+where
+    F: FnOnce() -> VddStatusSnapshot,
+{
+    match outcome {
+        DaemonProbeResult::Status(mut daemon_snap) => {
+            daemon_snap.via_daemon = true;
+            (daemon_snap, STATUS_CACHE_TTL)
+        }
+        DaemonProbeResult::Error(err) => (
+            VddStatusSnapshot {
+                state: VddDriverState::Unavailable,
+                backend: "parsec-vdd".to_string(),
+                driver_version: None,
+                via_daemon: true,
+                driver_installed: false,
+                active_count,
+                detail: Some(format!("守护服务通信暂时异常：{err}")),
+            },
+            NEGATIVE_REFRESH_MIN_INTERVAL,
+        ),
+        DaemonProbeResult::NotRunning => (probe_local(), STATUS_CACHE_TTL),
+        DaemonProbeResult::LegacyUnsupported => {
+            let mut local = probe_local();
+            if local.state == VddDriverState::PermissionDenied {
+                local.detail = Some(
+                    "已安装的后台守护服务版本较旧，暂不支持虚拟屏单点托管，且当前进程权限不足；请升级或重启后台服务"
+                        .to_string(),
+                );
+            }
+            (local, STATUS_CACHE_TTL)
+        }
+    }
+}
+
+/// 判定新探测结果是否可按 `(start_gen, probe_seq)` 写入缓存，防止慢旧探测覆盖新快探测。
+pub(crate) fn should_store_probe_result(
+    current_gen: u64,
+    start_gen: u64,
+    probe_seq: u64,
+    existing_seq: Option<u64>,
+) -> bool {
+    current_gen == start_gen && existing_seq.is_none_or(|prev| probe_seq > prev)
+}
+
+/// 实时探测当前虚拟显示器驱动与通道状态（优先走已注册的 `rc-daemon` 代理，未运行或旧版不支持则探测本机）。
 pub fn probe_status() -> VddStatusSnapshot {
     let start_gen = STATUS_CACHE_GEN.load(Ordering::Acquire);
-    let (snap, cacheable) = if let Some(proxy) = DAEMON_PROXY.get() {
-        match proxy.probe_status() {
-            Some(Ok(mut daemon_snap)) => {
-                daemon_snap.via_daemon = true;
-                (daemon_snap, true)
-            }
-            Some(Err(err)) => (
-                VddStatusSnapshot {
-                    state: VddDriverState::Unavailable,
-                    backend: "parsec-vdd".to_string(),
-                    driver_version: None,
-                    via_daemon: true,
-                    driver_installed: false,
-                    active_count: registry::count(),
-                    detail: Some(format!("守护服务通信暂时异常：{err}")),
-                },
-                false,
-            ),
-            None => (probe_local_snapshot(), true),
-        }
-    } else {
-        (probe_local_snapshot(), true)
+    let probe_seq = STATUS_PROBE_SEQ.fetch_add(1, Ordering::AcqRel);
+    let outcome = match DAEMON_PROXY.get() {
+        Some(proxy) => proxy.probe_status_detailed(),
+        None => DaemonProbeResult::NotRunning,
     };
-    if cacheable {
-        let mut cache = status_cache_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if STATUS_CACHE_GEN.load(Ordering::Acquire) == start_gen {
-            *cache = Some((Instant::now(), snap.clone()));
-        }
+    let (snap, ttl) =
+        resolve_daemon_probe_outcome(outcome, registry::count(), probe_local_snapshot);
+    let mut cache = status_cache_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cur_gen = STATUS_CACHE_GEN.load(Ordering::Acquire);
+    let existing_seq = cache.as_ref().map(|e| e.seq);
+    if should_store_probe_result(cur_gen, start_gen, probe_seq, existing_seq) {
+        *cache = Some(CachedStatusEntry {
+            at: Instant::now(),
+            ttl,
+            seq: probe_seq,
+            snap: snap.clone(),
+        });
     }
     snap
 }
@@ -133,25 +207,58 @@ fn probe_local_snapshot() -> VddStatusSnapshot {
     }
 }
 
-/// 带 5 秒缓存的快速状态查询（适合 `supports_window_virtual_display` 等频繁调用点，零风暴）。
+/// 带缓存的快速状态查询（正常结果 5 秒 TTL，守护瞬态/拒绝错误 1 秒短 TTL，防风暴）。
 pub fn cached_status() -> VddStatusSnapshot {
     {
         let guard = status_cache_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((at, ref snap)) = *guard {
-            if at.elapsed() < STATUS_CACHE_TTL {
-                return snap.clone();
+        if let Some(ref entry) = *guard {
+            if entry.at.elapsed() < entry.ttl {
+                return entry.snap.clone();
             }
         }
     }
     probe_status()
 }
 
-/// 快速判断当前是否可创建虚拟显示器（带 5 秒缓存）。
+/// 判定后台刷新调用是否应穿透缓存重新探测（纯逻辑，零 I/O）：
+/// - 无缓存 → 重探；
+/// - 缓存为 `Ready` → 复用条目 TTL（5 秒）正缓存；
+/// - 缓存为非 `Ready`（含守护瞬态/鉴权错误 1 秒短缓存）→ 遵守 `min(entry_ttl, 1s)` 最小重探间隔防连点风暴，到期立即实探。
+pub(crate) fn should_reprobe_for_refresh(cached: Option<(Duration, Duration, bool)>) -> bool {
+    match cached {
+        None => true,
+        Some((elapsed, ttl, true)) => elapsed >= ttl,
+        Some((elapsed, ttl, false)) => elapsed >= ttl.min(NEGATIVE_REFRESH_MIN_INTERVAL),
+    }
+}
+
+/// 快速判断当前是否可创建虚拟显示器（带缓存）。
 #[must_use]
 pub fn is_available_fast() -> bool {
     cached_status().is_ready()
+}
+
+/// 供后台低频刷新路径（如 `WindowListAppsReq`）调用的驱动可用性刷新：
+/// `Ready` 态复用 5 秒缓存；非 `Ready` 态（含守护瞬态/鉴权拒绝短缓存）遵守 1 秒最小防风暴间隔穿透负缓存实探，
+/// 严禁持锁执行 I/O，确保在用户刚装好驱动点击「刷新列表」时及时恢复虚拟屏能力。
+#[must_use]
+pub fn refresh_available_fast() -> bool {
+    let cached_ready = {
+        let guard = status_cache_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let meta = guard
+            .as_ref()
+            .map(|e| (e.at.elapsed(), e.ttl, e.snap.is_ready()));
+        if should_reprobe_for_refresh(meta) {
+            None
+        } else {
+            guard.as_ref().map(|e| e.snap.is_ready())
+        }
+    };
+    cached_ready.unwrap_or_else(|| probe_status().is_ready())
 }
 
 /// 创建一块新的虚拟显示器，自动完成扩展排布、目标分辨率与 200% DPI 激活（含两级回退与失败原子拔屏）。
@@ -181,12 +288,18 @@ pub fn create_virtual_display(
                 return Err(err);
             }
             None => {
-                let slot = local_driver().add_display()?;
+                let slot = local_driver().add_display().map_err(|err| {
+                    invalidate_status_cache();
+                    err
+                })?;
                 (slot, registry::allocate_serial(), false)
             }
         }
     } else {
-        let slot = local_driver().add_display()?;
+        let slot = local_driver().add_display().map_err(|err| {
+            invalidate_status_cache();
+            err
+        })?;
         (slot, registry::allocate_serial(), false)
     };
 
@@ -383,3 +496,7 @@ pub fn resolve_injector_physical_bounds(
 pub fn needs_driver_install(snap: &VddStatusSnapshot) -> bool {
     snap.state == VddDriverState::NotInstalled
 }
+
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod tests;

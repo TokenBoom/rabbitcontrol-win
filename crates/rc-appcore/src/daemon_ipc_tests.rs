@@ -104,3 +104,84 @@ fn daemon_auth_error_handoff_and_stopping_use_network_transient_display() {
     assert_eq!(s, DaemonAuthError::Stopping);
     assert!(s.to_string().contains("网络暂不可达"));
 }
+
+#[test]
+fn unsupported_vdd_op_error_matches_only_exact_unknown_variant() {
+    let legacy_status = DaemonAuthError::Other(
+        "请求解析失败：unknown variant `vdd-status`, expected one of `ping`, `status`".to_string(),
+    );
+    assert!(is_unsupported_vdd_op_error(&legacy_status, "vdd-status"));
+    assert!(!is_unsupported_vdd_op_error(
+        &legacy_status,
+        "vdd-plug-slot"
+    ));
+
+    let legacy_install = DaemonAuthError::Other(
+        "请求解析失败：unknown variant `vdd-install-driver`, expected one of ...".to_string(),
+    );
+    assert!(is_unsupported_vdd_op_error(
+        &legacy_install,
+        "vdd-install-driver"
+    ));
+
+    // 异目录鉴权拒绝、管道超时、未运行与普通业务错误绝不可误判为旧版 daemon 回退。
+    let denied = DaemonAuthError::Denied("仅限同目录受控进程访问守护认证接口".to_string());
+    assert!(!is_unsupported_vdd_op_error(&denied, "vdd-status"));
+    let timeout = DaemonAuthError::Network("守护服务读取超时".to_string());
+    assert!(!is_unsupported_vdd_op_error(&timeout, "vdd-status"));
+    assert!(!is_unsupported_vdd_op_error(
+        &DaemonAuthError::NotRunning,
+        "vdd-status"
+    ));
+    let generic = DaemonAuthError::Other("未知驱动错误".to_string());
+    assert!(!is_unsupported_vdd_op_error(&generic, "vdd-status"));
+}
+
+#[test]
+fn map_vdd_helpers_preserve_single_point_arbitration_and_block_legacy_setup_fallback() {
+    let legacy_status = DaemonAuthError::Other(
+        "请求解析失败：unknown variant `vdd-status`, expected one of `ping`".to_string(),
+    );
+    assert_eq!(
+        map_vdd_status_outcome(Err(legacy_status)),
+        VddProbeOutcome::LegacyUnsupported
+    );
+    assert_eq!(
+        map_vdd_status_outcome(Err(DaemonAuthError::NotRunning)),
+        VddProbeOutcome::NotRunning
+    );
+
+    let legacy_plug = DaemonAuthError::Other(
+        "请求解析失败：unknown variant `vdd-plug-slot`, expected one of `ping`".to_string(),
+    );
+    assert!(map_vdd_slot_op_result::<()>("vdd-plug-slot", Err(legacy_plug)).is_none());
+
+    // v0.2.30 守护进程不支持 vdd-install-driver / vdd-uninstall-driver 时严禁回退 None，必须显式报错。
+    let legacy_install = DaemonAuthError::Other(
+        "请求解析失败：unknown variant `vdd-install-driver`, expected one of `vdd-status`"
+            .to_string(),
+    );
+    let install_res = map_vdd_driver_setup_result::<()>("vdd-install-driver", Err(legacy_install));
+    assert!(matches!(install_res, Some(Err(ref msg)) if msg.contains("升级或重启后台服务")));
+    assert!(map_vdd_driver_setup_result::<()>(
+        "vdd-uninstall-driver",
+        Err(DaemonAuthError::NotRunning)
+    )
+    .is_none());
+
+    // Denied 与 Network 严禁回退本地（返回 Error / Some(Err(..))）。
+    let denied = DaemonAuthError::Denied("异目录拒绝".to_string());
+    assert!(matches!(
+        map_vdd_slot_op_result::<()>("vdd-plug-slot", Err(denied.clone())),
+        Some(Err(_))
+    ));
+    assert!(matches!(
+        map_vdd_status_outcome(Err(denied)),
+        VddProbeOutcome::Error(_)
+    ));
+    let timeout = DaemonAuthError::Network("超时".to_string());
+    assert!(matches!(
+        map_vdd_status_outcome(Err(timeout)),
+        VddProbeOutcome::Error(_)
+    ));
+}

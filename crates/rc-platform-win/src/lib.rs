@@ -995,30 +995,51 @@ impl InputInjector for VirtualDisplayScaleInjector {
 /// 桥接 `rc-vdd-win` 至 Session 0 `rc-daemon` 命名管道单点仲裁代理（P1-4）。
 struct DaemonVddProxyBridge;
 
+impl DaemonVddProxyBridge {
+    fn map_daemon_status(
+        status: rc_appcore::daemon_ipc::DaemonVddStatus,
+    ) -> rc_vdd_win::types::VddStatusSnapshot {
+        let state = match status.state.as_str() {
+            "ready" => rc_vdd_win::types::VddDriverState::Ready,
+            "not_installed" => rc_vdd_win::types::VddDriverState::NotInstalled,
+            "permission_denied" => rc_vdd_win::types::VddDriverState::PermissionDenied,
+            "busy_by_other_app" => rc_vdd_win::types::VddDriverState::BusyByOtherApp,
+            _ => rc_vdd_win::types::VddDriverState::Unavailable,
+        };
+        rc_vdd_win::types::VddStatusSnapshot {
+            state,
+            backend: status.backend,
+            driver_version: status.driver_version,
+            via_daemon: true,
+            driver_installed: status.driver_installed,
+            active_count: status.active_count,
+            detail: status.detail,
+        }
+    }
+}
+
 impl rc_vdd_win::VddDaemonProxy for DaemonVddProxyBridge {
     fn probe_status(
         &self,
     ) -> Option<std::result::Result<rc_vdd_win::types::VddStatusSnapshot, String>> {
-        rc_appcore::daemon_ipc::vdd_status().map(|res| {
-            res.map(|status| {
-                let state = match status.state.as_str() {
-                    "ready" => rc_vdd_win::types::VddDriverState::Ready,
-                    "not_installed" => rc_vdd_win::types::VddDriverState::NotInstalled,
-                    "permission_denied" => rc_vdd_win::types::VddDriverState::PermissionDenied,
-                    "busy_by_other_app" => rc_vdd_win::types::VddDriverState::BusyByOtherApp,
-                    _ => rc_vdd_win::types::VddDriverState::Unavailable,
-                };
-                rc_vdd_win::types::VddStatusSnapshot {
-                    state,
-                    backend: status.backend,
-                    driver_version: status.driver_version,
-                    via_daemon: true,
-                    driver_installed: status.driver_installed,
-                    active_count: status.active_count,
-                    detail: status.detail,
-                }
-            })
-        })
+        rc_appcore::daemon_ipc::vdd_status().map(|res| res.map(Self::map_daemon_status))
+    }
+
+    fn probe_status_detailed(&self) -> rc_vdd_win::DaemonProbeResult {
+        match rc_appcore::daemon_ipc::vdd_status_outcome() {
+            rc_appcore::daemon_ipc::VddProbeOutcome::Status(status) => {
+                rc_vdd_win::DaemonProbeResult::Status(Self::map_daemon_status(status))
+            }
+            rc_appcore::daemon_ipc::VddProbeOutcome::NotRunning => {
+                rc_vdd_win::DaemonProbeResult::NotRunning
+            }
+            rc_appcore::daemon_ipc::VddProbeOutcome::LegacyUnsupported => {
+                rc_vdd_win::DaemonProbeResult::LegacyUnsupported
+            }
+            rc_appcore::daemon_ipc::VddProbeOutcome::Error(err) => {
+                rc_vdd_win::DaemonProbeResult::Error(err)
+            }
+        }
     }
 
     fn plug_slot(&self) -> Option<std::result::Result<(u32, u32), String>> {
