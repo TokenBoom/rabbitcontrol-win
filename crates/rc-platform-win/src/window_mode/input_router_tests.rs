@@ -1,9 +1,9 @@
 use rc_input::{InputEvent, MouseButton};
 
-use super::{
+use super::super::cursor_restore::{
     clamp_window_bounds_to_virtual_display, cursor_distance_exceeds, is_point_in_any_rect,
-    WindowHeldRouterState, WindowReleasePlan, WindowTargetTracker,
 };
+use super::{WindowHeldRouterState, WindowReleasePlan, WindowTargetTracker};
 
 #[test]
 fn target_tracker_resets_only_on_real_window_switch_and_tracks_close() {
@@ -125,4 +125,49 @@ fn cursor_takeover_and_rect_checks_match_thresholds() {
     assert!(is_point_in_any_rect((3840, 0), &rects));
     assert!(!is_point_in_any_rect((3839, 100), &rects));
     assert!(!is_point_in_any_rect((7680, 100), &rects));
+}
+
+#[test]
+fn held_router_state_reports_global_button_and_key_presence_for_suppression_guard() {
+    let mut st = WindowHeldRouterState::default();
+    assert!(!st.is_button_held_anywhere(MouseButton::Left));
+    assert!(!st.is_key_held_anywhere(0x001E));
+
+    st.observe(
+        10,
+        &InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        },
+    );
+    st.observe(
+        20,
+        &InputEvent::Key {
+            scancode: 0x001E,
+            pressed: true,
+            modifiers: 0,
+        },
+    );
+    assert!(st.is_button_held_anywhere(MouseButton::Left));
+    assert!(!st.is_button_held_anywhere(MouseButton::Right));
+    assert!(st.is_key_held_anywhere(0x001E));
+    assert!(!st.is_key_held_anywhere(0x001F));
+
+    st.observe(
+        10,
+        &InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: false,
+        },
+    );
+    st.observe(
+        20,
+        &InputEvent::Key {
+            scancode: 0x001E,
+            pressed: false,
+            modifiers: 0,
+        },
+    );
+    assert!(!st.is_button_held_anywhere(MouseButton::Left));
+    assert!(!st.is_key_held_anywhere(0x001E));
 }

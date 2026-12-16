@@ -3,6 +3,8 @@
 #![allow(unsafe_code)] // Win32 窗口控制、ShellExecuteW 与 DROPFILES 投递 FFI 边界
 
 mod catalog;
+mod cursor_restore;
+mod focus_guard;
 mod input_router;
 mod topology;
 pub(crate) mod window_ops;
@@ -12,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rc_client_core::display_ctrl::{
-    RemoteAppIcon, RemoteAppInfo, WindowDisplaySchemeMode, WindowTopologyItem,
+    RemoteAppIcon, RemoteAppInfo, WindowDisplaySchemeMode, WindowKind, WindowTopologyItem,
 };
 use rc_client_core::window_platform::{
     WindowPlatformHooks, WindowSilentInputRouter, WindowTopologyMonitor,
@@ -22,12 +24,29 @@ use windows::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, POINT, WPARA
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
 use windows::Win32::UI::Shell::{ShellExecuteW, DROPFILES};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsWindow, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
-    WM_CLOSE, WM_DROPFILES,
+    IsWindow, PostMessageW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_CLOSE, WM_DROPFILES,
 };
 
 use input_router::{hwnd_from_id, WinWindowInputRouter};
 use topology::{collect_app_windows, WinTopologyMonitor};
+
+/// 按「次级窗口轻量抬升、最靠前主窗最后完整抬升」次序聚焦一批应用窗口（仅在物理屏模式调用）。
+fn focus_physical_app_windows(windows: &[WindowTopologyItem]) {
+    if windows.is_empty() {
+        return;
+    }
+    let mut ordered: Vec<&WindowTopologyItem> = windows.iter().collect();
+    // 主窗排在后面以便最后聚焦落于顶层；同类窗口按 z_order 逆序（原最靠前者排最后）。
+    ordered.sort_by(|a, b| {
+        let a_main = u8::from(a.kind == WindowKind::Main);
+        let b_main = u8::from(b.kind == WindowKind::Main);
+        a_main.cmp(&b_main).then_with(|| b.z_order.cmp(&a.z_order))
+    });
+    let last_idx = ordered.len().saturating_sub(1);
+    for (idx, item) in ordered.into_iter().enumerate() {
+        focus_guard::focus_window_reliable(item.window_id, idx == last_idx);
+    }
+}
 
 /// Windows 单应用窗口模式平台钩子实现。
 pub(crate) struct WinWindowPlatformHooks;
@@ -71,6 +90,14 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
         )
     }
 
+    fn refresh_window_virtual_display_support(&self) -> Option<bool> {
+        Some(
+            !rc_win32core::is_prelogin_mode()
+                && !rc_win32core::screen_is_locked()
+                && rc_vdd_win::refresh_available_fast(),
+        )
+    }
+
     fn list_apps(&self) -> Result<Vec<RemoteAppInfo>, String> {
         catalog::list_apps()
     }
@@ -82,20 +109,26 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
     fn open_or_launch_app(
         &self,
         app_id: &str,
-        _display_scheme: WindowDisplaySchemeMode,
+        display_scheme: WindowDisplaySchemeMode,
     ) -> Result<Vec<WindowTopologyItem>, String> {
         let key = app_id.to_lowercase();
         let existing = collect_app_windows(std::slice::from_ref(&key));
         if !existing.is_empty() {
-            for item in &existing {
-                let _ = self.focus_window(item.window_id);
+            // 虚拟屏隔离模式下严禁在物理屏提前抢焦点闪窗，待 core 随后将其静默迁入虚拟屏。
+            if display_scheme == WindowDisplaySchemeMode::PhysicalScreen {
+                focus_physical_app_windows(&existing);
             }
             return Ok(existing);
         }
 
         let wide: Vec<u16> = app_id.encode_utf16().chain(std::iter::once(0)).collect();
+        let show_cmd = if display_scheme == WindowDisplaySchemeMode::VirtualDisplay {
+            SW_SHOWNOACTIVATE
+        } else {
+            SW_SHOWNORMAL
+        };
         let hinst =
-            unsafe { ShellExecuteW(None, None, PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL) };
+            unsafe { ShellExecuteW(None, None, PCWSTR(wide.as_ptr()), None, None, show_cmd) };
         if (hinst.0 as isize) <= 32 {
             return Err(format!("启动应用失败（ShellExecuteW 返回 {:?}）", hinst.0));
         }
@@ -104,6 +137,9 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
         while Instant::now() < deadline {
             let launched = collect_app_windows(std::slice::from_ref(&key));
             if !launched.is_empty() {
+                if display_scheme == WindowDisplaySchemeMode::PhysicalScreen {
+                    focus_physical_app_windows(&launched);
+                }
                 return Ok(launched);
             }
             std::thread::sleep(Duration::from_millis(120));
@@ -135,14 +171,7 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
     }
 
     fn focus_window(&self, window_id: u32) -> Result<(), String> {
-        let hwnd = hwnd_from_id(window_id);
-        if window_id == 0 || !unsafe { IsWindow(hwnd) }.as_bool() {
-            return Ok(());
-        }
-        if unsafe { IsIconic(hwnd) }.as_bool() {
-            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
-        }
-        let _ = unsafe { SetForegroundWindow(hwnd) };
+        focus_guard::focus_window_reliable(window_id, true);
         Ok(())
     }
 

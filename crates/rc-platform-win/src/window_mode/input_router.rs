@@ -3,43 +3,48 @@
 #![allow(unsafe_code)] // IsWindow / GetWindowRect / SetForegroundWindow FFI 边界
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use rc_client_core::window_platform::WindowSilentInputRouter;
 use rc_input::{InputEvent, InputInjector, MouseButton};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowRect, IsWindow, SetCursorPos, SetForegroundWindow,
+    GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, ShowWindowAsync, SW_RESTORE,
 };
 
-const CURSOR_RESTORE_DELAY_CLICK_MOVE: Duration = Duration::from_millis(180);
-const CURSOR_RESTORE_DELAY_WHEEL: Duration = Duration::from_millis(20);
-const CURSOR_RESTORE_DELAY_DRAG_HOLD: Duration = Duration::from_millis(3_000);
-const CURSOR_RESTORE_DELAY_DRAG_RELEASE: Duration = Duration::from_millis(120);
-const PHYSICAL_TAKEOVER_DISTANCE_PX: i32 = 8;
-const VIRTUAL_DISPLAY_EDGE_INSET_PX: i32 = 2;
+use super::cursor_restore::{
+    clamp_window_bounds_to_virtual_display, current_os_cursor_pos, cursor_distance_exceeds,
+    is_point_in_any_rect, managed_vd_rects, CursorRestoreWorker, CURSOR_RESTORE_DELAY_CLICK_MOVE,
+    CURSOR_RESTORE_DELAY_DRAG_HOLD, CURSOR_RESTORE_DELAY_DRAG_RELEASE, CURSOR_RESTORE_DELAY_WHEEL,
+};
+use super::focus_guard::{
+    clamp_norm_for_window, effective_window_bridge_bounds, is_foreground_owned_by_target,
+    is_window_topmost, probe_point_occlusion, raise_window_tier1, raise_window_tier2,
+    raise_window_tier3_transient_topmost, window_norm_to_physical, FocusLiftTracker,
+    PointOcclusion, WindowOcclusionInputState, ICONIC_RESTORE_SOURCE, KEY_FOCUS_RETRY_DELAYS_MS,
+    MOUSE_RAISE_RETRY_DELAYS_MS, UNKNOWN_COOLDOWN_SOURCE,
+};
 
 pub(crate) fn hwnd_from_id(window_id: u32) -> HWND {
     HWND(window_id as usize as *mut core::ffi::c_void)
 }
 
-fn is_lock_key_scancode(scancode: u16) -> bool {
+pub(super) fn is_lock_key_scancode(scancode: u16) -> bool {
     matches!(
         scancode,
         rc_input::KEY_SCANCODE_CAPS_LOCK | 0x0045 | 0xE045 | 0x0046
     )
 }
 
-fn is_modifier_scancode(scancode: u16) -> bool {
+pub(super) fn is_modifier_scancode(scancode: u16) -> bool {
     matches!(
         scancode,
         0x002A | 0x0036 | 0x001D | 0xE01D | 0x0038 | 0xE038 | 0xE05B | 0xE05C
     )
 }
 
-fn button_mask(button: MouseButton) -> u8 {
+pub(super) fn button_mask(button: MouseButton) -> u8 {
     match button {
         MouseButton::Left => 1 << 0,
         MouseButton::Right => 1 << 1,
@@ -183,9 +188,26 @@ impl WindowHeldRouterState {
         }
     }
 
-    /// 是否存在任一窗口正按住鼠标按钮（用于虚拟屏拖拽期延长光标归还延迟）。
+    /// 是否存在任一窗口正按住鼠标按钮（用于虚拟屏拖拽期延长光标归还延迟与物理屏拖拽保护）。
     pub(crate) fn has_any_mouse_button_held(&self) -> bool {
         self.held_by_window.values().any(|entry| entry.buttons != 0)
+    }
+
+    /// 检查指定鼠标按键当前是否在任意窗口中处于已按下态（卡键铁律：已按下则绝不记入抑制表）。
+    pub(crate) fn is_button_held_anywhere(&self, button: MouseButton) -> bool {
+        let bit = button_mask(button);
+        self.held_by_window
+            .values()
+            .any(|entry| (entry.buttons & bit) != 0)
+    }
+
+    /// 检查指定扫描码当前是否在任意窗口中处于已按下态（卡键铁律：Auto-Repeat 被拦绝不吞掉松键）。
+    pub(crate) fn is_key_held_anywhere(&self, scancode: u16) -> bool {
+        scancode != 0
+            && self
+                .held_by_window
+                .values()
+                .any(|entry| entry.keys.contains(&scancode))
     }
 
     /// 清空全部窗口账本（对应 `release_all_held_inputs(None)`）。
@@ -288,253 +310,13 @@ impl WindowTargetTracker {
     }
 }
 
-/// 将窗口注入矩形钳制在隔离虚拟显示器安全内缩边界内（四周内缩 2px 防指针溢回物理屏）。
-pub(crate) fn clamp_window_bounds_to_virtual_display(
-    win: (i32, i32, u32, u32),
-    vd: (i32, i32, u32, u32),
-) -> (f64, f64, u32, u32) {
-    let vd_l = vd.0.saturating_add(VIRTUAL_DISPLAY_EDGE_INSET_PX);
-    let vd_t = vd.1.saturating_add(VIRTUAL_DISPLAY_EDGE_INSET_PX);
-    let vd_r =
-        vd.0.saturating_add(vd.2 as i32)
-            .saturating_sub(VIRTUAL_DISPLAY_EDGE_INSET_PX);
-    let vd_b =
-        vd.1.saturating_add(vd.3 as i32)
-            .saturating_sub(VIRTUAL_DISPLAY_EDGE_INSET_PX);
-    if vd_r <= vd_l || vd_b <= vd_t {
-        return (win.0 as f64, win.1 as f64, win.2.max(1), win.3.max(1));
-    }
-    let w_l = win.0;
-    let w_t = win.1;
-    let w_r = win.0.saturating_add(win.2 as i32);
-    let w_b = win.1.saturating_add(win.3 as i32);
-    let cl = w_l.max(vd_l);
-    let ct = w_t.max(vd_t);
-    let cr = w_r.min(vd_r);
-    let cb = w_b.min(vd_b);
-    if cr > cl && cb > ct {
-        (cl as f64, ct as f64, (cr - cl) as u32, (cb - ct) as u32)
-    } else {
-        (win.0 as f64, win.1 as f64, win.2.max(1), win.3.max(1))
-    }
-}
-
-pub(crate) fn is_point_in_any_rect(pt: (i32, i32), rects: &[(i32, i32, i32, i32)]) -> bool {
-    rects
-        .iter()
-        .any(|&(l, t, r, b)| pt.0 >= l && pt.0 < r && pt.1 >= t && pt.1 < b)
-}
-
-pub(crate) fn cursor_distance_exceeds(a: (i32, i32), b: (i32, i32), threshold: i32) -> bool {
-    let dx = (a.0 - b.0).abs();
-    let dy = (a.1 - b.1).abs();
-    dx > threshold || dy > threshold
-}
-
-fn managed_vd_rects() -> Vec<(i32, i32, i32, i32)> {
-    rc_vdd_win::list_managed_displays()
-        .into_iter()
-        .map(|d| {
-            let l = d.origin_x.round() as i32;
-            let t = d.origin_y.round() as i32;
-            (
-                l,
-                t,
-                l.saturating_add(d.physical_width as i32),
-                t.saturating_add(d.physical_height as i32),
-            )
-        })
-        .collect()
-}
-
-fn current_os_cursor_pos() -> Option<(i32, i32)> {
-    let mut pt = POINT::default();
-    unsafe { GetCursorPos(&mut pt) }.ok()?;
-    Some((pt.x, pt.y))
-}
-
-#[derive(Default)]
-struct CursorRestoreState {
-    saved_physical_pos: Option<(i32, i32)>,
-    last_injected_pos: Option<(i32, i32)>,
-    generation: u64,
-    deadline: Option<Instant>,
-    stop: bool,
-}
-
-/// 异步防阻塞光标归还线程（对齐 macOS 静默输入路由）：
-/// - 全部 `GetCursorPos` / `SetCursorPos` 均在锁外执行；
-/// - 单调 `generation` 防止高频注入与定时归还之间的 TOCTOU/ABA；
-/// - 物理屏移动超过 `8px` 自动识别本地用户接管，绝不抢回鼠标。
-struct CursorRestoreWorker {
-    shared: Arc<(Mutex<CursorRestoreState>, Condvar)>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl CursorRestoreWorker {
-    fn new() -> Self {
-        Self {
-            shared: Arc::new((Mutex::new(CursorRestoreState::default()), Condvar::new())),
-            thread: None,
-        }
-    }
-
-    fn ensure_started(&mut self) {
-        if self.thread.is_some() {
-            return;
-        }
-        let shared = Arc::clone(&self.shared);
-        self.thread = thread::Builder::new()
-            .name("rc-win-cursor-restore".to_string())
-            .spawn(move || cursor_restore_loop(shared))
-            .ok();
-    }
-
-    fn note_pre_inject_cursor(&self, cur_pt: (i32, i32), on_virtual_display: bool) {
-        let (lock, _) = &*self.shared;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.generation = st.generation.wrapping_add(1);
-        st.deadline = None;
-        if !on_virtual_display {
-            st.saved_physical_pos = Some(cur_pt);
-        }
-    }
-
-    fn schedule_after_inject(&mut self, expected_target_pt: Option<(i32, i32)>, delay: Duration) {
-        self.ensure_started();
-        let (lock, cvar) = &*self.shared;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if st.saved_physical_pos.is_none() {
-            return;
-        }
-        st.generation = st.generation.wrapping_add(1);
-        if let Some(pt) = expected_target_pt {
-            st.last_injected_pos = Some(pt);
-        }
-        st.deadline = Some(Instant::now() + delay);
-        cvar.notify_one();
-    }
-
-    fn restore_immediately(&self, force_on_vd_teardown: bool) {
-        let (saved, last_inj) = {
-            let (lock, _) = &*self.shared;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.generation = st.generation.wrapping_add(1);
-            st.deadline = None;
-            (st.saved_physical_pos.take(), st.last_injected_pos.take())
-        };
-        let Some((sx, sy)) = saved else {
-            return;
-        };
-        if force_on_vd_teardown {
-            // 虚拟屏拔除瞬间 OS 会把指针挤回物理屏边缘且托管表已清空，此时直接安全归还已保存的物理屏原位。
-            let _ = unsafe { SetCursorPos(sx, sy) };
-            return;
-        }
-        let Some(cur) = current_os_cursor_pos() else {
-            return;
-        };
-        let vds = managed_vd_rects();
-        let on_vd = is_point_in_any_rect(cur, &vds);
-        if on_vd
-            || last_inj.is_some_and(|inj| {
-                !cursor_distance_exceeds(cur, inj, PHYSICAL_TAKEOVER_DISTANCE_PX)
-            })
-        {
-            let _ = unsafe { SetCursorPos(sx, sy) };
-        }
-    }
-}
-
-impl Drop for CursorRestoreWorker {
-    fn drop(&mut self) {
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.stop = true;
-            st.deadline = None;
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn cursor_restore_loop(shared: Arc<(Mutex<CursorRestoreState>, Condvar)>) {
-    let (lock, cvar) = &*shared;
-    loop {
-        let (target_gen, saved_opt, last_inj_opt) = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if st.stop {
-                    return;
-                }
-                match st.deadline {
-                    None => {
-                        st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
-                    }
-                    Some(dl) => {
-                        let now = Instant::now();
-                        if now < dl {
-                            let (next_st, _) = cvar
-                                .wait_timeout(st, dl - now)
-                                .unwrap_or_else(|e| e.into_inner());
-                            st = next_st;
-                        } else {
-                            st.deadline = None;
-                            break (st.generation, st.saved_physical_pos, st.last_injected_pos);
-                        }
-                    }
-                }
-            }
-        };
-
-        let Some((sx, sy)) = saved_opt else {
-            continue;
-        };
-        let Some(cur) = current_os_cursor_pos() else {
-            continue;
-        };
-        let vds = managed_vd_rects();
-        let on_vd = is_point_in_any_rect(cur, &vds);
-
-        // 指针不在虚拟屏上：若从未将指针移至虚拟屏（如纯滚轮事件）或本地用户已在物理屏移动超过 8px，
-        // 绝不将用户物理屏鼠标拉回旧坐标。
-        if !on_vd
-            && last_inj_opt
-                .is_none_or(|inj| cursor_distance_exceeds(cur, inj, PHYSICAL_TAKEOVER_DISTANCE_PX))
-        {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if st.generation == target_gen {
-                st.saved_physical_pos = None;
-                st.last_injected_pos = None;
-            }
-            continue;
-        }
-
-        // 复检 generation 消除 TOCTOU/ABA 竞态，确认期间无新远端输入再离锁归还
-        let should_restore = {
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if st.stop || st.generation != target_gen {
-                false
-            } else {
-                st.saved_physical_pos = None;
-                st.last_injected_pos = None;
-                true
-            }
-        };
-        if should_restore {
-            let _ = unsafe { SetCursorPos(sx, sy) };
-        }
-    }
-}
-
 /// 面向单应用窗口的静默输入路由器。
 pub(crate) struct WinWindowInputRouter {
     bridge: rc_input_win::InputBridge,
     target_tracker: WindowTargetTracker,
     held: WindowHeldRouterState,
+    occlusion: WindowOcclusionInputState,
+    lift_tracker: FocusLiftTracker,
     virtual_display_id: Option<u32>,
     cursor_restore: CursorRestoreWorker,
 }
@@ -546,6 +328,8 @@ impl WinWindowInputRouter {
             bridge,
             target_tracker: WindowTargetTracker::default(),
             held: WindowHeldRouterState::default(),
+            occlusion: WindowOcclusionInputState::default(),
+            lift_tracker: FocusLiftTracker::default(),
             virtual_display_id: None,
             cursor_restore: CursorRestoreWorker::new(),
         })
@@ -582,40 +366,15 @@ impl WinWindowInputRouter {
             }
         }
     }
-}
 
-impl WindowSilentInputRouter for WinWindowInputRouter {
-    fn inject_window_input(&mut self, window_id: u32, event: InputEvent) -> Result<(), String> {
-        let hwnd = hwnd_from_id(window_id);
-        if window_id == 0 || !unsafe { IsWindow(hwnd) }.as_bool() {
-            // 关窗竞态契约：目标窗口已关闭时绝不返回 Err 误断会话；
-            // 但对仍由本窗口持有的 KeyUp / MouseButton Up 必须放行到全局注入器，杜绝 Alt+F4/Ctrl+W 卡键。
-            if self.held.take_closed_window_release(window_id, &event) {
-                let _ = self.bridge.inject(&[event]);
-            }
-            if self.target_tracker.clear_if_matches(window_id) {
-                self.bridge.reset_wheel_axis();
-            }
-            return Ok(());
-        }
+    fn compute_window_bounds(&self, hwnd: HWND) -> Option<(f64, f64, u32, u32)> {
         let mut rect = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
-            if self.held.take_closed_window_release(window_id, &event) {
-                let _ = self.bridge.inject(&[event]);
-            }
-            if !unsafe { IsWindow(hwnd) }.as_bool()
-                && self.target_tracker.clear_if_matches(window_id)
-            {
-                self.bridge.reset_wheel_axis();
-            }
-            return Ok(());
-        }
-        if self.target_tracker.switch_to(window_id) {
-            self.bridge.reset_wheel_axis();
+            return None;
         }
         let w = (rect.right - rect.left).max(1) as u32;
         let h = (rect.bottom - rect.top).max(1) as u32;
-        let (bx, by, bw, bh) = if let Some(vd_id) = self.virtual_display_id {
+        let bounds = if let Some(vd_id) = self.virtual_display_id {
             if let Some(rec) = rc_vdd_win::registry::get_by_display_id(vd_id) {
                 clamp_window_bounds_to_virtual_display(
                     (rect.left, rect.top, w, h),
@@ -632,9 +391,554 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
         } else {
             (rect.left as f64, rect.top as f64, w, h)
         };
-        self.bridge.set_screen_bounds(bx, by, bw, bh);
+        Some(bounds)
+    }
 
-        let track_cursor = self.virtual_display_id.is_some() && Self::is_mouse_event(&event);
+    fn resolve_target_point(
+        &self,
+        window_id: u32,
+        bx: f64,
+        by: f64,
+        bw: u32,
+        bh: u32,
+    ) -> (i32, i32, Option<(u16, u16)>) {
+        if let Some((nx, ny)) = self.occlusion.last_norm_pos(window_id) {
+            let (px, py) = window_norm_to_physical(bx, by, bw, bh, nx, ny);
+            return (px, py, Some(clamp_norm_for_window(nx, ny, bw, bh)));
+        }
+        let l = bx.round() as i32;
+        let t = by.round() as i32;
+        let r = l.saturating_add(bw as i32);
+        let b = t.saturating_add(bh as i32);
+        if let Some((cx, cy)) = current_os_cursor_pos() {
+            if cx >= l && cx < r && cy >= t && cy < b {
+                return (cx, cy, None);
+            }
+        }
+        let (cnx, cny) = clamp_norm_for_window(32768, 32768, bw, bh);
+        let (px, py) = window_norm_to_physical(bx, by, bw, bh, cnx, cny);
+        (px, py, Some((cnx, cny)))
+    }
+
+    fn needs_prefix_mouse_move(&self, px: i32, py: i32, bounds_or_raised: bool) -> bool {
+        if self.virtual_display_id.is_some() || bounds_or_raised {
+            return true;
+        }
+        current_os_cursor_pos().is_none_or(|cur| cursor_distance_exceeds(cur, (px, py), 1))
+    }
+
+    /// 点击前执行最小化恢复、遮挡检测、三层分级抬窗与有界复核；
+    /// 返回 `Some((px, py, norm_opt, bounds_or_raised))` 表示允许放行注入，`None` 表示拦截。
+    fn ensure_point_uncovered_for_click(
+        &mut self,
+        window_id: u32,
+        hwnd: HWND,
+        bounds: &mut (f64, f64, u32, u32),
+    ) -> Option<(i32, i32, Option<(u16, u16)>, bool)> {
+        let mut raised_or_restored = false;
+        let was_iconic = unsafe { IsIconic(hwnd) }.as_bool();
+        if was_iconic {
+            if self
+                .occlusion
+                .is_mouse_in_cooldown(window_id, ICONIC_RESTORE_SOURCE, Instant::now())
+            {
+                return None;
+            }
+            let _ = unsafe { ShowWindowAsync(hwnd, SW_RESTORE) };
+            raised_or_restored = true;
+        }
+
+        let (mut px, mut py, mut norm_opt) =
+            self.resolve_target_point(window_id, bounds.0, bounds.1, bounds.2, bounds.3);
+        let initial = if was_iconic {
+            PointOcclusion::OffScreen
+        } else {
+            probe_point_occlusion(px, py, hwnd)
+        };
+
+        match initial {
+            PointOcclusion::TargetWindow => {
+                self.occlusion.clear_mouse_cooldown(window_id);
+                if unsafe { GetForegroundWindow() } != hwnd {
+                    raise_window_tier1(hwnd);
+                }
+                Some((px, py, norm_opt, raised_or_restored))
+            }
+            PointOcclusion::SameAppOverlay => {
+                // 同应用合法浮层（菜单/下拉/模态框/前景 IME）：绝不抬主窗压掉浮层，直接放行！
+                self.occlusion.clear_mouse_cooldown(window_id);
+                Some((px, py, norm_opt, raised_or_restored))
+            }
+            PointOcclusion::OffScreen if !was_iconic => {
+                if self.occlusion.should_emit_warn(Instant::now()) {
+                    tracing::warn!(
+                        window_id,
+                        px,
+                        py,
+                        "[window-input] 拦截越屏/裁切点击，防止 SendInput 钳制误击屏幕边缘其他应用"
+                    );
+                }
+                None
+            }
+            PointOcclusion::OccludedBySameAppSibling {
+                occluder_hwnd_raw,
+                occluder_is_topmost,
+            } => {
+                let src = if occluder_hwnd_raw != 0 {
+                    occluder_hwnd_raw
+                } else {
+                    UNKNOWN_COOLDOWN_SOURCE
+                };
+                let now = Instant::now();
+                if self.occlusion.is_mouse_in_cooldown(window_id, src, now) {
+                    return None;
+                }
+                // Win32 Z 序分层数学约束：非置顶目标窗无法被抬到 WS_EX_TOPMOST 之上，0ms 快速拦截杜绝白睡 20ms。
+                if occluder_is_topmost && !is_window_topmost(hwnd) {
+                    self.occlusion.record_mouse_cooldown(window_id, src, now);
+                    if self.occlusion.should_emit_warn(now) {
+                        tracing::warn!(
+                            window_id,
+                            px,
+                            py,
+                            occluder_hwnd_raw,
+                            occluder_is_topmost,
+                            "[window-input] 目标窗口被同应用置顶窗遮挡，0ms 快速拦截本次点击"
+                        );
+                    }
+                    return None;
+                }
+                if !self.lift_and_verify_click_target(
+                    window_id,
+                    hwnd,
+                    bounds,
+                    &mut px,
+                    &mut py,
+                    &mut norm_opt,
+                    occluder_is_topmost,
+                ) {
+                    self.occlusion
+                        .record_mouse_cooldown(window_id, src, Instant::now());
+                    if self.occlusion.should_emit_warn(Instant::now()) {
+                        tracing::warn!(
+                            window_id,
+                            px,
+                            py,
+                            occluder_hwnd_raw,
+                            occluder_is_topmost,
+                            "[window-input] 目标窗口仍被同应用另一主窗遮挡，已拦截本次点击"
+                        );
+                    }
+                    return None;
+                }
+                self.occlusion.clear_mouse_cooldown(window_id);
+                Some((px, py, norm_opt, true))
+            }
+            PointOcclusion::OccludedByOtherProcess {
+                occluder_hwnd_raw,
+                occluder_pid,
+                occluder_is_topmost,
+            } => {
+                let src = if occluder_hwnd_raw != 0 {
+                    occluder_hwnd_raw
+                } else {
+                    UNKNOWN_COOLDOWN_SOURCE
+                };
+                let now = Instant::now();
+                if self.occlusion.is_mouse_in_cooldown(window_id, src, now) {
+                    return None;
+                }
+                if occluder_is_topmost && !is_window_topmost(hwnd) {
+                    self.occlusion.record_mouse_cooldown(window_id, src, now);
+                    if self.occlusion.should_emit_warn(now) {
+                        tracing::warn!(
+                            window_id,
+                            px,
+                            py,
+                            occluder_hwnd_raw,
+                            occluder_pid,
+                            occluder_is_topmost,
+                            "[window-input] 目标窗口被其他进程置顶窗（如始终置顶任务管理器）遮挡，0ms 快速拦截防误击"
+                        );
+                    }
+                    return None;
+                }
+                if !self.lift_and_verify_click_target(
+                    window_id,
+                    hwnd,
+                    bounds,
+                    &mut px,
+                    &mut py,
+                    &mut norm_opt,
+                    occluder_is_topmost,
+                ) {
+                    self.occlusion
+                        .record_mouse_cooldown(window_id, src, Instant::now());
+                    if self.occlusion.should_emit_warn(Instant::now()) {
+                        tracing::warn!(
+                            window_id,
+                            px,
+                            py,
+                            occluder_hwnd_raw,
+                            occluder_pid,
+                            occluder_is_topmost,
+                            "[window-input] 目标窗口仍被其他进程窗口遮挡（如置顶/提权窗口），已拦截本次点击防误击"
+                        );
+                    }
+                    return None;
+                }
+                self.occlusion.clear_mouse_cooldown(window_id);
+                Some((px, py, norm_opt, true))
+            }
+            PointOcclusion::OffScreen => {
+                // 最小化刚触发 SW_RESTORE：按有界复核循环等待脱离 Iconic 并重算新矩形再校验遮挡。
+                if !self.lift_and_verify_click_target(
+                    window_id,
+                    hwnd,
+                    bounds,
+                    &mut px,
+                    &mut py,
+                    &mut norm_opt,
+                    false,
+                ) {
+                    self.occlusion.record_mouse_cooldown(
+                        window_id,
+                        ICONIC_RESTORE_SOURCE,
+                        Instant::now(),
+                    );
+                    if self.occlusion.should_emit_warn(Instant::now()) {
+                        tracing::warn!(
+                            window_id,
+                            px,
+                            py,
+                            "[window-input] 最小化窗口恢复后仍未露出，已拦截本次点击"
+                        );
+                    }
+                    return None;
+                }
+                self.occlusion.clear_mouse_cooldown(window_id);
+                Some((px, py, norm_opt, true))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lift_and_verify_click_target(
+        &mut self,
+        window_id: u32,
+        hwnd: HWND,
+        bounds: &mut (f64, f64, u32, u32),
+        px: &mut i32,
+        py: &mut i32,
+        norm_opt: &mut Option<(u16, u16)>,
+        mut occluder_is_topmost: bool,
+    ) -> bool {
+        // Tier 1：无侵入快速置前 + yield 立即首轮复核（绝大多数普通遮挡 0ms 完成，零 TOPMOST）。
+        raise_window_tier1(hwnd);
+        thread::yield_now();
+        if let Some(uncovered) = self.recheck_click_occlusion(
+            window_id,
+            hwnd,
+            bounds,
+            px,
+            py,
+            norm_opt,
+            &mut occluder_is_topmost,
+        ) {
+            return uncovered;
+        }
+
+        // Tier 2：10ms 实时活性校验 + RAII AttachThreadInput + 异步 HWND_TOP。
+        raise_window_tier2(hwnd);
+        let mut tier3_attempted = false;
+        for (idx, delay_ms) in MOUSE_RAISE_RETRY_DELAYS_MS.iter().copied().enumerate() {
+            thread::sleep(Duration::from_millis(delay_ms));
+            if let Some(uncovered) = self.recheck_click_occlusion(
+                window_id,
+                hwnd,
+                bounds,
+                px,
+                py,
+                norm_opt,
+                &mut occluder_is_topmost,
+            ) {
+                return uncovered;
+            }
+            // Tier 2 首次 4ms 复核仍被非置顶窗口（如默认未置顶提权任务管理器）压住时，才启用 Tier 3 瞬切上浮。
+            if idx == 0 && !tier3_attempted && !occluder_is_topmost {
+                tier3_attempted = true;
+                raise_window_tier3_transient_topmost(hwnd, false, &mut self.lift_tracker);
+                if let Some(uncovered) = self.recheck_click_occlusion(
+                    window_id,
+                    hwnd,
+                    bounds,
+                    px,
+                    py,
+                    norm_opt,
+                    &mut occluder_is_topmost,
+                ) {
+                    return uncovered;
+                }
+            }
+        }
+        false
+    }
+
+    /// 复核当前窗口点击落点是否已露出：`Some(true)` 已露出，`Some(false)` 窗口已关闭，`None` 仍被遮挡需继续重试。
+    #[allow(clippy::too_many_arguments)]
+    fn recheck_click_occlusion(
+        &self,
+        window_id: u32,
+        hwnd: HWND,
+        bounds: &mut (f64, f64, u32, u32),
+        px: &mut i32,
+        py: &mut i32,
+        norm_opt: &mut Option<(u16, u16)>,
+        occluder_is_topmost: &mut bool,
+    ) -> Option<bool> {
+        if !unsafe { IsWindow(hwnd) }.as_bool() {
+            return Some(false);
+        }
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            return None;
+        }
+        let Some(fresh) = self.compute_window_bounds(hwnd) else {
+            return Some(false);
+        };
+        *bounds = fresh;
+        let (npx, npy, nnorm) =
+            self.resolve_target_point(window_id, fresh.0, fresh.1, fresh.2, fresh.3);
+        *px = npx;
+        *py = npy;
+        *norm_opt = nnorm;
+        match probe_point_occlusion(npx, npy, hwnd) {
+            PointOcclusion::TargetWindow | PointOcclusion::SameAppOverlay => Some(true),
+            PointOcclusion::OccludedByOtherProcess {
+                occluder_is_topmost: tm,
+                ..
+            }
+            | PointOcclusion::OccludedBySameAppSibling {
+                occluder_is_topmost: tm,
+                ..
+            } => {
+                *occluder_is_topmost = tm;
+                None
+            }
+            PointOcclusion::OffScreen => None,
+        }
+    }
+
+    /// 键盘按下 / Unicode 文本注入前确保前台焦点归属目标应用（含 250ms 冷却快拦与 15ms 有界复核）。
+    fn ensure_foreground_for_key_or_text(&mut self, window_id: u32, hwnd: HWND) -> bool {
+        if is_foreground_owned_by_target(hwnd) {
+            self.occlusion.clear_key_cooldown(window_id);
+            return true;
+        }
+        let raw_fg = unsafe { GetForegroundWindow() }.0 as usize;
+        let fg_src = if raw_fg != 0 {
+            raw_fg
+        } else {
+            UNKNOWN_COOLDOWN_SOURCE
+        };
+        let now = Instant::now();
+        if self.occlusion.is_key_in_cooldown(window_id, fg_src, now) {
+            return false;
+        }
+
+        raise_window_tier1(hwnd);
+        thread::yield_now();
+        if is_foreground_owned_by_target(hwnd) {
+            self.occlusion.clear_key_cooldown(window_id);
+            return true;
+        }
+
+        raise_window_tier2(hwnd);
+        for delay_ms in KEY_FOCUS_RETRY_DELAYS_MS {
+            thread::sleep(Duration::from_millis(delay_ms));
+            if !unsafe { IsWindow(hwnd) }.as_bool() {
+                return false;
+            }
+            if is_foreground_owned_by_target(hwnd) {
+                self.occlusion.clear_key_cooldown(window_id);
+                return true;
+            }
+        }
+
+        let latest_fg_raw = unsafe { GetForegroundWindow() }.0 as usize;
+        let latest_src = if latest_fg_raw != 0 {
+            latest_fg_raw
+        } else {
+            fg_src
+        };
+        self.occlusion
+            .record_key_cooldown(window_id, latest_src, Instant::now());
+        if self.occlusion.should_emit_warn(Instant::now()) {
+            tracing::warn!(
+                window_id,
+                fg_hwnd_raw = latest_fg_raw,
+                "[window-input] 无法将前台焦点切回目标窗口，已拦截键盘/文本输入防误入其他应用"
+            );
+        }
+        false
+    }
+}
+
+impl WindowSilentInputRouter for WinWindowInputRouter {
+    fn inject_window_input(&mut self, window_id: u32, event: InputEvent) -> Result<(), String> {
+        let hwnd = hwnd_from_id(window_id);
+        if window_id == 0 || !unsafe { IsWindow(hwnd) }.as_bool() {
+            // 关窗竞态契约：目标窗口已关闭时绝不返回 Err 误断会话；
+            // 但对仍由本窗口持有的 KeyUp / MouseButton Up 必须放行到全局注入器，杜绝 Alt+F4/Ctrl+W 卡键。
+            if self.held.take_closed_window_release(window_id, &event) {
+                let _ = self.bridge.inject(&[event]);
+            }
+            self.occlusion.remove_window(window_id);
+            if self.target_tracker.clear_if_matches(window_id) {
+                self.bridge.reset_wheel_axis();
+            }
+            return Ok(());
+        }
+        let Some(mut bounds) = self.compute_window_bounds(hwnd) else {
+            if self.held.take_closed_window_release(window_id, &event) {
+                let _ = self.bridge.inject(&[event]);
+            }
+            if !unsafe { IsWindow(hwnd) }.as_bool() {
+                self.occlusion.remove_window(window_id);
+                if self.target_tracker.clear_if_matches(window_id) {
+                    self.bridge.reset_wheel_axis();
+                }
+            }
+            return Ok(());
+        };
+        if self.target_tracker.switch_to(window_id) {
+            self.bridge.reset_wheel_axis();
+        }
+
+        // 先按事件类型执行遮挡/焦点校验与配对松键抑制；严禁在校验前调用 `note_pre_inject_cursor`（防取消虚拟屏归还定时）。
+        let mut prefix_move: Option<(u16, u16)> = None;
+        let mut expected_cursor_pt: Option<(i32, i32)> = None;
+        let mut final_event = event;
+
+        match event {
+            InputEvent::MouseMove { x, y } => {
+                self.occlusion.record_norm_pos(window_id, x, y);
+                let (cx, cy) = clamp_norm_for_window(x, y, bounds.2, bounds.3);
+                final_event = InputEvent::MouseMove { x: cx, y: cy };
+                let (px, py) =
+                    window_norm_to_physical(bounds.0, bounds.1, bounds.2, bounds.3, cx, cy);
+                expected_cursor_pt = Some((px, py));
+                // 物理屏模式且未按住拖拽时，若目标点被遮挡或越屏则直接跳过移动注入，不挪动宿主机鼠标也零无效 helper IPC。
+                if self.virtual_display_id.is_none()
+                    && !self.held.has_any_mouse_button_held()
+                    && !matches!(
+                        probe_point_occlusion(px, py, hwnd),
+                        PointOcclusion::TargetWindow | PointOcclusion::SameAppOverlay
+                    )
+                {
+                    return Ok(());
+                }
+            }
+            InputEvent::MouseButton {
+                button,
+                pressed: true,
+            } => {
+                let Some((px, py, norm_opt, bounds_or_raised)) =
+                    self.ensure_point_uncovered_for_click(window_id, hwnd, &mut bounds)
+                else {
+                    self.occlusion.note_suppressed_mouse_down(
+                        window_id,
+                        button,
+                        self.held.is_button_held_anywhere(button),
+                    );
+                    return Ok(());
+                };
+                self.occlusion
+                    .clear_suppressed_mouse_down(window_id, button);
+                if let Some((nx, ny)) = norm_opt {
+                    if self.needs_prefix_mouse_move(px, py, bounds_or_raised) {
+                        prefix_move = Some((nx, ny));
+                        expected_cursor_pt = Some((px, py));
+                    }
+                }
+            }
+            InputEvent::MouseButton {
+                button,
+                pressed: false,
+            } => {
+                if self
+                    .occlusion
+                    .take_suppressed_mouse_up(button, self.held.is_button_held_anywhere(button))
+                {
+                    return Ok(());
+                }
+            }
+            InputEvent::MouseWheel { .. } | InputEvent::MouseWheelPixel { .. } => {
+                if unsafe { IsIconic(hwnd) }.as_bool() {
+                    return Ok(());
+                }
+                let (px, py, norm_opt) =
+                    self.resolve_target_point(window_id, bounds.0, bounds.1, bounds.2, bounds.3);
+                if !matches!(
+                    probe_point_occlusion(px, py, hwnd),
+                    PointOcclusion::TargetWindow | PointOcclusion::SameAppOverlay
+                ) {
+                    return Ok(());
+                }
+                if let Some((nx, ny)) = norm_opt {
+                    if self.needs_prefix_mouse_move(px, py, false) {
+                        prefix_move = Some((nx, ny));
+                        expected_cursor_pt = Some((px, py));
+                    }
+                }
+            }
+            InputEvent::Key {
+                scancode,
+                pressed: true,
+                ..
+            } => {
+                // 防半截组合键：若当前窗有被抑制的修饰键，同步抑制非修饰键直至修饰键松开，杜绝放出裸字符。
+                if !is_modifier_scancode(scancode)
+                    && self.occlusion.has_suppressed_modifier(window_id)
+                {
+                    self.occlusion.note_suppressed_key_down(
+                        window_id,
+                        scancode,
+                        self.held.is_key_held_anywhere(scancode),
+                    );
+                    return Ok(());
+                }
+                if !self.ensure_foreground_for_key_or_text(window_id, hwnd) {
+                    self.occlusion.note_suppressed_key_down(
+                        window_id,
+                        scancode,
+                        self.held.is_key_held_anywhere(scancode),
+                    );
+                    return Ok(());
+                }
+                self.occlusion
+                    .clear_suppressed_key_down(window_id, scancode);
+            }
+            InputEvent::Key {
+                scancode,
+                pressed: false,
+                ..
+            } => {
+                if self
+                    .occlusion
+                    .take_suppressed_key_up(scancode, self.held.is_key_held_anywhere(scancode))
+                {
+                    return Ok(());
+                }
+            }
+            InputEvent::Sync => {}
+        }
+
+        let (ex, ey, ew, eh) =
+            effective_window_bridge_bounds(bounds.0, bounds.1, bounds.2, bounds.3);
+        self.bridge.set_screen_bounds(ex, ey, ew, eh);
+
+        // 所有校验通过即将真正注入前，再记录物理屏光标基线，杜绝拦截路径取消 `CursorRestoreWorker` 定时器。
+        let track_cursor = self.virtual_display_id.is_some() && Self::is_mouse_event(&final_event);
         if track_cursor {
             if let Some(cur) = current_os_cursor_pos() {
                 let on_vd = is_point_in_any_rect(cur, &managed_vd_rects());
@@ -642,18 +946,22 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
             }
         }
 
-        if matches!(
-            event,
-            InputEvent::MouseButton { pressed: true, .. } | InputEvent::Key { pressed: true, .. }
-        ) && unsafe { GetForegroundWindow() } != hwnd
-        {
-            let _ = unsafe { SetForegroundWindow(hwnd) };
-        }
-        if let Err(err) = self.bridge.inject(&[event]) {
+        let inject_res = if let Some((mx, my)) = prefix_move {
+            self.bridge
+                .inject(&[InputEvent::MouseMove { x: mx, y: my }, final_event])
+        } else {
+            self.bridge.inject(&[final_event])
+        };
+
+        if let Err(err) = inject_res {
             if !unsafe { IsWindow(hwnd) }.as_bool() {
-                if self.held.take_closed_window_release(window_id, &event) {
-                    let _ = self.bridge.inject(&[event]);
+                if self
+                    .held
+                    .take_closed_window_release(window_id, &final_event)
+                {
+                    let _ = self.bridge.inject(&[final_event]);
                 }
+                self.occlusion.remove_window(window_id);
                 if self.target_tracker.clear_if_matches(window_id) {
                     self.bridge.reset_wheel_axis();
                 }
@@ -664,20 +972,11 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
             }
             return Err(err.to_string());
         }
-        self.held.observe(window_id, &event);
+        self.held.observe(window_id, &final_event);
         if track_cursor {
-            // `InputBridge::inject` 为异步入队执行：直接根据注入边界与归一化坐标计算预期落点，
-            // 避免入队瞬间立刻调用 GetCursorPos 误采到注入前的旧坐标而破坏 8px 物理接管判定。
-            let expected_pt = match event {
-                InputEvent::MouseMove { x, y } => Some((
-                    bx.round() as i32 + rc_input::denormalize_coord(x, bw) as i32,
-                    by.round() as i32 + rc_input::denormalize_coord(y, bh) as i32,
-                )),
-                _ => None,
-            };
-            let delay = self.restore_delay_for(&event);
+            let delay = self.restore_delay_for(&final_event);
             self.cursor_restore
-                .schedule_after_inject(expected_pt, delay);
+                .schedule_after_inject(expected_cursor_pt, delay);
         }
         Ok(())
     }
@@ -688,6 +987,7 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
         }
         let hwnd = hwnd_from_id(window_id);
         if window_id == 0 || !unsafe { IsWindow(hwnd) }.as_bool() {
+            self.occlusion.remove_window(window_id);
             if self.target_tracker.clear_if_matches(window_id) {
                 self.bridge.reset_wheel_axis();
             }
@@ -696,9 +996,12 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
         if self.target_tracker.switch_to(window_id) {
             self.bridge.reset_wheel_axis();
         }
-        let _ = unsafe { SetForegroundWindow(hwnd) };
+        if !self.ensure_foreground_for_key_or_text(window_id, hwnd) {
+            return Ok(());
+        }
         if let Err(err) = self.bridge.inject_unicode_text(text) {
             if !unsafe { IsWindow(hwnd) }.as_bool() {
+                self.occlusion.remove_window(window_id);
                 if self.target_tracker.clear_if_matches(window_id) {
                     self.bridge.reset_wheel_axis();
                 }
@@ -713,20 +1016,25 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
         match window_id {
             None => {
                 self.held.clear_all();
+                self.occlusion.clear_all();
+                self.lift_tracker.clear();
                 self.bridge.reset_wheel_axis();
                 let _ = self.bridge.release_all_held();
                 self.cursor_restore
                     .restore_immediately(self.virtual_display_id.is_some());
             }
-            Some(wid) => match self.held.take_window_release(wid) {
-                WindowReleasePlan::NoOp => {}
-                WindowReleasePlan::ReleaseBridgeAll => {
-                    let _ = self.bridge.release_all_held();
+            Some(wid) => {
+                self.occlusion.clear_window_transient(wid);
+                match self.held.take_window_release(wid) {
+                    WindowReleasePlan::NoOp => {}
+                    WindowReleasePlan::ReleaseBridgeAll => {
+                        let _ = self.bridge.release_all_held();
+                    }
+                    WindowReleasePlan::InjectEvents(events) => {
+                        let _ = self.bridge.inject(&events);
+                    }
                 }
-                WindowReleasePlan::InjectEvents(events) => {
-                    let _ = self.bridge.inject(&events);
-                }
-            },
+            }
         }
     }
 
@@ -740,6 +1048,7 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
 
     fn remove_window_state(&mut self, window_id: u32) {
         self.release_all_held_inputs(Some(window_id));
+        self.occlusion.remove_window(window_id);
         if self.target_tracker.clear_if_matches(window_id) {
             self.bridge.reset_wheel_axis();
         }
