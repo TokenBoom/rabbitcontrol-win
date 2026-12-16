@@ -870,10 +870,7 @@ impl DxgiBackend {
                     };
                     (CaptureSource::Direct(src), info, None)
                 }
-                Err(_)
-                    if rc_win32core::desktop::input_desktop_is_not_default()
-                        || rc_win32core::is_secure_desktop_or_locked() =>
-                {
+                Err(_) if rc_win32core::is_secure_desktop_or_locked_fresh() => {
                     // 启动瞬间恰好切入锁屏/UAC（绕过 50 ms 微缓存实时复检）：自动切换 Helper 或便携挂起，绝不降级假后端
                     match HelperCaptureClient::connect(
                         cfg.display,
@@ -1426,9 +1423,7 @@ impl DxgiBackend {
                 drop(src);
                 // 原地重建失败期间若恰好熄屏或切入锁屏/UAC，立即中止静默自愈，交由正常挂起/Helper 路径处理
                 if rc_win32core::display_is_asleep()
-                    || rc_win32core::is_prelogin_mode()
-                    || rc_win32core::is_secure_desktop_or_locked()
-                    || rc_win32core::desktop::input_desktop_is_not_default()
+                    || rc_win32core::is_secure_desktop_or_locked_fresh()
                 {
                     return false;
                 }
@@ -1929,9 +1924,7 @@ impl CaptureBackend for DxgiBackend {
             && self.invalidation == Some(InvalidationReason::ResolutionChanged)
             && matches!(self.source, CaptureSource::Direct(_))
             && !rc_win32core::display_is_asleep()
-            && !rc_win32core::is_prelogin_mode()
-            && !rc_win32core::is_secure_desktop_or_locked()
-            && !rc_win32core::desktop::input_desktop_is_not_default()
+            && !rc_win32core::is_secure_desktop_or_locked_fresh()
         {
             self.invalidation = None;
             return Ok(());
@@ -2060,9 +2053,7 @@ impl CaptureBackend for DxgiBackend {
             }
             Err(err) => {
                 // 竞态兜底（绕过 50 ms 微缓存实时复检）：若在 Direct 重建瞬间恰好锁屏/弹 UAC，立刻尝试接入 Helper
-                if rc_win32core::desktop::input_desktop_is_not_default()
-                    || rc_win32core::is_secure_desktop_or_locked()
-                {
+                if rc_win32core::is_secure_desktop_or_locked_fresh() {
                     if let Ok(helper) = HelperCaptureClient::connect(
                         self.cfg.display,
                         self.cfg.shows_cursor,

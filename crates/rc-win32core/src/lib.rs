@@ -29,7 +29,7 @@
 //!
 //! 全部模块已实现。unsafe 策略：crate 级 `deny(unsafe_code)`，FFI 边界模块
 //! （`com`/`cursor`/`mf`/`power`/`net`/`net_monitor`/`sysinfo`/`timer`/`auth_win`/
-//! `privacy_curtain`）定点 `allow` 并在模块头注明安全不变量。
+//! `privacy_curtain`/`privacy_curtain_paint`）定点 `allow` 并在模块头注明安全不变量。
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
@@ -48,6 +48,9 @@ pub mod pe_version;
 pub mod power;
 pub mod prelogin;
 pub mod privacy_curtain;
+mod privacy_curtain_paint;
+pub(crate) mod privacy_curtain_state;
+pub(crate) mod privacy_curtain_visual;
 mod qos;
 pub mod sas;
 pub mod session_probe;
@@ -59,8 +62,9 @@ pub mod token;
 pub use com::ApartmentModel;
 pub use com::ComApartment;
 pub use power::{
-    display_is_asleep, is_secure_desktop_or_locked, lock_workstation, register_wake_display_nudge,
-    screen_is_locked, wake_display_if_asleep, PowerRequest, PowerThrottlingGuard,
+    display_is_asleep, is_secure_desktop_or_locked, is_secure_desktop_or_locked_fresh,
+    lock_workstation, register_wake_display_nudge, screen_is_locked, wake_display_if_asleep,
+    PowerRequest, PowerThrottlingGuard,
 };
 pub use prelogin::{is_prelogin_mode, set_prelogin_mode};
 pub use qos::{promote_current_thread_audio, promote_current_thread_qos};

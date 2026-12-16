@@ -92,15 +92,17 @@ const MAX_WAKE_WAIT: Duration = Duration::from_secs(5);
 const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// 唤醒后若超过 150 ms 仍处于熄屏态，则补发一次零净位移鼠标微移打破 Modern Standby / 驱动抑制。
 const WAKE_NUDGE_DELAY: Duration = Duration::from_millis(150);
-/// `is_secure_desktop_or_locked()` 进程内无锁微缓存窗口（毫秒）。
-const SECURE_DESKTOP_CACHE_MS: u64 = 50;
+/// `is_secure_desktop_or_locked()` 进程内无锁微缓存窗口（微秒，50 ms）。
+const SECURE_DESKTOP_CACHE_US: u64 = 50_000;
+/// 62 位时间戳掩码（留出低 2 位存 `valid_bit` 与 `locked_bit`）。
+const SECURE_DESKTOP_TS_MASK: u64 = (1u64 << 62) - 1;
 
 static DISPLAY_STATE: AtomicU8 = AtomicU8::new(0);
 static STATE_KNOWN: AtomicBool = AtomicBool::new(false);
 static STATE_WAITED: AtomicBool = AtomicBool::new(false);
 static KNOWN: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static START: OnceLock<()> = OnceLock::new();
-/// 无锁打包缓存：`(ts_ms << 2) | (valid_bit << 1) | locked_bit`。
+/// 无锁打包缓存：`(ts_us << 2) | (valid_bit << 1) | locked_bit`。
 static SECURE_DESKTOP_CACHE: AtomicU64 = AtomicU64::new(0);
 /// 可选的跨进程唤醒微移钩子（由平台层注册，委托 Session N `desktop-helper` 在锁屏桌面唤醒屏幕）。
 static WAKE_DISPLAY_NUDGE: OnceLock<fn() -> bool> = OnceLock::new();
@@ -329,6 +331,50 @@ fn wts_session_locked() -> bool {
     }
 }
 
+/// 读取微秒级锁屏微缓存；仅当缓存有效且未超过 50 ms 窗口时返回 `Some(locked)`。
+pub(crate) fn read_secure_desktop_cache(cache: &AtomicU64, now_us: u64) -> Option<bool> {
+    let now_us = now_us & SECURE_DESKTOP_TS_MASK;
+    let packed = cache.load(Ordering::Acquire);
+    let valid = (packed & 0b10) != 0;
+    if valid {
+        let ts_us = packed >> 2;
+        if now_us.saturating_sub(ts_us) < SECURE_DESKTOP_CACHE_US {
+            return Some((packed & 0b01) != 0);
+        }
+    }
+    None
+}
+
+/// 单调时间戳 CAS 写入微缓存：仅当缓存无效或 `now_us > prev_ts_us` 时更新，
+/// 杜绝被抢占的慢线程或同微秒并发将旧观测值回写污染缓存；返回是否写入成功。
+pub(crate) fn try_update_secure_desktop_cache(
+    cache: &AtomicU64,
+    now_us: u64,
+    locked: bool,
+) -> bool {
+    let now_us = now_us & SECURE_DESKTOP_TS_MASK;
+    let next = (now_us << 2) | 0b10 | u64::from(locked);
+    let mut prev = cache.load(Ordering::Acquire);
+    loop {
+        let prev_valid = (prev & 0b10) != 0;
+        let prev_ts_us = prev >> 2;
+        if prev_valid && now_us <= prev_ts_us {
+            return false;
+        }
+        match cache.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// 实时查询锁屏/安全桌面状态并通过微秒单调 CAS 刷新微缓存。
+fn query_and_cache_secure_desktop_or_locked(now_us: u64) -> bool {
+    let locked = wts_session_locked() || crate::desktop::input_desktop_is_not_default();
+    let _ = try_update_secure_desktop_cache(&SECURE_DESKTOP_CACHE, now_us, locked);
+    locked
+}
+
 /// 权威判定当前会话是否处于锁屏或 UAC 安全桌面（`Winlogon` / 屏保）。
 ///
 /// 结合 `WTSSessionInfoEx(WTS_SESSIONSTATE_LOCK)` 与 [`crate::desktop::input_desktop_is_not_default`]，
@@ -338,36 +384,23 @@ pub fn is_secure_desktop_or_locked() -> bool {
     if crate::is_prelogin_mode() {
         return true;
     }
-    let now_ms = crate::host_time_us() / 1_000;
-    let packed = SECURE_DESKTOP_CACHE.load(Ordering::Acquire);
-    let valid = (packed & 0b10) != 0;
-    if valid {
-        let ts_ms = packed >> 2;
-        if now_ms.saturating_sub(ts_ms) < SECURE_DESKTOP_CACHE_MS {
-            return (packed & 0b01) != 0;
-        }
+    let now_us = crate::host_time_us();
+    if let Some(cached) = read_secure_desktop_cache(&SECURE_DESKTOP_CACHE, now_us) {
+        return cached;
     }
-    let locked = wts_session_locked() || crate::desktop::input_desktop_is_not_default();
-    let next = (now_ms << 2) | 0b10 | u64::from(locked);
-    // CAS 仅在缓存无效或当前采样时间戳不早于已写入缓存时更新，避免乱序旧值覆盖新状态。
-    let mut prev = packed;
-    loop {
-        let prev_valid = (prev & 0b10) != 0;
-        let prev_ts_ms = prev >> 2;
-        if prev_valid && now_ms < prev_ts_ms {
-            break;
-        }
-        match SECURE_DESKTOP_CACHE.compare_exchange_weak(
-            prev,
-            next,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break,
-            Err(actual) => prev = actual,
-        }
+    query_and_cache_secure_desktop_or_locked(now_us)
+}
+
+/// 绕过 50 ms 原子微缓存实时判定当前会话是否处于锁屏或 UAC 安全桌面，并同步刷新缓存。
+///
+/// 专供低频错误兜底、隐私幕布延迟激活与 DXGI 重建竞态复检使用，避免锁屏/解锁 `< 50 ms`
+/// 切换窗口内读到陈旧缓存。
+pub fn is_secure_desktop_or_locked_fresh() -> bool {
+    if crate::is_prelogin_mode() {
+        return true;
     }
-    locked
+    let now_us = crate::host_time_us();
+    query_and_cache_secure_desktop_or_locked(now_us)
 }
 
 /// 当前会话是否处于锁屏或 UAC 安全桌面（统一委托至 [`is_secure_desktop_or_locked`]）。
@@ -535,43 +568,5 @@ impl Drop for PowerThrottlingGuard {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn notification_byte_maps_to_display_power() {
-        assert_eq!(state_from_notification(0), DisplayPower::Off);
-        assert_eq!(state_from_notification(1), DisplayPower::On);
-        assert_eq!(state_from_notification(2), DisplayPower::Dimmed);
-        assert_eq!(state_from_notification(9), DisplayPower::Unknown);
-    }
-
-    #[test]
-    fn power_request_is_created_and_revoked_without_error() {
-        let request = PowerRequest::begin("RabbitControl unit test", true).expect("创建电源请求");
-        assert!(request.keeps_display_on());
-        drop(request);
-        let request = PowerRequest::begin("RabbitControl unit test", false).expect("创建电源请求");
-        assert!(!request.keeps_display_on());
-    }
-
-    #[test]
-    fn display_and_lock_queries_return_promptly() {
-        // 不关心具体值（CI 机器上是哪种状态都有可能），只保证两条查询都不会卡住、不 panic。
-        let started = Instant::now();
-        let _ = display_is_asleep();
-        let _ = screen_is_locked();
-        assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn power_throttling_guard_supports_nested_sessions() {
-        let g1 = PowerThrottlingGuard::opt_out();
-        let g2 = PowerThrottlingGuard::opt_out();
-        assert_eq!(*THROTTLING_OPT_OUT_REFS.lock().expect("锁未被污染"), 2);
-        drop(g1);
-        assert_eq!(*THROTTLING_OPT_OUT_REFS.lock().expect("锁未被污染"), 1);
-        drop(g2);
-        assert_eq!(*THROTTLING_OPT_OUT_REFS.lock().expect("锁未被污染"), 0);
-    }
-}
+#[path = "power_tests.rs"]
+mod tests;
