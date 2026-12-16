@@ -408,6 +408,48 @@ impl From<String> for StartCaptureError {
     }
 }
 
+fn open_output_duplication_for_desktop(
+    display_id: u32,
+    client_adapter_luid: u64,
+    desktop_name: &str,
+) -> Result<
+    (
+        u64,
+        ID3D11Device,
+        ID3D11DeviceContext,
+        IDXGIOutputDuplication,
+    ),
+    String,
+> {
+    let output1 = rc_capture_win::displays::open_output(display_id)
+        .map_err(|e| format!("打开显示器 {display_id} 输出失败：{e}"))?;
+    let adapter: IDXGIAdapter1 =
+        unsafe { output1.GetParent() }.map_err(|e| format!("获取输出所属适配器失败：{e}"))?;
+    let adapter_desc =
+        unsafe { adapter.GetDesc1() }.map_err(|e| format!("读取适配器描述失败：{e}"))?;
+    let output_luid = ((adapter_desc.AdapterLuid.HighPart as u32 as u64) << 32)
+        | (adapter_desc.AdapterLuid.LowPart as u64);
+
+    let (effective_luid, device, context) = match open_isolated_device_by_luid(output_luid) {
+        Ok((dev, ctx)) => (output_luid, dev, ctx),
+        Err(primary_err) if client_adapter_luid != 0 && client_adapter_luid != output_luid => {
+            tracing::debug!(
+                display_id,
+                output_luid,
+                client_adapter_luid,
+                "[desktop-helper] 按输出适配器创建独立 D3D11 失败（{primary_err}），尝试回退客户端适配器"
+            );
+            let (dev, ctx) = open_isolated_device_by_luid(client_adapter_luid)
+                .map_err(|fb_err| format!("{primary_err}；回退客户端适配器亦失败：{fb_err}"))?;
+            (client_adapter_luid, dev, ctx)
+        }
+        Err(err) => return Err(err),
+    };
+    let duplication = unsafe { output1.DuplicateOutput(&device) }
+        .map_err(|e| format!("DuplicateOutput 失败（desktop={desktop_name}）：{e}"))?;
+    Ok((effective_luid, device, context, duplication))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_capture_session(
     desktop_guard: &mut InputDesktopGuard,
@@ -434,22 +476,27 @@ fn start_capture_session(
         }
     }
 
-    let output1 = rc_capture_win::displays::open_output(display_id)
-        .map_err(|e| format!("打开显示器 {display_id} 输出失败：{e}"))?;
-    let adapter: IDXGIAdapter1 =
-        unsafe { output1.GetParent() }.map_err(|e| format!("获取输出所属适配器失败：{e}"))?;
-    let adapter_desc =
-        unsafe { adapter.GetDesc1() }.map_err(|e| format!("读取适配器描述失败：{e}"))?;
-    let output_luid = ((adapter_desc.AdapterLuid.HighPart as u32 as u64) << 32)
-        | (adapter_desc.AdapterLuid.LowPart as u64);
-
-    let (device, context) = open_isolated_device_by_luid(output_luid)?;
-    let duplication = unsafe { output1.DuplicateOutput(&device) }.map_err(|e| {
-        format!(
-            "DuplicateOutput 失败（desktop={}）：{e}",
-            desktop_guard.current_name()
-        )
-    })?;
+    let (output_luid, device, context, duplication) = match open_output_duplication_for_desktop(
+        display_id,
+        client_adapter_luid,
+        desktop_guard.current_name(),
+    ) {
+        Ok(opened) => opened,
+        Err(err) if display_id != 0 && input_desktop_is_not_default() => {
+            // P0-4：安全桌面（Winlogon / UAC / 锁屏）下虚拟屏或副屏输出常不可采集，自动回退主屏 0 防黑屏卡死。
+            tracing::warn!(
+                display_id,
+                desktop = desktop_guard.current_name(),
+                "[desktop-helper] 安全桌面下无法采集显示器 {display_id}（{err}），自动回退至主屏 0"
+            );
+            open_output_duplication_for_desktop(
+                0,
+                client_adapter_luid,
+                desktop_guard.current_name(),
+            )?
+        }
+        Err(err) => return Err(StartCaptureError::Other(err)),
+    };
     let dupl_desc = unsafe { duplication.GetDesc() };
     let width = dupl_desc.ModeDesc.Width;
     let height = dupl_desc.ModeDesc.Height;

@@ -5,6 +5,7 @@
 mod catalog;
 mod input_router;
 mod topology;
+pub(crate) mod window_ops;
 
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use rc_client_core::display_ctrl::{
     RemoteAppIcon, RemoteAppInfo, WindowDisplaySchemeMode, WindowTopologyItem,
-    MIN_WINDOW_RESIZE_HEIGHT, MIN_WINDOW_RESIZE_WIDTH,
 };
 use rc_client_core::window_platform::{
     WindowPlatformHooks, WindowSilentInputRouter, WindowTopologyMonitor,
@@ -22,8 +22,8 @@ use windows::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, POINT, WPARA
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
 use windows::Win32::UI::Shell::{ShellExecuteW, DROPFILES};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsWindow, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE, WM_DROPFILES,
+    IsIconic, IsWindow, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNORMAL,
+    WM_CLOSE, WM_DROPFILES,
 };
 
 use input_router::{hwnd_from_id, WinWindowInputRouter};
@@ -40,7 +40,7 @@ impl WinWindowPlatformHooks {
 
 impl WindowPlatformHooks for WinWindowPlatformHooks {
     fn supports_window_mode(&self) -> bool {
-        true
+        !rc_win32core::is_prelogin_mode() && !rc_win32core::screen_is_locked()
     }
 
     fn max_window_streams(&self) -> u8 {
@@ -61,6 +61,14 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
 
     fn supports_window_file_drop(&self) -> bool {
         true
+    }
+
+    fn supports_window_virtual_display(&self) -> Option<bool> {
+        Some(
+            !rc_win32core::is_prelogin_mode()
+                && !rc_win32core::screen_is_locked()
+                && rc_vdd_win::is_available_fast(),
+        )
     }
 
     fn list_apps(&self) -> Result<Vec<RemoteAppInfo>, String> {
@@ -123,25 +131,7 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
         x: Option<i32>,
         y: Option<i32>,
     ) -> Result<(), String> {
-        let hwnd = hwnd_from_id(window_id);
-        if window_id == 0 || !unsafe { IsWindow(hwnd) }.as_bool() {
-            return Ok(());
-        }
-        if unsafe { IsIconic(hwnd) }.as_bool() {
-            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
-        }
-        let w = width.max(MIN_WINDOW_RESIZE_WIDTH) as i32;
-        let h = height.max(MIN_WINDOW_RESIZE_HEIGHT) as i32;
-        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
-        let (px, py) = match (x, y) {
-            (Some(px), Some(py)) => (px, py),
-            _ => {
-                flags |= SWP_NOMOVE;
-                (0, 0)
-            }
-        };
-        unsafe { SetWindowPos(hwnd, None, px, py, w, h, flags) }
-            .map_err(|e| format!("SetWindowPos 失败：{e}"))
+        window_ops::resize_window(window_id, width, height, x, y)
     }
 
     fn focus_window(&self, window_id: u32) -> Result<(), String> {
@@ -168,10 +158,22 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
 
     fn move_app_windows_to_virtual_display(
         &self,
-        _app_id: &str,
-        _display_id: u32,
+        app_id: &str,
+        display_id: u32,
     ) -> Result<usize, String> {
-        Ok(0)
+        window_ops::move_app_windows_to_virtual_display(app_id, display_id)
+    }
+
+    fn rescue_app_windows_to_main(&self, app_id: &str) -> Result<usize, String> {
+        window_ops::rescue_app_windows_to_main(app_id)
+    }
+
+    fn rescue_all_windows_to_main(&self) -> Result<usize, String> {
+        window_ops::rescue_all_windows_to_main()
+    }
+
+    fn rescue_windows_from_virtual_display(&self, display_id: u32) -> Result<usize, String> {
+        window_ops::rescue_windows_from_virtual_display(display_id)
     }
 
     fn create_window_input_router(&self) -> Option<Box<dyn WindowSilentInputRouter>> {

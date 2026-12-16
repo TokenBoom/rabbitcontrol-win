@@ -67,7 +67,7 @@ const ASPECT_TOLERANCE: f64 = 0.02;
 pub struct OnlineDisplay {
     /// 显示器 ID（见模块文档；主显示器是其设备名里的编号，不会是 0）。
     pub id: u32,
-    /// 展示名（如 `"显示器 1"`）。
+    /// 展示名（物理屏如 `"显示器 1"`，本进程托管的虚拟屏如 `"虚拟显示屏 1"`）。
     pub name: String,
     /// 虚拟桌面坐标系里的原点（物理像素）。
     pub origin_x: f64,
@@ -77,8 +77,14 @@ pub struct OnlineDisplay {
     pub width: u32,
     /// 高（物理像素，已含旋转）。
     pub height: u32,
+    /// 逻辑宽（物理屏等于 `width`；2× HiDPI 虚拟屏为 1× 逻辑点宽，供 `core` 2× 推流对齐 macOS）。
+    pub logical_width: u32,
+    /// 逻辑高（物理屏等于 `height`；2× HiDPI 虚拟屏为 1× 逻辑点高，供 `core` 2× 推流对齐 macOS）。
+    pub logical_height: u32,
     /// 是否主显示器。
     pub is_main: bool,
+    /// 是否为本进程创建的虚拟显示器。
+    pub is_virtual: bool,
 }
 
 /// 某个显示器的当前显示模式里，被控端关心的那几项（物理像素）。
@@ -322,6 +328,10 @@ pub fn display_native_resolution(display_id: Option<u32>) -> Option<Resolution> 
                 .map(|(output, _)| output.device_name)?
         }
     };
+    // 本进程托管的虚拟显示器没有真实面板 EDID，直接返回 None 让 core 回退帧缓冲尺寸（对齐 macOS）。
+    if rc_vdd_win::registry::is_managed_device_name(&device_name) {
+        return None;
+    }
     let paths = query_active_paths()?;
     // 镜像 / 克隆组：同一个源（adapterId + id）对应多条路径。此时路径的 target 不一定带
     // 真实面板的首选模式，报出去会让 core 按错误的尺寸封顶，直接回退帧缓冲。
@@ -426,7 +436,7 @@ fn query_active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
     Some(paths)
 }
 
-/// 当前接入桌面的显示器，主显示器排最前。
+/// 当前接入桌面的显示器：主显示器排最前，其余物理副屏次之，虚拟显示器排最后（同组按 ID 升序）。
 pub fn list_online_displays() -> Vec<OnlineDisplay> {
     let attached = match enumerate_attached() {
         Ok(attached) => attached,
@@ -440,12 +450,43 @@ pub fn list_online_displays() -> Vec<OnlineDisplay> {
         .map(|output| output.device_name.clone())
         .collect();
     let ids = assign_ids(&names);
-    attached
+    let mut displays: Vec<OnlineDisplay> = attached
         .into_iter()
         .zip(ids)
         .filter_map(|(output, id)| {
             // 查不到当前模式的输出（刚被拔掉、驱动正在重配）先不报
             let mode = current_mode(&output.device_name)?;
+            if let Some(rec) = rc_vdd_win::registry::get_by_device_name(&output.device_name) {
+                let scale_pct = rc_vdd_win::win_display::query_monitor_scale_pct(
+                    mode.x,
+                    mode.y,
+                    mode.width,
+                    mode.height,
+                );
+                rc_vdd_win::registry::refresh_geometry_by_device(
+                    &output.device_name,
+                    f64::from(mode.x),
+                    f64::from(mode.y),
+                    mode.width,
+                    mode.height,
+                    scale_pct,
+                    output.is_main,
+                );
+                let fresh =
+                    rc_vdd_win::registry::get_by_device_name(&output.device_name).unwrap_or(rec);
+                return Some(OnlineDisplay {
+                    id,
+                    name: fresh.name,
+                    origin_x: f64::from(mode.x),
+                    origin_y: f64::from(mode.y),
+                    width: mode.width,
+                    height: mode.height,
+                    logical_width: fresh.logical_width,
+                    logical_height: fresh.logical_height,
+                    is_main: output.is_main,
+                    is_virtual: true,
+                });
+            }
             Some(OnlineDisplay {
                 id,
                 name: format!("显示器 {id}"),
@@ -453,10 +494,15 @@ pub fn list_online_displays() -> Vec<OnlineDisplay> {
                 origin_y: f64::from(mode.y),
                 width: mode.width,
                 height: mode.height,
+                logical_width: mode.width,
+                logical_height: mode.height,
                 is_main: output.is_main,
+                is_virtual: false,
             })
         })
-        .collect()
+        .collect();
+    displays.sort_by_key(|d| (!d.is_main, d.is_virtual, d.id));
+    displays
 }
 
 /// 按显示器 ID 打开 DXGI 输出并返回其所属 GPU 适配器的 `LUID`。

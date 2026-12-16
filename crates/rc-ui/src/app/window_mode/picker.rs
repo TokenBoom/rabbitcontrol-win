@@ -68,17 +68,26 @@ impl App {
         let _ = self.label("AppPickerCapsText", &caps_text);
 
         let watch_only = self.session.as_ref().is_some_and(|s| s.watch_only);
-        // 1× 非 HiDPI 被控端：前置 2× 清晰度引导横幅（win#31；DisplayConfig 后按真实值显示）
+        let supports_vd = self.window_mode.supports_virtual_display();
+        // 1× 非 HiDPI 且对端支持虚拟屏时前置 2× 清晰度引导横幅；对端明确不支持虚拟屏时隐藏横幅并禁用下拉切换
         let hidpi_banner = !watch_only
+            && supports_vd
             && !self.window_mode.state.display_hidpi
             && self.window_mode.state.capabilities.supports_window_mode;
         self.set_visible("AppPickerHidpiBanner", hidpi_banner)?;
         // 显示方案下拉与当前会话方案对齐（程序化回填与用户操作的互斥由数值判等保证）
         if let Some(combo) = self.find_opt::<ComboBox>("AppPickerSchemeCombo") {
+            if let Ok(ctrl) = combo.cast::<Control>() {
+                let _ = ctrl.SetIsEnabled(!watch_only && supports_vd);
+            }
             let selector: Selector = combo.cast()?;
-            let idx = match self.window_mode.state.display_scheme {
-                WindowDisplaySchemeMode::VirtualDisplay => 1,
-                WindowDisplaySchemeMode::PhysicalScreen => 0,
+            let idx = if !supports_vd {
+                0
+            } else {
+                match self.window_mode.state.display_scheme {
+                    WindowDisplaySchemeMode::VirtualDisplay => 1,
+                    WindowDisplaySchemeMode::PhysicalScreen => 0,
+                }
             };
             if selector.SelectedIndex().ok() != Some(idx) {
                 selector.SetSelectedIndex(idx)?;
@@ -181,6 +190,18 @@ impl App {
             1 => WindowDisplaySchemeMode::VirtualDisplay,
             _ => WindowDisplaySchemeMode::PhysicalScreen,
         };
+        if !self.window_mode.supports_virtual_display() {
+            if scheme == WindowDisplaySchemeMode::PhysicalScreen {
+                // `render_app_picker` 对不支持虚拟屏的宿主程序化回填 index=0：严禁覆写磁盘上已保存的按设备偏好或弹误导提示
+                return Ok(());
+            }
+            if let Some(combo) = self.find_opt::<ComboBox>("AppPickerSchemeCombo") {
+                if let Ok(selector) = combo.cast::<Selector>() {
+                    let _ = selector.SetSelectedIndex(0);
+                }
+            }
+            return self.show_session_toast("对端未安装虚拟显示器驱动，已使用物理屏直采");
+        }
         if scheme == self.window_mode.state.display_scheme {
             // 程序化回填触发的事件：数值没变就不落盘
             return Ok(());

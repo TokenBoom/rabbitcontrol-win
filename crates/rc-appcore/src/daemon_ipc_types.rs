@@ -574,3 +574,30 @@ impl DaemonManagedMarker {
         ))
     }
 }
+
+/// 守护服务上报的虚拟显示器驱动状态载荷（`op = "vdd-status"`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonVddStatus {
+    /// 状态字符串（`"ready" | "not_installed" | "permission_denied" | "busy_by_other_app" | "unavailable"`）。
+    pub state: String,
+    /// 驱动后端标签（如 `"parsec-vdd"`）。
+    pub backend: String,
+    /// 可选驱动版本字符串（如 `"0.45"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_version: Option<String>,
+    /// 当前由守护服务托管的活跃虚拟屏数量。
+    #[serde(default)]
+    pub active_count: usize,
+    /// 可选诊断/引导文案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// 守护服务单点插入虚拟显示器槽位后的返回载荷（`op = "vdd-plug-slot"`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonVddSlot {
+    /// 底层驱动分配的槽位索引（`0..=15`）。
+    pub slot: u32,
+    /// 守护服务分配的单调递增显示序号（`1..`）。
+    pub serial: u32,
+}

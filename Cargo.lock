@@ -878,6 +878,7 @@ dependencies = [
  "rc-capture",
  "rc-d3d11",
  "rc-types",
+ "rc-vdd-win",
  "rc-win32core",
  "tracing",
  "windows 0.58.0",
@@ -968,6 +969,7 @@ dependencies = [
  "rc-capture-win",
  "rc-client-core",
  "rc-d3d11",
+ "rc-vdd-win",
  "rc-win32core",
  "serde",
  "serde_json",
@@ -1151,6 +1153,7 @@ dependencies = [
  "rc-clipboard-win",
  "rc-platform-win",
  "rc-session",
+ "rc-vdd-win",
  "rc-win32core",
  "serde_json",
  "tracing",
@@ -1219,6 +1222,7 @@ dependencies = [
 name = "rc-platform-win"
 version = "0.2.29"
 dependencies = [
+ "rc-appcore",
  "rc-audio",
  "rc-audio-win",
  "rc-capture",
@@ -1243,7 +1247,9 @@ dependencies = [
  "rc-render",
  "rc-render-win",
  "rc-types",
+ "rc-vdd-win",
  "rc-win32core",
+ "serde",
  "serde_json",
  "socket2",
  "tracing",
@@ -1358,6 +1364,7 @@ dependencies = [
  "rc-session",
  "rc-tools",
  "rc-types",
+ "rc-vdd-win",
  "rc-win32core",
  "serde",
  "serde_json",
@@ -1365,6 +1372,16 @@ dependencies = [
  "tracing",
  "unicode-width",
  "windows 0.37.0",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "rc-vdd-win"
+version = "0.2.29"
+dependencies = [
+ "rc-win32core",
+ "serde",
+ "tracing",
  "windows 0.58.0",
 ]
 

@@ -20,6 +20,7 @@ embed-resource = "2.5"
 tracing.workspace = true
 
 rc-appcore = { path = "../rc-appcore" }
+rc-vdd-win = { path = "../rc-vdd-win" }
 rc-platform-win = { path = "../rc-platform-win" }
 rc-client-core.workspace = true
 rc-session.workspace = true

@@ -87,7 +87,103 @@ fn wol_caption(on: bool, mac: Option<&str>) -> String {
     }
 }
 
+/// 格式化虚拟显示器驱动状态说明文案（纯函数，单测与 UI 共用）。
+pub(crate) fn format_vdd_status_caption(snap: &rc_vdd_win::types::VddStatusSnapshot) -> String {
+    let channel = if snap.via_daemon {
+        "守护服务托管"
+    } else {
+        "本地直连"
+    };
+    let ver = snap
+        .driver_version
+        .as_deref()
+        .map(|v| format!(" {v}"))
+        .unwrap_or_default();
+    match snap.state {
+        rc_vdd_win::types::VddDriverState::Ready => {
+            if snap.active_count > 0 {
+                format!(
+                    "Parsec VDD{ver} 已就绪（{channel} · 当前活跃 {} 块虚拟屏），支持扩展虚拟屏与 2× HiDPI 窗口隔离",
+                    snap.active_count
+                )
+            } else {
+                format!(
+                    "Parsec VDD{ver} 已就绪（{channel}），支持被控端扩展虚拟屏与 2× HiDPI 单应用窗口隔离"
+                )
+            }
+        }
+        rc_vdd_win::types::VddDriverState::NotInstalled => {
+            "未检测到已签名虚拟显示器驱动（Parsec VDD）；安装微软 WHQL 签名官方驱动后即可启用扩展虚拟屏与 2× 窗口隔离".to_string()
+        }
+        rc_vdd_win::types::VddDriverState::PermissionDenied => {
+            let reason = snap.detail.as_deref().unwrap_or("拒绝访问");
+            format!("检测到虚拟显示器驱动但当前权限不足（{reason}），建议开启上方「后台服务」后重新检测")
+        }
+        rc_vdd_win::types::VddDriverState::BusyByOtherApp => {
+            "检测到虚拟显示器驱动正被其他程序占用，请释放占用后点击「重新检测」".to_string()
+        }
+        rc_vdd_win::types::VddDriverState::Unavailable => {
+            let reason = snap.detail.as_deref().unwrap_or("未知错误");
+            format!("虚拟显示器驱动暂不可用：{reason}")
+        }
+    }
+}
+
 impl App {
+    /// 在后台线程探测虚拟显示器驱动状态，零阻塞 UI 线程、防并发风暴并按单调代次淘汰旧回调。
+    pub(crate) fn trigger_vdd_status_probe(&self, force_refresh: bool) {
+        if self.vdd_probe_in_flight.get() {
+            return;
+        }
+        let next_gen = self.vdd_probe_gen.get().wrapping_add(1).max(1);
+        self.vdd_probe_gen.set(next_gen);
+        self.vdd_probe_in_flight.set(true);
+        if force_refresh {
+            let _ = self.label("VddStatusCaption", "正在重新检测本机虚拟显示器驱动…");
+        }
+        let events = self.events.clone();
+        if std::thread::Builder::new()
+            .name("rc-ui-vdd-probe".to_string())
+            .spawn(move || {
+                if force_refresh {
+                    rc_vdd_win::invalidate_status_cache();
+                }
+                let snap = if force_refresh {
+                    rc_vdd_win::probe_status()
+                } else {
+                    rc_vdd_win::cached_status()
+                };
+                events.send(Event::VddStatusProbed(next_gen, snap));
+            })
+            .is_err()
+        {
+            self.vdd_probe_in_flight.set(false);
+        }
+    }
+
+    pub(crate) fn on_vdd_status_probed(
+        &self,
+        probe_gen: u64,
+        snap: rc_vdd_win::types::VddStatusSnapshot,
+    ) {
+        if probe_gen != self.vdd_probe_gen.get() {
+            return;
+        }
+        self.vdd_probe_in_flight.set(false);
+        let caption = format_vdd_status_caption(&snap);
+        let _ = self.label("VddStatusCaption", &caption);
+        let show_install = rc_vdd_win::needs_driver_install(&snap);
+        let _ = self.set_visible("VddInstallBtn", show_install);
+    }
+
+    pub(crate) fn on_vdd_open_install_page(&mut self) -> Result<()> {
+        match rc_vdd_win::installer::open_official_driver_download_page() {
+            Ok(()) => self
+                .show_toast("已打开 Parsec VDD 官方驱动下载页，安装完成后点击「重新检测」即可启用"),
+            Err(err) => self.show_toast(&format!("打开官方驱动下载页失败：{err}")),
+        }
+    }
+
     pub(crate) fn apply_settings_tab(&self, index: u8) -> Result<()> {
         for (name, on) in [
             ("TabGeneral", index == 0),
@@ -110,6 +206,9 @@ impl App {
                 _ => "PanelGeneral",
             };
             self.play_enter(panel);
+        }
+        if index == 0 {
+            self.trigger_vdd_status_probe(false);
         }
         if index == 1 {
             self.refresh_cert_status()?;

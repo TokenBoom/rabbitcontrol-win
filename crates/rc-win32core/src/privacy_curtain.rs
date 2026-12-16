@@ -39,7 +39,8 @@ use windows::Win32::Graphics::Gdi::{
     SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
     DT_NOPREFIX, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HALFTONE, HDC,
-    HMONITOR, MONITORINFO, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY, SRCCOPY, TRANSPARENT,
+    HMONITOR, MONITORINFO, MONITORINFOEXW, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
@@ -69,6 +70,19 @@ const MIN_EXCLUDE_CAPTURE_MAJOR: u32 = 10;
 const MIN_EXCLUDE_CAPTURE_BUILD: u32 = 19041;
 const GRADIENT_TILE_SIZE: i32 = 128;
 const CURTAIN_SUBTITLE: &str = "RabbitControl 正在进行远程控制，屏幕内容已受保护";
+
+/// 虚拟显示器设备名过滤回调类型（返回 `true` 的设备名跳过物理防窥幕布覆盖）。
+pub type VirtualMonitorFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// 可选虚拟显示器名称过滤器（返回 `true` 的设备名跳过物理防窥幕布覆盖，与 macOS 保持一致）。
+static VIRTUAL_MONITOR_FILTER: OnceLock<VirtualMonitorFilter> = OnceLock::new();
+
+/// 注册虚拟显示器名称过滤回调（如 `rc_vdd_win::registry::is_managed_device_name`）。
+///
+/// 仅需在进程启动初始化阶段注册一次；过滤器必须为无阻塞微秒级纯内存查询。
+pub fn register_virtual_monitor_filter(filter: VirtualMonitorFilter) {
+    let _ = VIRTUAL_MONITOR_FILTER.set(filter);
+}
 
 /// 单个物理防窥预设的视觉外观规格（与 macOS `tokens.css` 与 `privacy_and_virtual.rs` 对齐）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -574,14 +588,20 @@ fn enumerate_monitor_rects() -> Vec<RECT> {
         lparam: LPARAM,
     ) -> BOOL {
         let rects = &mut *(lparam.0 as *mut Vec<RECT>);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let r = info.rcMonitor;
-            if r.right > r.left && r.bottom > r.top {
-                rects.push(r);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: `cbSize` 已声明为 `MONITORINFOEXW`，Win32 会填充 `monitorInfo` 与 `szDevice`。
+        let info_ptr = std::ptr::addr_of_mut!(info).cast::<MONITORINFO>();
+        if GetMonitorInfoW(monitor, info_ptr).as_bool() {
+            let device_name = crate::wide_to_string(&info.szDevice);
+            let is_virtual = VIRTUAL_MONITOR_FILTER
+                .get()
+                .is_some_and(|filter| filter(&device_name));
+            if !is_virtual {
+                let r = info.monitorInfo.rcMonitor;
+                if r.right > r.left && r.bottom > r.top {
+                    rects.push(r);
+                }
             }
         }
         BOOL(1)

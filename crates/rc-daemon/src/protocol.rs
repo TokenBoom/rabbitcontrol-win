@@ -90,6 +90,17 @@ pub enum Request {
     AbortHandoffResume,
     /// 12. 催促登录前代理退出并立即拉起用户态代理。
     PrepareUserTakeover,
+    /// 13. 查询守护服务托管的虚拟显示器驱动状态与活跃槽位数。
+    VddStatus,
+    /// 14. 申请守护服务为当前受控进程插入一个虚拟显示器槽位。
+    VddPlugSlot,
+    /// 15. 拔除当前受控进程拥有的指定虚拟显示器槽位。
+    VddUnplugSlot {
+        /// 驱动内部虚拟显示器槽位号。
+        slot: u32,
+    },
+    /// 16. 拔除当前受控进程名下全部虚拟显示器槽位。
+    VddUnplugAllOwned,
 }
 
 impl Request {
@@ -115,6 +126,10 @@ impl Request {
             Request::BeginHandoffToUser => "begin-handoff-to-user",
             Request::AbortHandoffResume => "abort-handoff-resume",
             Request::PrepareUserTakeover => "prepare-user-takeover",
+            Request::VddStatus => "vdd-status",
+            Request::VddPlugSlot => "vdd-plug-slot",
+            Request::VddUnplugSlot { .. } => "vdd-unplug-slot",
+            Request::VddUnplugAllOwned => "vdd-unplug-all-owned",
         }
     }
 }
@@ -159,7 +174,11 @@ impl Request {
             }
             Request::SendSas | Request::InstallUpdate { .. } => Privilege::SendSas,
             Request::StopDaemon => Privilege::Elevated,
-            Request::BindingStatus => Privilege::SameDirInteractiveOrSystem,
+            Request::BindingStatus
+            | Request::VddStatus
+            | Request::VddPlugSlot
+            | Request::VddUnplugSlot { .. }
+            | Request::VddUnplugAllOwned => Privilege::SameDirInteractiveOrSystem,
             Request::EnrollServiceAuth { .. } => Privilege::SameDirActiveConsole,
             Request::EnsureAccessToken { .. } | Request::GetPublicDeviceCert => {
                 Privilege::SameDirSystemOrOwner

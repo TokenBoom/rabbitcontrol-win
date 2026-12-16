@@ -84,6 +84,8 @@ impl Drop for OwnedToken {
 /// 一个进程的身份摘要（供 Session 0 `rc-daemon` 管道逐请求鉴权使用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerIdentity {
+    /// 调用方进程 PID（供虚拟屏单点托管 `owner_pid` 绑定与崩溃回收）。
+    pub pid: u32,
     /// 进程所在的 Windows 会话号（0 = 服务会话）。
     pub session_id: u32,
     /// 用户 SID（原始字节）。
@@ -263,6 +265,7 @@ fn process_identity(pid: u32) -> Option<CallerIdentity> {
         verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_DAEMON_SELF_EXES);
 
     Some(CallerIdentity {
+        pid,
         session_id,
         sid,
         elevated,

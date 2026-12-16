@@ -350,6 +350,10 @@ pub(crate) enum Action {
     UpnpToggled(bool),
     /// 设置页：保存更新镜像加速前缀。
     UpdateMirrorSave,
+    /// 设置页：重新检测本机虚拟显示器驱动（Parsec VDD）状态。
+    VddRefreshStatus,
+    /// 设置页：打开 Parsec VDD 微软签名官方驱动下载页。
+    VddOpenInstallPage,
     /// 菜单/设置页：完全退出整套应用（含后台托管进程）。
     QuitApp,
     /// 占位按钮统一轻提示。
@@ -419,6 +423,8 @@ pub(crate) enum Event {
     HostStarted(std::result::Result<rc_appcore::host::StartedHost, String>),
     /// 启动期/登录态切换后探测到的守护服务状态（携带单调代次防乱序覆盖，不干扰 `busy` / `handoff_in_flight`）。
     AutoStartProbed(u64, crate::biz::autostart::AutoStartResult),
+    /// 后台线程探测到的虚拟显示器驱动状态（携带单调代次防乱序覆写，零阻塞 UI 线程）。
+    VddStatusProbed(u64, rc_vdd_win::types::VddStatusSnapshot),
     AutoStartFinished(std::result::Result<crate::biz::autostart::AutoStartResult, (String, bool)>),
     /// 代理模式后台 500ms 同步线程投递的精简快照或离线事件。
     AgentSync(crate::biz::agent_proxy::AgentSyncUpdate),
@@ -651,6 +657,7 @@ impl Action {
                 | Action::DefaultConnModeChanged
                 | Action::UpnpToggled(_)
                 | Action::UpdateMirrorSave
+                | Action::VddOpenInstallPage
                 | Action::UpdateDownload
                 | Action::UpdateCancel
                 | Action::QuitApp

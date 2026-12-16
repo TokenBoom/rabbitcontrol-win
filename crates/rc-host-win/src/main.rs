@@ -77,6 +77,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }),
     );
     rc_platform_win::register_all();
+    let _ = rc_platform_win::recover_window_mode_on_startup();
     rc_appcore::updater::register_win_update_hooks();
     let engine = Engine::new()?;
     let demo_prompt = cfg!(debug_assertions) && args.iter().any(|arg| arg == "--demo-approval");

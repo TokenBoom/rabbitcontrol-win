@@ -104,6 +104,11 @@ impl WindowModeController {
         self.state.capabilities_received && self.state.capabilities.supports_window_mode
     }
 
+    /// 远端是否支持窗口模式 2× 隔离虚拟显示器（三态兼容：`Some(false)` 明确不支持；`Some(true)` 或旧端 `None` 视为支持）。
+    pub(crate) fn supports_virtual_display(&self) -> bool {
+        self.state.capabilities.supports_window_virtual_display != Some(false)
+    }
+
     pub(crate) fn is_picker_open(&self) -> bool {
         self.state.picker_open
     }
@@ -139,8 +144,13 @@ impl WindowModeController {
         if !c.supports_window_mode {
             return "当前被控端不支持单应用无缝窗口模式".to_string();
         }
+        let vd_label = match c.supports_window_virtual_display {
+            Some(true) => "2× 虚拟屏就绪",
+            Some(false) => "仅物理屏（未装虚拟屏驱动）",
+            None => "支持",
+        };
         format!(
-            "最多 {} 路窗口流 · 输入法透传：{} · 单应用音频：{} · 窗口拖放：{}",
+            "最多 {} 路窗口流 · 输入法透传：{} · 单应用音频：{} · 窗口拖放：{} · 虚拟屏隔离：{}",
             c.max_window_streams,
             if c.supports_unicode_text_input {
                 "支持"
@@ -157,6 +167,7 @@ impl WindowModeController {
             } else {
                 "否"
             },
+            vd_label,
         )
     }
 
@@ -193,11 +204,16 @@ impl WindowModeController {
     }
 
     pub(crate) fn open_app(&self, handle: &SessionHandle, app_id: String) {
+        let effective_scheme = if self.supports_virtual_display() {
+            self.state.display_scheme
+        } else {
+            WindowDisplaySchemeMode::PhysicalScreen
+        };
         self.send_ctrl(
             handle,
             DisplayControlMsg::WindowOpenAppReq {
                 app_id,
-                display_scheme: self.state.display_scheme,
+                display_scheme: effective_scheme,
             },
         );
     }
@@ -374,18 +390,17 @@ impl WindowModeController {
                     window_id,
                     width,
                     height,
-                    x,
-                    y,
                 } => {
                     if !*os_screen_locked && self.windows.contains_window(window_id) {
+                        // P0-1：仅同步逻辑宽高，绝不透传控制端本地屏幕坐标，避免将虚拟屏窗口拖回物理屏
                         self.send_ctrl(
                             handle,
                             DisplayControlMsg::WindowResizeReq {
                                 window_id,
                                 width,
                                 height,
-                                x: Some(x),
-                                y: Some(y),
+                                x: None,
+                                y: None,
                             },
                         );
                     }

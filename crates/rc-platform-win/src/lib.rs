@@ -38,7 +38,7 @@ use rc_encode_win::{
     select_backend_order, BackendKind, EncoderBackendChoice, GuardedEncoder, SessionBudget,
     SessionPermit, SessionPriority,
 };
-use rc_input::InputInjector;
+use rc_input::{InputEvent, InputInjector, KeyboardLockState};
 use rc_pipeline::{
     CodecAccelerationEvidence, CodecAttemptPolicy, CodecCapability, CodecEvidenceSnapshot,
     CreatedDecoder, CreatedEncoder, PipelineConfig, PlatformMediaProvider, RefinementCapability,
@@ -660,23 +660,63 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
     }
 
     /// 接入桌面的显示器：被控端据此向控制端通告可切换的屏幕，切屏后 [`Self::create_capture`]
-    /// 按同一个 ID 重建采集。坐标与尺寸都是物理像素（见 `rc_capture_win::displays`），
-    /// core 切屏时原样交给输入注入器。
+    /// 按同一个 ID 重建采集。
+    ///
+    /// - 物理显示器沿用物理像素尺寸（与既有逻辑 100% 保持一致）；
+    /// - 本进程托管的虚拟显示器上报逻辑尺寸（对齐 macOS 语义，使 `core` 的 2× HiDPI 推流与缩放逻辑无需修改即可精确生效），
+    ///   坐标映射时由 [`VirtualDisplayScaleInjector`] 实时还原至物理像素边界。
     fn list_displays(&self) -> Vec<PlatformDisplayInfo> {
         rc_capture_win::list_online_displays()
             .into_iter()
             .map(|display| PlatformDisplayInfo {
                 id: display.id,
                 name: display.name,
-                width: display.width,
-                height: display.height,
+                width: if display.is_virtual {
+                    display.logical_width
+                } else {
+                    display.width
+                },
+                height: if display.is_virtual {
+                    display.logical_height
+                } else {
+                    display.height
+                },
                 origin_x: display.origin_x,
                 origin_y: display.origin_y,
                 is_main: display.is_main,
-                // Windows 被控端不支持创建虚拟显示器
-                is_virtual: false,
+                is_virtual: display.is_virtual,
             })
             .collect()
+    }
+
+    fn create_virtual_display(
+        &self,
+        width: u32,
+        height: u32,
+        hidpi: bool,
+    ) -> std::result::Result<PlatformDisplayInfo, String> {
+        if rc_win32core::is_prelogin_mode() || rc_win32core::screen_is_locked() {
+            return Err("锁屏或登录界面下不支持创建虚拟显示器，请解锁后再试".to_string());
+        }
+        let rec = rc_vdd_win::create_virtual_display(width, height, hidpi)?;
+        Ok(PlatformDisplayInfo {
+            id: rec.display_id,
+            name: rec.name,
+            width: rec.logical_width,
+            height: rec.logical_height,
+            origin_x: rec.origin_x,
+            origin_y: rec.origin_y,
+            is_main: rec.is_main,
+            is_virtual: true,
+        })
+    }
+
+    fn destroy_virtual_display(&self, display_id: u32) -> bool {
+        rc_vdd_win::destroy_virtual_display(display_id)
+    }
+
+    fn destroy_all_virtual_displays(&self) {
+        rc_vdd_win::destroy_all_virtual_displays();
     }
 
     fn lock_screen_now(&self) -> bool {
@@ -752,7 +792,7 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
     fn create_main_display_injector(&self) -> Option<Box<dyn InputInjector>> {
         rc_input_win::InputBridge::for_main_display()
             .ok()
-            .map(|b| Box::new(b) as Box<dyn InputInjector>)
+            .map(|b| Box::new(VirtualDisplayScaleInjector::new(b)) as Box<dyn InputInjector>)
     }
 
     fn create_hardware_renderer(
@@ -884,6 +924,128 @@ fn collect_hardware_info() -> DeviceHardwareInfo {
     }
 }
 
+/// 虚拟显示器逻辑边界 → 物理像素边界注入适配器（P0-2）。
+///
+/// `rabbitcontrol-core` 切屏到 2× HiDPI 虚拟显示器时会把逻辑尺寸（如 `1920×1080`）传给
+/// `set_screen_bounds`；本适配器在每次 `set_screen_bounds` 时实时查询虚拟屏台账并还原为
+/// 真实物理分辨率（如 `3840×2160`）后交给底层 `rc_input_win::InputBridge`，物理屏 100% 原样透传。
+struct VirtualDisplayScaleInjector {
+    inner: rc_input_win::InputBridge,
+}
+
+impl VirtualDisplayScaleInjector {
+    fn new(inner: rc_input_win::InputBridge) -> Self {
+        Self { inner }
+    }
+}
+
+impl InputInjector for VirtualDisplayScaleInjector {
+    fn inject(&mut self, events: &[InputEvent]) -> Result<()> {
+        self.inner.inject(events)
+    }
+
+    fn set_screen_size(&mut self, w: u32, h: u32) {
+        // 无头主机首块 2× 虚拟屏充当主屏（原点 0,0）时，同样实时还原物理分辨率边界。
+        if let Some((phys_w, phys_h)) = rc_vdd_win::resolve_injector_physical_bounds(0.0, 0.0, w, h)
+        {
+            self.inner.set_screen_size(phys_w, phys_h);
+        } else {
+            self.inner.set_screen_size(w, h);
+        }
+    }
+
+    fn set_screen_bounds(&mut self, origin_x: f64, origin_y: f64, w: u32, h: u32) {
+        if let Some((phys_w, phys_h)) =
+            rc_vdd_win::resolve_injector_physical_bounds(origin_x, origin_y, w, h)
+        {
+            tracing::debug!(
+                origin_x,
+                origin_y,
+                logical_w = w,
+                logical_h = h,
+                phys_w,
+                phys_h,
+                "[rc-platform-win] 虚拟屏输入边界已实时校正为物理像素尺寸"
+            );
+            self.inner
+                .set_screen_bounds(origin_x, origin_y, phys_w, phys_h);
+        } else {
+            self.inner.set_screen_bounds(origin_x, origin_y, w, h);
+        }
+    }
+
+    fn inject_unicode_text(&mut self, text: &str) -> Result<()> {
+        self.inner.inject_unicode_text(text)
+    }
+
+    fn sync_lock_state(
+        &mut self,
+        caps_lock: Option<bool>,
+        num_lock: Option<bool>,
+        scroll_lock: Option<bool>,
+    ) -> Result<Option<KeyboardLockState>> {
+        self.inner.sync_lock_state(caps_lock, num_lock, scroll_lock)
+    }
+
+    fn release_all_held(&mut self) -> Result<()> {
+        self.inner.release_all_held()
+    }
+}
+
+/// 桥接 `rc-vdd-win` 至 Session 0 `rc-daemon` 命名管道单点仲裁代理（P1-4）。
+struct DaemonVddProxyBridge;
+
+impl rc_vdd_win::VddDaemonProxy for DaemonVddProxyBridge {
+    fn probe_status(
+        &self,
+    ) -> Option<std::result::Result<rc_vdd_win::types::VddStatusSnapshot, String>> {
+        rc_appcore::daemon_ipc::vdd_status().map(|res| {
+            res.map(|status| {
+                let state = match status.state.as_str() {
+                    "ready" => rc_vdd_win::types::VddDriverState::Ready,
+                    "not_installed" => rc_vdd_win::types::VddDriverState::NotInstalled,
+                    "permission_denied" => rc_vdd_win::types::VddDriverState::PermissionDenied,
+                    "busy_by_other_app" => rc_vdd_win::types::VddDriverState::BusyByOtherApp,
+                    _ => rc_vdd_win::types::VddDriverState::Unavailable,
+                };
+                rc_vdd_win::types::VddStatusSnapshot {
+                    state,
+                    backend: status.backend,
+                    driver_version: status.driver_version,
+                    via_daemon: true,
+                    active_count: status.active_count,
+                    detail: status.detail,
+                }
+            })
+        })
+    }
+
+    fn plug_slot(&self) -> Option<std::result::Result<(u32, u32), String>> {
+        rc_appcore::daemon_ipc::vdd_plug_slot().map(|res| res.map(|slot| (slot.slot, slot.serial)))
+    }
+
+    fn unplug_slot(&self, slot: u32) -> Option<std::result::Result<(), String>> {
+        rc_appcore::daemon_ipc::vdd_unplug_slot(slot)
+    }
+
+    fn unplug_all_owned(&self) -> Option<std::result::Result<(), String>> {
+        rc_appcore::daemon_ipc::vdd_unplug_all_owned()
+    }
+}
+
+/// 进程启动时执行单应用虚拟屏崩溃防失踪恢复：检查残留救援日志并将掉出屏幕外的窗口救回主屏。
+pub fn recover_window_mode_on_startup() -> usize {
+    if rc_win32core::is_prelogin_mode() {
+        return 0;
+    }
+    window_mode::window_ops::recover_window_mode_on_startup()
+}
+
+/// 应急一键救回全部位于托管虚拟屏上的共享窗口至主物理显示器（供托盘应急入口与会话退场复用）。
+pub fn rescue_all_windows_to_main() -> std::result::Result<usize, String> {
+    window_mode::window_ops::rescue_all_windows_to_main()
+}
+
 /// 幂等注册全部 Windows 硬件提供者与原生钩子（应在主程序/Agent/CLI 入口最早阶段调用）。
 pub fn register_all() {
     // 必须先注册 PlatformMediaProvider 再执行旧缓存迁移检查，确保 `HardwareCapsCacheKey::current_default()`
@@ -892,6 +1054,10 @@ pub fn register_all() {
     media_caps::invalidate_legacy_cache_if_migrating();
     let _ = rc_audio_win::register();
     let _ = rc_clipboard_win::register();
+    let _ = rc_vdd_win::register_daemon_proxy(Arc::new(DaemonVddProxyBridge));
+    rc_win32core::privacy_curtain::register_virtual_monitor_filter(Arc::new(
+        rc_vdd_win::registry::is_managed_device_name,
+    ));
     let _ = rc_client_core::platform::register_platform_hooks(Arc::new(WinClientPlatformHooks));
     let _ = rc_client_core::window_platform::register_window_platform_hooks(Arc::new(
         window_mode::WinWindowPlatformHooks::new(),

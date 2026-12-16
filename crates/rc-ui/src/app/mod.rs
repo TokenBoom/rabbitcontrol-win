@@ -363,6 +363,10 @@ pub struct App {
     autostart_running: bool,
     /// 后台守护状态探测单调代次（防旧探测晚到覆盖登录/切换后的最新状态）。
     autostart_probe_gen: u64,
+    /// 后台虚拟显示器驱动状态探测单调代次（防旧探测乱序覆盖最新状态）。
+    vdd_probe_gen: std::cell::Cell<u64>,
+    /// 后台虚拟显示器驱动状态探测在途标记（防连续点击「重新检测」或反复切页引发线程风暴）。
+    vdd_probe_in_flight: std::cell::Cell<bool>,
     /// 当前登录用户是否处于守护服务单点纳管态（由后台线程更新，供 UI 线程零阻塞读取）。
     daemon_managed_cached: bool,
     /// 当前已知的最新守护认证代次（用于屏蔽改密瞬间旧连接的自踢线）。
@@ -665,6 +669,8 @@ impl App {
             handoff_paused,
             autostart_running: false,
             autostart_probe_gen: 0,
+            vdd_probe_gen: std::cell::Cell::new(0),
+            vdd_probe_in_flight: std::cell::Cell::new(false),
             daemon_managed_cached: startup_daemon_managed,
             known_auth_epoch: 0,
             handoff_in_flight: false,
@@ -969,6 +975,8 @@ impl App {
         }
         self.click("ChooseFileTransferDirBtn", Action::ChooseFileTransferDir)?;
         self.click("ResetFileTransferDirBtn", Action::ResetFileTransferDir)?;
+        self.click("VddInstallBtn", Action::VddOpenInstallPage)?;
+        self.click("VddRefreshBtn", Action::VddRefreshStatus)?;
         self.click("SettingsQuitAppBtn", Action::QuitApp)?;
         self.switch_toggled("UpnpToggle", Action::UpnpToggled(true))?;
         self.click("UpdateMirrorSaveBtn", Action::UpdateMirrorSave)?;
@@ -2000,6 +2008,9 @@ impl App {
                 Event::LockVerified(ok) => self.on_lock_verified(ok)?,
                 Event::AutoStartProbed(probe_gen, state) => {
                     self.on_autostart_probed(probe_gen, state);
+                }
+                Event::VddStatusProbed(probe_gen, snap) => {
+                    self.on_vdd_status_probed(probe_gen, snap);
                 }
                 Event::AutoStartFinished(result) => self.on_autostart_finished(result)?,
                 Event::AgentSync(update) => self.on_agent_sync_update(update)?,
@@ -4174,6 +4185,11 @@ impl App {
             Action::DefaultConnModeChanged => self.on_default_conn_mode_changed(),
             Action::UpnpToggled(on) => self.on_upnp_toggled(on),
             Action::UpdateMirrorSave => self.on_update_mirror_save(),
+            Action::VddRefreshStatus => {
+                self.trigger_vdd_status_probe(true);
+                Ok(())
+            }
+            Action::VddOpenInstallPage => self.on_vdd_open_install_page(),
             Action::QuitApp => {
                 crate::ui::shell::request_force_exit(self.hwnd);
                 Ok(())

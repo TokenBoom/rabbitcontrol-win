@@ -47,6 +47,7 @@ use crate::security::{pipe_client_identity, session_user_sid, CallerIdentity, PI
 use crate::supervisor::{
     create_supervisor_channel, run_supervisor_loop, SupervisorSignals, AGENT_EXE,
 };
+use crate::vdd::DaemonVddManager;
 
 /// 服务注册名（SCM 键）。
 pub const SERVICE_NAME: &str = "RabbitControlDaemon";
@@ -151,6 +152,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let (supervisor_handle, supervisor_cmd_rx) =
         create_supervisor_channel(Arc::clone(&signals), Arc::clone(&auth_service));
     let supervisor_ctl: Arc<dyn SupervisorControl> = supervisor_handle.clone();
+    let vdd_manager = Arc::new(DaemonVddManager::start(Arc::clone(&signals.stop_event)));
 
     let pipe_thread = std::thread::Builder::new()
         .name("rc-daemon-pipe".into())
@@ -158,7 +160,8 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
             let signals = Arc::clone(&signals);
             let auth = Arc::clone(&auth_service);
             let sup_ctl = Arc::clone(&supervisor_ctl);
-            move || pipe_serve_loop(signals, auth, sup_ctl)
+            let vdd = Arc::clone(&vdd_manager);
+            move || pipe_serve_loop(signals, auth, sup_ctl, vdd)
         });
     let auth_maint_thread = std::thread::Builder::new()
         .name("rc-daemon-auth-maint".into())
@@ -187,6 +190,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     if let Ok(t) = pipe_thread {
         let _ = t.join();
     }
+    vdd_manager.shutdown();
     if let Ok(t) = auth_maint_thread {
         let _ = t.join();
     }
@@ -370,6 +374,7 @@ fn pipe_serve_loop(
     signals: Arc<SupervisorSignals>,
     auth: Arc<DaemonAuthService>,
     supervisor_ctl: Arc<dyn SupervisorControl>,
+    vdd: Arc<DaemonVddManager>,
 ) {
     let mut server = match ConcurrentMessagePipeServer::create(
         PIPE_NAME,
@@ -392,12 +397,13 @@ fn pipe_serve_loop(
         let sig = Arc::clone(&signals);
         let auth = Arc::clone(&auth);
         let sup = Arc::clone(&supervisor_ctl);
+        let vdd = Arc::clone(&vdd);
         let net_ops = Arc::clone(&active_auth_net_ops);
         if let Ok(handle) = std::thread::Builder::new()
             .name(format!("rc-daemon-ipc-{idx}"))
             .spawn(move || {
                 while let Some(conn) = q.pop() {
-                    handle_pipe_connection(conn, &sig, &auth, sup.as_ref(), &net_ops);
+                    handle_pipe_connection(conn, &sig, &auth, sup.as_ref(), &vdd, &net_ops);
                 }
             })
         {
@@ -434,6 +440,7 @@ fn handle_pipe_connection(
     signals: &SupervisorSignals,
     auth: &DaemonAuthService,
     supervisor_ctl: &dyn SupervisorControl,
+    vdd: &DaemonVddManager,
     active_auth_net_ops: &Arc<AtomicUsize>,
 ) {
     let cancels = [signals.stop_event.raw()];
@@ -477,7 +484,7 @@ fn handle_pipe_connection(
                         None
                     };
                     let (resp, stop_after) =
-                        execute(request, caller.as_ref(), signals, auth, supervisor_ctl);
+                        execute(request, caller.as_ref(), signals, auth, supervisor_ctl, vdd);
                     stop_daemon_after_reply = stop_after;
                     resp
                 }
@@ -523,6 +530,7 @@ fn execute(
     signals: &SupervisorSignals,
     auth: &DaemonAuthService,
     supervisor_ctl: &dyn SupervisorControl,
+    vdd: &DaemonVddManager,
 ) -> (Response, bool) {
     if matches!(request, Request::StopDaemon) {
         return (Response::ok_json("{}".to_string()), true);
@@ -683,6 +691,29 @@ fn execute(
             supervisor_ctl.stop_prelogin(true);
             supervisor_ctl.ensure_user_agent();
             Response::ok_json("{}".to_string())
+        }
+        Request::VddStatus => Response::ok_value(&vdd.status()),
+        Request::VddPlugSlot => {
+            let pid = caller.map(|c| c.pid).unwrap_or(0);
+            match vdd.plug_slot(pid) {
+                Ok(slot) => Response::ok_value(&slot),
+                Err(err) => Response::err(err),
+            }
+        }
+        Request::VddUnplugSlot { slot } => {
+            let pid = caller.map(|c| c.pid).unwrap_or(0);
+            let admin_or_sys = caller.is_some_and(|c| c.is_admin || c.is_system);
+            match vdd.unplug_slot(pid, slot, admin_or_sys) {
+                Ok(()) => Response::ok_json("{}".to_string()),
+                Err(err) => Response::err(err),
+            }
+        }
+        Request::VddUnplugAllOwned => {
+            let pid = caller.map(|c| c.pid).unwrap_or(0);
+            match vdd.unplug_all_owned(pid) {
+                Ok(()) => Response::ok_json("{}".to_string()),
+                Err(err) => Response::err(err),
+            }
         }
     };
     (resp, false)

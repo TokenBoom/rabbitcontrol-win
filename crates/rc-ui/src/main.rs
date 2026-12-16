@@ -284,6 +284,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             }),
     );
     rc_platform_win::register_all();
+    // 代理模式下由常驻 `rc-host-agent.exe` 托管被控会话与崩溃救窗日志；
+    // 仅独立无代理模式才由主界面在启动时执行残留救援，严防打开 GUI 时误删正在运行的被控会话日志。
+    if !proxy_mode {
+        let _ = rc_platform_win::recover_window_mode_on_startup();
+    }
     rc_appcore::updater::register_win_update_hooks();
     // 后台预热硬件能力缓存：编解码能力探测要枚举 MFT，放到启动时不挡界面
     rc_client_core::codec_selector::trigger_default_hardware_caps_probe();

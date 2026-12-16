@@ -18,6 +18,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::catalog::{is_shareable_top_level_window, window_title};
 
+/// 将物理像素尺寸按窗口 DPI 缩放因子（如 `100` / `125` / `200`）归一化为逻辑点尺寸（P0-1）。
+///
+/// 对齐 macOS `CGWindow` 逻辑点上报口径，避免 `rabbitcontrol-core` 按 `rel_w * scale_factor`
+/// 推流时发生 2× 虚拟屏双重放大（4K → 8K）。
+pub(crate) fn physical_to_logical_size(phys_w: u32, phys_h: u32, scale_factor: u16) -> (u32, u32) {
+    let scale = f64::from(scale_factor.max(100)) / 100.0;
+    let lw = (f64::from(phys_w) / scale).round().max(1.0) as u32;
+    let lh = (f64::from(phys_h) / scale).round().max(1.0) as u32;
+    (lw, lh)
+}
+
+/// 将物理坐标原点按窗口 DPI 缩放因子归一化为逻辑点坐标（仅作控制端相对排布参考）。
+pub(crate) fn physical_to_logical_origin(x: i32, y: i32, scale_factor: u16) -> (i32, i32) {
+    let scale = f64::from(scale_factor.max(100)) / 100.0;
+    (
+        (f64::from(x) / scale).round() as i32,
+        (f64::from(y) / scale).round() as i32,
+    )
+}
+
 struct WindowCollector<'a> {
     self_pid: u32,
     tracked_apps: &'a [String],
@@ -47,6 +67,9 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
                     } else {
                         ((dpi as f32 / 96.0) * 100.0).round() as u16
                     };
+                    let (rel_x, rel_y) =
+                        physical_to_logical_origin(rect.left, rect.top, scale_factor);
+                    let (rel_w, rel_h) = physical_to_logical_size(w, h, scale_factor);
                     let owner = GetWindow(hwnd, GW_OWNER).ok().and_then(|o| {
                         let oid = o.0 as usize as u32;
                         (oid != 0).then_some(oid)
@@ -70,10 +93,10 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
                             parent_window_id: owner,
                             kind,
                             state,
-                            rel_x: rect.left,
-                            rel_y: rect.top,
-                            rel_w: w,
-                            rel_h: h,
+                            rel_x,
+                            rel_y,
+                            rel_w,
+                            rel_h,
                             scale_factor,
                             title,
                             z_order,

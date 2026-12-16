@@ -69,6 +69,8 @@ pub enum TrayCommand {
     ToggleHost,
     /// 断开当前正在控制本机的远端。
     Disconnect,
+    /// 紧急救回所有虚拟屏上的窗口并拔除全部由本进程创建的虚拟显示器（对齐 macOS 托盘应急入口）。
+    RescueVirtualDisplays,
     /// 整体退出 RabbitControl（后台进程 + 请求守护服务暂不拉起）。
     Quit,
 }
@@ -90,6 +92,8 @@ pub struct MenuState {
     pub active_controllers: Vec<String>,
     /// 客户端是否处于安全锁定状态（锁定期间隐藏临时码、禁止切换被控与整体退出）。
     pub client_locked: bool,
+    /// 当前由本进程创建的活跃虚拟显示器数量（> 0 时展示一键「移回窗口并关闭虚拟屏」应急项）。
+    pub virtual_display_count: usize,
 }
 
 /// 将活跃控制端会话格式化为托盘菜单展示文案（与 macOS 状态栏对齐）。
@@ -306,6 +310,7 @@ pub fn show_menu(hwnd: HWND, at: Option<(i32, i32)>, state: &MenuState) -> Optio
     const CMD_COPY_DEVICE: usize = 6;
     const CMD_COPY_TEMP: usize = 7;
     const CMD_COPY_SHARE: usize = 8;
+    const CMD_RESCUE_VDD: usize = 9;
     let menu = unsafe { CreatePopupMenu() }.ok()?;
     let rows = code_rows(
         state.device_code.as_deref(),
@@ -368,6 +373,14 @@ pub fn show_menu(hwnd: HWND, at: Option<(i32, i32)>, state: &MenuState) -> Optio
             "断开当前会话"
         },
     );
+    if state.virtual_display_count > 0 {
+        append(
+            menu,
+            MF_STRING,
+            CMD_RESCUE_VDD,
+            &format!("移回窗口并关闭虚拟屏（{} 块）", state.virtual_display_count),
+        );
+    }
     append(menu, MF_SEPARATOR, 0, "");
     append(
         menu,
@@ -411,6 +424,9 @@ pub fn show_menu(hwnd: HWND, at: Option<(i32, i32)>, state: &MenuState) -> Optio
             CMD_COPY_SHARE if rows.share => Some(TrayCommand::CopyShareText),
             CMD_TOGGLE_HOST if !state.client_locked => Some(TrayCommand::ToggleHost),
             CMD_DISCONNECT if state.session_active => Some(TrayCommand::Disconnect),
+            CMD_RESCUE_VDD if state.virtual_display_count > 0 => {
+                Some(TrayCommand::RescueVirtualDisplays)
+            }
             CMD_QUIT if !state.client_locked => Some(TrayCommand::Quit),
             _ => None,
         }

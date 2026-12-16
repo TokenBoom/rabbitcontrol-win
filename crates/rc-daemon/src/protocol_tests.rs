@@ -17,6 +17,16 @@ fn request_roundtrip_all_ops() {
                 target_version: "0.2.20".to_string(),
             },
         ),
+        (r#"{"op":"vdd-status"}"#, Request::VddStatus),
+        (r#"{"op":"vdd-plug-slot"}"#, Request::VddPlugSlot),
+        (
+            r#"{"op":"vdd-unplug-slot","slot":2}"#,
+            Request::VddUnplugSlot { slot: 2 },
+        ),
+        (
+            r#"{"op":"vdd-unplug-all-owned"}"#,
+            Request::VddUnplugAllOwned,
+        ),
     ] {
         assert_eq!(parse_request(frame).expect(frame), expect);
     }
@@ -33,6 +43,7 @@ fn request_rejects_garbage() {
 
 fn caller(session_id: u32, sid: &[u8], elevated: bool, same_dir_allowed: bool) -> CallerIdentity {
     CallerIdentity {
+        pid: 4242,
         session_id,
         sid: sid.to_vec(),
         elevated,
@@ -202,4 +213,16 @@ fn new_auth_ops_redact_debug_and_enforce_owner_and_same_dir() {
         Some(b"S-1-5-21-a")
     )
     .is_ok());
+
+    // VDD 接口严格仅放行同目录受控进程的交互用户或 SYSTEM
+    for vdd_req in [
+        Request::VddStatus,
+        Request::VddPlugSlot,
+        Request::VddUnplugSlot { slot: 0 },
+        Request::VddUnplugAllOwned,
+    ] {
+        assert!(authorize_with_owner(&vdd_req, Some(&owner), Some(console), None).is_ok());
+        assert!(authorize_with_owner(&vdd_req, Some(&system_agent), Some(console), None).is_ok());
+        assert!(authorize_with_owner(&vdd_req, Some(&non_allowed), Some(console), None).is_err());
+    }
 }

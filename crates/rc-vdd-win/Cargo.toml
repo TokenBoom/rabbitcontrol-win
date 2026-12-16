@@ -1,0 +1,26 @@
+[package]
+name = "rc-vdd-win"
+description = "RabbitControl Windows virtual display engine (Parsec VDD IOCTL backend, CCD topology/HiDPI activation, heartbeat watchdog)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rc-win32core = { path = "../rc-win32core" }
+serde.workspace = true
+tracing.workspace = true
+windows = { version = "0.58", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

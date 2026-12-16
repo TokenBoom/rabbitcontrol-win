@@ -771,6 +771,7 @@ fn on_tray_menu(state: &UiState, hwnd: HWND, at: Option<(i32, i32)>) {
                 .map(tray::format_controller_menu_label)
                 .collect(),
             client_locked,
+            virtual_display_count: rc_vdd_win::list_managed_displays().len(),
         },
     );
     let Some(command) = command else {
@@ -805,6 +806,23 @@ fn on_tray_menu(state: &UiState, hwnd: HWND, at: Option<(i32, i32)>) {
         }
         TrayCommand::Disconnect => {
             let _ = state.commands.send(Command::Disconnect);
+        }
+        TrayCommand::RescueVirtualDisplays => {
+            // 离主线程执行救窗与拔屏，避免阻塞托盘消息循环
+            let _ = std::thread::Builder::new()
+                .name("rc-host-vdd-rescue".to_string())
+                .spawn(|| {
+                    match rc_platform_win::rescue_all_windows_to_main() {
+                        Ok(n) => {
+                            diag_log!("托盘应急救窗完成：已将 {n} 个窗口移回主物理显示器");
+                        }
+                        Err(err) => {
+                            diag_log!("托盘应急救窗失败：{err}");
+                        }
+                    }
+                    rc_vdd_win::destroy_all_virtual_displays();
+                    diag_log!("托盘应急清理完成：已关闭全部本进程托管的虚拟显示器");
+                });
         }
         TrayCommand::Quit if !locked_now => {
             if let Some(gui) = crate::gui_probe::find_gui_window() {

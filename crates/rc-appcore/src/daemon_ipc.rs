@@ -9,8 +9,9 @@ mod types;
 pub use types::{
     device_key_sha256_prefix, prelogin_mutex_name, prelogin_pipe_name, prelogin_revoked_event_name,
     BindingState, BindingStatus, ChangePasswordResult, DaemonAuthError, DaemonCertBundle,
-    DaemonManagedMarker, DaemonStatusInfo, EnrollBundle, EnrollMode, PreloginControlRequest,
-    PreloginControlResponse, PublicDeviceCert, SanitizedAuthSession, ServicePrefs,
+    DaemonManagedMarker, DaemonStatusInfo, DaemonVddSlot, DaemonVddStatus, EnrollBundle,
+    EnrollMode, PreloginControlRequest, PreloginControlResponse, PublicDeviceCert,
+    SanitizedAuthSession, ServicePrefs,
 };
 
 use std::path::Path;
@@ -273,6 +274,56 @@ pub fn abort_handoff_resume() -> Result<(), DaemonAuthError> {
 pub fn prepare_user_takeover() -> Result<(), DaemonAuthError> {
     let _: Value = call_typed(r#"{"op":"prepare-user-takeover"}"#, HANDOFF_TIMEOUT_MS)?;
     Ok(())
+}
+
+/// 查询守护服务托管的虚拟显示器驱动状态；守护服务未运行时返回 `None`（供便携回退）。
+/// 守护服务虚拟显示器状态探测超时（毫秒；高于守护侧冷启动首次 IOCTL 探测）。
+const VDD_STATUS_TIMEOUT_MS: u32 = 1_500;
+/// 守护服务虚拟显示器插拔操作超时（毫秒；高于驱动 3s ADD + 0.8s UPDATE + 排队耗时，杜绝超时遗留幽灵槽位）。
+const VDD_OP_TIMEOUT_MS: u32 = 8_000;
+
+/// 查询守护服务侧托管的虚拟显示器驱动状态；仅当守护服务未运行时返回 `None`。
+pub fn vdd_status() -> Option<Result<DaemonVddStatus, String>> {
+    match call_typed::<DaemonVddStatus>(r#"{"op":"vdd-status"}"#, VDD_STATUS_TIMEOUT_MS) {
+        Ok(status) => Some(Ok(status)),
+        Err(DaemonAuthError::NotRunning) => None,
+        Err(err) => {
+            tracing::debug!("[daemon-ipc] vdd-status 失败：{err}");
+            Some(Err(err.to_string()))
+        }
+    }
+}
+
+/// 请求守护服务单点分配并插入一个虚拟显示器槽位；守护服务未运行时返回 `None`。
+pub fn vdd_plug_slot() -> Option<Result<DaemonVddSlot, String>> {
+    match call_typed::<DaemonVddSlot>(r#"{"op":"vdd-plug-slot"}"#, VDD_OP_TIMEOUT_MS) {
+        Ok(slot) => Some(Ok(slot)),
+        Err(DaemonAuthError::NotRunning) => None,
+        Err(err) => Some(Err(err.to_string())),
+    }
+}
+
+/// 请求守护服务拔除归属本进程的指定虚拟显示器槽位；守护服务未运行时返回 `None`。
+pub fn vdd_unplug_slot(slot: u32) -> Option<Result<(), String>> {
+    let frame = serde_json::json!({
+        "op": "vdd-unplug-slot",
+        "slot": slot,
+    })
+    .to_string();
+    match call_typed::<Value>(&frame, VDD_OP_TIMEOUT_MS) {
+        Ok(_) => Some(Ok(())),
+        Err(DaemonAuthError::NotRunning) => None,
+        Err(err) => Some(Err(err.to_string())),
+    }
+}
+
+/// 请求守护服务批量拔除归属本进程的全部虚拟显示器槽位；守护服务未运行时返回 `None`。
+pub fn vdd_unplug_all_owned() -> Option<Result<(), String>> {
+    match call_typed::<Value>(r#"{"op":"vdd-unplug-all-owned"}"#, VDD_OP_TIMEOUT_MS) {
+        Ok(_) => Some(Ok(())),
+        Err(DaemonAuthError::NotRunning) => None,
+        Err(err) => Some(Err(err.to_string())),
+    }
 }
 
 fn simple_op(op: &str) -> Result<(), String> {

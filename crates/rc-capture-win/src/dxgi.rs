@@ -228,7 +228,7 @@ impl DuplicationSource {
         }
         let (output, output_luid) = crate::displays::open_output_with_luid(display)?;
         let encode_luid = encode_device.adapter_info().luid;
-        let same_gpu = encode_device.kind() == rc_d3d11::DeviceKind::Hardware
+        let mut same_gpu = encode_device.kind() == rc_d3d11::DeviceKind::Hardware
             && output_luid != 0
             && output_luid == encode_luid;
         let (device, context) = if same_gpu {
@@ -240,14 +240,35 @@ impl DuplicationSource {
             (device, context)
         } else {
             let display_index = display;
-            tracing::info!(
-                display_id = display_index,
-                capture_luid = format_args!("0x{output_luid:016x}"),
-                encode_luid = format_args!("0x{encode_luid:016x}"),
-                encode_gpu = %encode_device.adapter_info().description,
-                "[capture] 显示器与目标编码显卡不在同一 GPU，启用跨显卡 Staging 帧桥接"
-            );
-            rc_d3d11::open_isolated_device_by_luid(output_luid).map_err(Error::InvalidConfig)?
+            match rc_d3d11::open_isolated_device_by_luid(output_luid) {
+                Ok(pair) => {
+                    tracing::info!(
+                        display_id = display_index,
+                        capture_luid = format_args!("0x{output_luid:016x}"),
+                        encode_luid = format_args!("0x{encode_luid:016x}"),
+                        encode_gpu = %encode_device.adapter_info().description,
+                        "[capture] 显示器与目标编码显卡不在同一 GPU，启用跨显卡 Staging 帧桥接"
+                    );
+                    pair
+                }
+                Err(luid_err) => {
+                    // IddCx 间接虚拟显示适配器（如 Parsec VDD）在部分 WDDM 配置下无独立 D3D11 渲染设备，
+                    // 由主编码 GPU 渲染合成：回退至编码设备的独立隔离 D3D11 设备建 DuplicateOutput。
+                    tracing::info!(
+                        display_id = display_index,
+                        capture_luid = format_args!("0x{output_luid:016x}"),
+                        encode_luid = format_args!("0x{encode_luid:016x}"),
+                        "[capture] 按输出 LUID 创建采集设备失败（{luid_err}），回退编码卡独立隔离设备"
+                    );
+                    let device = encode_device
+                        .open_isolated_device()
+                        .map_err(|e| Error::InvalidConfig(format!("{luid_err}；回退失败：{e}")))?;
+                    let context = unsafe { device.GetImmediateContext() }
+                        .map_err(|e| Error::InvalidConfig(format!("取采集设备上下文失败：{e}")))?;
+                    same_gpu = encode_device.kind() == rc_d3d11::DeviceKind::Hardware;
+                    (device, context)
+                }
+            }
         };
         let duplication = unsafe { output.DuplicateOutput(&device) }
             .map_err(|e| Error::InvalidConfig(format!("DuplicateOutput 失败：{e}")))?;

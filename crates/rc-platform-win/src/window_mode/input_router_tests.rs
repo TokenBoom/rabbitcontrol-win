@@ -1,6 +1,9 @@
 use rc_input::{InputEvent, MouseButton};
 
-use super::{WindowHeldRouterState, WindowReleasePlan, WindowTargetTracker};
+use super::{
+    clamp_window_bounds_to_virtual_display, cursor_distance_exceeds, is_point_in_any_rect,
+    WindowHeldRouterState, WindowReleasePlan, WindowTargetTracker,
+};
 
 #[test]
 fn target_tracker_resets_only_on_real_window_switch_and_tracks_close() {
@@ -97,4 +100,29 @@ fn held_router_state_forwards_closed_window_releases_and_isolates_shared_keys() 
     st.observe(20, &alt_down);
     assert!(st.take_closed_window_release(20, &alt_up));
     assert_eq!(st.take_window_release(20), WindowReleasePlan::NoOp);
+}
+
+#[test]
+fn virtual_display_bounds_clamp_insets_2px_and_prevents_bleed() {
+    let vd = (3840, 0, 3840, 2160);
+    // 窗口略微越过虚拟屏左边缘 -> 钳制在 3842..7678 内，避免 SendInput 落回物理屏
+    let (bx, by, bw, bh) = clamp_window_bounds_to_virtual_display((3830, -10, 1200, 800), vd);
+    assert_eq!(bx, 3842.0);
+    assert_eq!(by, 2.0);
+    assert_eq!(bw, 1188);
+    assert_eq!(bh, 788);
+
+    // 正常内部窗口不改变位置
+    let (bx2, by2, bw2, bh2) = clamp_window_bounds_to_virtual_display((4000, 100, 1000, 700), vd);
+    assert_eq!((bx2, by2, bw2, bh2), (4000.0, 100.0, 1000, 700));
+}
+
+#[test]
+fn cursor_takeover_and_rect_checks_match_thresholds() {
+    assert!(!cursor_distance_exceeds((100, 100), (108, 108), 8));
+    assert!(cursor_distance_exceeds((100, 100), (109, 100), 8));
+    let rects = [(3840, 0, 7680, 2160)];
+    assert!(is_point_in_any_rect((3840, 0), &rects));
+    assert!(!is_point_in_any_rect((3839, 100), &rects));
+    assert!(!is_point_in_any_rect((7680, 100), &rects));
 }

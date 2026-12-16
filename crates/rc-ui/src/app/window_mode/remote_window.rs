@@ -23,6 +23,7 @@ use windows58::core::{HSTRING, PCWSTR};
 use windows58::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows58::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows58::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows58::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows58::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_RESULTSTR,
 };
@@ -82,10 +83,10 @@ pub(crate) enum RemoteWindowAction {
     ReleaseButtons(u32),
     Resize {
         window_id: u32,
+        /// 目标逻辑宽度（已按控制端本窗实时 DPI 换算，P0-1）。
         width: u32,
+        /// 目标逻辑高度（已按控制端本窗实时 DPI 换算，P0-1）。
         height: u32,
-        x: i32,
-        y: i32,
     },
     ClientResize {
         stream_id: u8,
@@ -418,8 +419,15 @@ fn create_remote_window(
         item.title.clone()
     };
     let title_w = HSTRING::from(&title);
-    let w = item.rel_w.clamp(320, 2560) as i32;
-    let h = item.rel_h.clamp(240, 1600) as i32;
+    // item.rel_w / item.rel_h 为逻辑点尺寸（对齐 macOS 语义，P0-1），建窗时按控制端本机 DPI 换算物理像素
+    let local_dpi = unsafe { GetDpiForSystem() }.max(96);
+    let local_scale = f64::from(local_dpi) / 96.0;
+    let w = (f64::from(item.rel_w) * local_scale)
+        .round()
+        .clamp(320.0, 3840.0) as i32;
+    let h = (f64::from(item.rel_h) * local_scale)
+        .round()
+        .clamp(240.0, 2160.0) as i32;
     let no_activate = crate::ui::no_activate();
     let style = if no_activate {
         WS_OVERLAPPEDWINDOW
@@ -765,12 +773,19 @@ unsafe extern "system" fn remote_wndproc(
         WM_EXITSIZEMOVE => {
             let mut rc = RECT::default();
             if GetWindowRect(hwnd, &mut rc).is_ok() {
+                // P0-1：将控制端物理窗口尺寸按当前显示器 DPI 换算为逻辑点回传，且不发控制端本地屏幕坐标 (x, y)
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let scale = f64::from(dpi) / 96.0;
+                let logical_w = (f64::from((rc.right - rc.left).max(1)) / scale)
+                    .round()
+                    .max(160.0) as u32;
+                let logical_h = (f64::from((rc.bottom - rc.top).max(1)) / scale)
+                    .round()
+                    .max(120.0) as u32;
                 emit_for_hwnd(hwnd, |data| RemoteWindowAction::Resize {
                     window_id: data.window_id,
-                    width: (rc.right - rc.left).max(160) as u32,
-                    height: (rc.bottom - rc.top).max(120) as u32,
-                    x: rc.left,
-                    y: rc.top,
+                    width: logical_w,
+                    height: logical_h,
                 });
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
