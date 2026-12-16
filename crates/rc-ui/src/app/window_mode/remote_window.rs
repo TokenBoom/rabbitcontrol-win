@@ -1,6 +1,17 @@
 //! 控制端独立原生多窗口宿主（Win32 HWND + 输入路由 + 本地 IME Unicode 透传 + 文件拖入）。
+//!
+//! - 通过栈上 `CreateParams` 在 `WM_NCCREATE` 的 `DefWindowProcW` 成功返回后再转移 `Box<WindowUserData>` 所有权，
+//!   并在 `WM_NCDESTROY` 单次回收，无论何阶段失败均保证零双重释放、零内存泄漏；
+//! - 每次访问 `GWLP_USERDATA` 均通过短作用域闭包完成，绝不跨 `DefWindowProcW` / `SetCapture` / `ReleaseCapture` 持引用，
+//!   杜绝重入 `WM_NCDESTROY` 时的别名 UB；
+//! - `WindowUserData` 持有 `Cell<u8>` 的 `stream_id`（拓扑切流时即时同步）与 5 键鼠标 `buttons_down_mask`；
+//! - 全路径使用 `crate::ui::shell::post_ui_event` 合并唤醒主线程，避免 1000 Hz 鼠标移动淹没消息队列；
+//! - 完整覆盖 `WM_ACTIVATE(WA_INACTIVE)` / `WM_KILLFOCUS` / `WM_CANCELMODE` / `WM_ENTERSIZEMOVE` /
+//!   `WM_ENTERMENULOOP`（FIFO `ReleaseHeld`）、`WM_CAPTURECHANGED`（FIFO `ReleaseButtons`，零光标瞬移）与
+//!   `WM_SYSCHAR`（拦截系统菜单劫持与错误提示音），复用 `held_input::normalize_win_scancode`、`MapVirtualKeyW`
+//!   软键盘回落、`CapsLock` 重复过滤及无锁原子 `Alt+F4`/`Alt+Space` 例外放行。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,21 +26,25 @@ use windows58::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows58::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_RESULTSTR,
 };
-use windows58::Win32::UI::Input::KeyboardAndMouse::VK_PROCESSKEY;
+use windows58::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, MAPVK_VK_TO_VSC_EX,
+    VK_CAPITAL, VK_CONTROL, VK_F4, VK_PROCESSKEY, VK_SHIFT, VK_SPACE,
+};
 use windows58::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP,
 };
 use windows58::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowRect, LoadCursorW,
-    PostMessageW, RegisterClassW, SetWindowTextW, ShowWindow, CREATESTRUCTW, CW_USEDEFAULT,
-    GWLP_USERDATA, IDC_ARROW, SIZE_MINIMIZED, SW_HIDE, SW_MINIMIZE, SW_SHOWNA, WHEEL_DELTA,
-    WM_CLOSE, WM_CREATE, WM_DROPFILES, WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_KEYDOWN, WM_KEYUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, IsChild, LoadCursorW, RegisterClassW, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, CREATESTRUCTW, CW_USEDEFAULT, GWLP_USERDATA, IDC_ARROW,
+    SIZE_MINIMIZED, SW_HIDE, SW_MINIMIZE, SW_SHOWNA, SW_SHOWNOACTIVATE, WA_INACTIVE, WHEEL_DELTA,
+    WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DROPFILES, WM_ENTERMENULOOP,
+    WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-
-use crate::ui::shell::UI_EVENT;
 
 pub(crate) struct BoundRemoteWindow {
     pub(crate) stream_id: u8,
@@ -44,11 +59,27 @@ pub(crate) enum RemoteWindowAction {
         window_id: u32,
         event: InputEvent,
     },
+    MouseButton {
+        window_id: u32,
+        x: u16,
+        y: u16,
+        button: MouseButton,
+        pressed: bool,
+    },
+    Key {
+        window_id: u32,
+        scancode: u16,
+        pressed: bool,
+    },
     UnicodeText {
         window_id: u32,
         text: String,
     },
     Focus(u32),
+    /// 失焦 / 模态移动缩放 / 系统菜单 / 取消模式：按窗口粒度 LIFO 释放全部鼠标键与键盘键。
+    ReleaseHeld(u32),
+    /// `WM_CAPTURECHANGED` 专用：仅释放单扇窗口按住的鼠标键，不移动光标也不误释键盘。
+    ReleaseButtons(u32),
     Resize {
         window_id: u32,
         width: u32,
@@ -74,8 +105,16 @@ pub(crate) enum RemoteWindowAction {
 
 struct WindowUserData {
     window_id: u32,
-    stream_id: u8,
+    stream_id: Cell<u8>,
+    /// 5 键按压位掩码（Left=bit0, Right=bit1, Middle=bit2, X1=bit3, X2=bit4），仅 UI 线程访问。
+    buttons_down_mask: Cell<u8>,
     tx: Sender<RemoteWindowAction>,
+}
+
+/// 栈上建窗参数包：仅在 `WM_NCCREATE` 的 `DefWindowProcW` 成功返回后通过 `.take()` 转移所有权至 `GWLP_USERDATA`，
+/// 无论 `CreateWindowExW` 在 `WM_NCCREATE` 之前、期间还是之后失败，均保证精确释放一次（零双重释放、零泄漏）。
+struct CreateParams {
+    user_data: Option<Box<WindowUserData>>,
 }
 
 static MAIN_HWND: OnceLock<isize> = OnceLock::new();
@@ -86,9 +125,50 @@ pub(crate) fn set_main_hwnd_for_remote_windows(hwnd: isize) {
 
 fn wake_ui() {
     if let Some(&main) = MAIN_HWND.get() {
-        unsafe {
-            let _ = PostMessageW(HWND(main as *mut _), UI_EVENT, WPARAM(0x77), LPARAM(0));
-        }
+        crate::ui::shell::post_ui_event(main);
+    }
+}
+
+unsafe fn with_user_data<R>(hwnd: HWND, f: impl FnOnce(&WindowUserData) -> R) -> Option<R> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowUserData;
+    if ptr.is_null() {
+        return None;
+    }
+    Some(f(&*ptr))
+}
+
+unsafe fn emit_for_hwnd(hwnd: HWND, build: impl FnOnce(&WindowUserData) -> RemoteWindowAction) {
+    let sent = with_user_data(hwnd, |data| {
+        let _ = data.tx.send(build(data));
+    })
+    .is_some();
+    if sent {
+        wake_ui();
+    }
+}
+
+unsafe fn release_capture_if_owned(hwnd: HWND) {
+    if GetCapture() == hwnd {
+        let _ = ReleaseCapture();
+    }
+}
+
+unsafe fn clear_window_capture_state(hwnd: HWND) {
+    let _ = with_user_data(hwnd, |data| data.buttons_down_mask.set(0));
+    release_capture_if_owned(hwnd);
+}
+
+unsafe fn update_window_stream_id(hwnd: HWND, stream_id: u8) {
+    let _ = with_user_data(hwnd, |data| data.stream_id.set(stream_id));
+}
+
+fn mouse_button_bit(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+        MouseButton::X1 => 1 << 3,
+        MouseButton::X2 => 1 << 4,
     }
 }
 
@@ -157,6 +237,41 @@ impl RemoteWindowManager {
         out
     }
 
+    /// 检查 `window_id` 当前是否仍由本地托管（用于丢弃 `Detach`/移除后的尾随动作）。
+    pub(crate) fn contains_window(&self, window_id: u32) -> bool {
+        self.windows.contains_key(&window_id)
+    }
+
+    /// 检查当前前台窗口是否为任意一扇托管中的单应用镜像窗（供 `on_tick` 锁屏自愈使用）。
+    pub(crate) fn is_any_window_foreground(&self) -> bool {
+        if self.windows.is_empty() {
+            return false;
+        }
+        let fg = unsafe { GetForegroundWindow() };
+        !fg.0.is_null() && self.windows.values().any(|w| w.hwnd == fg)
+    }
+
+    /// 计算在最新拓扑中即将被移除的窗口 ID（供调用方在销毁本地 HWND 前先向远端释放其按压态）。
+    pub(crate) fn removed_window_ids(&self, items: &[WindowTopologyItem]) -> Vec<u32> {
+        let mut removed: Vec<u32> = self
+            .windows
+            .keys()
+            .copied()
+            .filter(|id| !items.iter().any(|w| w.stream_id > 0 && w.window_id == *id))
+            .collect();
+        removed.sort_unstable();
+        removed
+    }
+
+    /// 清空全部托管镜像窗的按压掩码并释放鼠标捕获（本机锁屏、切只读观看与会话级全释放共用）。
+    pub(crate) fn reset_all_captures(&self) {
+        for win in self.windows.values() {
+            unsafe {
+                clear_window_capture_state(win.hwnd);
+            }
+        }
+    }
+
     /// 按拓扑快照增量同步本地原生窗口，返回 `(新增绑定列表, 已移除流 ID 列表)`。
     pub(crate) fn sync_topology(
         &mut self,
@@ -181,6 +296,7 @@ impl RemoteWindowManager {
             if let Some(win) = self.windows.remove(&id) {
                 unbound.push(win.stream_id);
                 unsafe {
+                    clear_window_capture_state(win.hwnd);
                     let _ = DestroyWindow(win.hwnd);
                 }
             }
@@ -212,6 +328,9 @@ impl RemoteWindowManager {
                 if existing.stream_id != item.stream_id {
                     unbound.push(existing.stream_id);
                     existing.stream_id = item.stream_id;
+                    unsafe {
+                        update_window_stream_id(existing.hwnd, item.stream_id);
+                    }
                     let (cw, ch) = client_size_of(existing.hwnd);
                     bound.push(BoundRemoteWindow {
                         stream_id: item.stream_id,
@@ -249,6 +368,7 @@ impl RemoteWindowManager {
     pub(crate) fn remove_window(&mut self, window_id: u32) -> Option<u8> {
         if let Some(win) = self.windows.remove(&window_id) {
             unsafe {
+                clear_window_capture_state(win.hwnd);
                 let _ = DestroyWindow(win.hwnd);
             }
             Some(win.stream_id)
@@ -260,6 +380,7 @@ impl RemoteWindowManager {
     pub(crate) fn close_all(&mut self) {
         for (_, win) in self.windows.drain() {
             unsafe {
+                clear_window_capture_state(win.hwnd);
                 let _ = DestroyWindow(win.hwnd);
             }
         }
@@ -299,20 +420,28 @@ fn create_remote_window(
     let title_w = HSTRING::from(&title);
     let w = item.rel_w.clamp(320, 2560) as i32;
     let h = item.rel_h.clamp(240, 1600) as i32;
+    let no_activate = crate::ui::no_activate();
+    let style = if no_activate {
+        WS_OVERLAPPEDWINDOW
+    } else {
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE
+    };
 
-    let user_data = Box::new(WindowUserData {
-        window_id: item.window_id,
-        stream_id: item.stream_id,
-        tx,
-    });
-    let user_ptr = Box::into_raw(user_data);
+    let mut params = CreateParams {
+        user_data: Some(Box::new(WindowUserData {
+            window_id: item.window_id,
+            stream_id: Cell::new(item.stream_id),
+            buttons_down_mask: Cell::new(0),
+            tx,
+        })),
+    };
 
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title_w.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             w,
@@ -320,13 +449,10 @@ fn create_remote_window(
             None,
             None,
             instance,
-            Some(user_ptr.cast()),
+            Some((&raw mut params).cast()),
         )
     }
-    .map_err(|e| {
-        unsafe { drop(Box::from_raw(user_ptr)) };
-        format!("CreateWindowExW 失败：{e}")
-    })?;
+    .map_err(|e| format!("CreateWindowExW 失败：{e}"))?;
 
     unsafe {
         let dark: i32 = 1;
@@ -337,6 +463,9 @@ fn create_remote_window(
             std::mem::size_of::<i32>() as u32,
         );
         DragAcceptFiles(hwnd, true);
+        if no_activate {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
     }
     Ok(hwnd)
 }
@@ -355,14 +484,19 @@ fn normalize_client_point(hwnd: HWND, lparam: LPARAM) -> (u16, u16) {
     (nx, ny)
 }
 
-fn extract_scancode(lparam: LPARAM) -> u16 {
-    let raw = ((lparam.0 >> 16) & 0xFF) as u16;
-    let extended = ((lparam.0 >> 24) & 1) != 0;
-    if extended {
-        0xE000 | raw
-    } else {
-        raw
+unsafe fn normalize_key_message_scancode(vk: u16, raw_scan: u16, is_extended: bool) -> u16 {
+    let sc = crate::app::held_input::normalize_win_scancode(vk, raw_scan, is_extended);
+    if sc != 0 || raw_scan != 0 {
+        return sc;
     }
+    // 软键盘 / SendInput 未填扫描码时通过 MapVirtualKeyW(MAPVK_VK_TO_VSC_EX) 回落补全硬件扫描码。
+    let vsc = MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX);
+    if vsc == 0 {
+        return 0;
+    }
+    let mapped_scan = (vsc & 0xFF) as u16;
+    let mapped_ext = is_extended || ((vsc >> 8) & 0xFF) == 0xE0;
+    crate::app::held_input::normalize_win_scancode(vk, mapped_scan, mapped_ext)
 }
 
 unsafe extern "system" fn remote_wndproc(
@@ -371,28 +505,38 @@ unsafe extern "system" fn remote_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CREATE {
-        let cs = &*(lparam.0 as *const CREATESTRUCTW);
-        let ptr = cs.lpCreateParams as isize;
-        windows58::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr);
-        return LRESULT(0);
-    }
-
-    let ptr = windows58::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-        as *mut WindowUserData;
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let data = &*ptr;
-    let send = |act: RemoteWindowAction| {
-        let _ = data.tx.send(act);
-        wake_ui();
-    };
-
     match msg {
+        WM_NCCREATE => {
+            // 必须先让 DefWindowProcW(WM_NCCREATE) 成功返回 TRUE 再转移所有权：
+            // 若 DefWindowProcW 返回 FALSE，Windows 不会派发 WM_NCDESTROY，留给栈上 CreateParams 自动析构，零泄漏。
+            let res = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if res.0 == 0 {
+                return res;
+            }
+            if lparam.0 != 0 {
+                let cs = &*(lparam.0 as *const CREATESTRUCTW);
+                let create_params = cs.lpCreateParams as *mut CreateParams;
+                if !create_params.is_null() {
+                    if let Some(boxed) = (*create_params).user_data.take() {
+                        let ptr = Box::into_raw(boxed);
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+                    }
+                }
+            }
+            res
+        }
+        WM_NCDESTROY => {
+            // 先归零 GWLP_USERDATA 再释放捕获并 drop Box，且绝不在此之前构造 &WindowUserData，杜绝别名 UB。
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut WindowUserData;
+            release_capture_if_owned(hwnd);
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE => {
             let (nx, ny) = normalize_client_point(hwnd, lparam);
-            send(RemoteWindowAction::Input {
+            emit_for_hwnd(hwnd, |data| RemoteWindowAction::Input {
                 window_id: data.window_id,
                 event: InputEvent::MouseMove { x: nx, y: ny },
             });
@@ -401,10 +545,6 @@ unsafe extern "system" fn remote_wndproc(
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
             let (nx, ny) = normalize_client_point(hwnd, lparam);
-            send(RemoteWindowAction::Input {
-                window_id: data.window_id,
-                event: InputEvent::MouseMove { x: nx, y: ny },
-            });
             let (button, pressed) = match msg {
                 WM_LBUTTONDOWN => (MouseButton::Left, true),
                 WM_LBUTTONUP => (MouseButton::Left, false),
@@ -435,17 +575,71 @@ unsafe extern "system" fn remote_wndproc(
                     )
                 }
             };
-            send(RemoteWindowAction::Input {
-                window_id: data.window_id,
-                event: InputEvent::MouseButton { button, pressed },
+            let bit = mouse_button_bit(button);
+            let capture_action = with_user_data(hwnd, |data| {
+                let prev_mask = data.buttons_down_mask.get();
+                let next_mask = if pressed {
+                    prev_mask | bit
+                } else {
+                    prev_mask & !bit
+                };
+                data.buttons_down_mask.set(next_mask);
+                let _ = data.tx.send(RemoteWindowAction::MouseButton {
+                    window_id: data.window_id,
+                    x: nx,
+                    y: ny,
+                    button,
+                    pressed,
+                });
+                if prev_mask == 0 && next_mask != 0 {
+                    Some(true)
+                } else if prev_mask != 0 && next_mask == 0 {
+                    Some(false)
+                } else {
+                    None
+                }
             });
+            if let Some(action) = capture_action {
+                wake_ui();
+                // 严格在释放 &WindowUserData 并入队按键后再改鼠标捕获，防止同步 WM_CAPTURECHANGED 乱序或别名冲突。
+                match action {
+                    Some(true) => {
+                        let _ = SetCapture(hwnd);
+                    }
+                    Some(false) => {
+                        release_capture_if_owned(hwnd);
+                    }
+                    None => {}
+                }
+            }
+            if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+                LRESULT(1)
+            } else {
+                LRESULT(0)
+            }
+        }
+        WM_CAPTURECHANGED => {
+            let sent = with_user_data(hwnd, |data| {
+                if data.buttons_down_mask.replace(0) != 0 {
+                    let _ = data
+                        .tx
+                        .send(RemoteWindowAction::ReleaseButtons(data.window_id));
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if sent {
+                wake_ui();
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             let steps = (i32::from(delta) / WHEEL_DELTA as i32).clamp(-32, 32) as i16;
             if steps != 0 {
-                send(RemoteWindowAction::Input {
+                emit_for_hwnd(hwnd, |data| RemoteWindowAction::Input {
                     window_id: data.window_id,
                     event: InputEvent::MouseWheel {
                         delta: steps,
@@ -455,20 +649,57 @@ unsafe extern "system" fn remote_wndproc(
             }
             LRESULT(0)
         }
+        WM_SYSCHAR => {
+            // TranslateMessage 在派发 WM_SYSKEYDOWN 前就已生成 WM_SYSCHAR；
+            // 仅当系统快捷键转发关闭且为纯 Alt+Space 时放行 DefWindowProcW 弹本地系统菜单，
+            // 其余全部拦截（防止 Alt+Space 劫持焦捕，以及 Alt+<字母> 触发系统错误提示音 MessageBeep）。
+            if wparam.0 == usize::from(VK_SPACE.0)
+                && !crate::app::held_input::shortcut_policy_snapshot().0
+            {
+                let ctrl_down = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                let shift_down = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                if !ctrl_down && !shift_down {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
-            if wparam.0 as u16 == VK_PROCESSKEY.0 {
+            let vk = (wparam.0 & 0xFFFF) as u16;
+            if vk == VK_PROCESSKEY.0 {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            let scancode = extract_scancode(lparam);
+            let raw_scan = ((lparam.0 >> 16) & 0xFF) as u16;
+            let is_extended = ((lparam.0 >> 24) & 1) != 0;
+            let alt_down = ((lparam.0 >> 29) & 1) != 0;
+            let was_key_down = ((lparam.0 >> 30) & 1) != 0;
+
+            // 无锁原子策略放行纯本地 Alt+F4（触发 WM_CLOSE → Detach）与本地 Alt+Space（系统菜单）。
+            if msg == WM_SYSKEYDOWN && alt_down {
+                let ctrl_down = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                let shift_down = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                if !ctrl_down && !shift_down {
+                    if vk == VK_F4.0 && crate::app::held_input::is_alt_f4_local_by_policy() {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
+                    if vk == VK_SPACE.0 && !crate::app::held_input::shortcut_policy_snapshot().0 {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
+                }
+            }
+
+            // CapsLock 边沿翻转脉冲协议：过滤长按自动重复 KeyDown。
+            if pressed && was_key_down && vk == VK_CAPITAL.0 {
+                return LRESULT(0);
+            }
+
+            let scancode = normalize_key_message_scancode(vk, raw_scan, is_extended);
             if scancode != 0 {
-                send(RemoteWindowAction::Input {
+                emit_for_hwnd(hwnd, |data| RemoteWindowAction::Key {
                     window_id: data.window_id,
-                    event: InputEvent::Key {
-                        scancode,
-                        pressed,
-                        modifiers: 0,
-                    },
+                    scancode,
+                    pressed,
                 });
             }
             LRESULT(0)
@@ -491,7 +722,7 @@ unsafe extern "system" fn remote_wndproc(
                             let chars = (read as usize) / 2;
                             let text = String::from_utf16_lossy(&buf[..chars]);
                             if !text.is_empty() {
-                                send(RemoteWindowAction::UnicodeText {
+                                emit_for_hwnd(hwnd, |data| RemoteWindowAction::UnicodeText {
                                     window_id: data.window_id,
                                     text,
                                 });
@@ -503,14 +734,38 @@ unsafe extern "system" fn remote_wndproc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_ACTIVATE => {
+            let active_code = (wparam.0 & 0xFFFF) as u32;
+            let minimized = ((wparam.0 >> 16) & 0xFFFF) != 0;
+            if active_code == WA_INACTIVE || minimized {
+                clear_window_capture_state(hwnd);
+                emit_for_hwnd(hwnd, |data| RemoteWindowAction::ReleaseHeld(data.window_id));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_SETFOCUS => {
-            send(RemoteWindowAction::Focus(data.window_id));
-            LRESULT(0)
+            emit_for_hwnd(hwnd, |data| RemoteWindowAction::Focus(data.window_id));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KILLFOCUS => {
+            let new_focus = HWND(wparam.0 as *mut _);
+            let leaving_tree =
+                new_focus.0.is_null() || (new_focus != hwnd && !IsChild(hwnd, new_focus).as_bool());
+            if leaving_tree {
+                clear_window_capture_state(hwnd);
+                emit_for_hwnd(hwnd, |data| RemoteWindowAction::ReleaseHeld(data.window_id));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CANCELMODE | WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
+            clear_window_capture_state(hwnd);
+            emit_for_hwnd(hwnd, |data| RemoteWindowAction::ReleaseHeld(data.window_id));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_EXITSIZEMOVE => {
             let mut rc = RECT::default();
             if GetWindowRect(hwnd, &mut rc).is_ok() {
-                send(RemoteWindowAction::Resize {
+                emit_for_hwnd(hwnd, |data| RemoteWindowAction::Resize {
                     window_id: data.window_id,
                     width: (rc.right - rc.left).max(160) as u32,
                     height: (rc.bottom - rc.top).max(120) as u32,
@@ -518,15 +773,15 @@ unsafe extern "system" fn remote_wndproc(
                     y: rc.top,
                 });
             }
-            LRESULT(0)
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SIZE => {
             if wparam.0 != SIZE_MINIMIZED as usize {
                 let cw = (lparam.0 & 0xFFFF) as u32;
                 let ch = ((lparam.0 >> 16) & 0xFFFF) as u32;
                 if cw > 0 && ch > 0 {
-                    send(RemoteWindowAction::ClientResize {
-                        stream_id: data.stream_id,
+                    emit_for_hwnd(hwnd, |data| RemoteWindowAction::ClientResize {
+                        stream_id: data.stream_id.get(),
                         width: cw,
                         height: ch,
                     });
@@ -546,7 +801,7 @@ unsafe extern "system" fn remote_wndproc(
                     let got = DragQueryFileW(hdrop, idx, Some(&mut buf));
                     if got > 0 {
                         let path = PathBuf::from(String::from_utf16_lossy(&buf[..got as usize]));
-                        send(RemoteWindowAction::FileDrop {
+                        emit_for_hwnd(hwnd, |data| RemoteWindowAction::FileDrop {
                             window_id: data.window_id,
                             x: pt.x,
                             y: pt.y,
@@ -561,13 +816,8 @@ unsafe extern "system" fn remote_wndproc(
         WM_CLOSE => {
             // 本地关闭只脱离镜像：远端应用继续运行，需要时从选择器重新打开/聚焦（显式
             // 关闭远端窗口走选择器的「关闭应用」）——对齐 macOS v0.2.52 的语义分离
-            send(RemoteWindowAction::Detach(data.window_id));
+            emit_for_hwnd(hwnd, |data| RemoteWindowAction::Detach(data.window_id));
             LRESULT(0)
-        }
-        WM_NCDESTROY => {
-            windows58::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
-            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }

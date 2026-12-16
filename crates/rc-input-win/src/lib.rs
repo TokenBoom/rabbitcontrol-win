@@ -17,6 +17,7 @@
 #![allow(unsafe_code)] // SendInput / UTF-16 INPUT FFI 边界
 
 mod display_probe;
+mod held_state;
 mod helper_client;
 mod wheel_axis;
 mod worker;
@@ -108,6 +109,10 @@ impl InputInjector for InputBridge {
 
     fn inject_unicode_text(&mut self, text: &str) -> Result<()> {
         self.worker.inject_unicode_text(text)
+    }
+
+    fn release_all_held(&mut self) -> Result<()> {
+        self.worker.release_all_held()
     }
 }
 

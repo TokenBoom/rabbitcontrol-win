@@ -142,6 +142,7 @@ impl App {
         if !self.quality_menu_interactive() {
             return Ok(());
         }
+        self.release_pressed_input();
         self.ctrl_center_tab = tab.min(5);
         self.dismiss_session_popovers()?;
         self.render_control_center()?;
@@ -938,6 +939,7 @@ impl App {
             == Some(windows::UI::Xaml::Visibility::Visible);
         self.dismiss_session_popovers()?;
         if !was_visible {
+            self.release_pressed_input();
             if target == "NetDetailPopoverOverlay" {
                 self.render_net_detail_popover()?;
             } else if target == "SecurityPopoverOverlay" {
@@ -1172,6 +1174,7 @@ impl App {
     }
 
     pub(crate) fn open_privacy_modal(&mut self) -> Result<()> {
+        self.release_pressed_input();
         self.dismiss_session_popovers()?;
         self.session_privacy_draft_preset = self.session_privacy_preset.clone();
         self.render_privacy_modal()?;
@@ -1268,6 +1271,7 @@ impl App {
     }
 
     pub(crate) fn open_shortcuts_modal(&mut self) -> Result<()> {
+        self.release_pressed_input();
         self.dismiss_session_popovers()?;
         let saved = self.prefs.lock().unwrap().shortcut_exceptions.clone();
         let Some(panel) = self.find_opt::<StackPanel>("ShortcutsListPanel") else {
@@ -1304,6 +1308,7 @@ impl App {
                 ..Default::default()
             })
         })?;
+        self.sync_shortcut_policy_from_prefs();
         self.set_visible("ShortcutsModalOverlay", false)?;
         self.show_session_toast("已保存系统快捷键例外设置")
     }

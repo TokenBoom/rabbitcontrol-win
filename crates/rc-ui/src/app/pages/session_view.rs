@@ -41,64 +41,14 @@ impl App {
     pub(crate) fn focus_stage_keyboard(&self) {
         if let Some(host) = self.find_opt::<Control>("SessionKeyHost") {
             let _ = host.Focus(FocusState::Programmatic);
+            if host.FocusState().is_ok_and(|s| s != FocusState::Unfocused) {
+                super::super::session_pointer::set_key_host_focused(true);
+            }
         }
     }
 
-    pub(crate) fn on_session_key(&mut self, event: SessionKeyEvent) -> Result<()> {
-        // S2/S4 模态弹窗或气泡开启时，Esc 本地消费关闭
-        if event.pressed && event.key == VirtualKey::Escape {
-            let mut consumed = false;
-            for name in [
-                "ShortcutsModalOverlay",
-                "PrivacyModalOverlay",
-                "SecurityPopoverOverlay",
-                "NetDetailPopoverOverlay",
-                "AppPickerModalOverlay",
-            ] {
-                if self
-                    .find_opt::<UIElement>(name)
-                    .and_then(|e| e.Visibility().ok())
-                    == Some(windows::UI::Xaml::Visibility::Visible)
-                {
-                    let _ = self.set_visible(name, false);
-                    consumed = true;
-                }
-            }
-            if consumed {
-                return Ok(());
-            }
-        }
-        // Esc：全屏态下本地消费（退出全屏，不注入远端）
-        if event.pressed && event.key == VirtualKey::Escape && self.exit_fullscreen_if_active() {
-            return Ok(());
-        }
-        let controlling = self
-            .session
-            .as_ref()
-            .is_some_and(|active| !active.watch_only)
-            && matches!(self.session_view, SessionView::Negotiated { .. });
-        if !controlling {
-            return Ok(());
-        }
-        // 修饰键跟踪（供其余按键携带位标志）。
-        let mod_bit = match event.key {
-            VirtualKey::LeftControl | VirtualKey::RightControl | VirtualKey::Control => Some(0u8),
-            VirtualKey::LeftShift | VirtualKey::RightShift | VirtualKey::Shift => Some(1),
-            VirtualKey::LeftMenu | VirtualKey::RightMenu | VirtualKey::Menu => Some(2),
-            VirtualKey::LeftWindows | VirtualKey::RightWindows => Some(3),
-            _ => None,
-        };
-        if let Some(bit) = mod_bit {
-            if event.pressed {
-                self.pressed_modifiers |= 1 << bit;
-            } else {
-                self.pressed_modifiers &= !(1 << bit);
-            }
-        }
-        let Some(code) = Self::vkey_to_dom(event.key) else {
-            return Ok(());
-        };
-        // 按系统快捷键策略决定是否在本地截留组合键
+    /// 将当前 `AppPrefs` 中的系统快捷键开关与例外列表同步到无锁原子快照，并刷新低级钩子安装态。
+    pub(crate) fn sync_shortcut_policy_from_prefs(&self) {
         let (send_sys, exceptions) = {
             let prefs = self.prefs.lock().unwrap();
             (
@@ -106,53 +56,217 @@ impl App {
                 prefs.shortcut_exceptions.clone(),
             )
         };
-        if mod_bit.is_none() {
-            let sig = sess::normalize_shortcut_signature(self.pressed_modifiers, &code);
-            let is_catalog_sys = sess::SHORTCUT_CATALOG
-                .iter()
-                .any(|item| item.normalized_match == sig || item.id == sig);
-            let has_sys_mod = (self.pressed_modifiers & (4 | 8)) != 0;
-            let blocked_by_policy = if !send_sys {
-                is_catalog_sys || has_sys_mod
-            } else {
-                exceptions.iter().any(|ex_id| {
-                    sess::SHORTCUT_CATALOG
-                        .iter()
-                        .find(|item| item.id == ex_id || item.normalized_match == ex_id)
-                        .is_some_and(|item| item.normalized_match == sig)
-                        || ex_id == &sig
-                })
-            };
-            if blocked_by_policy {
-                if event.pressed {
-                    return Ok(());
+        crate::app::held_input::update_shortcut_policy_snapshot(send_sys, &exceptions);
+        self.sync_shortcut_hook();
+    }
+
+    /// 同步低级系统快捷键钩子的无锁门控状态与安装生命周期（纯原子 + 幂等装卸，零 `prefs` 锁、零 XAML COM 调用）。
+    pub(crate) fn sync_shortcut_hook(&self) {
+        let session_hwnd = self.session_host.as_ref().map(|h| h.hwnd().0).unwrap_or(0);
+        let (imm_hwnd, imm_gen) = self
+            .immersive_window
+            .as_ref()
+            .map(|w| (w.hwnd_raw() as isize, w.imm_gen()))
+            .unwrap_or((0, 0));
+        let controlling = !self.os_screen_locked
+            && matches!(self.session_view, SessionView::Negotiated { .. })
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|active| !active.watch_only && !active.tools_only);
+        let (send_sys, _) = crate::app::held_input::shortcut_policy_snapshot();
+
+        crate::ui::shortcut_hook::set_session_state(session_hwnd, controlling);
+        crate::ui::shortcut_hook::set_immersive_target(imm_hwnd, imm_gen);
+
+        let should_install = !crate::ui::no_activate()
+            && (imm_hwnd != 0 || (session_hwnd != 0 && controlling && send_sys));
+        crate::ui::shortcut_hook::sync_installed(should_install);
+    }
+
+    /// 检查会话窗口全部 7 个会接管本地键盘焦点的浮层/模态框是否有任一处于可见态。
+    pub(crate) fn any_session_overlay_open(&self) -> bool {
+        crate::app::held_input::SESSION_OVERLAY_NAMES
+            .iter()
+            .any(|name| {
+                self.find_opt::<UIElement>(name)
+                    .and_then(|e| e.Visibility().ok())
+                    == Some(windows::UI::Xaml::Visibility::Visible)
+            })
+    }
+
+    /// 当前是否允许执行本机锁屏门控自愈（宽限期 100ms 严格大于 `SECURE_DESKTOP_CACHE` 的 50ms 窗口）。
+    pub(crate) fn can_self_heal_os_screen_lock(&self) -> bool {
+        self.os_screen_locked
+            && self
+                .os_screen_locked_at
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(100))
+    }
+
+    /// 本机锁屏门控自愈：当会话窗口收到真实用户激活且系统已非锁屏/安全桌面时，复位锁屏标志防止永久卡死。
+    pub(crate) fn self_heal_os_screen_lock(&mut self) {
+        if self.can_self_heal_os_screen_lock() && !rc_win32core::is_secure_desktop_or_locked() {
+            tracing::info!("[session] 会话窗重新激活且本机已解锁，自愈清除 os_screen_locked");
+            self.os_screen_locked = false;
+            self.os_screen_locked_at = None;
+            self.sync_pointer_context();
+        }
+    }
+
+    pub(crate) fn on_session_key(&mut self, event: SessionKeyEvent) -> Result<()> {
+        // 跨会话/跨窗口/切流过期按键拒收（仅校验合法 target；允许全屏与同代次事件）
+        let current_target = self.pointer_bridge.snapshot().target;
+        if event.target.is_valid_session()
+            && current_target.is_valid_session()
+            && event.target != current_target
+        {
+            return Ok(());
+        }
+
+        let in_immersive = self.immersive_window.is_some();
+
+        // 若此前 Esc 按下已被本地消费（关浮层/退全屏），吞掉长按重复 Down 与配对 Up，防残留孤立 Esc Up 泄漏到远端。
+        if !in_immersive && event.key == VirtualKey::Escape && self.swallow_escape_keyup {
+            if !event.pressed {
+                self.swallow_escape_keyup = false;
+                return Ok(());
+            }
+            if event.was_key_down {
+                return Ok(());
+            }
+            // 新一轮 fresh Esc Down：复位陈旧标记
+            self.swallow_escape_keyup = false;
+        }
+
+        // 常规会话窗口下：全部 7 个会话模态弹窗或气泡开启时，Esc 本地消费关闭并清理附属状态
+        if !in_immersive && event.pressed && !event.was_key_down && event.key == VirtualKey::Escape
+        {
+            let mut consumed = false;
+            for name in crate::app::held_input::SESSION_OVERLAY_NAMES {
+                if self
+                    .find_opt::<UIElement>(name)
+                    .and_then(|e| e.Visibility().ok())
+                    == Some(windows::UI::Xaml::Visibility::Visible)
+                {
+                    let _ = self.set_visible(name, false);
+                    if name == "AppPickerModalOverlay" {
+                        self.window_mode.set_picker_open(false);
+                    } else if name == "PromptOverlay" {
+                        self.prompt_pending = 0;
+                    }
+                    consumed = true;
                 }
-                let Some(scancode) = rc_client_core::input_bridge::scancode_for(&code) else {
-                    return Ok(());
+            }
+            if consumed {
+                self.swallow_escape_keyup = true;
+                return Ok(());
+            }
+        }
+        // 裸 Esc（无任何修饰键）：仅非沉浸全屏态下本地消费（沉浸全屏由 shortcut_hook / immersive wnd_proc 独立处理）
+        if !in_immersive
+            && event.pressed
+            && !event.was_key_down
+            && event.key == VirtualKey::Escape
+            && self.held_keys.modifier_bits_8() == 0
+            && self.exit_fullscreen_if_active()
+        {
+            self.swallow_escape_keyup = true;
+            return Ok(());
+        }
+
+        // 归一化最终扫描码：优先使用硬件归一化扫描码（含非 ANSI OEM 键），仅 raw=0 时回退 vkey_to_dom。
+        let dom_code = Self::vkey_to_dom(event.key);
+        let scancode = if event.scancode != 0 {
+            event.scancode
+        } else if let Some(ref code) = dom_code {
+            rc_client_core::input_bridge::scancode_for(code).unwrap_or(0)
+        } else {
+            0
+        };
+        if scancode == 0 {
+            return Ok(());
+        }
+
+        let controlling = !self.os_screen_locked
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|active| !active.watch_only)
+            && matches!(self.session_view, SessionView::Negotiated { .. });
+        let overlay_blocking = !in_immersive && self.any_session_overlay_open();
+        if event.pressed {
+            if !controlling || overlay_blocking {
+                return Ok(());
+            }
+        } else if !self.held_keys.contains(scancode)
+            && !(controlling
+                && !overlay_blocking
+                && crate::app::held_input::is_lock_key_scancode(scancode))
+        {
+            return Ok(());
+        }
+
+        let is_mod = crate::app::held_input::is_modifier_scancode(scancode);
+        let is_win_key = matches!(scancode, 0xE05B | 0xE05C);
+
+        // 按系统快捷键策略决定是否在本地截留组合键（兼容欧洲键盘 AltGr：!send_sys 仅拦 Win 键 / Meta+* / 目录系统热键，不拦普通 Alt+*）
+        let (send_sys, exceptions) = {
+            let prefs = self.prefs.lock().unwrap();
+            (
+                prefs.send_system_shortcuts,
+                prefs.shortcut_exceptions.clone(),
+            )
+        };
+        if is_win_key {
+            let exc_mask = crate::app::held_input::shortcut_exceptions_to_mask(&exceptions);
+            let win_blocked = !event.from_hook
+                && (!send_sys || (exc_mask & crate::app::held_input::EXC_WIN_ANY_MASK) != 0);
+            if win_blocked && (event.pressed || !self.held_keys.contains(scancode)) {
+                return Ok(());
+            }
+        } else if !is_mod {
+            if let Some(ref code) = dom_code {
+                let mod4 = self.held_keys.shortcut_mod_bits_4();
+                let sig = sess::normalize_shortcut_signature(mod4, code);
+                let is_catalog_sys = sess::SHORTCUT_CATALOG
+                    .iter()
+                    .any(|item| item.normalized_match == sig || item.id == sig);
+                let has_meta = (mod4 & 8) != 0;
+                let blocked_by_policy = if !send_sys {
+                    is_catalog_sys || has_meta
+                } else {
+                    exceptions.iter().any(|ex_id| {
+                        let ex = ex_id.trim();
+                        sess::SHORTCUT_CATALOG
+                            .iter()
+                            .find(|item| {
+                                item.id.eq_ignore_ascii_case(ex)
+                                    || item.normalized_match.eq_ignore_ascii_case(ex)
+                            })
+                            .is_some_and(|item| item.normalized_match.eq_ignore_ascii_case(&sig))
+                            || ex.eq_ignore_ascii_case(&sig)
+                    })
                 };
-                if !self.pressed_keys.contains(&scancode) {
+                if blocked_by_policy && (event.pressed || !self.held_keys.contains(scancode)) {
                     return Ok(());
                 }
             }
         }
-        let Some(scancode) = rc_client_core::input_bridge::scancode_for(&code) else {
-            return Ok(());
-        };
-        // CapsLock 是翻转脉冲（core v0.2.76）：不进「按住键」集合——失焦自动
-        // 释放是给「按住」的键用的，给它发 pressed=false 属于无意义流量
-        let caps_pulse = scancode == rc_input::KEY_SCANCODE_CAPS_LOCK;
+
         if event.pressed {
-            if !caps_pulse && !self.pressed_keys.contains(&scancode) {
-                self.pressed_keys.push(scancode);
+            if !self.held_keys.record_down(scancode) {
+                // 已按住的修饰键重复 Down（如钩子合成修饰键后迟到的 WM_SYSKEYDOWN）：静默去重
+                return Ok(());
             }
         } else {
-            self.pressed_keys.retain(|k| *k != scancode);
+            self.held_keys.record_up(scancode);
         }
+        let modifiers = self.held_keys.modifier_bits_8();
         if let Some(active) = self.session.as_ref() {
             active.handle.send_input(InputEvent::Key {
                 scancode,
                 pressed: event.pressed,
-                modifiers: self.pressed_modifiers,
+                modifiers,
             });
         }
         Ok(())
@@ -167,7 +281,11 @@ impl App {
         let Some(active) = self.session.as_ref() else {
             return;
         };
-        if active.watch_only || active.tools_only || self.client_lock.locked {
+        if active.watch_only
+            || active.tools_only
+            || self.client_lock.locked
+            || self.os_screen_locked
+        {
             return;
         }
         let snap = rc_win32core::keyboard::keyboard_lock_state();
@@ -250,29 +368,35 @@ impl App {
     }
 
     fn release_pressed_input_inner(&mut self, clear_capture: bool) {
-        let Some(active) = self.session.as_ref() else {
-            self.pressed_keys.clear();
+        self.swallow_escape_keyup = false;
+        // 与 capture_ledger 保持一致：异步 FIFO ReleaseAll（clear_capture=false）在入队瞬间已同步降级钩子，
+        // 绝不在此再次降级，防止抹掉极速切回后排在 ReleaseAll 后面的新一轮已吞按键。
+        if clear_capture {
+            crate::ui::shortcut_hook::clear_swallowed_remote_keys();
+        }
+        if self.session.is_none() {
+            self.held_keys.clear();
             self.pressed_buttons.clear();
+            self.window_mode.clear_held();
             let _ = self.consumer_pointer.drain_sent_buttons();
             if clear_capture {
                 self.pointer_bridge.clear_capture_ledger();
             }
-            self.pressed_modifiers = 0;
             return;
-        };
-        let modifiers = self.pressed_modifiers;
-        for scancode in self.pressed_keys.drain(..) {
-            if scancode == rc_input::KEY_SCANCODE_CAPS_LOCK {
-                continue; // 防御：翻转脉冲没有「按住」态，本就不入集合
-            }
-            active.handle.send_input(InputEvent::Key {
-                scancode,
-                pressed: false,
-                modifiers,
-            });
         }
-        self.pressed_modifiers = 0;
+        // 先释放鼠标按键，再按普通键 LIFO → 修饰键 LIFO 严格释放键盘（逐键重算剩余修饰位）
         self.release_pressed_buttons_inner(clear_capture);
+        let events = self.held_keys.drain_release_events();
+        if let Some(active) = self.session.as_ref() {
+            for ev in events {
+                active.handle.send_input(ev);
+            }
+            // 仅在会话级同步全释放（clear_capture=true：断连/退窗/切只读/全屏切换）时同步释放单应用窗；
+            // 常规会话窗失焦（clear_capture=false，如点切至单应用窗）绝不误清单应用窗的新输入。
+            if clear_capture {
+                self.window_mode.release_all_held(&active.handle);
+            }
+        }
     }
 
     /// M3.6：确保独立会话窗口存在并显示（复用既有窗口；首次创建后接线）。
@@ -349,7 +473,9 @@ impl App {
                 if let Some(host_hwnd) = self.session_host.as_ref().map(|h| h.hwnd()) {
                     let target_gen = self.begin_immersive_target_gen();
                     match crate::ui::immersive_window::ImmersiveWindow::open_on_monitor(
-                        host_hwnd, target_gen,
+                        host_hwnd,
+                        target_gen,
+                        self.sender(),
                     ) {
                         Ok(imm) => {
                             self.release_pressed_input();
@@ -357,6 +483,7 @@ impl App {
                             let hwnd_raw = imm.hwnd_raw();
                             self.immersive_window = Some(imm);
                             self.sync_immersive_exit_guard();
+                            self.sync_pointer_context();
                             if let Some(ui_handle) = self.ui_panel_surface.as_ref() {
                                 let state = ui_handle.state();
                                 let ctrl = state.control();
@@ -476,82 +603,123 @@ impl App {
         hud.set_network_stats(bars, rtt_ms, fps);
     }
 
-    pub(crate) fn pump_immersive_window(&mut self) -> Result<()> {
-        let Some(mut imm) = self.immersive_window.take() else {
-            return Ok(());
+    /// 统一 FIFO 消费沉浸全屏事件（按 `imm_gen` 严格过滤旧窗过期事件，单项异常不中断其余派发）。
+    pub(crate) fn on_immersive_event(
+        &mut self,
+        imm_gen: u64,
+        event: crate::ui::immersive_window::ImmersiveEvent,
+    ) {
+        use crate::ui::immersive_window::ImmersiveEvent;
+        let Some(logical) = self
+            .immersive_window
+            .as_ref()
+            .filter(|w| w.imm_gen() == imm_gen)
+            .map(|w| w.logical_size())
+        else {
+            return;
         };
-        let events = imm.poll_events();
-        let logical = imm.logical_size();
-        self.immersive_window = Some(imm);
 
-        let mut exit_fs = false;
-        for ev in events {
-            use crate::ui::immersive_window::ImmersiveEvent;
-            match ev {
-                ImmersiveEvent::PointerMove { x, y } => {
-                    self.forward_immersive_move(x, y, logical);
-                }
-                ImmersiveEvent::RelativeMove {
-                    dx: _,
-                    dy: _,
-                    mapped_x,
-                    mapped_y,
-                } => {
-                    self.forward_immersive_move(mapped_x, mapped_y, logical);
-                }
-                ImmersiveEvent::PointerButton {
-                    x,
-                    y,
-                    button,
+        match event {
+            ImmersiveEvent::PointerMove { x, y } => {
+                self.forward_immersive_move(x, y, logical);
+            }
+            ImmersiveEvent::RelativeMove {
+                dx: _,
+                dy: _,
+                mapped_x,
+                mapped_y,
+            } => {
+                self.forward_immersive_move(mapped_x, mapped_y, logical);
+            }
+            ImmersiveEvent::PointerButton {
+                x,
+                y,
+                button,
+                pressed,
+            } => {
+                self.forward_immersive_button(x, y, button, pressed, logical);
+            }
+            ImmersiveEvent::Wheel { delta } => {
+                self.forward_immersive_wheel(delta);
+            }
+            ImmersiveEvent::Key {
+                vk,
+                scancode,
+                was_key_down,
+                pressed,
+                from_hook,
+            } => {
+                let target = self.pointer_bridge.snapshot().target;
+                let _ = self.on_session_key(SessionKeyEvent {
+                    key: VirtualKey(i32::from(vk)),
+                    scancode,
+                    was_key_down,
                     pressed,
-                } => {
-                    self.forward_immersive_button(x, y, button, pressed, logical);
+                    from_hook,
+                    target,
+                });
+            }
+            ImmersiveEvent::ExitFullscreen => {
+                self.fullscreen = false;
+                self.leave_immersive_fullscreen();
+                if let Err(err) = self.sync_session_window_buttons() {
+                    tracing::warn!("[immersive] 退出全屏同步窗口按钮失败：{err}");
                 }
-                ImmersiveEvent::Wheel { delta } => {
-                    self.forward_immersive_wheel(delta);
+                if let Err(err) = self.sync_quality_menu() {
+                    tracing::warn!("[immersive] 退出全屏同步画质菜单失败：{err}");
                 }
-                ImmersiveEvent::Key { vk, pressed } => {
-                    self.on_session_key(SessionKeyEvent {
-                        key: VirtualKey(i32::from(vk)),
-                        pressed,
-                    })?;
+            }
+            ImmersiveEvent::ToggleRelativeMouse(enable) => {
+                let actual = self
+                    .immersive_window
+                    .as_ref()
+                    .is_some_and(|imm| imm.apply_relative_lock(enable));
+                let msg = if actual {
+                    "已开启相对鼠标锁定（Esc 解除）"
+                } else {
+                    "已解除相对鼠标锁定"
+                };
+                if let Some(ctrl) = self.current_panel_render_control() {
+                    ctrl.hud()
+                        .show_toast(msg, std::time::Duration::from_secs(3));
                 }
-                ImmersiveEvent::ExitFullscreen => {
-                    exit_fs = true;
+            }
+            ImmersiveEvent::FocusGained => {
+                self.self_heal_os_screen_lock();
+                self.sync_lock_state_to_session();
+            }
+            ImmersiveEvent::FocusLost => {
+                // 因果取消排在前面的 ToggleRelativeMouse(true)，并保序释放按压态。
+                if let Some(imm) = self.immersive_window.as_ref() {
+                    imm.apply_relative_lock(false);
                 }
-                ImmersiveEvent::ToggleRelativeMouse(on) => {
-                    let msg = if on {
-                        "已开启相对鼠标锁定（Esc 解除）"
-                    } else {
-                        "已解除相对鼠标锁定"
-                    };
-                    if let Some(ctrl) = self.current_panel_render_control() {
-                        ctrl.hud()
-                            .show_toast(msg, std::time::Duration::from_secs(3));
-                    }
+                self.release_pressed_input_keep_capture();
+            }
+            ImmersiveEvent::ReleaseButtons => {
+                // WM_CAPTURECHANGED 仅释放已按住的鼠标键，不移动光标也不误释键盘修饰键。
+                self.release_pressed_buttons_inner(false);
+            }
+            ImmersiveEvent::Resized {
+                width,
+                height,
+                scale,
+            } => {
+                if let Some(imm) = self.immersive_window.as_mut() {
+                    imm.update_geometry((width, height), scale);
                 }
-                ImmersiveEvent::FocusLost => {
-                    self.release_pressed_input();
-                }
-                ImmersiveEvent::Resized { width, height } => {
-                    if let Some(active) = self.session.as_ref() {
-                        active
-                            .handle
-                            .send(SessionCommand::StageRect { width, height });
-                    }
+                if let Some(active) = self.session.as_ref() {
+                    active
+                        .handle
+                        .send(SessionCommand::StageRect { width, height });
                 }
             }
         }
-        if exit_fs {
-            self.fullscreen = false;
-            self.leave_immersive_fullscreen();
-            self.sync_session_window_buttons()?;
-            self.sync_quality_menu()?;
-        }
-        Ok(())
     }
 
     fn forward_immersive_wheel(&self, delta: i32) {
+        if self.os_screen_locked {
+            return;
+        }
         let Some(active) = self.session.as_ref() else {
             return;
         };
@@ -564,6 +732,9 @@ impl App {
     }
 
     fn forward_immersive_move(&self, x: f64, y: f64, stage: (f64, f64)) {
+        if self.os_screen_locked {
+            return;
+        }
         let Some(active) = self.session.as_ref() else {
             return;
         };
@@ -588,6 +759,9 @@ impl App {
         pressed: bool,
         stage: (f64, f64),
     ) {
+        if self.os_screen_locked && pressed {
+            return;
+        }
         let Some(active) = self.session.as_ref() else {
             return;
         };
@@ -596,6 +770,9 @@ impl App {
             || stage.0 <= 0.0
             || stage.1 <= 0.0
         {
+            return;
+        }
+        if !pressed && !self.pressed_buttons.contains(&button) {
             return;
         }
         let (nx, ny) = sess::normalize_in_video(x, y, stage.0, stage.1, active.video);
@@ -720,6 +897,13 @@ impl App {
             self.remote_cursor.as_ref(),
             controlling,
         ));
+        if self
+            .immersive_window
+            .as_ref()
+            .is_some_and(|imm| imm.is_foreground_with_cursor_in_bounds())
+        {
+            crate::ui::cursor::apply_immersive_current();
+        }
         Ok(())
     }
 
@@ -795,10 +979,12 @@ impl App {
         }
         self.session_panel_raw = None;
         self.stage_sync.detach_window();
-        self.sync_pointer_context();
+        crate::ui::shortcut_hook::set_overlay_open(false);
         if let Some(host) = self.session_host.take() {
             host.close();
         }
+        // 在 session_host 释放后再同步钩子：无残留已吞键时立即卸载，仍有物理键按住时走安全延迟卸载。
+        self.sync_pointer_context();
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
@@ -829,6 +1015,8 @@ impl App {
         // 消息循环已结束：不等待消息/渲染锁/定时器，幂等收尾独立全屏窗口后再关闭会话宿主（§5.4.3）
         self.finalize_immersive_after_pump_exit();
         self.close_session_windows();
+        // 消息泵已退出，无条件卸载低级钩子防止进程收尾残留。
+        crate::ui::shortcut_hook::uninstall();
         // 先撤掉系统网络变化监听：它的回调还挂着往事件通道发消息，得赶在界面框架收尾之前
         self.net_monitor.take();
         Ok(())
@@ -951,11 +1139,13 @@ impl App {
         self.stage_sync
             .switch_target(rc_render_win::panel::RenderTargetKind::Panel);
         let surface = self.session_surface()?;
+        let mut watch_only_updated = None;
         if let Some(active) = self.session.as_mut() {
             if let Some(watch_only) = watch_only_override {
                 if active.watch_only != watch_only {
                     active.watch_only = watch_only;
                     active.handle.set_watch_only(watch_only);
+                    watch_only_updated = Some(watch_only);
                 }
             }
             let still_refinement = {
@@ -988,6 +1178,10 @@ impl App {
             active.handle.set_still_refinement_enabled(still_refinement);
             active.handle.upgrade_to_desktop(Some(surface));
         }
+        if let Some(watch_only) = watch_only_updated {
+            self.window_mode
+                .set_watch_only(watch_only, self.session.as_ref().map(|a| &a.handle));
+        }
         // 退出只读观看 / 纯工具：锁定态此刻就对齐一次（MediaResumed 到达后还会再对齐；
         // 这里的 tools_only 仍为 true，走的是核心会话侧自查过的直接下发）
         if !self.client_lock.locked {
@@ -1007,21 +1201,27 @@ impl App {
         self.show_session_toast("正在无断开切换至远程桌面…")
     }
 
-    /// 将当前会话窗口从最小化或后台恢复并聚焦到前台。
+    /// 将当前会话窗口（或活跃沉浸全屏窗口）从最小化或后台恢复并聚焦到前台。
     pub(crate) fn focus_session_window(&mut self) -> Result<()> {
+        if let Some(imm) = self.immersive_window.as_ref() {
+            imm.bring_to_foreground();
+            return Ok(());
+        }
         let Some(host) = self.session_host.as_ref() else {
             return Ok(());
         };
         host.show();
-        unsafe {
-            let hwnd = host.hwnd();
-            if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                    hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                );
+        if !crate::ui::no_activate() {
+            unsafe {
+                let hwnd = host.hwnd();
+                if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+                    );
+                }
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
             }
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         }
         Ok(())
     }
@@ -1607,7 +1807,8 @@ impl App {
             active.watch_only = next;
             active.handle.set_watch_only(next);
         }
-        self.window_mode.set_watch_only(next);
+        self.window_mode
+            .set_watch_only(next, self.session.as_ref().map(|a| &a.handle));
         if let SessionView::Negotiated { watch_only, .. } = &mut self.session_view {
             *watch_only = next;
         }

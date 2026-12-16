@@ -50,6 +50,9 @@ impl App {
 
     /// 打开或关闭应用选择器弹窗。
     pub(crate) fn set_app_picker_open(&mut self, open: bool) -> Result<()> {
+        if open {
+            self.release_pressed_input();
+        }
         self.window_mode.set_picker_open(open);
         let _ = self.set_visible("AppPickerModalOverlay", open);
         if open {

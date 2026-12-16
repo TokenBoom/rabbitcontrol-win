@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     ptr,
     sync::atomic::{AtomicBool, AtomicU8, Ordering},
 };
@@ -11,7 +12,14 @@ use windows::{
             GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
             MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
         },
-        System::{LibraryLoader::GetModuleHandleW, WinRT::Xaml::IDesktopWindowXamlSourceNative2},
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            RemoteDesktop::{
+                WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+                NOTIFY_FOR_THIS_SESSION,
+            },
+            WinRT::Xaml::IDesktopWindowXamlSourceNative2,
+        },
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
     UI::Xaml::{
@@ -22,6 +30,51 @@ use windows::{
 };
 
 pub const UI_EVENT: u32 = WM_APP + 1;
+
+/// `UI_EVENT` 合并唤醒标志：避免高频鼠标/渲染通知把 Win32 10,000 消息队列打满。
+/// 消费前（`show_and_run` 的 `UI_EVENT`/`WM_TIMER` 与 `window_proc` 的 `UI_EVENT` 模态循环自愈）均清零。
+static UI_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+/// 主窗口 WTS 锁屏通知注册标志（避免 `WM_DESTROY` 与 `Drop` 重复反注册）。
+static MAIN_WTS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// 主窗口 WTS 锁屏/解锁事件转发桥（仅 UI 线程读写，绝不跨借用做外部调用）。
+    static MAIN_WTS_BRIDGE: RefCell<Option<(crate::app::actions::Events, crate::app::session_pointer::SessionPointerBridge)>> =
+        const { RefCell::new(None) };
+}
+
+/// 合并投递一次 `UI_EVENT` 至主窗口（无锁、零风暴、失败自动回滚）。
+pub fn post_ui_event(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    if !UI_WAKE_PENDING.swap(true, Ordering::AcqRel) {
+        let ok = unsafe { PostMessageW(HWND(hwnd_raw), UI_EVENT, None, None) };
+        if !ok.as_bool() {
+            UI_WAKE_PENDING.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// 注册主窗口 WTS 锁屏/解锁通知的 FIFO 事件转发桥（`App::new` 时调用）。
+pub(crate) fn register_wts_bridge(
+    events: crate::app::actions::Events,
+    bridge: crate::app::session_pointer::SessionPointerBridge,
+) {
+    MAIN_WTS_BRIDGE.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = Some((events, bridge));
+        }
+    });
+}
+
+fn unregister_wts_bridge() {
+    MAIN_WTS_BRIDGE.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
+        }
+    });
+}
 
 /// 主窗口回到过前台（`WM_ACTIVATE`）：App 每轮 dispatch 取走一次，用来做「回到前台刷新设备列表」。
 static FOREGROUND_GAINED: AtomicBool = AtomicBool::new(false);
@@ -348,6 +401,11 @@ impl Shell {
             fit_island(window.0, island, true)?;
             resize_to_design(window.0, GetDpiForWindow(window.0));
             SetTimer(window.0, TIMER_ID, TIMER_PERIOD_MS, None);
+            if WTSRegisterSessionNotification(window.0, NOTIFY_FOR_THIS_SESSION).as_bool() {
+                MAIN_WTS_REGISTERED.store(true, Ordering::Release);
+            } else {
+                tracing::warn!("主窗口 WTS 会话通知注册失败（本机锁屏释放按键不可用）");
+            }
         }
         let hwnd = window.0;
         let drag_gen = crate::ui::title_drag::next_window_gen();
@@ -377,7 +435,7 @@ impl Shell {
         ShellNotifier { hwnd: self.hwnd }
     }
 
-    pub fn show_and_run(&self, mut on_event: impl FnMut() -> Result<()>) -> Result<()> {
+    pub fn show_and_run(&self, mut on_event: impl FnMut(bool) -> Result<()>) -> Result<()> {
         unsafe {
             ShowWindow(
                 self.window.0,
@@ -388,16 +446,29 @@ impl Shell {
                 },
             );
             let mut msg = MSG::default();
+            let mut last_tick = std::time::Instant::now();
+            let tick_interval = std::time::Duration::from_millis(TIMER_PERIOD_MS as u64);
             loop {
                 match GetMessageW(&mut msg, None, 0, 0).0 {
                     -1 => return Err(Error::from_win32()),
                     0 => return Ok(()),
-                    _ if msg.hwnd == self.window.0 && msg.message == UI_EVENT => on_event()?,
+                    _ if msg.hwnd == self.window.0 && msg.message == UI_EVENT => {
+                        UI_WAKE_PENDING.swap(false, Ordering::AcqRel);
+                        // Win32 低优先级 WM_TIMER 在高频输入 UI_EVENT 下可能被持续饿死；
+                        // 超过一个 tick 间隔时借 UI_EVENT 顺带驱动一次 tick，确保 HUD/会话更新不饿死。
+                        let tick_due = last_tick.elapsed() >= tick_interval;
+                        if tick_due {
+                            last_tick = std::time::Instant::now();
+                        }
+                        on_event(tick_due)?;
+                    }
                     _ if msg.hwnd == self.window.0
                         && msg.message == WM_TIMER
                         && msg.wParam.0 == TIMER_ID =>
                     {
-                        on_event()?
+                        UI_WAKE_PENDING.swap(false, Ordering::AcqRel);
+                        last_tick = std::time::Instant::now();
+                        on_event(true)?;
                     }
                     _ => {
                         let mut handled = BOOL::default();
@@ -422,7 +493,11 @@ impl Shell {
 impl Drop for Shell {
     fn drop(&mut self) {
         crate::ui::title_drag::unregister_window_gen(self.window.0 .0, self.drag_gen);
+        unregister_wts_bridge();
         unsafe {
+            if MAIN_WTS_REGISTERED.swap(false, Ordering::AcqRel) {
+                let _ = WTSUnRegisterSessionNotification(self.window.0);
+            }
             KillTimer(self.window.0, TIMER_ID);
             SetWindowLongPtrW(self.window.0, GWLP_USERDATA, 0);
             let _ = self.source.Close();
@@ -438,11 +513,9 @@ pub struct ShellNotifier {
 }
 
 impl ShellNotifier {
-    /// 唤醒 UI 线程排空事件队列。
+    /// 唤醒 UI 线程排空事件队列（经 `UI_WAKE_PENDING` 合并防消息风暴）。
     pub fn notify(&self) {
-        unsafe {
-            let _ = PostMessageW(self.hwnd, UI_EVENT, None, None);
-        }
+        post_ui_event(self.hwnd.0);
     }
 }
 
@@ -698,10 +771,30 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let _ = fit_island(hwnd, island, false);
             }
         }
+        UI_EVENT => {
+            // 模态循环（缩放/文件对话框/系统菜单）可能直接把 UI_EVENT 分发到 window_proc；
+            // 必须在此清零合并标志，杜绝模态循环结束后 UI_WAKE_PENDING 永久卡死。
+            UI_WAKE_PENDING.swap(false, Ordering::AcqRel);
+        }
+        WM_WTSSESSION_CHANGE => {
+            let event_code = w.0 as u32;
+            if event_code == WTS_SESSION_LOCK || event_code == WTS_SESSION_UNLOCK {
+                let locked = event_code == WTS_SESSION_LOCK;
+                let pair =
+                    MAIN_WTS_BRIDGE.with(|slot| slot.try_borrow().ok().and_then(|g| g.clone()));
+                if let Some((events, bridge)) = pair {
+                    if locked {
+                        crate::ui::shortcut_hook::clear_all_swallowed();
+                        bridge.clear_capture_ledger();
+                    }
+                    events.send(crate::app::actions::Event::OsScreenLockChanged(locked));
+                }
+            }
+        }
         // DPI 变化：按新 DPI 重设窗口物理尺寸，并通知 App 重算根缩放。
         WM_DPICHANGED => {
             resize_to_design(hwnd, GetDpiForWindow(hwnd));
-            PostMessageW(hwnd, UI_EVENT, None, None);
+            post_ui_event(hwnd.0);
         }
         // 回到前台：记一笔并唤醒 App（它按冷却时间决定要不要刷新设备列表）；
         // 失活时统一取消本窗口进行中的标题栏拖动，避免焦点切走后状态残留。
@@ -711,10 +804,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             } else {
                 FOREGROUND_GAINED.store(true, Ordering::SeqCst);
             }
-            PostMessageW(hwnd, UI_EVENT, None, None);
+            post_ui_event(hwnd.0);
         }
         WM_DESTROY => {
             crate::ui::title_drag::unregister_hwnd(hwnd.0);
+            unregister_wts_bridge();
+            if MAIN_WTS_REGISTERED.swap(false, Ordering::AcqRel) {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+            }
         }
         WM_QUERYENDSESSION => return LRESULT(1),
         WM_ENDSESSION if w.0 != 0 => {
@@ -729,14 +826,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if kind != ExitKind::None {
                 if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
                     QUIT_REQUESTED.store(true, Ordering::SeqCst);
-                    PostMessageW(hwnd, UI_EVENT, None, None);
+                    post_ui_event(hwnd.0);
                 } else {
                     PostQuitMessage(0);
                 }
             } else if CLOSE_GUARD.load(Ordering::SeqCst) {
                 // 客户端安全锁定中：不隐藏/退出，唤醒 App 去弹解锁框
                 CLOSE_BLOCKED.store(true, Ordering::SeqCst);
-                PostMessageW(hwnd, UI_EVENT, None, None);
+                post_ui_event(hwnd.0);
             } else if CLOSE_TO_TRAY.load(Ordering::SeqCst) {
                 if PROXY_MODE.load(Ordering::SeqCst) {
                     if HIDE_INSTEAD_OF_CLOSE_UI.load(Ordering::SeqCst) {
@@ -748,7 +845,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         EXIT_KIND.store(ExitKind::CloseUiOnly as u8, Ordering::SeqCst);
                         if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
                             QUIT_REQUESTED.store(true, Ordering::SeqCst);
-                            PostMessageW(hwnd, UI_EVENT, None, None);
+                            post_ui_event(hwnd.0);
                         } else {
                             PostQuitMessage(0);
                         }
@@ -760,7 +857,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     EXIT_KIND.store(ExitKind::FullExit as u8, Ordering::SeqCst);
                     if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
                         QUIT_REQUESTED.store(true, Ordering::SeqCst);
-                        PostMessageW(hwnd, UI_EVENT, None, None);
+                        post_ui_event(hwnd.0);
                     } else {
                         PostQuitMessage(0);
                     }
@@ -769,7 +866,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 EXIT_KIND.store(ExitKind::FullExit as u8, Ordering::SeqCst);
                 if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
                     QUIT_REQUESTED.store(true, Ordering::SeqCst);
-                    PostMessageW(hwnd, UI_EVENT, None, None);
+                    post_ui_event(hwnd.0);
                 } else {
                     PostQuitMessage(0);
                 }
@@ -784,12 +881,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 let _ = SetForegroundWindow(hwnd);
                 CLOSE_BLOCKED.store(true, Ordering::SeqCst);
-                PostMessageW(hwnd, UI_EVENT, None, None);
+                post_ui_event(hwnd.0);
             } else {
                 EXIT_KIND.store(ExitKind::FullExit as u8, Ordering::SeqCst);
                 if IMMERSIVE_EXIT_GUARD.load(Ordering::SeqCst) {
                     QUIT_REQUESTED.store(true, Ordering::SeqCst);
-                    PostMessageW(hwnd, UI_EVENT, None, None);
+                    post_ui_event(hwnd.0);
                 } else {
                     PostQuitMessage(0);
                 }

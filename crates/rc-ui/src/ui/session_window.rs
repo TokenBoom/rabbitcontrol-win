@@ -16,6 +16,7 @@
 //!   消息不往上冒，派给它的 `WM_SETCURSOR` 在循环里就被换成该显示的那一个；
 //! - 消息泵复用主窗口循环（GetMessageW 全线程分发，本窗口消息走默认处理）。
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -32,16 +33,10 @@ use windows::{
             GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
         System::LibraryLoader::GetModuleHandleW,
-        System::RemoteDesktop::{
-            WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
-            NOTIFY_FOR_THIS_SESSION,
-        },
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
     UI::Xaml::{FrameworkElement, Hosting::DesktopWindowXamlSource, Markup::XamlReader},
 };
-
-use crate::ui::shell::UI_EVENT;
 
 /// 最小逻辑尺寸（WM_GETMINMAXINFO 按 DPI 换算物理值）。
 const MIN_LOGICAL_W: i32 = 640;
@@ -54,9 +49,21 @@ const DEFAULT_LOGICAL_H: i32 = 800;
 static MAIN_HWND: OnceLock<isize> = OnceLock::new();
 /// 用户请求关闭会话窗口（窗口关闭按钮 / Alt+F4 / 任务栏）：App dispatch 每轮取走，释放输入、断开并销毁窗口。
 static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
-/// 本机（控制端所在系统会话）被系统锁屏（`WTS_SESSION_LOCK`）：App 取走后释放按住的键鼠——
-/// 非破坏性写门控：会话不断开、远端窗口不受影响，解锁后原地继续（对齐 macOS v0.2.52）。
-static HOST_LOCK_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// 会话顶层窗口当前是否处于非最小化的前台激活态（严格仅由 `WM_ACTIVATE` 与 `WM_DESTROY` 维护）。
+static SESSION_WINDOW_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// 会话顶层窗口当前是否处于 Win32 模态移动/缩放或系统菜单循环（`WM_ENTER/EXITSIZEMOVE`、`WM_ENTER/EXITMENULOOP`）。
+static SESSION_IN_MODAL_LOOP: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// 会话窗口 FIFO 输入/失焦事件通道（仅 UI 线程访问，借用期零 Win32 调用）。
+    static SESSION_INPUT_BRIDGE: RefCell<
+        Option<(
+            crate::app::actions::Events,
+            crate::app::session_pointer::SessionPointerBridge,
+            u64,
+        )>,
+    > = const { RefCell::new(None) };
+}
 
 /// 全屏前的窗口几何与是否最大化。
 #[derive(Clone, Copy)]
@@ -74,31 +81,82 @@ pub fn set_main_hwnd(hwnd: HWND) {
     let _ = MAIN_HWND.set(hwnd.0);
 }
 
+/// 查询会话窗口是否处于非最小化前台激活态（供快捷键钩子无锁读取）。
+pub fn is_session_window_active() -> bool {
+    SESSION_WINDOW_ACTIVE.load(Ordering::Acquire)
+}
+
+/// 查询会话窗口是否处于 Win32 模态拖动/缩放/系统菜单循环（供快捷键钩子无锁读取）。
+pub fn is_session_in_modal_loop() -> bool {
+    SESSION_IN_MODAL_LOOP.load(Ordering::Acquire)
+}
+
+/// 绑定当前会话窗口的 FIFO 事件转发桥（`wire_session_window` 调用，确保失焦释放与键鼠严格共队列保序）。
+pub(crate) fn attach_input_bridge(
+    events: crate::app::actions::Events,
+    bridge: crate::app::session_pointer::SessionPointerBridge,
+    window_gen: u64,
+) {
+    SESSION_INPUT_BRIDGE.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = Some((events, bridge, window_gen));
+        }
+    });
+}
+
+/// 解绑当前会话窗口的 FIFO 事件转发桥（`WM_DESTROY` 与显式关窗调用）。
+pub(crate) fn detach_input_bridge() {
+    SESSION_INPUT_BRIDGE.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
+        }
+    });
+}
+
 /// 取出并清除关闭会话窗口请求（App dispatch 每轮调用）。
 pub fn take_close_request() -> bool {
     CLOSE_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
-/// 取出并清除「本机被系统锁屏」标记（App dispatch 每轮调用，释放按住的键鼠）。
-pub fn take_host_lock_request() -> bool {
-    HOST_LOCK_REQUESTED.swap(false, Ordering::SeqCst)
-}
-
-/// 会话窗口获得键盘焦点（`WM_SETFOCUS`）：App 取走后把本机键盘锁定态对齐给被控端
-/// （core v0.2.76：被控端可能在自己的物理键盘上翻过 CapsLock）。
-static FOCUS_GAINED_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-/// 取出并清除「会话窗口获得焦点」标记（App dispatch 每轮调用）。
-pub fn take_session_focus_gained() -> bool {
-    FOCUS_GAINED_REQUESTED.swap(false, Ordering::SeqCst)
-}
-
-/// 唤醒主窗口的 UI 线程（`reason` 只是给日志看的）。
-fn wake_main(reason: usize) {
+/// 唤醒主窗口的 UI 线程（经 `shell::post_ui_event` 合并防消息风暴）。
+fn wake_main(_reason: usize) {
     if let Some(main) = MAIN_HWND.get() {
-        unsafe {
-            let _ = PostMessageW(HWND(*main as _), UI_EVENT, WPARAM(reason), None);
+        crate::ui::shell::post_ui_event(*main);
+    }
+}
+
+fn snapshot_input_bridge() -> Option<(
+    crate::app::actions::Events,
+    crate::app::session_pointer::SessionPointerBridge,
+    u64,
+)> {
+    SESSION_INPUT_BRIDGE.with(|slot| slot.try_borrow().ok().and_then(|g| g.clone()))
+}
+
+fn enqueue_session_release_all() {
+    if let Some((events, bridge, _)) = snapshot_input_bridge() {
+        let ctx = bridge.snapshot();
+        // 独立沉浸全屏活跃期间，隐藏的 SessionWindow 收到失焦/隐藏消息不得误清沉浸窗口的在按输入或钩子状态。
+        if ctx.immersive_active {
+            return;
         }
+        super::shortcut_hook::clear_swallowed_remote_keys();
+        bridge.clear_capture_ledger();
+        events.send(crate::app::actions::Event::SessionPointer(
+            crate::app::actions::SessionPointerEvent::ReleaseAll { target: ctx.target },
+        ));
+    }
+}
+
+fn enqueue_session_focus_gained() {
+    if let Some((events, _, window_gen)) = snapshot_input_bridge() {
+        events.send(crate::app::actions::Event::SessionFocusGained { window_gen });
+    }
+}
+
+fn enqueue_session_active_changed(active: bool) {
+    if let Some((events, _, window_gen)) = snapshot_input_bridge() {
+        events.send(crate::app::actions::Event::SessionWindowActiveChanged { window_gen, active });
     }
 }
 
@@ -156,12 +214,6 @@ impl SessionWindow {
             );
             if hwnd.0 == 0 {
                 return Err(Error::from_win32()).ctx(|| "会话窗口：CreateWindowExW".to_string());
-            }
-            // WTS 会话通知：本机被系统锁屏（WTS_SESSION_LOCK）时唤醒 App 释放按住的键鼠，
-            // 避免远端留下卡死的按键（非破坏性写门控：会话不断开，解锁后原地继续）。
-            // 注册失败只影响这一项兜底，不挡会话（Drop/销毁时反注册）。
-            if !WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).as_bool() {
-                tracing::warn!("WTS 会话通知注册失败（锁屏释放按键不可用）");
             }
             // 任务栏 / Alt+Tab 的图标：build.rs 嵌入的 exe 资源（ID 1）
             if let Ok(big) = LoadImageW(
@@ -554,27 +606,55 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             wake_main(2);
             LRESULT(0)
         }
-        // 0x02B7 = WM_WTSSESSION_CHANGE；wParam 0x7 = WTS_SESSION_LOCK（本机会话被锁屏）
-        0x02B7 => {
-            if w.0 == 0x7 {
-                HOST_LOCK_REQUESTED.store(true, Ordering::SeqCst);
-                wake_main(3);
-            }
-            LRESULT(0)
-        }
         WM_SETFOCUS => {
             // 窗口回到前台、指针没动：把舞台上该显示的光标再设一遍（见 `ui::cursor::refresh`）；
-            // 键盘焦点回来时对齐锁定态（被控端可能在自己的键盘上翻过 CapsLock）
+            // 键盘焦点回来时经同一 FIFO 通道对齐锁定态（被控端可能在自己的键盘上翻过 CapsLock）
             super::cursor::refresh();
-            FOCUS_GAINED_REQUESTED.store(true, Ordering::SeqCst);
-            wake_main(4);
+            enqueue_session_focus_gained();
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        WM_KILLFOCUS => {
+            // XAML Island 子窗口（InputSite）接管焦点时会向宿主窗口发 WM_KILLFOCUS，必须排除子窗口；
+            // 仅当焦点离开本窗口树时按 FIFO 释放按压态，且绝不在此修改 SESSION_WINDOW_ACTIVE（防弹窗回点卡死钩子）。
+            let new_focus = HWND(w.0 as _);
+            let leaving_tree =
+                new_focus.0 == 0 || (new_focus != hwnd && !IsChild(hwnd, new_focus).as_bool());
+            if leaving_tree {
+                enqueue_session_release_all();
+            }
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        WM_CANCELMODE => {
+            super::title_drag::cancel_for_hwnd(hwnd.0);
+            enqueue_session_release_all();
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
+            SESSION_IN_MODAL_LOOP.store(true, Ordering::Release);
+            super::title_drag::cancel_for_hwnd(hwnd.0);
+            enqueue_session_release_all();
+            DefWindowProcW(hwnd, msg, w, l)
+        }
+        WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
+            SESSION_IN_MODAL_LOOP.store(false, Ordering::Release);
+            enqueue_session_active_changed(SESSION_WINDOW_ACTIVE.load(Ordering::Acquire));
             DefWindowProcW(hwnd, msg, w, l)
         }
         WM_ACTIVATE => {
-            if (w.0 & 0xFFFF) as u32 == WA_INACTIVE {
+            let active_code = (w.0 & 0xFFFF) as u32;
+            let minimized = ((w.0 >> 16) & 0xFFFF) != 0;
+            if active_code == WA_INACTIVE || minimized {
+                SESSION_WINDOW_ACTIVE.store(false, Ordering::Release);
+                SESSION_IN_MODAL_LOOP.store(false, Ordering::Release);
                 super::title_drag::cancel_for_hwnd(hwnd.0);
+                enqueue_session_release_all();
+                enqueue_session_active_changed(false);
+            } else {
+                SESSION_WINDOW_ACTIVE.store(true, Ordering::Release);
+                super::cursor::refresh();
+                enqueue_session_focus_gained();
+                enqueue_session_active_changed(true);
             }
-            super::cursor::refresh();
             DefWindowProcW(hwnd, msg, w, l)
         }
         WM_SETCURSOR => {
@@ -587,15 +667,15 @@ unsafe extern "system" fn session_wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LP
             }
         }
         WM_DESTROY => {
+            SESSION_WINDOW_ACTIVE.store(false, Ordering::Release);
+            SESSION_IN_MODAL_LOOP.store(false, Ordering::Release);
+            super::shortcut_hook::clear_session_target(hwnd.0);
+            detach_input_bridge();
             super::title_drag::unregister_hwnd(hwnd.0);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             // 远端光标形状不再有人用：光标回系统默认，句柄全销毁
             super::cursor::reset();
             super::cursor::detach_session_window();
-            // 反注册 WTS 会话通知（与 new() 里的注册配对）
-            unsafe {
-                let _ = WTSUnRegisterSessionNotification(hwnd);
-            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, w, l),

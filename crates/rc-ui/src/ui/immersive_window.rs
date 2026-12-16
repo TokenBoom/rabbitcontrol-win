@@ -1,7 +1,13 @@
-//! 全屏沉浸窗口（纯 Win32 `WS_POPUP` HWND + Raw Input + 低级系统键钩子 + 相对鼠标锁定）。
+//! 全屏沉浸窗口（纯 Win32 `WS_POPUP` HWND + Raw Input + 统一 FIFO 投递 + 相对鼠标锁定）。
+//!
+//! - 所有输入、失焦、释放按键与尺寸变更事件均直接按硬件到达顺序投递至主 UI `Events` FIFO 队列
+//!   （`Event::Immersive { imm_gen, event }`），与 `shortcut_hook` 共享同一条全序通道，杜绝乱序与批尾延迟；
+//! - 相对鼠标锁定态由 [`crate::ui::shortcut_hook`] 持有唯一原子真值源，低级键盘钩子统一由 `shortcut_hook` 托管；
+//! - `SetCapture` / `ReleaseCapture` 与 `events.send(...)` 严格在释放 `CTX` 借用后执行，且先发触发事件再改捕获，
+//!   全路径使用 `try_borrow_mut()`，杜绝重入 `WM_CAPTURECHANGED` 引发 `RefCell` 借用 panic 或 FIFO 乱序。
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
 use rc_appcore::perf_flags::PerfFlags;
 use windows58::core::w;
@@ -12,16 +18,19 @@ use windows58::Win32::Graphics::Gdi::{
 use windows58::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows58::Win32::UI::HiDpi::GetDpiForWindow;
 use windows58::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_ESCAPE, VK_F4,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows58::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE,
     MOUSE_VIRTUAL_DESKTOP, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER,
-    RAWMOUSE, RID_INPUT, RIM_TYPEMOUSE,
+    RAWMOUSE, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows58::Win32::UI::WindowsAndMessaging::*;
 
-/// 沉浸窗口抛给主 UI 线程的事件。
+use crate::app::actions::{Event, Events};
+
+/// 沉浸窗口抛给主 UI 线程的 FIFO 事件。
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ImmersiveEvent {
     PointerMove {
@@ -48,14 +57,21 @@ pub(crate) enum ImmersiveEvent {
     },
     Key {
         vk: u16,
+        scancode: u16,
+        was_key_down: bool,
         pressed: bool,
+        from_hook: bool,
     },
     ExitFullscreen,
     ToggleRelativeMouse(bool),
+    FocusGained,
     FocusLost,
+    /// `WM_CAPTURECHANGED` 专用：仅释放已按住的鼠标按键，绝不把光标瞬移到 `(0, 0)`，也不误释键盘。
+    ReleaseButtons,
     Resized {
         width: u32,
         height: u32,
+        scale: f64,
     },
 }
 
@@ -67,14 +83,13 @@ struct ImmersiveContext {
     virtual_cursor: (f64, f64),
     phys_size: (u32, u32),
     scale: f64,
-    events: Vec<ImmersiveEvent>,
+    buttons_down_mask: u8,
+    events: Events,
 }
 
 static NEXT_IMMERSIVE_GEN: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_HWND: AtomicIsize = AtomicIsize::new(0);
 static ACTIVE_GEN: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_HOOK: AtomicIsize = AtomicIsize::new(0);
-static RELATIVE_LOCK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static CTX: RefCell<Option<ImmersiveContext>> = const { RefCell::new(None) };
@@ -84,12 +99,42 @@ thread_local! {
 
 fn is_active_hwnd(hwnd: HWND) -> bool {
     let raw = hwnd.0 as isize;
-    raw != 0 && ACTIVE_HWND.load(Ordering::SeqCst) == raw
+    raw != 0 && ACTIVE_HWND.load(Ordering::Acquire) == raw
+}
+
+fn send_event_for_hwnd(hwnd: HWND, event: ImmersiveEvent) {
+    let raw = hwnd.0 as isize;
+    let payload = CTX.with(|slot| {
+        slot.try_borrow().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|c| c.hwnd_raw == raw)
+                .map(|c| (c.events.clone(), c.imm_gen))
+        })
+    });
+    if let Some((events, imm_gen)) = payload {
+        events.send(Event::Immersive { imm_gen, event });
+    }
+}
+
+unsafe fn release_capture_if_owned(hwnd: HWND) {
+    if GetCapture() == hwnd {
+        let _ = ReleaseCapture();
+    }
+}
+
+unsafe fn unregister_raw_input_mouse() {
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x02,
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+    };
+    let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
 }
 
 /// 纯 Win32 顶层沉浸全屏窗口，绕过 XAML 合成层以启用 DirectFlip / Independent Flip。
 ///
-/// 遵循 §5.4 两阶段退役：[`Self::stop_input_and_hide`] 按 `(hwnd, imm_gen)` 幂等停止输入/钩子/光标锁并隐藏，
+/// 遵循 §5.4 两阶段退役：[`Self::stop_input_and_hide`] 按 `(hwnd, imm_gen)` 幂等停止输入/光标锁并隐藏，
 /// 待渲染端释放最后一个 HWND 交换链引用后再由 [`Self::destroy_window`] 销毁 HWND；进程异常收尾时走
 /// [`Self::abandon_without_destroy`] 避免向仍在使用的交换链强制销毁窗口。
 pub(crate) struct ImmersiveWindow {
@@ -107,8 +152,9 @@ impl ImmersiveWindow {
     pub(crate) fn open_on_monitor(
         anchor: windows::Win32::Foundation::HWND,
         target_gen: u64,
+        events: Events,
     ) -> Result<Self, String> {
-        if ACTIVE_HWND.load(Ordering::SeqCst) != 0 {
+        if ACTIVE_HWND.load(Ordering::Acquire) != 0 {
             return Err("上一个沉浸全屏窗口尚未停用，拒绝并发创建".into());
         }
         let raw_input = PerfFlags::from_env().raw_input;
@@ -142,21 +188,24 @@ impl ImmersiveWindow {
             let logical = (f64::from(phys_w) / scale, f64::from(phys_h) / scale);
 
             CTX.with(|slot| {
-                *slot.borrow_mut() = Some(ImmersiveContext {
-                    hwnd_raw: hwnd.0 as isize,
-                    imm_gen,
-                    raw_input,
-                    relative_mode: false,
-                    virtual_cursor: (logical.0 * 0.5, logical.1 * 0.5),
-                    phys_size: (phys_w, phys_h),
-                    scale,
-                    events: Vec::with_capacity(64),
-                });
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    *guard = Some(ImmersiveContext {
+                        hwnd_raw: hwnd.0 as isize,
+                        imm_gen,
+                        raw_input,
+                        relative_mode: false,
+                        virtual_cursor: (logical.0 * 0.5, logical.1 * 0.5),
+                        phys_size: (phys_w, phys_h),
+                        scale,
+                        buttons_down_mask: 0,
+                        events,
+                    });
+                }
             });
 
-            ACTIVE_GEN.store(imm_gen, Ordering::SeqCst);
-            ACTIVE_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-            RELATIVE_LOCK_ACTIVE.store(false, Ordering::SeqCst);
+            ACTIVE_GEN.store(imm_gen, Ordering::Release);
+            ACTIVE_HWND.store(hwnd.0 as isize, Ordering::Release);
+            crate::ui::shortcut_hook::set_relative_lock_active(false);
 
             if raw_input {
                 let rid = RAWINPUTDEVICE {
@@ -170,9 +219,11 @@ impl ImmersiveWindow {
                 {
                     tracing::warn!("[input] Raw Input 注册失败，降级普通指针消息：{err}");
                     CTX.with(|slot| {
-                        if let Some(ctx) = slot.borrow_mut().as_mut() {
-                            if ctx.imm_gen == imm_gen {
-                                ctx.raw_input = false;
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            if let Some(ctx) = guard.as_mut() {
+                                if ctx.imm_gen == imm_gen {
+                                    ctx.raw_input = false;
+                                }
                             }
                         }
                     });
@@ -182,7 +233,6 @@ impl ImmersiveWindow {
             if !crate::ui::no_activate() {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
-                install_keyboard_hook();
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
@@ -199,9 +249,14 @@ impl ImmersiveWindow {
         }
     }
 
-    /// 原生窗口句柄数值（供渲染目标绑定）。
+    /// 原生窗口句柄数值（供渲染目标绑定与系统快捷键钩子登记）。
     pub(crate) fn hwnd_raw(&self) -> usize {
         self.hwnd.0 as usize
+    }
+
+    /// 本次沉浸全屏实例的单调代次（用于过滤退役/旧窗的过期 FIFO 事件）。
+    pub(crate) fn imm_gen(&self) -> u64 {
+        self.imm_gen
     }
 
     /// 本次全屏对应的目标代次（用于核对渲染端 `is_hwnd_released` 确认）。
@@ -219,31 +274,119 @@ impl ImmersiveWindow {
         self.logical_size
     }
 
-    /// 取出当前帧累积的所有输入与状态事件（仅当仍属于当前活跃代次时读取）。
-    pub(crate) fn poll_events(&mut self) -> Vec<ImmersiveEvent> {
-        if self.input_stopped {
-            return Vec::new();
-        }
-        let expected_gen = self.imm_gen;
-        let expected_hwnd = self.hwnd.0 as isize;
-        CTX.with(|slot| {
-            let mut borrow = slot.borrow_mut();
-            let Some(ctx) = borrow
-                .as_mut()
-                .filter(|c| c.imm_gen == expected_gen && c.hwnd_raw == expected_hwnd)
-            else {
-                return Vec::new();
-            };
-            self.phys_size = ctx.phys_size;
-            self.logical_size = (
-                f64::from(ctx.phys_size.0) / ctx.scale,
-                f64::from(ctx.phys_size.1) / ctx.scale,
-            );
-            std::mem::take(&mut ctx.events)
-        })
+    /// 消费 `ImmersiveEvent::Resized` 后刷新本地物理/逻辑尺寸快照。
+    pub(crate) fn update_geometry(&mut self, phys: (u32, u32), scale: f64) {
+        let safe_scale = scale.max(0.5);
+        self.phys_size = phys;
+        self.logical_size = (
+            f64::from(phys.0) / safe_scale,
+            f64::from(phys.1) / safe_scale,
+        );
     }
 
-    /// 退役第 1 步（幂等、按 `(hwnd, imm_gen)` 校验）：解除相对鼠标锁与低级键盘钩子、清空本代事件上下文并隐藏窗口。
+    /// 检查当前沉浸窗口是否仍处于前台且光标位于客户区内（供静止光标形态更新即时生效而不误伤副屏）。
+    pub(crate) fn is_foreground_with_cursor_in_bounds(&self) -> bool {
+        if self.input_stopped || self.destroyed {
+            return false;
+        }
+        unsafe {
+            if GetForegroundWindow() != self.hwnd {
+                return false;
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() || !ScreenToClient(self.hwnd, &mut pt).as_bool() {
+                return false;
+            }
+            pt.x >= 0
+                && pt.x < self.phys_size.0 as i32
+                && pt.y >= 0
+                && pt.y < self.phys_size.1 as i32
+        }
+    }
+
+    /// 前台激活当前沉浸窗口（支持从最小化恢复，供 `focus_session_window` 在全屏态下聚焦，遵守 `no_activate()`）。
+    pub(crate) fn bring_to_foreground(&self) {
+        if self.input_stopped || self.destroyed {
+            return;
+        }
+        unsafe {
+            if crate::ui::no_activate() {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                if IsIconic(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+        }
+    }
+
+    /// 在主 UI 线程安全应用相对鼠标锁定开关（绝不在 `WH_KEYBOARD_LL` 内调 `ClipCursor`/`ShowCursor`），返回实际生效状态。
+    ///
+    /// 开启前同时校验 Raw Input 可用且本窗口仍为前台窗口，防止失焦后被旧 FIFO 锁死光标或在非 Raw Input 下冻住鼠标。
+    pub(crate) fn apply_relative_lock(&self, enable: bool) -> bool {
+        let my_hwnd = self.hwnd.0 as isize;
+        let my_gen = self.imm_gen;
+        let raw_input_ok = CTX.with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref()
+                        .filter(|c| c.imm_gen == my_gen && c.hwnd_raw == my_hwnd)
+                        .map(|c| c.raw_input)
+                })
+                .unwrap_or(false)
+        });
+        let can_enable = enable
+            && !self.input_stopped
+            && !self.destroyed
+            && raw_input_ok
+            && unsafe { GetForegroundWindow() == self.hwnd };
+
+        let actual = if can_enable {
+            set_relative_lock(true, self.hwnd)
+        } else {
+            release_relative_lock();
+            false
+        };
+        CTX.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(ctx) = guard
+                    .as_mut()
+                    .filter(|c| c.imm_gen == my_gen && c.hwnd_raw == my_hwnd)
+                {
+                    ctx.relative_mode = actual;
+                }
+            }
+        });
+        actual
+    }
+
+    /// 本机锁屏（`WM_WTSSESSION_CHANGE(WTS_SESSION_LOCK)`）时显式清理沉浸窗口光标隐藏/相对锁/捕获/按键掩码，
+    /// 防止安全桌面切换未下发 `WM_ACTIVATE(WA_INACTIVE)` 导致解锁后光标隐身或状态失步。
+    pub(crate) fn reset_input_state_on_os_lock(&self) {
+        release_relative_lock();
+        let my_hwnd = self.hwnd.0 as isize;
+        let my_gen = self.imm_gen;
+        CTX.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                if let Some(ctx) = guard
+                    .as_mut()
+                    .filter(|c| c.imm_gen == my_gen && c.hwnd_raw == my_hwnd)
+                {
+                    ctx.relative_mode = false;
+                    ctx.buttons_down_mask = 0;
+                }
+            }
+        });
+        unsafe {
+            release_capture_if_owned(self.hwnd);
+        }
+    }
+
+    /// 退役第 1 步（幂等、按 `(hwnd, imm_gen)` 校验）：解除相对鼠标锁、清除活跃标识与钩子目标、释放捕获并隐藏窗口。
     pub(crate) fn stop_input_and_hide(&mut self) {
         if self.input_stopped {
             return;
@@ -251,22 +394,33 @@ impl ImmersiveWindow {
         self.input_stopped = true;
         let my_hwnd = self.hwnd.0 as isize;
         let my_gen = self.imm_gen;
-        if ACTIVE_HWND.load(Ordering::SeqCst) == my_hwnd
-            && ACTIVE_GEN.load(Ordering::SeqCst) == my_gen
+        if ACTIVE_HWND.load(Ordering::Acquire) == my_hwnd
+            && ACTIVE_GEN.load(Ordering::Acquire) == my_gen
         {
             release_relative_lock();
-            uninstall_keyboard_hook();
-            ACTIVE_HWND.store(0, Ordering::SeqCst);
-            ACTIVE_GEN.store(0, Ordering::SeqCst);
-            CTX.with(|slot| {
-                let matches = slot
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|c| c.imm_gen == my_gen && c.hwnd_raw == my_hwnd);
-                if matches {
-                    *slot.borrow_mut() = None;
+            crate::ui::shortcut_hook::clear_immersive_target(my_hwnd);
+            // 先清活跃句柄与上下文再释放捕获与注销 Raw Input，避免同步 WM_CAPTURECHANGED 投递无效事件。
+            ACTIVE_HWND.store(0, Ordering::Release);
+            ACTIVE_GEN.store(0, Ordering::Release);
+            let had_raw_input = CTX.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut() {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|c| c.imm_gen == my_gen && c.hwnd_raw == my_hwnd)
+                    {
+                        let raw_on = guard.as_ref().is_some_and(|c| c.raw_input);
+                        *guard = None;
+                        return raw_on;
+                    }
                 }
+                false
             });
+            unsafe {
+                if had_raw_input {
+                    unregister_raw_input_mouse();
+                }
+                release_capture_if_owned(self.hwnd);
+            }
         }
         if !self.destroyed {
             unsafe {
@@ -349,30 +503,7 @@ fn monitor_rect_for(hwnd: HWND) -> RECT {
     }
 }
 
-fn install_keyboard_hook() {
-    if ACTIVE_HOOK.load(Ordering::SeqCst) != 0 {
-        return;
-    }
-    unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        if let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0) {
-            if !hook.is_invalid() {
-                ACTIVE_HOOK.store(hook.0 as isize, Ordering::SeqCst);
-            }
-        }
-    }
-}
-
-fn uninstall_keyboard_hook() {
-    let raw = ACTIVE_HOOK.swap(0, Ordering::SeqCst);
-    if raw != 0 {
-        unsafe {
-            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
-        }
-    }
-}
-
-fn set_relative_lock(enable: bool, hwnd: HWND) {
+fn set_relative_lock(enable: bool, hwnd: HWND) -> bool {
     if enable {
         let mut rect = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
@@ -384,20 +515,25 @@ fn set_relative_lock(enable: bool, hwnd: HWND) {
                 right: cx + 1,
                 bottom: cy + 1,
             };
-            let _ = unsafe { ClipCursor(Some(&lock_rect)) };
-            if !RELATIVE_CURSOR_HIDDEN.with(Cell::get) {
-                unsafe { ShowCursor(false) };
-                RELATIVE_CURSOR_HIDDEN.with(|c| c.set(true));
+            if unsafe { ClipCursor(Some(&lock_rect)) }.is_ok() {
+                if !RELATIVE_CURSOR_HIDDEN.with(Cell::get) {
+                    unsafe { ShowCursor(false) };
+                    RELATIVE_CURSOR_HIDDEN.with(|c| c.set(true));
+                }
+                crate::ui::shortcut_hook::set_relative_lock_active(true);
+                return true;
             }
-            RELATIVE_LOCK_ACTIVE.store(true, Ordering::SeqCst);
         }
+        release_relative_lock();
+        false
     } else {
         release_relative_lock();
+        false
     }
 }
 
 fn release_relative_lock() {
-    RELATIVE_LOCK_ACTIVE.store(false, Ordering::SeqCst);
+    crate::ui::shortcut_hook::set_relative_lock_active(false);
     let _ = unsafe { ClipCursor(None) };
     if RELATIVE_CURSOR_HIDDEN.with(Cell::get) {
         unsafe { ShowCursor(true) };
@@ -405,73 +541,27 @@ fn release_relative_lock() {
     }
 }
 
-unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code < 0 {
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-    let active_hwnd = ACTIVE_HWND.load(Ordering::SeqCst);
-    if active_hwnd == 0 || GetForegroundWindow().0 as isize != active_hwnd {
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-
-    let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-    // 忽略本程序或辅助工具自身注入的按键，避免死循环。
-    if (kb.flags.0 & LLKHF_INJECTED.0) != 0 {
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-
-    let pressed = (kb.flags.0 & LLKHF_UP.0) == 0;
-    let vk = kb.vkCode as u16;
-    let alt_down =
-        (kb.flags.0 & LLKHF_ALTDOWN.0) != 0 || (GetAsyncKeyState(i32::from(VK_MENU.0)) < 0);
-    let ctrl_down = GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0;
-    let shift_down = GetAsyncKeyState(i32::from(VK_SHIFT.0)) < 0;
-
-    // Ctrl+Alt+Shift+G 切换相对鼠标锁定。
-    if pressed && ctrl_down && alt_down && shift_down && vk == 0x47 {
-        let next = !RELATIVE_LOCK_ACTIVE.load(Ordering::SeqCst);
-        set_relative_lock(next, HWND(active_hwnd as *mut core::ffi::c_void));
-        CTX.with(|slot| {
-            if let Some(ctx) = slot.borrow_mut().as_mut() {
-                ctx.relative_mode = next;
-                ctx.events.push(ImmersiveEvent::ToggleRelativeMouse(next));
-            }
+unsafe fn handle_focus_loss(hwnd: HWND) {
+    release_relative_lock();
+    let raw = hwnd.0 as isize;
+    let payload = CTX.with(|slot| {
+        slot.try_borrow_mut().ok().and_then(|mut guard| {
+            guard.as_mut().filter(|c| c.hwnd_raw == raw).map(|ctx| {
+                ctx.relative_mode = false;
+                ctx.buttons_down_mask = 0;
+                (ctx.events.clone(), ctx.imm_gen)
+            })
+        })
+    });
+    // 清空 buttons_down_mask 后再释放捕获，避免同步 WM_CAPTURECHANGED 重复投递 ReleaseButtons。
+    release_capture_if_owned(hwnd);
+    crate::ui::shortcut_hook::clear_swallowed_remote_keys();
+    if let Some((events, imm_gen)) = payload {
+        events.send(Event::Immersive {
+            imm_gen,
+            event: ImmersiveEvent::FocusLost,
         });
-        return LRESULT(1);
     }
-
-    if pressed && vk == VK_ESCAPE.0 && !ctrl_down && !alt_down && !shift_down {
-        if RELATIVE_LOCK_ACTIVE.load(Ordering::SeqCst) {
-            set_relative_lock(false, HWND(active_hwnd as *mut core::ffi::c_void));
-            CTX.with(|slot| {
-                if let Some(ctx) = slot.borrow_mut().as_mut() {
-                    ctx.relative_mode = false;
-                    ctx.events.push(ImmersiveEvent::ToggleRelativeMouse(false));
-                }
-            });
-            return LRESULT(1);
-        }
-        CTX.with(|slot| {
-            if let Some(ctx) = slot.borrow_mut().as_mut() {
-                ctx.events.push(ImmersiveEvent::ExitFullscreen);
-            }
-        });
-        return LRESULT(1);
-    }
-
-    // 截获 Win、Alt+Tab、Alt+Esc 转发给远端桌面，防止被本机外壳切走。
-    let intercept =
-        vk == VK_LWIN.0 || vk == VK_RWIN.0 || (alt_down && (vk == VK_TAB.0 || vk == VK_ESCAPE.0));
-    if intercept {
-        CTX.with(|slot| {
-            if let Some(ctx) = slot.borrow_mut().as_mut() {
-                ctx.events.push(ImmersiveEvent::Key { vk, pressed });
-            }
-        });
-        return LRESULT(1);
-    }
-
-    CallNextHookEx(None, code, wparam, lparam)
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -484,38 +574,58 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             // 拦截 Alt+F4 / 任务栏关闭，经两阶段退役先释清 DXGI 交换链再销毁 HWND
             if is_active_hwnd(hwnd) {
-                CTX.with(|slot| {
-                    if let Some(ctx) = slot
-                        .borrow_mut()
-                        .as_mut()
-                        .filter(|c| c.hwnd_raw == hwnd.0 as isize)
-                    {
-                        ctx.events.push(ImmersiveEvent::ExitFullscreen);
-                    }
-                });
+                send_event_for_hwnd(hwnd, ImmersiveEvent::ExitFullscreen);
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if !is_active_hwnd(hwnd) {
-                return LRESULT(0);
+            if is_active_hwnd(hwnd) {
+                let state = (wparam.0 & 0xFFFF) as u32;
+                let minimized = ((wparam.0 >> 16) & 0xFFFF) != 0;
+                if state == WA_INACTIVE || minimized {
+                    handle_focus_loss(hwnd);
+                } else {
+                    crate::ui::cursor::refresh_immersive();
+                    send_event_for_hwnd(hwnd, ImmersiveEvent::FocusGained);
+                }
             }
-            let state = (wparam.0 & 0xFFFF) as u32;
-            if state == WA_INACTIVE {
-                release_relative_lock();
-                uninstall_keyboard_hook();
-                CTX.with(|slot| {
-                    if let Some(ctx) = slot
-                        .borrow_mut()
-                        .as_mut()
-                        .filter(|c| c.hwnd_raw == hwnd.0 as isize)
-                    {
-                        ctx.relative_mode = false;
-                        ctx.events.push(ImmersiveEvent::FocusLost);
-                    }
+            // 必须交回 DefWindowProcW 让 Win32 在 WA_ACTIVE / WA_CLICKACTIVE 时为沉浸窗口调用 SetFocus，
+            // 否则 WM_SETFOCUS 与全部普通 WM_KEYDOWN / WM_KEYUP 均无法送达本窗口。
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETFOCUS => {
+            if is_active_hwnd(hwnd) {
+                crate::ui::cursor::refresh_immersive();
+                send_event_for_hwnd(hwnd, ImmersiveEvent::FocusGained);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KILLFOCUS | WM_CANCELMODE => {
+            if is_active_hwnd(hwnd) {
+                handle_focus_loss(hwnd);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CAPTURECHANGED => {
+            if is_active_hwnd(hwnd) {
+                let raw = hwnd.0 as isize;
+                let payload = CTX.with(|slot| {
+                    slot.try_borrow_mut().ok().and_then(|mut guard| {
+                        guard.as_mut().filter(|c| c.hwnd_raw == raw).map(|ctx| {
+                            let had_buttons = ctx.buttons_down_mask != 0;
+                            ctx.buttons_down_mask = 0;
+                            (ctx.events.clone(), ctx.imm_gen, had_buttons)
+                        })
+                    })
                 });
-            } else {
-                install_keyboard_hook();
+                if let Some((events, imm_gen, had_buttons)) = payload {
+                    if had_buttons {
+                        events.send(Event::Immersive {
+                            imm_gen,
+                            event: ImmersiveEvent::ReleaseButtons,
+                        });
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -537,34 +647,47 @@ unsafe extern "system" fn wnd_proc(
             );
             let dpi = GetDpiForWindow(hwnd).max(96);
             let scale = f64::from(dpi) / 96.0;
-            CTX.with(|slot| {
-                if let Some(ctx) = slot
-                    .borrow_mut()
-                    .as_mut()
-                    .filter(|c| c.hwnd_raw == hwnd.0 as isize)
-                {
-                    ctx.phys_size = (phys_w, phys_h);
-                    ctx.scale = scale;
-                    ctx.events.push(ImmersiveEvent::Resized {
-                        width: phys_w,
-                        height: phys_h,
+            let raw = hwnd.0 as isize;
+            let payload = CTX.with(|slot| {
+                slot.try_borrow_mut().ok().and_then(|mut guard| {
+                    guard.as_mut().filter(|c| c.hwnd_raw == raw).map(|ctx| {
+                        ctx.phys_size = (phys_w, phys_h);
+                        ctx.scale = scale;
+                        (ctx.events.clone(), ctx.imm_gen, ctx.relative_mode)
+                    })
+                })
+            });
+            if let Some((events, imm_gen, was_relative)) = payload {
+                if was_relative && !set_relative_lock(true, hwnd) {
+                    CTX.with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            if let Some(ctx) = guard.as_mut().filter(|c| c.hwnd_raw == raw) {
+                                ctx.relative_mode = false;
+                            }
+                        }
                     });
                 }
-            });
+                events.send(Event::Immersive {
+                    imm_gen,
+                    event: ImmersiveEvent::Resized {
+                        width: phys_w,
+                        height: phys_h,
+                        scale,
+                    },
+                });
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
-            let hit = (lparam.0 as usize) & 0xFFFF;
-            if is_active_hwnd(hwnd)
-                && hit == 1
-                && crate::ui::cursor::swallow(hwnd.0 as isize, msg, lparam.0)
-            {
+            if is_active_hwnd(hwnd) && crate::ui::cursor::on_immersive_set_cursor(lparam.0) {
                 return LRESULT(1);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_INPUT => {
-            if is_active_hwnd(hwnd) {
+            // Raw Input (dwFlags=0) 在同进程任意窗口（如主窗口/单应用窗）位于前台时也会送达本 HWND；
+            // 仅当沉浸窗口自身为前台窗口时才消费，防止误转发并抢占 SetCapture。
+            if is_active_hwnd(hwnd) && GetForegroundWindow() == hwnd {
                 drain_raw_input(hwnd, lparam);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -572,10 +695,12 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
         | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL => {
             if is_active_hwnd(hwnd) {
+                let raw = hwnd.0 as isize;
                 let raw_on = CTX.with(|slot| {
-                    slot.borrow()
-                        .as_ref()
-                        .is_some_and(|c| c.hwnd_raw == hwnd.0 as isize && c.raw_input)
+                    slot.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|c| c.hwnd_raw == raw && c.raw_input))
+                        .unwrap_or(false)
                 });
                 if !raw_on || matches!(msg, WM_MOUSEWHEEL) {
                     handle_fallback_mouse(hwnd, msg, wparam, lparam);
@@ -583,38 +708,112 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SYSCHAR => {
+            // TranslateMessage 在派发 WM_SYSKEYDOWN 前生成 WM_SYSCHAR；无菜单栏的 WS_POPUP 交给
+            // DefWindowProcW 会对每次 Alt+<键> 触发 MessageBeep 错误提示音，在此静默吞掉。
+            LRESULT(0)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             if is_active_hwnd(hwnd) {
                 let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let vk = (wparam.0 & 0xFFFF) as u16;
-                CTX.with(|slot| {
-                    if let Some(ctx) = slot
-                        .borrow_mut()
-                        .as_mut()
-                        .filter(|c| c.hwnd_raw == hwnd.0 as isize)
-                    {
-                        ctx.events.push(ImmersiveEvent::Key { vk, pressed });
+                let raw_scan = ((lparam.0 >> 16) & 0xFF) as u16;
+                let is_extended = ((lparam.0 >> 24) & 1) != 0;
+                let alt_down = ((lparam.0 >> 29) & 1) != 0;
+                let was_key_down = ((lparam.0 >> 30) & 1) != 0;
+
+                // 例外放行的纯本地 Alt+F4（不误拦 Ctrl+Alt+F4 / Shift+Alt+F4）：
+                // 交回 DefWindowProcW 触发 WM_CLOSE，经两阶段退役安全退出沉浸全屏。
+                if msg == WM_SYSKEYDOWN
+                    && vk == VK_F4.0
+                    && alt_down
+                    && crate::app::held_input::is_alt_f4_local_by_policy()
+                {
+                    let ctrl_down = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                    let shift_down = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                    if !ctrl_down && !shift_down {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
                     }
-                });
+                }
+
+                // 兜底：若低级快捷键钩子未安装（如安装失败或 --no-activate 调试），裸 Esc 仍可解除相对锁或退出沉浸全屏。
+                if pressed
+                    && !was_key_down
+                    && vk == VK_ESCAPE.0
+                    && !crate::ui::shortcut_hook::is_installed()
+                {
+                    let ctrl = (GetKeyState(i32::from(VK_CONTROL.0)) as u16 & 0x8000) != 0;
+                    let shift = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+                    let alt = alt_down || (GetKeyState(i32::from(VK_MENU.0)) as u16 & 0x8000) != 0;
+                    let win = (GetKeyState(i32::from(VK_LWIN.0)) as u16 & 0x8000) != 0
+                        || (GetKeyState(i32::from(VK_RWIN.0)) as u16 & 0x8000) != 0;
+                    if !ctrl && !shift && !alt && !win {
+                        let rel = CTX.with(|slot| {
+                            slot.try_borrow()
+                                .ok()
+                                .and_then(|g| {
+                                    g.as_ref()
+                                        .filter(|c| c.hwnd_raw == hwnd.0 as isize)
+                                        .map(|c| c.relative_mode)
+                                })
+                                .unwrap_or(false)
+                        });
+                        send_event_for_hwnd(
+                            hwnd,
+                            if rel {
+                                ImmersiveEvent::ToggleRelativeMouse(false)
+                            } else {
+                                ImmersiveEvent::ExitFullscreen
+                            },
+                        );
+                        return LRESULT(0);
+                    }
+                }
+
+                // CapsLock 边沿翻转脉冲协议：过滤长按自动重复 KeyDown。
+                if pressed && was_key_down && vk == VK_CAPITAL.0 {
+                    return LRESULT(0);
+                }
+
+                let scancode =
+                    crate::app::held_input::normalize_win_scancode(vk, raw_scan, is_extended);
+                send_event_for_hwnd(
+                    hwnd,
+                    ImmersiveEvent::Key {
+                        vk,
+                        scancode,
+                        was_key_down,
+                        pressed,
+                        from_hook: false,
+                    },
+                );
             }
             LRESULT(0)
         }
         WM_DESTROY => {
-            // 仅当本窗口仍是当前活跃窗口时才清理钩子与锁，防止旧窗口延迟销毁误伤新窗口（R01）
+            // 仅当本窗口仍是当前活跃窗口时才清理锁与目标，防止旧窗口延迟销毁误伤新窗口（R01）
             if is_active_hwnd(hwnd) {
                 release_relative_lock();
-                uninstall_keyboard_hook();
-                ACTIVE_HWND.store(0, Ordering::SeqCst);
-                ACTIVE_GEN.store(0, Ordering::SeqCst);
-                CTX.with(|slot| {
-                    if slot
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|c| c.hwnd_raw == hwnd.0 as isize)
-                    {
-                        *slot.borrow_mut() = None;
+                crate::ui::shortcut_hook::clear_immersive_target(hwnd.0 as isize);
+                ACTIVE_HWND.store(0, Ordering::Release);
+                ACTIVE_GEN.store(0, Ordering::Release);
+                let had_raw_input = CTX.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut() {
+                        if guard
+                            .as_ref()
+                            .is_some_and(|c| c.hwnd_raw == hwnd.0 as isize)
+                        {
+                            let raw_on = guard.as_ref().is_some_and(|c| c.raw_input);
+                            *guard = None;
+                            return raw_on;
+                        }
                     }
+                    false
                 });
+                if had_raw_input {
+                    unregister_raw_input_mouse();
+                }
+                release_capture_if_owned(hwnd);
             }
             LRESULT(0)
         }
@@ -646,52 +845,78 @@ unsafe fn drain_raw_input(hwnd: HWND, lparam: LPARAM) {
 }
 
 unsafe fn process_raw_mouse(hwnd: HWND, mouse: &RAWMOUSE) {
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let _ = ScreenToClient(hwnd, &mut pt);
+    let raw_hwnd = hwnd.0 as isize;
+    let is_absolute = (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) != 0;
 
-    CTX.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        let Some(ctx) = borrow.as_mut() else {
-            return;
-        };
-        let scale = ctx.scale.max(0.5);
-        let (x, y) = if (mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0) != 0 {
-            let virtual_desktop = (mouse.usFlags.0 & MOUSE_VIRTUAL_DESKTOP.0) != 0;
-            let (sw, sh) = if virtual_desktop {
-                (
-                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
-                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
-                )
-            } else {
-                (
-                    GetSystemMetrics(SM_CXSCREEN).max(1),
-                    GetSystemMetrics(SM_CYSCREEN).max(1),
-                )
-            };
-            let px = f64::from(mouse.lLastX) / 65535.0 * f64::from(sw);
-            let py = f64::from(mouse.lLastY) / 65535.0 * f64::from(sh);
-            (px / scale, py / scale)
+    // 所有 Win32 坐标换算放在 CTX 借用之外；绝对坐标设备（触控/数位板/虚拟机指针）
+    // 叠加虚拟桌面原点并转换为本沉浸窗口客户区坐标，确保多屏与负偏移显示器准确命中。
+    let mut client_pt = POINT::default();
+    if is_absolute {
+        let virtual_desktop = (mouse.usFlags.0 & MOUSE_VIRTUAL_DESKTOP.0) != 0;
+        let (ox, oy, sw, sh) = if virtual_desktop {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+            )
         } else {
-            (f64::from(pt.x) / scale, f64::from(pt.y) / scale)
+            (
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN).max(1),
+                GetSystemMetrics(SM_CYSCREEN).max(1),
+            )
         };
+        let max_x = f64::from((sw - 1).max(0));
+        let max_y = f64::from((sh - 1).max(0));
+        client_pt.x = ox + (f64::from(mouse.lLastX) / 65535.0 * max_x).round() as i32;
+        client_pt.y = oy + (f64::from(mouse.lLastY) / 65535.0 * max_y).round() as i32;
+        let _ = ScreenToClient(hwnd, &mut client_pt);
+    } else {
+        let _ = GetCursorPos(&mut client_pt);
+        let _ = ScreenToClient(hwnd, &mut client_pt);
+    }
 
-        if ctx.relative_mode && (mouse.lLastX != 0 || mouse.lLastY != 0) {
+    let mut out_events: Vec<ImmersiveEvent> = Vec::with_capacity(4);
+    let mut capture_action: Option<bool> = None;
+
+    let sender_pair = CTX.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return None;
+        };
+        let ctx = borrow.as_mut().filter(|c| c.hwnd_raw == raw_hwnd)?;
+        let in_bounds = client_pt.x >= 0
+            && client_pt.x < ctx.phys_size.0 as i32
+            && client_pt.y >= 0
+            && client_pt.y < ctx.phys_size.1 as i32;
+
+        // 多显示器非相对模式下，光标落在其他显示器且当前没有按住拖曳时直接忽略：
+        // 绝不劫持副屏点击（禁止 SetCapture）也不把远端光标拖到边缘。
+        if !ctx.relative_mode && !in_bounds && ctx.buttons_down_mask == 0 {
+            return None;
+        }
+
+        let scale = ctx.scale.max(0.5);
+        let x = f64::from(client_pt.x) / scale;
+        let y = f64::from(client_pt.y) / scale;
+
+        if ctx.relative_mode && !is_absolute && (mouse.lLastX != 0 || mouse.lLastY != 0) {
             let logical_w = (f64::from(ctx.phys_size.0) / scale).max(1.0);
             let logical_h = (f64::from(ctx.phys_size.1) / scale).max(1.0);
             ctx.virtual_cursor.0 =
                 (ctx.virtual_cursor.0 + f64::from(mouse.lLastX) / scale).clamp(0.0, logical_w);
             ctx.virtual_cursor.1 =
                 (ctx.virtual_cursor.1 + f64::from(mouse.lLastY) / scale).clamp(0.0, logical_h);
-            ctx.events.push(ImmersiveEvent::RelativeMove {
+            out_events.push(ImmersiveEvent::RelativeMove {
                 dx: mouse.lLastX,
                 dy: mouse.lLastY,
                 mapped_x: ctx.virtual_cursor.0,
                 mapped_y: ctx.virtual_cursor.1,
             });
-        } else if mouse.lLastX != 0 || mouse.lLastY != 0 {
+        } else if is_absolute || mouse.lLastX != 0 || mouse.lLastY != 0 {
             ctx.virtual_cursor = (x, y);
-            ctx.events.push(ImmersiveEvent::PointerMove { x, y });
+            out_events.push(ImmersiveEvent::PointerMove { x, y });
         }
 
         let flags = u32::from(mouse.Anonymous.Anonymous.usButtonFlags);
@@ -705,6 +930,7 @@ unsafe fn process_raw_mouse(hwnd: HWND, mouse: &RAWMOUSE) {
         } else {
             y
         };
+        let prev_mask = ctx.buttons_down_mask;
         for (bit, button, pressed) in [
             (RI_MOUSE_LEFT_BUTTON_DOWN, 0u8, true),
             (RI_MOUSE_LEFT_BUTTON_UP, 0, false),
@@ -714,7 +940,17 @@ unsafe fn process_raw_mouse(hwnd: HWND, mouse: &RAWMOUSE) {
             (RI_MOUSE_MIDDLE_BUTTON_UP, 2, false),
         ] {
             if (flags & bit) != 0 {
-                ctx.events.push(ImmersiveEvent::PointerButton {
+                // 窗外仅允许结束已按住拖曳的松键，绝不在窗外开启新按下或抢占捕获。
+                if pressed && !ctx.relative_mode && !in_bounds {
+                    continue;
+                }
+                let mask_bit = 1u8 << button;
+                if pressed {
+                    ctx.buttons_down_mask |= mask_bit;
+                } else {
+                    ctx.buttons_down_mask &= !mask_bit;
+                }
+                out_events.push(ImmersiveEvent::PointerButton {
                     x: btn_x,
                     y: btn_y,
                     button,
@@ -722,13 +958,31 @@ unsafe fn process_raw_mouse(hwnd: HWND, mouse: &RAWMOUSE) {
                 });
             }
         }
-        if (flags & RI_MOUSE_WHEEL) != 0 {
-            let delta = i32::from(mouse.Anonymous.Anonymous.usButtonData as i16);
-            if delta != 0 {
-                ctx.events.push(ImmersiveEvent::Wheel { delta });
-            }
+        if prev_mask == 0 && ctx.buttons_down_mask != 0 {
+            capture_action = Some(true);
+        } else if prev_mask != 0 && ctx.buttons_down_mask == 0 {
+            capture_action = Some(false);
         }
+        // 注：滚轮统一由 WM_MOUSEWHEEL 处理（原生支持 Precision Touchpad 平滑滚动，且避免与 RI_MOUSE_WHEEL 双倍滚轮）。
+        Some((ctx.events.clone(), ctx.imm_gen))
     });
+
+    // 先将本次触发事件压入 FIFO，再在 CTX 借用外执行 SetCapture / ReleaseCapture，
+    // 确保同步触发的 WM_CAPTURECHANGED 绝不会排在本次 PointerButton 之前。
+    if let Some((events, imm_gen)) = sender_pair {
+        for event in out_events {
+            events.send(Event::Immersive { imm_gen, event });
+        }
+    }
+    match capture_action {
+        Some(true) => {
+            let _ = SetCapture(hwnd);
+        }
+        Some(false) => {
+            release_capture_if_owned(hwnd);
+        }
+        None => {}
+    }
 }
 
 unsafe fn handle_fallback_mouse(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
@@ -741,59 +995,78 @@ unsafe fn handle_fallback_mouse(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
     if msg == WM_MOUSEWHEEL {
         let _ = ScreenToClient(hwnd, &mut pt);
     }
-    CTX.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        let Some(ctx) = borrow.as_mut() else {
-            return;
+    let raw_hwnd = hwnd.0 as isize;
+    let mut out_event: Option<ImmersiveEvent> = None;
+    let mut capture_action: Option<bool> = None;
+
+    let sender_pair = CTX.with(|slot| {
+        let Ok(mut borrow) = slot.try_borrow_mut() else {
+            return None;
         };
+        let ctx = borrow.as_mut().filter(|c| c.hwnd_raw == raw_hwnd)?;
         let scale = ctx.scale.max(0.5);
         let x = f64::from(pt.x) / scale;
         let y = f64::from(pt.y) / scale;
+        let prev_mask = ctx.buttons_down_mask;
         match msg {
-            WM_MOUSEMOVE => ctx.events.push(ImmersiveEvent::PointerMove { x, y }),
-            WM_LBUTTONDOWN => ctx.events.push(ImmersiveEvent::PointerButton {
-                x,
-                y,
-                button: 0,
-                pressed: true,
-            }),
-            WM_LBUTTONUP => ctx.events.push(ImmersiveEvent::PointerButton {
-                x,
-                y,
-                button: 0,
-                pressed: false,
-            }),
-            WM_RBUTTONDOWN => ctx.events.push(ImmersiveEvent::PointerButton {
-                x,
-                y,
-                button: 1,
-                pressed: true,
-            }),
-            WM_RBUTTONUP => ctx.events.push(ImmersiveEvent::PointerButton {
-                x,
-                y,
-                button: 1,
-                pressed: false,
-            }),
-            WM_MBUTTONDOWN => ctx.events.push(ImmersiveEvent::PointerButton {
-                x,
-                y,
-                button: 2,
-                pressed: true,
-            }),
-            WM_MBUTTONUP => ctx.events.push(ImmersiveEvent::PointerButton {
-                x,
-                y,
-                button: 2,
-                pressed: false,
-            }),
+            WM_MOUSEMOVE => {
+                ctx.virtual_cursor = (x, y);
+                out_event = Some(ImmersiveEvent::PointerMove { x, y });
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                let button = match msg {
+                    WM_LBUTTONDOWN => 0u8,
+                    WM_RBUTTONDOWN => 1,
+                    _ => 2,
+                };
+                ctx.buttons_down_mask |= 1u8 << button;
+                out_event = Some(ImmersiveEvent::PointerButton {
+                    x,
+                    y,
+                    button,
+                    pressed: true,
+                });
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+                let button = match msg {
+                    WM_LBUTTONUP => 0u8,
+                    WM_RBUTTONUP => 1,
+                    _ => 2,
+                };
+                ctx.buttons_down_mask &= !(1u8 << button);
+                out_event = Some(ImmersiveEvent::PointerButton {
+                    x,
+                    y,
+                    button,
+                    pressed: false,
+                });
+            }
             WM_MOUSEWHEEL => {
                 let delta = i32::from(((wparam.0 >> 16) & 0xFFFF) as i16);
                 if delta != 0 {
-                    ctx.events.push(ImmersiveEvent::Wheel { delta });
+                    out_event = Some(ImmersiveEvent::Wheel { delta });
                 }
             }
             _ => {}
         }
+        if prev_mask == 0 && ctx.buttons_down_mask != 0 {
+            capture_action = Some(true);
+        } else if prev_mask != 0 && ctx.buttons_down_mask == 0 {
+            capture_action = Some(false);
+        }
+        Some((ctx.events.clone(), ctx.imm_gen))
     });
+
+    if let (Some((events, imm_gen)), Some(event)) = (sender_pair, out_event) {
+        events.send(Event::Immersive { imm_gen, event });
+    }
+    match capture_action {
+        Some(true) => {
+            let _ = SetCapture(hwnd);
+        }
+        Some(false) => {
+            release_capture_if_owned(hwnd);
+        }
+        None => {}
+    }
 }

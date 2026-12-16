@@ -287,9 +287,12 @@ pub struct App {
     /// 重命名浮层目标设备。
     rename_target: Option<String>,
     peer_watch_only: bool,
-    pressed_keys: Vec<u16>,
+    held_keys: held_input::DesktopHeldInputState,
     pressed_buttons: Vec<u8>,
-    pressed_modifiers: u8,
+    os_screen_locked: bool,
+    /// 记录最近一次进入 `os_screen_locked = true` 的单调时刻（100ms 宽限窗 > 50ms 安全桌面缓存，防止锁屏瞬间被陈旧缓存误自愈）。
+    os_screen_locked_at: Option<std::time::Instant>,
+    swallow_escape_keyup: bool,
     /// 门禁 1 高级端口展开态。
     gate_adv_open: bool,
     /// 门禁 2 当前处于注册选项卡。
@@ -399,7 +402,8 @@ impl<T> WithContext<T> for windows::core::Result<T> {
     }
 }
 
-mod actions;
+pub(crate) mod actions;
+pub(crate) mod held_input;
 mod motion;
 #[cfg(test)]
 mod names_test;
@@ -407,7 +411,7 @@ mod pages;
 #[cfg(debug_assertions)]
 mod preview;
 mod session_geometry;
-mod session_pointer;
+pub(crate) mod session_pointer;
 #[cfg(test)]
 mod types_test;
 mod window_mode;
@@ -620,9 +624,11 @@ impl App {
             host_session_start_tick: 0,
             rename_target: None,
             peer_watch_only: false,
-            pressed_keys: Vec::new(),
+            held_keys: held_input::DesktopHeldInputState::default(),
             pressed_buttons: Vec::new(),
-            pressed_modifiers: 0,
+            os_screen_locked: false,
+            os_screen_locked_at: None,
+            swallow_escape_keyup: false,
             gate_adv_open: false,
             gate_register_mode: false,
             gate_allow_registration: true,
@@ -679,6 +685,9 @@ impl App {
         // 登录浮层覆盖全窗：标题栏整个收起来（沉浸式）
         let _ = app.set_title_bar_visible(false);
         crate::ui::session_window::set_main_hwnd(shell.hwnd());
+        crate::ui::shell::register_wts_bridge(app.sender(), app.pointer_bridge.clone());
+        crate::ui::shortcut_hook::attach_events(app.sender());
+        app.sync_shortcut_policy_from_prefs();
         window_mode::set_main_hwnd_for_remote_windows(shell.hwnd().0);
         app.spawn_autostart_probe();
         // 启动时触发一次后台静默更新检查（后续由回前台与定时 tick 按 10 分钟 TTL 复查）。
@@ -1144,39 +1153,89 @@ impl App {
             };
             self.panel_layout_subs = Some(layout_subs);
             self.panel_pointer_subs = Some(pointer_subs);
+            crate::ui::session_window::attach_input_bridge(
+                self.sender(),
+                self.pointer_bridge.clone(),
+                window_gen,
+            );
+            crate::ui::shortcut_hook::set_overlay_open(false);
             self.sync_pointer_context();
         }
         {
             // 键盘：挂在 SessionStage（焦点宿主 `SessionKeyHost` 拿到焦点后才生效）。
             let sender = self.sender();
+            let bridge_down = self.pointer_bridge.clone();
             let stage: UIElement = self.find("SessionStage")?;
             let sender_down = sender.clone();
             stage.KeyDown(KeyEventHandler::new(move |_, args| {
                 if let Some(args) = args {
                     let key = args.Key()?;
+                    let status = args.KeyStatus().ok();
+                    let was_key_down = status.as_ref().map(|s| s.WasKeyDown).unwrap_or(false);
+                    let raw_scan = status.as_ref().map(|s| s.ScanCode as u16).unwrap_or(0);
+                    let is_extended = status.as_ref().map(|s| s.IsExtendedKey).unwrap_or(false);
+                    let alt_down = status.as_ref().map(|s| s.IsMenuKeyDown).unwrap_or(false);
+                    // 例外放行的纯本地 Alt+F4（不误拦 Ctrl+Alt+F4 / Shift+Alt+F4）：
+                    // 不调用 SetHandled(true)，允许窗口按原生系统行为关闭。
+                    if key == VirtualKey::F4 && alt_down && held_input::is_alt_f4_local_by_policy()
+                    {
+                        let (ctrl_down, shift_down) = unsafe {
+                            use windows58::Win32::UI::Input::KeyboardAndMouse::{
+                                GetKeyState, VK_CONTROL, VK_SHIFT,
+                            };
+                            (
+                                (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
+                                (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0,
+                            )
+                        };
+                        if !ctrl_down && !shift_down {
+                            return Ok(());
+                        }
+                    }
                     // CapsLock 是跨平台「边沿翻转脉冲」协议（core v0.2.76）：按住时
                     // 系统连发的 KeyDown（WasKeyDown）全部丢弃，被控端按边沿只翻
                     // 一次；其余键的自动重复是想要的（长按出字符），不过滤。
-                    let repeat = args.KeyStatus().map(|s| s.WasKeyDown).unwrap_or(false);
-                    if repeat && key == VirtualKey::CapitalLock {
+                    if was_key_down && key == VirtualKey::CapitalLock {
                         args.SetHandled(true)?;
                         return Ok(());
                     }
                     args.SetHandled(true)?;
+                    let scancode =
+                        held_input::normalize_win_scancode(key.0 as u16, raw_scan, is_extended);
+                    let target = bridge_down.snapshot().target;
                     let sender = sender_down.clone();
-                    sender.send(Event::SessionKey(SessionKeyEvent { key, pressed: true }));
+                    sender.send(Event::SessionKey(SessionKeyEvent {
+                        key,
+                        scancode,
+                        was_key_down,
+                        pressed: true,
+                        from_hook: false,
+                        target,
+                    }));
                 }
                 Ok(())
             }))?;
             let sender_up = sender;
+            let bridge_up = self.pointer_bridge.clone();
             stage.KeyUp(KeyEventHandler::new(move |_, args| {
                 if let Some(args) = args {
                     let key = args.Key()?;
+                    let status = args.KeyStatus().ok();
+                    let was_key_down = status.as_ref().map(|s| s.WasKeyDown).unwrap_or(false);
+                    let raw_scan = status.as_ref().map(|s| s.ScanCode as u16).unwrap_or(0);
+                    let is_extended = status.as_ref().map(|s| s.IsExtendedKey).unwrap_or(false);
                     args.SetHandled(true)?;
+                    let scancode =
+                        held_input::normalize_win_scancode(key.0 as u16, raw_scan, is_extended);
+                    let target = bridge_up.snapshot().target;
                     let sender = sender_up.clone();
                     sender.send(Event::SessionKey(SessionKeyEvent {
                         key,
+                        scancode,
+                        was_key_down,
                         pressed: false,
+                        from_hook: false,
+                        target,
                     }));
                 }
                 Ok(())
@@ -1487,6 +1546,13 @@ impl App {
                 self.play_named(animation);
             }
         }
+        if held_input::SESSION_OVERLAY_NAMES.contains(&name) {
+            if visible {
+                crate::ui::shortcut_hook::clear_swallowed_remote_keys();
+            }
+            crate::ui::shortcut_hook::set_overlay_open(self.any_session_overlay_open());
+            self.sync_shortcut_hook();
+        }
         Ok(())
     }
 
@@ -1517,8 +1583,8 @@ impl App {
         self.apply_client_lock_ui()
     }
 
-    pub fn dispatch(&mut self) -> Result<()> {
-        if let Err(err) = self.dispatch_inner() {
+    pub fn dispatch(&mut self, is_timer: bool) -> Result<()> {
+        if let Err(err) = self.dispatch_inner(is_timer) {
             // 界面流程某一步失败不应拖垮整个消息循环；记下错误码，方便对照日志定位
             tracing::warn!(
                 "[dispatch] non-fatal error (continuing): {err} (code {:#010X})",
@@ -1530,7 +1596,7 @@ impl App {
         Ok(())
     }
 
-    fn dispatch_inner(&mut self) -> Result<()> {
+    fn dispatch_inner(&mut self, is_timer: bool) -> Result<()> {
         // DPI 变化：window_proc 已重设窗口尺寸，这里同步根布局缩放。
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
         if dpi != self.last_dpi {
@@ -1546,9 +1612,12 @@ impl App {
         if crate::ui::shell::take_close_blocked() && self.client_lock.locked {
             self.explain_lock()?;
         }
+        // M3.6：会话窗口系统关闭请求 → 立即释放输入 + 断开 + 销毁窗口（不依赖 50ms 定时器）
+        if crate::ui::session_window::take_close_request() {
+            self.stage_close_action(true)?;
+        }
         self.handle_pending_quit_request();
         self.poll_immersive_retirement()?;
-        self.pump_immersive_window()?;
         self.poll_session_stage_sync();
         while let Ok(event) = self.inbox.try_recv() {
             match event {
@@ -1800,6 +1869,60 @@ impl App {
                 }
                 Event::SessionPointer(pointer) => self.on_session_pointer(pointer)?,
                 Event::SessionKey(key) => self.on_session_key(key)?,
+                Event::SessionFocusGained { window_gen } => {
+                    if self
+                        .session_host
+                        .as_ref()
+                        .is_some_and(|h| h.window_gen() == window_gen)
+                    {
+                        self.self_heal_os_screen_lock();
+                        self.sync_lock_state_to_session();
+                        self.sync_shortcut_hook();
+                    }
+                }
+                Event::SessionWindowActiveChanged { window_gen, active } => {
+                    if active
+                        && self
+                            .session_host
+                            .as_ref()
+                            .is_some_and(|h| h.window_gen() == window_gen)
+                    {
+                        self.self_heal_os_screen_lock();
+                    }
+                    self.sync_shortcut_hook();
+                }
+                Event::OsScreenLockChanged(locked) => {
+                    if locked {
+                        tracing::info!(
+                            "[session] 本机锁屏（WM_WTSSESSION_CHANGE）：先释放按住键鼠再关写门控"
+                        );
+                        // 捕获账本与钩子状态已在 shell.rs 入队 WTS 锁屏事件时同步结清，避免此处误清极速解锁后的新一轮捕获；
+                        // 沉浸窗口与单应用镜像窗额外复位光标隐藏/相对锁/捕获并释放按压态（安全桌面不发 WM_ACTIVATE）。
+                        if let Some(imm) = self.immersive_window.as_ref() {
+                            imm.reset_input_state_on_os_lock();
+                        }
+                        self.window_mode
+                            .on_os_screen_lock(self.session.as_ref().map(|a| &a.handle));
+                        self.release_pressed_input_keep_capture();
+                        self.os_screen_locked = true;
+                        self.os_screen_locked_at = Some(std::time::Instant::now());
+                        self.sync_pointer_context();
+                    } else {
+                        tracing::info!(
+                            "[session] 本机解锁（WM_WTSSESSION_CHANGE）：恢复写门控并对齐锁定键"
+                        );
+                        self.os_screen_locked = false;
+                        self.os_screen_locked_at = None;
+                        self.sync_pointer_context();
+                        self.sync_lock_state_to_session();
+                    }
+                }
+                Event::ShortcutHookSync => {
+                    self.sync_shortcut_hook();
+                }
+                Event::Immersive { imm_gen, event } => {
+                    self.on_immersive_event(imm_gen, event);
+                }
                 Event::NetworkChanged => self.on_network_changed()?,
                 Event::Terminal(event) => self.on_terminal_event(event)?,
                 Event::ClipboardRead(result) => self.on_clipboard_read(result)?,
@@ -1900,7 +2023,28 @@ impl App {
                 }
             }
         }
-        self.on_tick()?;
+        let allow_lock_heal = self.can_self_heal_os_screen_lock();
+        let (wm_focus_gained, wm_lock_healed) = if let Some(active) = self.session.as_ref() {
+            self.window_mode.poll_actions(
+                &active.handle,
+                &mut self.os_screen_locked,
+                allow_lock_heal,
+            )
+        } else {
+            (false, false)
+        };
+        if wm_lock_healed {
+            self.os_screen_locked_at = None;
+            self.sync_pointer_context();
+        }
+        if wm_focus_gained {
+            self.sync_lock_state_to_session();
+        }
+        if is_timer {
+            self.on_tick()?;
+        } else if self.session.is_some() && (self.terminal_dirty || self.transfers_dirty) {
+            self.finish_tools_render()?;
+        }
         self.sync_close_ui_only_guard();
         Ok(())
     }
@@ -2190,19 +2334,6 @@ impl App {
     fn on_tick(&mut self) -> Result<()> {
         // M5：被控端事件泵
         self.poll_host()?;
-        // M3.6：会话窗口系统关闭请求 → 释放输入 + 断开 + 销毁窗口（不弹确认框，与 macOS 一致）
-        if crate::ui::session_window::take_close_request() {
-            self.stage_close_action(true)?;
-        }
-        // 本机被系统锁屏 → 释放按住的键鼠（非破坏性写门控：会话不断开，解锁后原地继续）
-        if crate::ui::session_window::take_host_lock_request() {
-            tracing::info!("[session] 本机锁屏：释放按住的键鼠");
-            self.release_pressed_input();
-        }
-        // 会话窗口获得键盘焦点 → 键盘锁定态对齐（core v0.2.76）
-        if crate::ui::session_window::take_session_focus_gained() {
-            self.sync_lock_state_to_session();
-        }
         #[cfg(debug_assertions)]
         {
             self.pump_terminal_demo()?;
@@ -2227,9 +2358,17 @@ impl App {
             self.fullscreen_exit_visible = false;
             let _ = self.set_visible("SessionExitFullscreenBtn", false);
         }
-        // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走，并驱动 UI 重绑与静屏重试兜底
+        // 会话窗口开着：状态条上的「最大化 / 还原」图标跟着窗口的实际状态走
         self.sync_session_window_buttons()?;
-        self.poll_session_stage_sync();
+        // 若 WTS 解锁通知丢失且 50ms 安全桌面探测缓存当时尚未过期，在锁屏滞留态低频自愈
+        if self.os_screen_locked
+            && self.tick.is_multiple_of(5)
+            && (crate::ui::session_window::is_session_window_active()
+                || self.immersive_window.is_some()
+                || self.window_mode.is_any_window_foreground())
+        {
+            self.self_heal_os_screen_lock();
+        }
         if self.tick.is_multiple_of(20) {
             let _ = self.tick_keep_awake();
             let _ = self.tick_gpu_caps_caption();
@@ -2860,9 +2999,6 @@ impl App {
         }
         for msg in window_mode_toasts {
             let _ = self.show_session_toast(&msg);
-        }
-        if let Some(active) = self.session.as_ref() {
-            self.window_mode.poll_actions(&active.handle);
         }
 
         // M3.7 / S6：到点触发自动重连（会话已结束且无在途拨号时启动新连接）。
@@ -3844,12 +3980,16 @@ impl App {
             }
             Action::SessionSendSysShortcutsToggle => {
                 let next = !self.prefs.lock().unwrap().send_system_shortcuts;
+                if !next {
+                    self.release_pressed_input();
+                }
                 self.save_prefs_patch(|prefs| {
                     prefs.apply_peripherals_patch(app_prefs::PeripheralsPrefsPatch {
                         send_system_shortcuts: Some(next),
                         ..Default::default()
                     })
                 })?;
+                self.sync_shortcut_policy_from_prefs();
                 self.sync_quality_menu()?;
                 self.show_session_toast(if next {
                     "已开启发送系统快捷键到被控端"

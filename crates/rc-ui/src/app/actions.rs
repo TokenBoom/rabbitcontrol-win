@@ -389,6 +389,24 @@ pub(crate) enum Event {
     StageLayoutInvalidated(u64),
     SessionPointer(SessionPointerEvent),
     SessionKey(SessionKeyEvent),
+    /// 会话窗口 / 焦点宿主获得键盘焦点（FIFO 因果保序对齐键盘锁定态并同步钩子）。
+    SessionFocusGained {
+        window_gen: u64,
+    },
+    /// 会话窗口激活态或模态循环状态变化（供同步快捷键钩子与锁屏自愈）。
+    SessionWindowActiveChanged {
+        window_gen: u64,
+        active: bool,
+    },
+    /// 本机 Windows 会话锁屏 / 解锁通知（`WM_WTSSESSION_CHANGE`，FIFO 因果保序）。
+    OsScreenLockChanged(bool),
+    /// 低级快捷键钩子延迟卸载完成触发器（最后一枚已吞按键抬起后在回调外执行 `UnhookWindowsHookEx`）。
+    ShortcutHookSync,
+    /// 沉浸全屏窗口统一 FIFO 事件（附带 `imm_gen` 过滤退役/旧窗过期事件，与钩子严格全序）。
+    Immersive {
+        imm_gen: u64,
+        event: crate::ui::immersive_window::ImmersiveEvent,
+    },
     Terminal(TerminalEvent),
     HostStarted(std::result::Result<rc_appcore::host::StartedHost, String>),
     /// 启动期/登录态切换后探测到的守护服务状态（携带单调代次防乱序覆盖，不干扰 `busy` / `handoff_in_flight`）。
@@ -485,11 +503,16 @@ pub(crate) enum SessionPointerEvent {
     },
 }
 
-/// 会话键盘事件（纯值）。
+/// 会话键盘事件（纯值，入队时绑定目标代次与硬件归一化扫描码，防跨会话串键与左右修饰键折叠）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SessionKeyEvent {
     pub(crate) key: VirtualKey,
+    pub(crate) scancode: u16,
+    pub(crate) was_key_down: bool,
     pub(crate) pressed: bool,
+    #[allow(dead_code)] // Item 3 快捷键钩子标记来源
+    pub(crate) from_hook: bool,
+    pub(crate) target: super::session_pointer::InputTargetStamp,
 }
 
 /// 终端面板事件（纯值）。会话窗口里的元素经事件通道回传，App 在 UI 线程统一处理。

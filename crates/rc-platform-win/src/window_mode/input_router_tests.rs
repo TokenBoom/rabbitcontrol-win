@@ -1,4 +1,6 @@
-use super::WindowTargetTracker;
+use rc_input::{InputEvent, MouseButton};
+
+use super::{WindowHeldRouterState, WindowReleasePlan, WindowTargetTracker};
 
 #[test]
 fn target_tracker_resets_only_on_real_window_switch_and_tracks_close() {
@@ -25,4 +27,74 @@ fn target_tracker_resets_only_on_real_window_switch_and_tracks_close() {
     assert!(tracker.clear_if_matches(100));
     assert!(!tracker.clear_if_matches(100));
     assert!(!tracker.switch_to(100));
+}
+
+#[test]
+fn held_router_state_forwards_closed_window_releases_and_isolates_shared_keys() {
+    let mut st = WindowHeldRouterState::default();
+
+    let alt_down = InputEvent::Key {
+        scancode: 0x0038,
+        pressed: true,
+        modifiers: 0,
+    };
+    let alt_up = InputEvent::Key {
+        scancode: 0x0038,
+        pressed: false,
+        modifiers: 0,
+    };
+    let f4_down = InputEvent::Key {
+        scancode: 0x003E,
+        pressed: true,
+        modifiers: 0,
+    };
+    let f4_up = InputEvent::Key {
+        scancode: 0x003E,
+        pressed: false,
+        modifiers: 0,
+    };
+    let left_down = InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: true,
+    };
+    let left_up = InputEvent::MouseButton {
+        button: MouseButton::Left,
+        pressed: false,
+    };
+
+    // 1) Alt+F4 关窗场景：窗口 10 在 F4 down 后关闭，随后的 F4 up / Alt up 必须放行一次，重复不再放行
+    st.observe(10, &alt_down);
+    st.observe(10, &f4_down);
+    assert!(st.take_closed_window_release(10, &f4_up));
+    assert!(!st.take_closed_window_release(10, &f4_up));
+    assert!(st.take_closed_window_release(10, &alt_up));
+    // 非空修剪不变量：窗口 10 已清空，再调 take_window_release 返回 NoOp（绝不触发冗余扫表）
+    assert_eq!(st.take_window_release(10), WindowReleasePlan::NoOp);
+
+    // 2) 多窗隔离：窗口 10 按住 Alt + F4 + Left，窗口 20 同时按住 Alt；关闭窗口 10 只释放 Left 与 F4，不误放窗口 20 的 Alt
+    st.observe(10, &alt_down);
+    st.observe(10, &f4_down);
+    st.observe(10, &left_down);
+    st.observe(20, &alt_down);
+    assert_eq!(
+        st.take_window_release(10),
+        WindowReleasePlan::InjectEvents(vec![left_up, f4_up])
+    );
+
+    // 3) 关闭最后一个仍按住键的窗口 20 -> 直接走同步全清 ReleaseBridgeAll
+    assert_eq!(
+        st.take_window_release(20),
+        WindowReleasePlan::ReleaseBridgeAll
+    );
+    // 停机再次移除任意窗口均为 NoOp
+    assert_eq!(st.take_window_release(20), WindowReleasePlan::NoOp);
+    assert_eq!(st.take_window_release(99), WindowReleasePlan::NoOp);
+
+    // 4) 跨窗松键回归：窗口 10 按 Alt -> 焦点切至窗口 20 松 Alt（全局已释）-> 再按 Alt 并关窗口 20，绝不被窗口 10 幻影阻断
+    st.observe(10, &alt_down);
+    st.observe(20, &alt_up);
+    assert_eq!(st.take_window_release(10), WindowReleasePlan::NoOp);
+    st.observe(20, &alt_down);
+    assert!(st.take_closed_window_release(20, &alt_up));
+    assert_eq!(st.take_window_release(20), WindowReleasePlan::NoOp);
 }

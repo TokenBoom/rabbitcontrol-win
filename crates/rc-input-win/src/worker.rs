@@ -45,8 +45,9 @@ use crate::build_unicode_inputs;
 use crate::display_probe::{
     map_to_physical, map_to_virtual, query_primary_bounds, Bounds, BoundsTracker,
 };
+use crate::held_state::HeldInputState;
 use crate::helper_client::{
-    mouse_button_code, mouse_button_mask, to_helper_event, HelperInputClient, HelperScreenBounds,
+    mouse_button_code, to_helper_event, HelperInputClient, HelperScreenBounds,
 };
 use crate::wheel_axis::WheelAxisFilter;
 
@@ -54,8 +55,12 @@ use crate::wheel_axis::WheelAxisFilter;
 pub(crate) const WHEEL_DELTA: i32 = 120;
 /// 有界指令队列容量（防对端卡顿导致内存无界增长）。
 const QUEUE_CAPACITY: usize = 64;
+/// 受保护松键/边界事件在极端背压下的软溢出上限（永不驱逐松键，同时保持内存严格有界）。
+const SOFT_OVERFLOW_CAPACITY: usize = QUEUE_CAPACITY * 2;
 /// 同步回执指令（`sync_lock_state` / `inject_unicode_text`）的等待超时。
 const SYNC_REPLY_TIMEOUT: Duration = Duration::from_millis(500);
+/// 同步 `release_all_held` 的等待超时（覆盖最坏情况下一次紧急 helper 断连重连 4 阶段往返：250+150+250+250=900 ms）。
+const SYNC_RELEASE_TIMEOUT: Duration = Duration::from_millis(1_000);
 /// 本地 `Ctrl+Alt+Del` 防连发冷却窗口（配合服务端 2s 限流双保险）。
 const LOCAL_SAS_COOLDOWN: Duration = Duration::from_millis(2_000);
 
@@ -90,6 +95,9 @@ pub(crate) enum WorkerCmd {
         num: Option<bool>,
         scroll: Option<bool>,
         reply: mpsc::SyncSender<Result<Option<KeyboardLockState>>>,
+    },
+    ReleaseAllHeld {
+        waiters: Vec<mpsc::SyncSender<Result<()>>>,
     },
 }
 
@@ -128,6 +136,16 @@ impl HeldKeyTracker {
         }
     }
 
+    fn remove(&mut self, scancode: u16) {
+        if let Some(pos) = self.scancodes[..self.len]
+            .iter()
+            .position(|&s| s == scancode)
+        {
+            self.scancodes.copy_within(pos + 1..self.len, pos);
+            self.len -= 1;
+        }
+    }
+
     fn clear(&mut self) {
         self.len = 0;
     }
@@ -140,6 +158,8 @@ pub(crate) struct InputQueue {
     last_enqueued_bounds: Option<(u64, u64, u32, u32)>,
     wheel_axis: WheelAxisFilter,
     held_keys: HeldKeyTracker,
+    release_requested: bool,
+    release_waiters: Vec<mpsc::SyncSender<Result<()>>>,
     shutdown: bool,
 }
 
@@ -170,15 +190,17 @@ impl InputQueue {
         if self.last_enqueued_bounds == Some(key) {
             return false;
         }
-        self.last_enqueued_bounds = Some(key);
-        self.wheel_axis.reset();
-        self.push_ordered(WorkerCmd::SetScreenBounds {
+        let pushed = self.push_ordered(WorkerCmd::SetScreenBounds {
             origin_x,
             origin_y,
             width,
             height,
         });
-        true
+        if pushed {
+            self.last_enqueued_bounds = Some(key);
+            self.wheel_axis.reset();
+        }
+        pushed
     }
 
     /// 按到达顺序将一批输入事件入队：高频移动合并单槽，`MouseWheelPixel` 单点动态主轴过滤后保序入队。
@@ -202,26 +224,29 @@ impl InputQueue {
                 InputEvent::MouseWheelPixel { dx, dy } => {
                     let ts = wheel_now.unwrap_or_else(Instant::now);
                     if let Some((fdx, fdy)) = self.wheel_axis.filter(dx, dy, ts) {
-                        self.push_ordered(WorkerCmd::Inject(InputEvent::MouseWheelPixel {
+                        if self.push_ordered(WorkerCmd::Inject(InputEvent::MouseWheelPixel {
                             dx: fdx,
                             dy: fdy,
-                        }));
-                        woke = true;
+                        })) {
+                            woke = true;
+                        }
                     }
                 }
                 ev @ InputEvent::MouseWheel { .. } | ev @ InputEvent::MouseButton { .. } => {
                     self.wheel_axis.reset();
-                    self.push_ordered(WorkerCmd::Inject(ev));
-                    woke = true;
+                    if self.push_ordered(WorkerCmd::Inject(ev)) {
+                        woke = true;
+                    }
                 }
                 ev @ InputEvent::Key {
                     scancode, pressed, ..
                 } => {
-                    if self.held_keys.observe(scancode, pressed) {
-                        self.wheel_axis.reset();
+                    if self.push_ordered(WorkerCmd::Inject(ev)) {
+                        if self.held_keys.observe(scancode, pressed) {
+                            self.wheel_axis.reset();
+                        }
+                        woke = true;
                     }
-                    self.push_ordered(WorkerCmd::Inject(ev));
-                    woke = true;
                 }
             }
         }
@@ -250,51 +275,152 @@ impl InputQueue {
         });
     }
 
-    /// 推入非 `MouseMove` 指令：先冲出待发 `pending_move` 保持严格 FIFO 坐标对齐，再受容量 64 约束入队。
-    pub(crate) fn push_ordered(&mut self, cmd: WorkerCmd) {
-        if let Some((x, y)) = self.pending_move.take() {
-            self.push_bounded(WorkerCmd::Inject(InputEvent::MouseMove { x, y }));
-        }
-        self.push_bounded(cmd);
+    /// 带外优先请求释放全部按住键鼠：清空所有待执行 `Inject(_)` 与 `InjectUnicode`，
+    /// 保留 `SetScreenBounds`（保证 `Detached -> Resume` 坐标不失配）与 `SyncLockState`。
+    pub(crate) fn request_release_all(&mut self, reply: mpsc::SyncSender<Result<()>>) {
+        self.release_requested = true;
+        self.release_waiters.push(reply);
+        self.events.retain(|cmd| {
+            matches!(
+                cmd,
+                WorkerCmd::SetScreenBounds { .. } | WorkerCmd::SyncLockState { .. }
+            )
+        });
+        self.pending_move = None;
+        self.wheel_axis.reset();
+        self.held_keys.clear();
     }
 
-    fn push_bounded(&mut self, cmd: WorkerCmd) {
+    /// 推入非 `MouseMove` 指令：先冲出待发 `pending_move` 保持严格 FIFO 坐标对齐，再受容量 64 约束入队。
+    pub(crate) fn push_ordered(&mut self, cmd: WorkerCmd) -> bool {
+        let flushed_move = if let Some((x, y)) = self.pending_move.take() {
+            self.push_bounded(WorkerCmd::Inject(InputEvent::MouseMove { x, y }), false)
+        } else {
+            false
+        };
+        self.push_bounded(cmd, flushed_move)
+    }
+
+    fn is_protected_cmd(cmd: &WorkerCmd) -> bool {
+        matches!(
+            cmd,
+            WorkerCmd::SetScreenBounds { .. }
+                | WorkerCmd::SyncLockState { .. }
+                | WorkerCmd::InjectUnicode { .. }
+                | WorkerCmd::ReleaseAllHeld { .. }
+                | WorkerCmd::Inject(
+                    InputEvent::Key { pressed: false, .. }
+                        | InputEvent::MouseButton { pressed: false, .. }
+                )
+        )
+    }
+
+    fn push_bounded(&mut self, cmd: WorkerCmd, protect_tail: bool) -> bool {
+        // 连续 SetScreenBounds 就地合并，避免窗口拖动/缩放时撑满队列或挤占松键空间。
+        if let WorkerCmd::SetScreenBounds { .. } = cmd {
+            if let Some(tail @ WorkerCmd::SetScreenBounds { .. }) = self.events.back_mut() {
+                *tail = cmd;
+                return true;
+            }
+        }
         if self.events.len() >= QUEUE_CAPACITY {
-            // 1) 优先丢弃队首可合并的旧 MouseMove；
-            // 2) 其次丢弃最早的非 SetScreenBounds 指令（保护坐标边界不被驱逐）；
-            // 3) 仅全队列都是 SetScreenBounds 时才弹出队首。
-            if let Some(pos) = self
-                .events
-                .iter()
-                .position(|c| matches!(c, WorkerCmd::Inject(InputEvent::MouseMove { .. })))
-            {
-                self.events.remove(pos);
-            } else if let Some(pos) = self
-                .events
-                .iter()
-                .position(|c| !matches!(c, WorkerCmd::SetScreenBounds { .. }))
-            {
-                self.events.remove(pos);
+            // 若本次 push_ordered 刚把 pending_move 冲到队尾，则搜索范围排除队尾 1 槽，绝不自驱逐刚冲出的移动。
+            let search_len = if protect_tail {
+                self.events.len().saturating_sub(1)
             } else {
-                self.events.pop_front();
+                self.events.len()
+            };
+            // 驱逐优先级：
+            // 1) 最早可合并的 MouseMove；
+            // 2) 最早的 MouseWheelPixel / MouseWheel；
+            // 3) 最早的 Key(down) / MouseButton(down)；
+            // 绝不驱逐松键（Key/MouseButton up）、SetScreenBounds、SyncLockState 或 InjectUnicode。
+            let victim = self
+                .events
+                .iter()
+                .take(search_len)
+                .position(|c| matches!(c, WorkerCmd::Inject(InputEvent::MouseMove { .. })))
+                .or_else(|| {
+                    self.events.iter().take(search_len).position(|c| {
+                        matches!(
+                            c,
+                            WorkerCmd::Inject(
+                                InputEvent::MouseWheelPixel { .. } | InputEvent::MouseWheel { .. }
+                            )
+                        )
+                    })
+                })
+                .or_else(|| {
+                    self.events.iter().take(search_len).position(|c| {
+                        matches!(
+                            c,
+                            WorkerCmd::Inject(
+                                InputEvent::Key { pressed: true, .. }
+                                    | InputEvent::MouseButton { pressed: true, .. }
+                            )
+                        )
+                    })
+                });
+            if let Some(pos) = victim {
+                if let Some(WorkerCmd::Inject(InputEvent::Key {
+                    scancode,
+                    pressed: true,
+                    ..
+                })) = self.events.remove(pos)
+                {
+                    self.held_keys.remove(scancode);
+                }
+            } else if Self::is_protected_cmd(&cmd) {
+                if self.events.len() >= SOFT_OVERFLOW_CAPACITY {
+                    // 极端饱和下，优先驱逐最旧的 SetScreenBounds 腾位给最新 SetScreenBounds 或松键，绝不丢最新边界或松键。
+                    if let Some(pos) = self
+                        .events
+                        .iter()
+                        .take(search_len)
+                        .position(|c| matches!(c, WorkerCmd::SetScreenBounds { .. }))
+                    {
+                        self.events.remove(pos);
+                        if !matches!(cmd, WorkerCmd::SetScreenBounds { .. })
+                            && !self
+                                .events
+                                .iter()
+                                .any(|c| matches!(c, WorkerCmd::SetScreenBounds { .. }))
+                        {
+                            self.last_enqueued_bounds = None;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            } else {
+                // 非受保护项在全队均为受保护项时直接丢弃，绝不破坏既有松键与边界。
+                return false;
             }
         }
         self.events.push_back(cmd);
+        true
     }
 
     /// 停机清空未执行指令（`Drop` 立即唤醒工作线程退出，不拖延停机且不注入断连后残留事件）。
     pub(crate) fn request_shutdown(&mut self) {
         self.shutdown = true;
+        self.release_requested = false;
+        self.release_waiters.clear();
         self.events.clear();
         self.pending_move = None;
         self.wheel_axis.reset();
         self.held_keys.clear();
     }
 
-    /// 取出下一条待执行指令：停机优先退出，否则严格先清空有序 `events`，再消费最新 `pending_move`。
+    /// 取出下一条待执行指令：停机优先退出，其次带外 `ReleaseAllHeld`，再有序 `events`，最后 `pending_move`。
     pub(crate) fn pop_next(&mut self) -> Option<WorkerCmd> {
         if self.shutdown {
             return None;
+        }
+        if self.release_requested {
+            self.release_requested = false;
+            let waiters = std::mem::take(&mut self.release_waiters);
+            return Some(WorkerCmd::ReleaseAllHeld { waiters });
         }
         if let Some(cmd) = self.events.pop_front() {
             return Some(cmd);
@@ -405,6 +531,28 @@ impl InputWorkerHandle {
             Err(_) => Err(Error::InvalidConfig("锁定键同步回执超时（500 ms）".into())),
         }
     }
+
+    /// 同步释放全部当前按住的鼠标键、普通键与修饰键（带外高优，绝不被队列背压驱逐）。
+    pub(crate) fn release_all_held(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        {
+            let (lock, cv) = &*self.shared;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if q.shutdown {
+                return Ok(());
+            }
+            q.request_release_all(reply_tx);
+            cv.notify_one();
+        }
+        match reply_rx.recv_timeout(SYNC_RELEASE_TIMEOUT) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::InvalidConfig(format!(
+                "释放残留按压态回执超时（{} ms）",
+                SYNC_RELEASE_TIMEOUT.as_millis()
+            ))),
+        }
+    }
 }
 
 impl Drop for InputWorkerHandle {
@@ -429,6 +577,11 @@ pub(crate) struct SasKeyTracker {
 }
 
 impl SasKeyTracker {
+    /// 清空当前修饰键按压掩码（供 `release_all_held` 同步复位，防重连后按单键 `Delete` 误触 SAS）。
+    pub(crate) fn reset(&mut self) {
+        self.mask = 0;
+    }
+
     /// 处理一条键盘扫描码事件：
     /// - 返回 `Some((release_scancodes, should_trigger))` 表示命中 `Ctrl+Alt+Del`：
     ///   `release_scancodes` 为待释放修饰键列表（掩码已清零），`should_trigger` 受 2s 本地冷却门控；
@@ -494,7 +647,7 @@ struct WorkerState {
     checker: ElevatedWindowChecker,
     helper: HelperInputClient,
     last_mouse: Option<(u16, u16, i32, i32)>,
-    helper_held_buttons: u8,
+    held: HeldInputState,
     sas_tracker: SasKeyTracker,
 }
 
@@ -522,7 +675,7 @@ impl WorkerState {
             checker: ElevatedWindowChecker::new(),
             helper,
             last_mouse: None,
-            helper_held_buttons: 0,
+            held: HeldInputState::default(),
             sas_tracker: SasKeyTracker::default(),
         }
     }
@@ -599,7 +752,7 @@ impl WorkerState {
                 self.last_mouse = Some((x, y, px, py));
                 let locked = is_secure_desktop_or_locked();
                 let use_helper = locked
-                    || self.helper_held_buttons != 0
+                    || self.held.has_helper_held_buttons()
                     || self.checker.foreground_is_elevated();
                 if use_helper {
                     match self
@@ -639,7 +792,6 @@ impl WorkerState {
                 }
             }
             InputEvent::MouseButton { button, pressed } => {
-                let bit = mouse_button_mask(button);
                 let locked = is_secure_desktop_or_locked();
                 if pressed {
                     let (px, py) = self.current_pointer_physical();
@@ -654,23 +806,22 @@ impl WorkerState {
                     });
                     if use_helper {
                         if self.helper.inject_events(&helper_batch).is_ok() {
-                            self.helper_held_buttons |= bit;
+                            self.held.record_button_down(button, true);
                             return;
                         }
-                        if !locked {
-                            let _ = send_local_inputs(&[mouse_button_input(button, true)]);
+                        if !locked && send_local_inputs(&[mouse_button_input(button, true)]) {
+                            self.held.record_button_down(button, false);
                         }
                         return;
                     }
                     let input = [mouse_button_input(button, true)];
-                    if !send_local_inputs(&input)
-                        && self.helper.inject_events(&helper_batch).is_ok()
-                    {
-                        self.helper_held_buttons |= bit;
+                    if send_local_inputs(&input) {
+                        self.held.record_button_down(button, false);
+                    } else if self.helper.inject_events(&helper_batch).is_ok() {
+                        self.held.record_button_down(button, true);
                     }
                 } else {
-                    let was_helper_held = (self.helper_held_buttons & bit) != 0;
-                    self.helper_held_buttons &= !bit;
+                    let was_helper_held = self.held.take_button_up(button);
                     let use_helper =
                         was_helper_held || locked || self.checker.foreground_is_elevated();
                     if use_helper {
@@ -762,7 +913,9 @@ impl WorkerState {
                     self.sas_tracker
                         .take_sas_trigger(scancode, pressed, Instant::now())
                 {
-                    let use_helper = locked || self.checker.foreground_is_elevated();
+                    let any_mod_helper = self.held.remove_keys_returning_any_helper(&held_mods);
+                    let use_helper =
+                        any_mod_helper || locked || self.checker.foreground_is_elevated();
                     if !held_mods.is_empty() {
                         let up_events: Vec<HelperInputEvent> = held_mods
                             .iter()
@@ -798,30 +951,123 @@ impl WorkerState {
                     return;
                 }
 
-                let use_helper = locked || self.checker.foreground_is_elevated();
                 let input = [key_input(scancode, pressed)];
-                if use_helper {
-                    if self
-                        .helper
-                        .inject_events(&[HelperInputEvent::Key { scancode, pressed }])
-                        .is_err()
-                        && !locked
-                    {
-                        let _ = send_local_inputs(&input);
+                if pressed {
+                    let use_helper = locked || self.checker.foreground_is_elevated();
+                    if use_helper {
+                        if self
+                            .helper
+                            .inject_events(&[HelperInputEvent::Key {
+                                scancode,
+                                pressed: true,
+                            }])
+                            .is_ok()
+                        {
+                            self.held.record_key_down(scancode, true);
+                            return;
+                        }
+                        if !locked && send_local_inputs(&input) {
+                            self.held.record_key_down(scancode, false);
+                        }
+                        return;
                     }
-                    return;
-                }
-                if !send_local_inputs(&input) {
-                    if let Some(ev) = to_helper_event(&InputEvent::Key {
-                        scancode,
-                        pressed,
-                        modifiers: 0,
-                    }) {
-                        let _ = self.helper.inject_events(&[ev]);
+                    if send_local_inputs(&input) {
+                        self.held.record_key_down(scancode, false);
+                    } else if self
+                        .helper
+                        .inject_events(&[HelperInputEvent::Key {
+                            scancode,
+                            pressed: true,
+                        }])
+                        .is_ok()
+                    {
+                        self.held.record_key_down(scancode, true);
+                    }
+                } else {
+                    let was_helper_held = self.held.take_key_up(scancode);
+                    let use_helper =
+                        was_helper_held || locked || self.checker.foreground_is_elevated();
+                    if use_helper {
+                        if self
+                            .helper
+                            .inject_events(&[HelperInputEvent::Key {
+                                scancode,
+                                pressed: false,
+                            }])
+                            .is_err()
+                            && !locked
+                        {
+                            let _ = send_local_inputs(&input);
+                        }
+                        return;
+                    }
+                    if !send_local_inputs(&input) {
+                        let _ = self.helper.inject_events(&[HelperInputEvent::Key {
+                            scancode,
+                            pressed: false,
+                        }]);
                     }
                 }
             }
         }
+    }
+
+    /// 统一释放所有仍按住的鼠标按键、普通键与修饰键（严格单一有序批，幂等零卡死）。
+    fn release_all_held(&mut self, on_drop: bool) -> Result<()> {
+        self.sas_tracker.reset();
+        let plan = self.held.drain_release_plan();
+        if plan.events.is_empty() {
+            return Ok(());
+        }
+        let mut local_inputs = Vec::with_capacity(plan.events.len());
+        let mut helper_events = Vec::with_capacity(plan.events.len());
+        for ev in &plan.events {
+            match *ev {
+                InputEvent::MouseButton { button, pressed } => {
+                    local_inputs.push(mouse_button_input(button, pressed));
+                }
+                InputEvent::Key {
+                    scancode, pressed, ..
+                } => {
+                    local_inputs.push(key_input(scancode, pressed));
+                }
+                _ => {}
+            }
+            if let Some(hev) = to_helper_event(ev) {
+                helper_events.push(hev);
+            }
+        }
+        let locked = is_secure_desktop_or_locked();
+        let prelogin = rc_win32core::is_prelogin_mode();
+        let prefer_helper = plan.needs_helper || locked || self.checker.foreground_is_elevated();
+        if prefer_helper {
+            let helper_res = if on_drop {
+                self.helper.inject_events_on_existing_urgent(&helper_events)
+            } else {
+                self.helper.inject_events_urgent(&helper_events, !prelogin)
+            };
+            if helper_res.is_ok() {
+                return Ok(());
+            }
+            if !locked && !prelogin && send_local_inputs(&local_inputs) {
+                return Ok(());
+            }
+            if let Err(err) = helper_res {
+                tracing::debug!(
+                    "[input] release_all_held helper 释放未送达（on_drop={on_drop}）：{err}"
+                );
+            }
+            return Ok(());
+        }
+        if send_local_inputs(&local_inputs) {
+            return Ok(());
+        }
+        if on_drop {
+            let _ = self.helper.inject_events_on_existing_urgent(&helper_events);
+        } else {
+            let _ = self.helper.inject_events_urgent(&helper_events, !prelogin);
+        }
+        Ok(())
     }
 
     fn handle_unicode(&mut self, text: &str) -> Result<()> {
@@ -963,8 +1209,26 @@ fn worker_loop(shared: Arc<(Mutex<InputQueue>, Condvar)>) {
                 let res = state.handle_sync_lock_state(caps, num, scroll);
                 let _ = reply.send(res);
             }
+            WorkerCmd::ReleaseAllHeld { waiters } => {
+                let res = state.release_all_held(false);
+                match res {
+                    Ok(()) => {
+                        for tx in waiters {
+                            let _ = tx.send(Ok(()));
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        for tx in waiters {
+                            let _ = tx.send(Err(Error::InvalidConfig(msg.clone())));
+                        }
+                    }
+                }
+            }
         }
     }
+    // 停机退出前幂等兜底释放所有残留按压态（零重连阻塞，空集 0 ms 返回）。
+    let _ = state.release_all_held(true);
 }
 
 /// 跟踪器边界 → 辅助器客户端边界（物理像素取整）。

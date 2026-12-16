@@ -173,6 +173,7 @@ impl crate::app::App {
             }
         }
         self.sync_immersive_exit_guard();
+        self.sync_pointer_context();
     }
 
     /// 响应主消息循环运行期间的正常关闭 / 托盘退出 / `GUI_QUIT_MSG`：先启动异步退役并断开会话，
@@ -371,6 +372,7 @@ impl crate::app::App {
             ui_handle.state().control().hud().set_visible(false);
         }
         self.sync_immersive_exit_guard();
+        self.sync_pointer_context();
     }
 
     /// 切换目标并下发 `SurfaceTarget::Hwnd` 时登记 `target_gen` 供两阶段退役核对。

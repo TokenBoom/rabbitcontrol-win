@@ -706,6 +706,7 @@ impl App {
 
     /// 下载第一步：弹出输入浮层（远端路径）。
     pub(crate) fn on_file_download_pick(&mut self) -> Result<()> {
+        self.release_pressed_input();
         self.prompt_pending = 1;
         self.label("PromptTitle", "输入远端文件完整路径")?;
         if let Some(box_) = self.find_opt::<TextBox>("PromptInput") {

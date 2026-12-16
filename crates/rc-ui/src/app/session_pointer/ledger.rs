@@ -592,7 +592,7 @@ impl ConsumerInputLedger {
         target: InputTargetStamp,
         ctx: &SharedInputContext,
     ) -> Vec<ConsumerAction> {
-        if !ctx.target.is_valid_session() || target != ctx.target {
+        if !ctx.target.is_valid_session() || ctx.immersive_active || target != ctx.target {
             return Vec::new();
         }
         let mut actions: Vec<ConsumerAction> = self

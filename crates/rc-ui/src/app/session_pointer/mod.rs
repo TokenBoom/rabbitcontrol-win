@@ -116,6 +116,19 @@ impl SessionPointerBridge {
     }
 }
 
+/// `SessionKeyHost` 当前是否持有 XAML 键盘焦点（仅由 `GotFocus`/`LostFocus` 与 `FocusState` 同步维护）。
+static KEY_HOST_FOCUSED: AtomicBool = AtomicBool::new(false);
+
+/// 查询 `SessionKeyHost` 当前是否持有 XAML 键盘焦点（供快捷键钩子无锁读取）。
+pub(crate) fn is_key_host_focused() -> bool {
+    KEY_HOST_FOCUSED.load(Ordering::Acquire)
+}
+
+/// 同步更新 `SessionKeyHost` 键盘焦点原子状态。
+pub(crate) fn set_key_host_focused(focused: bool) {
+    KEY_HOST_FOCUSED.store(focused, Ordering::Release);
+}
+
 /// 已注册的 `SessionPanel` 与 `SessionKeyHost` 指针/焦点事件令牌集合：窗口销毁或部分注册失败时逐个撤销。
 pub(crate) struct PanelPointerSubscriptions {
     panel: SwapChainPanel,
@@ -135,6 +148,7 @@ enum PanelPointerToken {
     PanelLostFocus(EventRegistrationToken),
     PanelGotFocus(EventRegistrationToken),
     KeyHostLostFocus(EventRegistrationToken),
+    KeyHostGotFocus(EventRegistrationToken),
 }
 
 impl PanelPointerSubscriptions {
@@ -196,8 +210,12 @@ impl PanelPointerSubscriptions {
                 PanelPointerToken::KeyHostLostFocus(t) => {
                     let _ = self.key_host.RemoveLostFocus(t);
                 }
+                PanelPointerToken::KeyHostGotFocus(t) => {
+                    let _ = self.key_host.RemoveGotFocus(t);
+                }
             }
         }
+        set_key_host_focused(false);
     }
 }
 
@@ -282,6 +300,13 @@ pub(crate) fn subscribe_panel_pointer(
                     _ => return Ok(()),
                 };
                 let _ = key_host.Focus(FocusState::Programmatic);
+                if key_host
+                    .FocusState()
+                    .ok()
+                    .is_some_and(|s| s != FocusState::Unfocused)
+                {
+                    set_key_host_focused(true);
+                }
 
                 // 仅在有效桌面控制会话且非独立全屏下才申请捕获，避免仅观看/重连/独立全屏时白占捕获
                 let pre_ctx = bridge.snapshot();
@@ -524,11 +549,14 @@ pub(crate) fn subscribe_panel_pointer(
             let events = events.clone();
             let bridge = bridge.clone();
             let tok = panel_ui.LostFocus(RoutedEventHandler::new(move |_, _| {
-                let target = bridge.snapshot().target;
-                bridge.clear_capture_ledger();
-                events.send(Event::SessionPointer(SessionPointerEvent::ReleaseAll {
-                    target,
-                }));
+                let ctx = bridge.snapshot();
+                if !ctx.immersive_active {
+                    crate::ui::shortcut_hook::clear_swallowed_remote_keys();
+                    bridge.clear_capture_ledger();
+                    events.send(Event::SessionPointer(SessionPointerEvent::ReleaseAll {
+                        target: ctx.target,
+                    }));
+                }
                 Ok(())
             }))?;
             subs.tokens.push(PanelPointerToken::PanelLostFocus(tok));
@@ -540,14 +568,28 @@ pub(crate) fn subscribe_panel_pointer(
             subs.tokens.push(PanelPointerToken::PanelGotFocus(tok));
         }
 
-        // 9. SessionKeyHost LostFocus（带当前目标代次，新会话拒收旧失焦）
+        // 9. SessionKeyHost GotFocus / LostFocus（带当前目标代次，新会话拒收旧失焦）
         {
+            let events_got = events.clone();
+            let bridge_got = bridge.clone();
+            let tok = key_host_ui.GotFocus(RoutedEventHandler::new(move |_, _| {
+                set_key_host_focused(true);
+                let window_gen = bridge_got.snapshot().target.window_gen;
+                events_got.send(Event::SessionFocusGained { window_gen });
+                Ok(())
+            }))?;
+            subs.tokens.push(PanelPointerToken::KeyHostGotFocus(tok));
+
             let tok = key_host_ui.LostFocus(RoutedEventHandler::new(move |_, _| {
-                let target = bridge.snapshot().target;
-                bridge.clear_capture_ledger();
-                events.send(Event::SessionPointer(SessionPointerEvent::ReleaseAll {
-                    target,
-                }));
+                set_key_host_focused(false);
+                let ctx = bridge.snapshot();
+                if !ctx.immersive_active {
+                    crate::ui::shortcut_hook::clear_swallowed_remote_keys();
+                    bridge.clear_capture_ledger();
+                    events.send(Event::SessionPointer(SessionPointerEvent::ReleaseAll {
+                        target: ctx.target,
+                    }));
+                }
                 Ok(())
             }))?;
             subs.tokens.push(PanelPointerToken::KeyHostLostFocus(tok));
@@ -581,7 +623,8 @@ impl crate::app::App {
                 }
             }
         }
-        self.sync_pointer_context();
+        // 高频鼠标热路径仅同步纯 Rust 几何/目标快照，绝不触发 XAML COM 查询或系统钩子装卸。
+        self.sync_pointer_context_only();
         let ctx = self.pointer_bridge.snapshot();
         let actions = match event {
             SessionPointerEvent::Move { stamp, x, y } => {

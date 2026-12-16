@@ -195,6 +195,18 @@ pub fn refresh() {
     }
 }
 
+/// 沉浸全屏窗口无 XAML 输入站点与 `HOVERING` 状态：只要策略要求隐藏或显示远端形状即刷新系统光标。
+pub fn refresh_immersive() {
+    if POLICY.with(Cell::get) != CursorPolicy::Default {
+        set_cursor(current_cursor());
+    }
+}
+
+/// 沉浸全屏窗口策略/远端形状更新时即时应用当前光标（含 `Default` 切回系统箭头，无需等待鼠标移动）。
+pub fn apply_immersive_current() {
+    set_cursor(current_cursor());
+}
+
 /// 接管开始 / 结束之后把光标设对。开始：设成该显示的；结束（指针离开了舞台，或者策略变回
 /// 默认）：显式设回系统箭头——XAML 未必会自己设。
 fn sync(was: bool) {
@@ -247,6 +259,16 @@ pub fn reset() {
 /// 顶层窗口，别让它落空。
 pub fn on_set_cursor(lparam: LPARAM) -> bool {
     if !takeover() || lparam.0 as usize & 0xFFFF != HTCLIENT {
+        return false;
+    }
+    set_cursor(current_cursor());
+    true
+}
+
+/// 沉浸全屏窗口专用的 `WM_SETCURSOR` 接管（不依赖隐藏会话窗口的 XAML `HOVERING` 标志）。
+pub fn on_immersive_set_cursor(lparam_raw: isize) -> bool {
+    if POLICY.with(Cell::get) == CursorPolicy::Default || (lparam_raw as usize & 0xFFFF) != HTCLIENT
+    {
         return false;
     }
     set_cursor(current_cursor());

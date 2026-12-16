@@ -21,6 +21,10 @@ use rc_input::{InputEvent, MouseButton};
 const CONNECT_TIMEOUT_MS: u32 = 250;
 /// 单次输入指令往返超时（毫秒）。
 const IO_TIMEOUT_MS: u32 = 400;
+/// 紧急松键（`release_all_held`）建连超时（毫秒），保证一次重连往返落在同步等待窗内。
+const URGENT_CONNECT_TIMEOUT_MS: u32 = 150;
+/// 紧急松键与停机清理的单次往返超时（毫秒）。
+const URGENT_IO_TIMEOUT_MS: u32 = 250;
 /// 建连失败后的冷却间隔（便携模式防高频重试阻塞）。
 const RECONNECT_COOLDOWN: Duration = Duration::from_millis(250);
 
@@ -94,17 +98,25 @@ impl HelperInputClient {
         }
     }
 
-    fn send_bounds_on_existing(&mut self, bounds: HelperScreenBounds) -> Result<(), String> {
+    fn send_bounds_on_existing_with_timeout(
+        &mut self,
+        bounds: HelperScreenBounds,
+        io_timeout_ms: u32,
+    ) -> Result<(), String> {
         let req = DesktopRequest::SetScreenBounds {
             origin_x: bounds.origin_x,
             origin_y: bounds.origin_y,
             width: bounds.width,
             height: bounds.height,
         };
-        let resp = self.send_on_existing(&req)?;
+        let resp = self.send_on_existing_with_timeout(&req, io_timeout_ms)?;
         Self::validate_bounds_response(resp)?;
         self.bounds_synced = true;
         Ok(())
+    }
+
+    fn send_bounds_on_existing(&mut self, bounds: HelperScreenBounds) -> Result<(), String> {
+        self.send_bounds_on_existing_with_timeout(bounds, IO_TIMEOUT_MS)
     }
 
     /// 经辅助器批量注入输入事件（断连时自动重连并重放 `SetScreenBounds` 后重试一次）。
@@ -119,6 +131,55 @@ impl HelperInputClient {
             DesktopResponse::Ok => Ok(()),
             DesktopResponse::Error { message } => Err(message),
             other => Err(format!("desktop-helper 返回非预期响应：{other:?}")),
+        }
+    }
+
+    /// 紧急批量释放事件（用于 `release_all_held`）：使用更短超时，并可按需绕过一次重连冷却。
+    pub(crate) fn inject_events_urgent(
+        &mut self,
+        events: &[HelperInputEvent],
+        bypass_cooldown: bool,
+    ) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let req = DesktopRequest::InjectEvents {
+            wire_bytes: encode_input_events(events),
+        };
+        match self.round_trip_with_timeouts(
+            &req,
+            URGENT_CONNECT_TIMEOUT_MS,
+            URGENT_IO_TIMEOUT_MS,
+            bypass_cooldown,
+        )? {
+            DesktopResponse::Ok => Ok(()),
+            DesktopResponse::Error { message } => Err(message),
+            other => Err(format!("desktop-helper 紧急释放返回非预期响应：{other:?}")),
+        }
+    }
+
+    /// 仅在已存在管道连接时发送紧急释放（用于 `Drop` 停机兜底，绝不触发重连阻塞）。
+    pub(crate) fn inject_events_on_existing_urgent(
+        &mut self,
+        events: &[HelperInputEvent],
+    ) -> Result<(), String> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        if self.pipe.is_none() {
+            return Err("desktop-helper 未连接".to_string());
+        }
+        let req = DesktopRequest::InjectEvents {
+            wire_bytes: encode_input_events(events),
+        };
+        match self.send_on_existing_with_timeout(&req, URGENT_IO_TIMEOUT_MS) {
+            Ok(DesktopResponse::Ok) => Ok(()),
+            Ok(DesktopResponse::Error { message }) => Err(message),
+            Ok(other) => Err(format!("desktop-helper 停机释放返回非预期响应：{other:?}")),
+            Err(err) => {
+                self.disconnect();
+                Err(err)
+            }
         }
     }
 
@@ -158,17 +219,27 @@ impl HelperInputClient {
         &mut self,
         req: &DesktopRequest,
     ) -> Result<DesktopResponse, String> {
+        self.round_trip_with_timeouts(req, CONNECT_TIMEOUT_MS, IO_TIMEOUT_MS, false)
+    }
+
+    fn round_trip_with_timeouts(
+        &mut self,
+        req: &DesktopRequest,
+        connect_timeout_ms: u32,
+        io_timeout_ms: u32,
+        bypass_cooldown: bool,
+    ) -> Result<DesktopResponse, String> {
         // 先尝试既有连接；若刚断连则立即重连（含自动重放 SetScreenBounds）重试一次
         if self.pipe.is_some() {
-            match self.send_on_existing(req) {
+            match self.send_on_existing_with_timeout(req, io_timeout_ms) {
                 Ok(resp) => return Ok(resp),
                 Err(_) => {
                     self.disconnect();
                 }
             }
         }
-        self.ensure_connected()?;
-        match self.send_on_existing(req) {
+        self.ensure_connected_with_timeouts(connect_timeout_ms, io_timeout_ms, bypass_cooldown)?;
+        match self.send_on_existing_with_timeout(req, io_timeout_ms) {
             Ok(resp) => Ok(resp),
             Err(err) => {
                 self.disconnect();
@@ -177,17 +248,24 @@ impl HelperInputClient {
         }
     }
 
-    fn ensure_connected(&mut self) -> Result<(), String> {
+    fn ensure_connected_with_timeouts(
+        &mut self,
+        connect_timeout_ms: u32,
+        io_timeout_ms: u32,
+        bypass_cooldown: bool,
+    ) -> Result<(), String> {
         if self.pipe.is_some() {
             return Ok(());
         }
-        if let Some(failed_at) = self.last_connect_fail {
-            if failed_at.elapsed() < RECONNECT_COOLDOWN {
-                return Err("desktop-helper 重连冷却中".to_string());
+        if !bypass_cooldown {
+            if let Some(failed_at) = self.last_connect_fail {
+                if failed_at.elapsed() < RECONNECT_COOLDOWN {
+                    return Err("desktop-helper 重连冷却中".to_string());
+                }
             }
         }
         let pipe_name = desktop_pipe_name(current_session_id());
-        let client = match PersistentPipeClient::connect(&pipe_name, CONNECT_TIMEOUT_MS) {
+        let client = match PersistentPipeClient::connect(&pipe_name, connect_timeout_ms) {
             Ok(c) => c,
             Err(err) => {
                 self.last_connect_fail = Some(Instant::now());
@@ -198,7 +276,8 @@ impl HelperInputClient {
         self.pipe = Some(client);
         self.bounds_synced = false;
         // 每次建连/重连后必须自动重放最近一次 SetScreenBounds，防止高 DPI / 副屏坐标错位
-        if let Err(err) = self.send_bounds_on_existing(self.last_bounds) {
+        if let Err(err) = self.send_bounds_on_existing_with_timeout(self.last_bounds, io_timeout_ms)
+        {
             self.disconnect();
             self.last_connect_fail = Some(Instant::now());
             return Err(format!("重放 SetScreenBounds 失败：{err}"));
@@ -206,13 +285,17 @@ impl HelperInputClient {
         Ok(())
     }
 
-    fn send_on_existing(&self, req: &DesktopRequest) -> Result<DesktopResponse, String> {
+    fn send_on_existing_with_timeout(
+        &self,
+        req: &DesktopRequest,
+        io_timeout_ms: u32,
+    ) -> Result<DesktopResponse, String> {
         let Some(pipe) = self.pipe.as_ref() else {
             return Err("desktop-helper 未连接".to_string());
         };
         let bytes = encode_request(req)?;
         let reply = pipe
-            .round_trip(&bytes, IO_TIMEOUT_MS)
+            .round_trip(&bytes, io_timeout_ms)
             .map_err(|e| e.to_string())?;
         decode_response(&reply)
     }

@@ -481,3 +481,205 @@ fn t8_and_t9_legacy_wheel_ctrl_scroll_and_helper_ipc_parity() {
     let hwheel = mouse_input(MOUSEEVENTF_HWHEEL.0, -i32::from(i16::MIN), 0, 0);
     assert_eq!(unsafe { hwheel.Anonymous.mi.mouseData }, 32768u32);
 }
+
+#[test]
+fn held_input_state_releases_in_strict_lifo_order_tracks_helper_and_excludes_lock_keys() {
+    use crate::held_state::HeldInputState;
+
+    let mut st = HeldInputState::default();
+    assert!(st.is_empty());
+
+    // 锁存键与 0 扫描码绝不入账
+    st.record_key_down(0, false);
+    st.record_key_down(rc_input::KEY_SCANCODE_CAPS_LOCK, false);
+    st.record_key_down(0x0045, true); // NumLock
+    st.record_key_down(0xE045, true); // Extended NumLock
+    st.record_key_down(0x0046, false); // ScrollLock
+    assert!(st.is_empty());
+
+    // 模拟按下：LCtrl(local) -> LShift(local) -> KeyA(local) -> KeyB(helper) -> 重复 KeyA 升级 helper -> 鼠标左键/右键
+    st.record_key_down(SCAN_LCTRL, false);
+    st.record_key_down(0x002A, false); // LShift
+    st.record_key_down(0x001E, false); // A
+    st.record_key_down(0x0030, true); // B via helper
+    st.record_key_down(0x001E, true); // A repeat upgrades via_helper without duplicating
+    st.record_button_down(MouseButton::Left, false);
+    st.record_button_down(MouseButton::Right, true);
+    assert!(st.has_helper_held_buttons());
+
+    // 正常松开 B 应返回 was_helper = true
+    assert!(st.take_key_up(0x0030));
+    // 再次松开 B 幂等返回 false
+    assert!(!st.take_key_up(0x0030));
+
+    let plan = st.drain_release_plan();
+    assert!(
+        plan.needs_helper,
+        "任一残留项曾走 helper 时整批必须走 helper"
+    );
+    assert_eq!(
+        plan.events,
+        vec![
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            },
+            InputEvent::MouseButton {
+                button: MouseButton::Right,
+                pressed: false,
+            },
+            // 普通键 LIFO：A
+            InputEvent::Key {
+                scancode: 0x001E,
+                pressed: false,
+                modifiers: 0,
+            },
+            // 修饰键 LIFO：先 LShift 再 LCtrl
+            InputEvent::Key {
+                scancode: 0x002A,
+                pressed: false,
+                modifiers: 0,
+            },
+            InputEvent::Key {
+                scancode: SCAN_LCTRL,
+                pressed: false,
+                modifiers: 0,
+            },
+        ]
+    );
+    assert!(st.is_empty());
+    assert!(!st.has_helper_held_buttons());
+    // 再次排空幂等为空
+    assert!(st.drain_release_plan().events.is_empty());
+}
+
+#[test]
+fn input_queue_protects_releases_and_prioritizes_out_of_band_release_all() {
+    let mut q = InputQueue::default();
+    let t0 = Instant::now();
+
+    // 塞入 1 个受保护 KeyUp + 63 个滚轮事件填满队列
+    assert!(q.enqueue_batch(
+        &[InputEvent::Key {
+            scancode: 0x001E,
+            pressed: false,
+            modifiers: 0,
+        }],
+        Some(t0),
+    ));
+    for i in 0..70u64 {
+        let _ = q.enqueue_batch(
+            &[InputEvent::MouseWheelPixel { dx: 0, dy: -40 }],
+            Some(t0 + Duration::from_millis(i + 1)),
+        );
+    }
+    // 即使经历滚轮洪水背压，早期 KeyUp 绝不得被驱逐
+    let first = q.pop_next();
+    assert_eq!(
+        match first {
+            Some(WorkerCmd::Inject(ev)) => Some(ev),
+            _ => None,
+        },
+        Some(InputEvent::Key {
+            scancode: 0x001E,
+            pressed: false,
+            modifiers: 0,
+        })
+    );
+
+    // 验证 request_release_all：保留 SetScreenBounds，清除未执行 Inject 与 InjectUnicode，
+    // 且优先于后续新入队的 KeyDown 消费
+    let mut q2 = InputQueue::default();
+    assert!(q2.push_screen_bounds(0.0, 0.0, 1920, 1080));
+    let (uni_tx, uni_rx) = mpsc::sync_channel(1);
+    q2.push_unicode("secret".to_string(), uni_tx);
+    let _ = q2.enqueue_batch(
+        &[InputEvent::Key {
+            scancode: 0x001E,
+            pressed: true,
+            modifiers: 0,
+        }],
+        None,
+    );
+    let (rel_tx, _rel_rx) = mpsc::sync_channel(1);
+    q2.request_release_all(rel_tx);
+    // 被清除的 InjectUnicode 必须立即关闭通道唤醒调用方
+    assert!(matches!(
+        uni_rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    // 即使随后立即入队新 KeyDown，pop_next 也必须先消费 ReleaseAllHeld，再保留 SetScreenBounds，最后新 KeyDown
+    let _ = q2.enqueue_batch(
+        &[InputEvent::Key {
+            scancode: 0x0030,
+            pressed: true,
+            modifiers: 0,
+        }],
+        None,
+    );
+    assert!(matches!(
+        q2.pop_next(),
+        Some(WorkerCmd::ReleaseAllHeld { waiters }) if waiters.len() == 1
+    ));
+    assert!(matches!(
+        q2.pop_next(),
+        Some(WorkerCmd::SetScreenBounds {
+            width: 1920,
+            height: 1080,
+            ..
+        })
+    ));
+    assert!(matches!(
+        q2.pop_next(),
+        Some(WorkerCmd::Inject(InputEvent::Key {
+            scancode: 0x0030,
+            pressed: true,
+            ..
+        }))
+    ));
+    assert!(q2.pop_next().is_none());
+
+    // 回归：满队滚轮背压 + pending_move 下点击，绝不自驱逐刚冲出的最新 MouseMove
+    let mut q3 = InputQueue::default();
+    for i in 0..QUEUE_CAPACITY as u64 {
+        let _ = q3.enqueue_batch(
+            &[InputEvent::MouseWheelPixel { dx: 0, dy: -40 }],
+            Some(t0 + Duration::from_millis(i + 1)),
+        );
+    }
+    q3.push_move(500, 600);
+    assert!(q3.enqueue_batch(
+        &[InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        }],
+        None,
+    ));
+    let mut tail = Vec::new();
+    while let Some(cmd) = q3.pop_next() {
+        if let WorkerCmd::Inject(ev) = cmd {
+            tail.push(ev);
+        }
+    }
+    assert_eq!(
+        &tail[tail.len() - 2..],
+        &[
+            InputEvent::MouseMove { x: 500, y: 600 },
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+        ]
+    );
+
+    // 回归：连续 SetScreenBounds 就地合并，不挤满队列且始终保留最新边界
+    let mut q4 = InputQueue::default();
+    for w in 1000..1200u32 {
+        assert!(q4.push_screen_bounds(0.0, 0.0, w, 800));
+    }
+    assert!(matches!(
+        q4.pop_next(),
+        Some(WorkerCmd::SetScreenBounds { width: 1199, .. })
+    ));
+    assert!(q4.pop_next().is_none());
+}

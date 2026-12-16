@@ -622,18 +622,20 @@ impl crate::app::App {
         }
     }
 
-    /// 将当前会话、目标、视频与已提交几何同步至面板指针事件桥（仅 UI 线程，绝不跨外部调用持锁）。
-    pub(crate) fn sync_pointer_context(&self) {
+    /// 高频指针热路径专用：仅同步纯 Rust 几何与目标代次原子快照（零 COM 调用、零系统钩子装卸）。
+    pub(crate) fn sync_pointer_context_only(&self) {
         let surface = self.ui_panel_surface.as_ref().map(|h| h.state().clone());
         let surface_gen = surface.as_ref().map(|s| s.surface_gen()).unwrap_or(0);
         let committed = surface.as_ref().and_then(|s| s.committed());
-        let controlling = matches!(
-            self.session_view,
-            crate::biz::session::SessionView::Negotiated { .. }
-        ) && self
-            .session
-            .as_ref()
-            .is_some_and(|active| !active.watch_only && !active.tools_only);
+        let controlling = !self.os_screen_locked
+            && matches!(
+                self.session_view,
+                crate::biz::session::SessionView::Negotiated { .. }
+            )
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|active| !active.watch_only && !active.tools_only);
         let ctx = crate::app::session_pointer::SharedInputContext {
             target: crate::app::session_pointer::InputTargetStamp {
                 session_gen: self.stage_sync.session_gen(),
@@ -648,6 +650,15 @@ impl crate::app::App {
             desired_version: self.stage_sync.desired_version(),
             committed,
         };
+        let session_hwnd = self.session_host.as_ref().map(|h| h.hwnd().0).unwrap_or(0);
         self.pointer_bridge.update_context(ctx, surface);
+        crate::ui::shortcut_hook::update_target_stamp(ctx.target);
+        crate::ui::shortcut_hook::set_session_state(session_hwnd, controlling);
+    }
+
+    /// 将当前会话、目标、视频与已提交几何同步至面板指针事件桥并刷新系统快捷键钩子生命周期（离散状态变更调用）。
+    pub(crate) fn sync_pointer_context(&self) {
+        self.sync_pointer_context_only();
+        self.sync_shortcut_hook();
     }
 }

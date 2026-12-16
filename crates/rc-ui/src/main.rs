@@ -300,7 +300,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     // 消息循环以错误结束（比如某一轮事件处理失败）时必须留下一行日志：以前直接丢掉，
     // 表现是界面一闪就退、日志里什么都没有
-    if let Err(err) = shell.show_and_run(|| app.dispatch()) {
+    if let Err(err) = shell.show_and_run(|is_timer| app.dispatch(is_timer)) {
         tracing::error!("[ui] 消息循环异常退出：{err}");
     }
     // 消息循环结束、任何界面对象析构之前：会话窗口是独立的顶层窗口，主窗口关了它不会自己消失。
