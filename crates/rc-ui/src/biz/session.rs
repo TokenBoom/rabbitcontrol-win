@@ -1537,15 +1537,12 @@ pub fn adaptive_advisory_notice(quality: &QualityState) -> Option<String> {
     None
 }
 
-/// 内置 6 组防窥屏保预设（与 macOS `PRESET_LABELS` 一致）。
-pub const PRIVACY_PRESETS: [(&str, &str); 6] = [
-    ("preset-1", "守护深蓝"),
-    ("preset-2", "深邃星空"),
-    ("preset-3", "静谧森绿"),
-    ("preset-4", "极光紫夜"),
-    ("preset-5", "极简石墨"),
-    ("preset-6", "纯黑防窥"),
-];
+pub use super::session_privacy::{
+    build_privacy_after_unlock_config, normalize_privacy_mode, normalize_privacy_preset,
+    privacy_preset_index, privacy_shield_indicator, should_auto_apply_saved_privacy,
+    PRIVACY_CUSTOM_IMAGE_MAX_BYTES, PRIVACY_PRESETS, PRIVACY_PRESET_CAPTIONS,
+    PRIVACY_PRESET_GRADIENTS,
+};
 
 /// 系统快捷键例外项定义：开启全局转发时，勾选的键组仍保留在本地响应。
 pub struct ShortcutExceptionItem {

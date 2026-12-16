@@ -170,6 +170,14 @@ pub struct App {
     session_privacy_preset: String,
     /// 隐私屏保配置弹窗内的暂存预设选择。
     session_privacy_draft_preset: String,
+    /// 当前被控端是否支持物理防窥幕布（收到 `PrivacyState { supported }` 后刷新）。
+    session_privacy_supported: bool,
+    /// 当前会话是否已完成首次持久化防窥偏好自动补发（重连/结束/新会话复位）。
+    initial_session_prefs_applied: bool,
+    /// 自定义屏保图片后台压缩序号（防乱序/关窗后旧回调回写）。
+    privacy_image_op_seq: u64,
+    /// 当前会话远程解锁卡片是否已按持久化偏好初始化过「解锁后开启防窥」默认勾选。
+    unlock_privacy_default_init: bool,
     /// 当前会话被控端静音状态。
     session_host_muted: bool,
     /// 退出远控时是否自动恢复被控端声音设置。
@@ -178,8 +186,8 @@ pub struct App {
     session_clipboard_enabled: bool,
     /// 控制中心当前选中的左侧分类（0 显示 / 1 画质 / 2 窗口与声音 / 3 安全 / 4 外设 / 5 工具与更多）。
     ctrl_center_tab: u8,
-    /// S2 安全气泡控件编程同步防抖标记。
-    session_syncing_security_ui: bool,
+    /// S2 安全气泡控件编程同步 RAII 抑制标记（在 WinRT 回调同步触发瞬间屏蔽回声，杜绝 mpsc 异步队列残留回声）。
+    session_security_ui_suppress: Arc<std::sync::atomic::AtomicBool>,
     /// 系统快捷键例外弹窗内的复选框引用列表。
     session_shortcut_checks: Vec<(String, windows::UI::Xaml::Controls::CheckBox)>,
     /// 被控端最近一次推来的光标形状状态（「智能跟踪」用；旧版被控端不推，为 `None`）。
@@ -478,16 +486,9 @@ impl App {
         })
         .ok();
         let allow_file_transfer = prefs.allow_assist_file_transfer;
-        let session_privacy_mode = if prefs.privacy_mode.is_empty() {
-            "off".to_string()
-        } else {
-            prefs.privacy_mode.clone()
-        };
-        let session_privacy_preset = if prefs.privacy_preset.is_empty() {
-            "default_dark".to_string()
-        } else {
-            prefs.privacy_preset.clone()
-        };
+        let session_privacy_mode = "off".to_string();
+        let session_privacy_preset =
+            sess::normalize_privacy_preset(&prefs.privacy_preset).to_string();
         let session_privacy_draft_preset = session_privacy_preset.clone();
         let session_host_muted = prefs.host_mute_on_connect;
         let session_host_restore_audio = prefs.host_restore_audio_on_exit;
@@ -552,11 +553,15 @@ impl App {
             session_privacy_mode,
             session_privacy_preset,
             session_privacy_draft_preset,
+            session_privacy_supported: true,
+            initial_session_prefs_applied: false,
+            privacy_image_op_seq: 0,
+            unlock_privacy_default_init: false,
             session_host_muted,
             session_host_restore_audio,
             session_clipboard_enabled: true,
             ctrl_center_tab: 1,
-            session_syncing_security_ui: false,
+            session_security_ui_suppress: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_shortcut_checks: Vec::new(),
             remote_cursor: None,
             pending_reconnect_tick: None,
@@ -1001,6 +1006,7 @@ impl App {
         self.click("CtrlCenterBackdropCloseBtn", Action::SessionPopoversDismiss)?;
         self.click("CtrlCenterQuickFullscreenBtn", Action::SessionFullscreen)?;
         self.click("CtrlCenterQuickDisconnectBtn", Action::SessionDisconnect)?;
+        self.click("AppPickerShieldBtn", Action::AppPickerShieldToggle)?;
         self.click("AppPickerRefreshBtn", Action::AppPickerRefresh)?;
         self.click("AppPickerModalClose", Action::AppPickerClose)?;
         self.click("AppPickerCloseBtn", Action::AppPickerClose)?;
@@ -1046,24 +1052,36 @@ impl App {
         self.click("SecBackdropCloseBtn", Action::SessionPopoversDismiss)?;
         self.click("NetBackdropCloseBtn", Action::SessionPopoversDismiss)?;
         self.click("SecPrivacyCustomizeBtn", Action::SessionPrivacyOpenModal)?;
-        self.switch_toggled(
+        self.switch_toggled_suppressed(
             "SecHostMuteToggle",
             Action::SessionSecHostMuteToggled(false),
+            Arc::clone(&self.session_security_ui_suppress),
         )?;
-        self.switch_toggled(
+        self.switch_toggled_suppressed(
             "SecAutoLockToggle",
             Action::SessionSecAutoLockToggled(false),
+            Arc::clone(&self.session_security_ui_suppress),
         )?;
-        self.combo_changed_opt("SecPrivacyCombo", Action::SessionSecPrivacyComboChanged)?;
-        // 隐私屏保配置弹窗
+        self.combo_changed_suppressed(
+            "SecPrivacyCombo",
+            Action::SessionSecPrivacyComboChanged,
+            Arc::clone(&self.session_security_ui_suppress),
+        )?;
+        // 隐私屏保配置弹窗与全屏预览层
         self.click("PrivacyModalClose", Action::SessionPrivacyCloseModal)?;
         self.click("PrivacyPickCustomBtn", Action::SessionPrivacyPickCustom)?;
         self.click(
-            "PrivacyUseCustomBtn",
-            Action::SessionPrivacySelectPreset("custom".to_string()),
+            "PrivacyCustomCardBtn",
+            Action::SessionPrivacyCustomCardClick,
         )?;
+        self.click("PrivacyPreviewBtn", Action::SessionPrivacyOpenPreview)?;
         self.click("PrivacyCancelBtn", Action::SessionPrivacyCloseModal)?;
         self.click("PrivacyConfirmBtn", Action::SessionPrivacyConfirm)?;
+        self.click(
+            "PrivacyPreviewBackdropBtn",
+            Action::SessionPrivacyClosePreview,
+        )?;
+        self.click("PrivacyPreviewCloseBtn", Action::SessionPrivacyClosePreview)?;
         // 系统快捷键例外弹窗
         self.click("ShortcutsModalClose", Action::SessionShortcutsCloseModal)?;
         self.click("ShortcutsResetBtn", Action::SessionShortcutsReset)?;
@@ -1420,20 +1438,6 @@ impl App {
                 Ok(())
             }),
         )?;
-        Ok(())
-    }
-
-    fn combo_changed_opt(&self, name: &str, action: Action) -> Result<()> {
-        if let Some(combo) = self.find_opt::<ComboBox>(name) {
-            let sender = self.sender();
-            let selector: windows::UI::Xaml::Controls::Primitives::Selector = combo.cast()?;
-            selector.SelectionChanged(
-                windows::UI::Xaml::Controls::SelectionChangedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(action.clone()));
-                    Ok(())
-                }),
-            )?;
-        }
         Ok(())
     }
 
@@ -2004,6 +2008,9 @@ impl App {
                 Event::LocalHostDisconnectFinished(seq, result) => {
                     self.on_local_host_disconnect_finished(seq, result)?;
                 }
+                Event::PrivacyImageProcessed { seq, result } => {
+                    self.on_privacy_image_processed(seq, result)?;
+                }
                 Event::HostStarted(result) => {
                     self.set_busy(false)?;
                     match result {
@@ -2467,6 +2474,7 @@ impl App {
         }
         let mut window_mode_ui_dirty = false;
         let mut window_mode_toasts: Vec<String> = Vec::new();
+        let mut should_try_apply_saved_privacy = false;
         for update in session_updates {
             self.apply_terminal_update(&update)?;
             if let Some(active) = self.session.as_ref() {
@@ -2509,6 +2517,11 @@ impl App {
                 self.host_screen_hint.reset();
                 self.quality.codec_choice = None;
                 self.session_codec_feedback_key.clear();
+                self.initial_session_prefs_applied = false;
+                self.session_privacy_mode = "off".to_string();
+                self.session_privacy_supported = true;
+                self.unlock_privacy_default_init = false;
+                self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
                 chrome_dirty = true;
                 if self
                     .find_opt::<windows::UI::Xaml::UIElement>("NetDetailPopoverOverlay")
@@ -2529,6 +2542,7 @@ impl App {
                     active.video = Some((*width, *height));
                 }
                 self.session_started_tick = self.tick;
+                should_try_apply_saved_privacy = true;
                 chrome_dirty = true;
                 self.sync_pointer_context();
                 // 视频尺寸定了、渲染器也起来了：把舞台的实际尺寸补发给渲染器
@@ -2646,6 +2660,7 @@ impl App {
                 }
                 // 流尺寸 / 帧率变了：自适应码率跟着重算
                 self.sync_auto_bitrate()?;
+                should_try_apply_saved_privacy = true;
             }
             // M3.3：鼠标模式回传 → 工具条选中态 + 舞台上的系统光标
             if let SessionUpdate::MouseModeState { mode } = &update {
@@ -2693,19 +2708,22 @@ impl App {
                     self.sync_stage_rect();
                 }
             }
-            // S2 防窥模式回传状态
+            // S2 防窥模式回传状态（权威远端回执：仅刷新会话运行态，不反向覆盖本地 AppPrefs）
             if let SessionUpdate::PrivacyState {
                 mode,
                 preset,
                 supported,
             } = &update
             {
-                self.session_privacy_mode = mode.clone();
-                if !preset.is_empty() {
-                    self.session_privacy_preset = preset.clone();
+                let norm_mode = sess::normalize_privacy_mode(mode);
+                self.session_privacy_mode = norm_mode.to_string();
+                if !preset.trim().is_empty() {
+                    self.session_privacy_preset =
+                        sess::normalize_privacy_preset(preset).to_string();
                 }
+                self.session_privacy_supported = *supported;
                 chrome_dirty = true;
-                if !*supported && mode == "off" {
+                if !*supported && norm_mode == "off" {
                     let _ = self.show_session_toast("被控端系统暂不支持物理防窥幕布");
                 }
             }
@@ -2806,6 +2824,7 @@ impl App {
                     remote_ip,
                     peer_cert_fingerprint,
                 };
+                should_try_apply_saved_privacy = true;
                 chrome_dirty = true;
             }
             if let SessionUpdate::CodecChoiceState(snap) = &update {
@@ -2851,6 +2870,13 @@ impl App {
                 self.desktop_unlock_in_flight = false;
                 self.quality.codec_choice = None;
                 self.session_codec_feedback_key.clear();
+                self.initial_session_prefs_applied = false;
+                self.session_privacy_mode = "off".to_string();
+                self.session_privacy_supported = true;
+                self.unlock_privacy_default_init = false;
+                self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
+                let _ = self.set_visible("PrivacyPreviewOverlay", false);
+                let _ = self.set_visible("PrivacyModalOverlay", false);
                 chrome_dirty = true;
             }
             // core 在 `Ended` 之前先给一条结构化的断开说明。被别的设备接管或被占用拒连的会话不自动重连
@@ -2886,6 +2912,13 @@ impl App {
                     login_window: *login_window,
                     username: username.clone(),
                 });
+                if self
+                    .find_opt::<UIElement>("SecurityPopoverOverlay")
+                    .and_then(|e| e.Visibility().ok())
+                    == Some(Visibility::Visible)
+                {
+                    let _ = self.sync_desktop_unlock_card();
+                }
             }
             // core v0.2.66：远端虚拟屏创建 / 切换失败 → 当次会话回退物理屏（不覆写按设备持久化偏好）
             if let SessionUpdate::VirtualDisplayError { message } = &update {
@@ -2979,6 +3012,10 @@ impl App {
             {
                 self.session_view = sess::view_state_of(&update, &self.session_view);
             }
+        }
+        // 在本拍所有 SessionUpdate 消费完毕并完成 session_view 迁移后，再判定是否自动补发已保存的防窥偏好
+        if should_try_apply_saved_privacy && session_running {
+            self.apply_saved_session_prefs_if_ready()?;
         }
         // 舞台上的系统光标：仅会话状态变化时才刷新顶栏与控制中心，避免高频光标推送打断菜单交互
         if cursor_dirty || self.session_view != view_before {
@@ -3967,17 +4004,21 @@ impl App {
             Action::SessionPrivacyModePicked(mode) => self.apply_privacy_mode_and_send(&mode, None),
             Action::SessionSecPrivacyComboChanged => self.on_sec_privacy_combo_changed(),
             Action::SessionPrivacyOpenModal => self.open_privacy_modal(),
-            Action::SessionPrivacyCloseModal => self.set_visible("PrivacyModalOverlay", false),
+            Action::SessionPrivacyCloseModal => {
+                let _ = self.set_visible("PrivacyPreviewOverlay", false);
+                self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
+                self.set_visible("PrivacyModalOverlay", false)
+            }
             Action::SessionPrivacySelectPreset(preset) => {
-                self.session_privacy_draft_preset = preset;
+                self.session_privacy_draft_preset =
+                    sess::normalize_privacy_preset(&preset).to_string();
                 self.render_privacy_modal()
             }
             Action::SessionPrivacyPickCustom => self.pick_privacy_custom_image(),
-            Action::SessionPrivacyConfirm => {
-                let preset = self.session_privacy_draft_preset.clone();
-                self.set_visible("PrivacyModalOverlay", false)?;
-                self.apply_privacy_mode_and_send("privacy", Some(preset))
-            }
+            Action::SessionPrivacyCustomCardClick => self.on_privacy_custom_card_click(),
+            Action::SessionPrivacyOpenPreview => self.open_privacy_preview(),
+            Action::SessionPrivacyClosePreview => self.close_privacy_preview(),
+            Action::SessionPrivacyConfirm => self.on_privacy_confirm(),
             Action::SessionSendSysShortcutsToggle => {
                 let next = !self.prefs.lock().unwrap().send_system_shortcuts;
                 if !next {
@@ -4048,6 +4089,11 @@ impl App {
                 Ok(())
             }
             Action::AppPickerClose => self.set_app_picker_open(false),
+            Action::AppPickerShieldToggle => {
+                let _ = self.set_app_picker_open(false);
+                self.toggle_session_popover("SecurityPopoverOverlay")?;
+                self.sync_desktop_unlock_card()
+            }
             Action::AppPickerSearch(query) => {
                 self.window_mode.set_search_query(query);
                 self.render_app_picker()

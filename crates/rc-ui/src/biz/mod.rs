@@ -13,6 +13,7 @@ pub mod proxy_cfg;
 pub mod reconnect;
 pub mod session;
 pub mod session_codec_choice;
+pub mod session_privacy;
 pub mod settings;
 pub mod terminal;
 #[cfg(debug_assertions)]

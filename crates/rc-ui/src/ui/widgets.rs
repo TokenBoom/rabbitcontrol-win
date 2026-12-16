@@ -742,6 +742,14 @@ pub(crate) fn solid_brush(hex: &str) -> Result<Brush> {
     brush.cast()
 }
 
+/// 构造 135° 线性渐变画刷（左上 `start_hex` → 右下 `end_hex`，对齐 macOS `--privacy-preset-*`）。
+pub(crate) fn linear_gradient_brush(start_hex: &str, end_hex: &str) -> Result<Brush> {
+    let xaml = format!(
+        r##"<LinearGradientBrush xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" StartPoint="0,0" EndPoint="1,1"><GradientStop Color="{start_hex}" Offset="0.0"/><GradientStop Color="{end_hex}" Offset="1.0"/></LinearGradientBrush>"##
+    );
+    XamlReader::Load(HSTRING::from(xaml))?.cast()
+}
+
 fn paint_background(root: &FrameworkElement, name: &str, hex: &str) -> Result<()> {
     named::<windows::UI::Xaml::Controls::Border>(root, name)?.SetBackground(&solid_brush(hex)?)
 }
@@ -853,14 +861,16 @@ pub const SESSION_PRIVACY_PRESET_XAML: &str = r##"<Button
   </Grid>
 </Button>"##;
 
-/// 构建隐私屏保弹窗内置预设按钮。
+/// 构建隐私屏保弹窗内置预设按钮（支持 135° 线性渐变色块，对齐 macOS 6 组预设）。
 pub fn session_privacy_preset(
     title: &str,
-    color_hex: &str,
+    start_hex: &str,
+    end_hex: &str,
     selected: bool,
 ) -> Result<(FrameworkElement, ButtonBase)> {
     let root: FrameworkElement = XamlReader::Load(SESSION_PRIVACY_PRESET_XAML)?.cast()?;
-    paint_background(&root, "PresetArt", color_hex)?;
+    let brush = linear_gradient_brush(start_hex, end_hex)?;
+    named::<windows::UI::Xaml::Controls::Border>(&root, "PresetArt")?.SetBackground(&brush)?;
     named::<TextBlock>(&root, "PresetTitle")?.SetText(HSTRING::from(title))?;
     show(&root, "PresetCheck", selected)?;
     let btn: windows::UI::Xaml::Controls::Control = root.clone().cast()?;

@@ -138,9 +138,19 @@ impl App {
             self.swallow_escape_keyup = false;
         }
 
-        // 常规会话窗口下：全部 7 个会话模态弹窗或气泡开启时，Esc 本地消费关闭并清理附属状态
+        // 常规会话窗口下：若全屏隐私预览浮层开启，Esc 仅分层关闭预览，保留下层隐私配置弹窗；
+        // 其余模态弹窗或气泡开启时，Esc 本地消费关闭并清理附属状态
         if !in_immersive && event.pressed && !event.was_key_down && event.key == VirtualKey::Escape
         {
+            if self
+                .find_opt::<UIElement>("PrivacyPreviewOverlay")
+                .and_then(|e| e.Visibility().ok())
+                == Some(windows::UI::Xaml::Visibility::Visible)
+            {
+                let _ = self.set_visible("PrivacyPreviewOverlay", false);
+                self.swallow_escape_keyup = true;
+                return Ok(());
+            }
             let mut consumed = false;
             for name in crate::app::held_input::SESSION_OVERLAY_NAMES {
                 if self
@@ -153,6 +163,8 @@ impl App {
                         self.window_mode.set_picker_open(false);
                     } else if name == "PromptOverlay" {
                         self.prompt_pending = 0;
+                    } else if name == "PrivacyModalOverlay" {
+                        self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
                     }
                     consumed = true;
                 }
@@ -1365,16 +1377,14 @@ impl App {
         self.session_clipboard_enabled = true;
         {
             let p = self.prefs.lock().unwrap();
-            self.session_privacy_mode = if p.privacy_mode.is_empty() {
-                "off".to_string()
-            } else {
-                p.privacy_mode.clone()
-            };
-            self.session_privacy_preset = if p.privacy_preset.is_empty() {
-                "default_dark".to_string()
-            } else {
-                p.privacy_preset.clone()
-            };
+            // 会话生效防窥态以被控端确认为准：连接前绝不预填持久化偏好，避免出现未生效的伪态（对齐 macOS）。
+            self.session_privacy_mode = "off".to_string();
+            self.session_privacy_preset =
+                sess::normalize_privacy_preset(&p.privacy_preset).to_string();
+            self.session_privacy_supported = true;
+            self.initial_session_prefs_applied = false;
+            self.unlock_privacy_default_init = false;
+            self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
             self.session_host_muted = p.host_mute_on_connect;
             self.session_host_restore_audio = p.host_restore_audio_on_exit;
         }
@@ -1622,6 +1632,11 @@ impl App {
         self.host_screen_hint.reset();
         self.session_seen_connected = false;
         self.session_toast_until = None;
+        self.session_privacy_mode = "off".to_string();
+        self.session_privacy_supported = true;
+        self.initial_session_prefs_applied = false;
+        self.unlock_privacy_default_init = false;
+        self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
         self.render_p2_session_bar()?;
         if self.page == super::super::Page::DeviceDetail {
             self.render_p1()?;
@@ -1631,7 +1646,10 @@ impl App {
 
     /// S2 安全气泡内防窥模式下拉变更回调。
     pub(crate) fn on_sec_privacy_combo_changed(&mut self) -> Result<()> {
-        if self.session_syncing_security_ui {
+        if self
+            .session_security_ui_suppress
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Ok(());
         }
         let Some(idx) = self.combo_index("SecPrivacyCombo") else {
@@ -1652,7 +1670,7 @@ impl App {
     ///
     /// 只在控**支持远程密码解锁**的被控端（当前仅 macOS）且非观看模式、非登录前界面时显示；
     /// Windows 被控端保持 fail-closed，不出现这张卡片。
-    pub(crate) fn sync_desktop_unlock_card(&self) -> Result<()> {
+    pub(crate) fn sync_desktop_unlock_card(&mut self) -> Result<()> {
         let caps = self.host_unlock_caps.clone();
         let watch_only = self.session.as_ref().is_some_and(|s| s.watch_only);
         let show = !watch_only
@@ -1669,6 +1687,27 @@ impl App {
                 if let Some(name) = caps.as_ref().and_then(|c| c.username.clone()) {
                     box_.SetText(HSTRING::from(&name))?;
                 }
+            }
+        }
+        // 解锁后联动开启防窥：每轮会话首次展示按持久化偏好初始化默认勾选，并同步文案
+        let saved_privacy_mode = self.prefs.lock().unwrap().privacy_mode.clone();
+        let norm_saved_mode = sess::normalize_privacy_mode(&saved_privacy_mode);
+        if !self.unlock_privacy_default_init {
+            let default_checked = norm_saved_mode != "off";
+            let _ = self.set_checked_named("SecUnlockPrivacyCheck", default_checked);
+            self.unlock_privacy_default_init = true;
+        }
+        if let Some(check) =
+            self.find_opt::<windows::UI::Xaml::Controls::ContentControl>("SecUnlockPrivacyCheck")
+        {
+            let label = if norm_saved_mode == "black" {
+                "解锁后立即开启黑屏防窥"
+            } else {
+                "解锁后立即开启隐私屏保"
+            };
+            if let Ok(text) = windows::Foundation::PropertyValue::CreateString(HSTRING::from(label))
+            {
+                let _ = check.SetContent(&text);
             }
         }
         if let Some(control) = self.find_opt::<Control>("SecUnlockSubmit") {
@@ -1714,6 +1753,35 @@ impl App {
             .and_then(|box_| box_.Text().ok())
             .map(|text| text.to_string())
             .filter(|text| !text.trim().is_empty());
+        let enable_privacy_after = self
+            .find_opt::<ToggleButton>("SecUnlockPrivacyCheck")
+            .and_then(|cb| cb.IsChecked().ok())
+            .and_then(|v| v.Value().ok())
+            .unwrap_or(false);
+        let privacy_cfg = if enable_privacy_after {
+            let (saved_mode, saved_preset, custom_file) = {
+                let p = self.prefs.lock().unwrap();
+                (
+                    p.privacy_mode.clone(),
+                    p.privacy_preset.clone(),
+                    p.privacy_custom_image.clone(),
+                )
+            };
+            let custom_bytes = custom_file.as_deref().and_then(|file| {
+                rc_client_core::app_prefs::load_privacy_custom_image(
+                    &rc_client_core::app_prefs::default_privacy_dir(),
+                    file,
+                )
+            });
+            sess::build_privacy_after_unlock_config(
+                true,
+                &saved_mode,
+                &saved_preset,
+                custom_bytes.as_deref(),
+            )
+        } else {
+            None
+        };
         // 密码不落地：提交前就清掉输入框（core 侧封装进 RedactedSecret 后也会立即擦除原串）
         if let Some(box_) = self.find_opt::<PasswordBox>("SecUnlockPassword") {
             let _ = box_.SetPassword(HSTRING::new());
@@ -1727,7 +1795,7 @@ impl App {
             };
             active
                 .handle
-                .submit_desktop_unlock(password, username, None)
+                .submit_desktop_unlock(password, username, privacy_cfg)
         };
         match submitted {
             Ok(()) => {
@@ -1802,6 +1870,9 @@ impl App {
         let next = !current;
         if next {
             self.release_pressed_input();
+            let _ = self.set_visible("PrivacyPreviewOverlay", false);
+            let _ = self.set_visible("PrivacyModalOverlay", false);
+            self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
         }
         if let Some(active) = self.session.as_mut() {
             active.watch_only = next;

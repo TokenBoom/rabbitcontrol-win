@@ -38,8 +38,9 @@ pub(crate) const MOD_BIT_RSHIFT: u8 = rc_input::batch::modifier_bits::RIGHT_SHIF
 pub(crate) const MOD_BIT_RALT: u8 = rc_input::batch::modifier_bits::RIGHT_ALT;
 pub(crate) const MOD_BIT_RGUI: u8 = rc_input::batch::modifier_bits::RIGHT_GUI;
 
-/// 会话窗口全部 7 个会接管本地键盘焦点的浮层/模态框名称。
-pub(crate) const SESSION_OVERLAY_NAMES: [&str; 7] = [
+/// 会话窗口全部 8 个会接管本地键盘焦点的浮层/模态框名称。
+pub(crate) const SESSION_OVERLAY_NAMES: [&str; 8] = [
+    "PrivacyPreviewOverlay",
     "ShortcutsModalOverlay",
     "PrivacyModalOverlay",
     "SecurityPopoverOverlay",

@@ -280,6 +280,12 @@ pub(crate) enum Action {
     SessionPrivacySelectPreset(String),
     /// 选择本地自定义隐私屏保图片。
     SessionPrivacyPickCustom,
+    /// 点击自定义隐私屏保卡片（有图时切换选中 `custom`，无图时触发选图）。
+    SessionPrivacyCustomCardClick,
+    /// 打开隐私屏保效果全屏预览浮层。
+    SessionPrivacyOpenPreview,
+    /// 关闭隐私屏保效果全屏预览浮层。
+    SessionPrivacyClosePreview,
     /// 确认保存并启用隐私屏保。
     SessionPrivacyConfirm,
     /// 会话 S3：切换发送系统快捷键到被控端。
@@ -310,6 +316,8 @@ pub(crate) enum Action {
     SessionUpgradeToDesktop,
     /// 会话顶栏：打开单应用无缝窗口选择器并刷新远端应用列表。
     SessionWindowModeOpen,
+    /// 单应用选择器：点击顶栏安全盾按钮打开统一安全状态气泡。
+    AppPickerShieldToggle,
     /// 单应用选择器：刷新应用列表。
     AppPickerRefresh,
     /// 单应用选择器：关闭弹窗。
@@ -427,6 +435,11 @@ pub(crate) enum Event {
     UpdateProgress(rc_client_core::updater::UpdateProgress),
     /// 本机自更新执行完毕结果（拉起安装程序或打开便携包目录）。
     UpdateInstallFinished(std::result::Result<crate::biz::update_check::InstallOutcome, String>),
+    /// 后台线程完成隐私屏保自定义图片压缩与校验后的异步回调（携带单调序号淘汰过期操作）。
+    PrivacyImageProcessed {
+        seq: u64,
+        result: std::result::Result<Vec<u8>, String>,
+    },
     /// 远程更新即将重启前通知 UI 线程向控制端发送 `ByeReason::SessionSwitching`。
     PrepareRemoteUpdateRestart,
     /// 修改密码的结果（后台线程；纳管态附带最新 `auth_epoch`）。

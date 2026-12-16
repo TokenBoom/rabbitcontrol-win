@@ -16,14 +16,16 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR, VARIANT};
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat32bppPBGRA,
     IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
-use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
+use windows::Win32::System::Com::StructuredStorage::{
+    CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2, PROPBAG2,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     STATFLAG_NONAME, STATSTG,
@@ -111,6 +113,7 @@ fn source_to_scaled_jpeg(
     frame: &IWICBitmapFrameDecode,
     max_w: u32,
     max_h: u32,
+    quality: Option<f32>,
 ) -> Option<Vec<u8>> {
     let (mut src_w, mut src_h) = (0u32, 0u32);
     // SAFETY: 输出指针指向有效局部变量。
@@ -142,9 +145,30 @@ fn source_to_scaled_jpeg(
     .ok()?;
 
     let mut frame_encode = None;
-    unsafe { encoder.CreateNewFrame(&mut frame_encode, std::ptr::null_mut()) }.ok()?;
+    let mut prop_bag: Option<IPropertyBag2> = None;
+    let prop_bag_ptr = if quality.is_some() {
+        &mut prop_bag as *mut Option<IPropertyBag2>
+    } else {
+        std::ptr::null_mut()
+    };
+    unsafe { encoder.CreateNewFrame(&mut frame_encode, prop_bag_ptr) }.ok()?;
     let frame_encode = frame_encode?;
-    unsafe { frame_encode.Initialize(None) }.ok()?;
+    if let (Some(q), Some(bag)) = (quality, prop_bag.as_ref()) {
+        let mut name: Vec<u16> = "ImageQuality"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let prop = PROPBAG2 {
+            pstrName: windows::core::PWSTR(name.as_mut_ptr()),
+            ..Default::default()
+        };
+        let value = VARIANT::from(q.clamp(0.1, 1.0));
+        // SAFETY: `prop` 指向有效 UTF-16 属性名，`value` 为 VT_R4 浮点质量，调用返回后即可安全释放。
+        let _ = unsafe { bag.Write(1, &prop, &value) };
+        unsafe { frame_encode.Initialize(bag) }.ok()?;
+    } else {
+        unsafe { frame_encode.Initialize(None) }.ok()?;
+    }
     unsafe { frame_encode.SetSize(dst_w, dst_h) }.ok()?;
     let scaled_source: IWICBitmapSource = scaler.cast().ok()?;
     unsafe { frame_encode.WriteSource(&scaled_source, std::ptr::null()) }.ok()?;
@@ -183,7 +207,7 @@ pub fn scale_file_to_jpeg(path: &Path, max_w: u32, max_h: u32) -> Option<Vec<u8>
     // SAFETY: `wide` 为 NUL 结尾 UTF-16 文件路径，只读解码。
     let decoder = unsafe {
         factory.CreateDecoderFromFilename(
-            windows::core::PCWSTR(wide.as_ptr()),
+            PCWSTR(wide.as_ptr()),
             None,
             windows::Win32::Foundation::GENERIC_READ,
             WICDecodeMetadataCacheOnLoad,
@@ -191,7 +215,57 @@ pub fn scale_file_to_jpeg(path: &Path, max_w: u32, max_h: u32) -> Option<Vec<u8>
     }
     .ok()?;
     let frame = unsafe { decoder.GetFrame(0) }.ok()?;
-    source_to_scaled_jpeg(&factory, &frame, max_w, max_h)
+    source_to_scaled_jpeg(&factory, &frame, max_w, max_h, None)
+}
+
+/// 将本地图像文件等比缩放并按质量/尺寸梯度压缩为严格不超过 `max_bytes` 字节的 JPEG。
+///
+/// 对齐 macOS `compressImageFileToDataUrl`（1280×720 起始，质量 `0.78 -> 0.28` 递减；若高熵图仍超限则再降
+/// 分辨率档位重试），确保 Base64 封装进 `DisplayControlMsg::SetPrivacyMode` 后永不超 256 KiB 控制帧上限。
+pub fn scale_file_to_bounded_jpeg(
+    path: &Path,
+    max_w: u32,
+    max_h: u32,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if max_w == 0 || max_h == 0 || max_bytes == 0 || !path.is_file() {
+        return None;
+    }
+    let _com = ComScope::enter()?;
+    let factory = wic_factory()?;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` 为 NUL 结尾 UTF-16 文件路径，只读解码。
+    let decoder = unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR(wide.as_ptr()),
+            None,
+            windows::Win32::Foundation::GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )
+    }
+    .ok()?;
+    let frame = unsafe { decoder.GetFrame(0) }.ok()?;
+
+    const QUALITIES: [f32; 6] = [0.78, 0.68, 0.58, 0.48, 0.38, 0.28];
+    let dim_tiers = [
+        (max_w, max_h),
+        ((max_w * 3 / 4).max(320), (max_h * 3 / 4).max(180)),
+        ((max_w / 2).max(320), (max_h / 2).max(180)),
+    ];
+    for &(tw, th) in &dim_tiers {
+        for &q in &QUALITIES {
+            if let Some(jpeg) = source_to_scaled_jpeg(&factory, &frame, tw, th, Some(q)) {
+                if jpeg.len() <= max_bytes {
+                    return Some(jpeg);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// 将内存图像字节（JPEG/PNG/BMP 等）同步解码为预乘 `32bppPBGRA` 像素。

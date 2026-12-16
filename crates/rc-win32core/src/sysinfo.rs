@@ -122,6 +122,19 @@ pub fn local_date() -> (u32, u32, u32) {
     (year, month, day)
 }
 
+/// 读取 Windows 主版本与内部构建号（`(major, build)`，取自 `CurrentMajorVersionNumber` 与
+/// `CurrentBuildNumber`），供需要按 OS 构建号门控的模块（如 `WDA_EXCLUDEFROMCAPTURE`）复用。
+pub(crate) fn windows_build_number() -> Option<(u32, u32)> {
+    let major = registry_u32(
+        HKEY_LOCAL_MACHINE,
+        WINDOWS_NT_KEY,
+        "CurrentMajorVersionNumber",
+    )?;
+    let build_str = registry_string(HKEY_LOCAL_MACHINE, WINDOWS_NT_KEY, "CurrentBuildNumber")?;
+    let build = build_str.trim().parse::<u32>().ok()?;
+    Some((major, build))
+}
+
 /// 操作系统版本（见模块文档）。
 pub fn os_version() -> Option<String> {
     let key = WINDOWS_NT_KEY;

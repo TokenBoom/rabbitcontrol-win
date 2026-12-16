@@ -590,20 +590,30 @@ impl App {
         &mut self,
         apply: impl FnOnce(&mut AppPrefs) -> std::result::Result<(), String>,
     ) -> Result<()> {
+        if let Err(err) = self.save_prefs_patch_checked(apply) {
+            self.label("AssistError", &err)?;
+        }
+        Ok(())
+    }
+
+    /// 校验并原子落盘 `AppPrefs`，失败时自动回滚内存快照并返回错误文案（供会话窗等需回滚/弹会话内提示的场景调用）。
+    pub(crate) fn save_prefs_patch_checked(
+        &mut self,
+        apply: impl FnOnce(&mut AppPrefs) -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
         let mut prefs = self.prefs.lock().unwrap();
+        let prev = prefs.clone();
         if let Err(err) = apply(&mut prefs) {
-            self.label("AssistError", &format!("保存设置失败：{err}"))?;
-            return Ok(());
+            return Err(format!("保存设置失败：{err}"));
         }
         let path = app_prefs::default_prefs_path();
         let snapshot = prefs.clone();
-        let write_res = app_prefs::save_to_path(&path, &prefs);
-        drop(prefs);
-        if let Err(err) = write_res {
-            self.label("AssistError", &format!("写入设置失败：{err}"))?;
-        } else {
-            notify_agent_and_daemon_prefs(snapshot);
+        if let Err(err) = app_prefs::save_to_path(&path, &prefs) {
+            *prefs = prev;
+            return Err(format!("写入设置失败：{err}"));
         }
+        drop(prefs);
+        notify_agent_and_daemon_prefs(snapshot);
         Ok(())
     }
 

@@ -14,6 +14,7 @@ pub mod login;
 pub mod proxy_sync;
 pub mod reconnect_events;
 pub mod session_chrome;
+pub mod session_privacy;
 pub mod session_view;
 pub mod settings_page;
 pub mod terminal_view;

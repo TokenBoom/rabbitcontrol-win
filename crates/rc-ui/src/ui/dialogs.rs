@@ -8,9 +8,18 @@ use windows::Win32::UI::Controls::Dialogs::{
 
 /// 单选文件对话框；取消返回 `None`。
 pub fn pick_file() -> Option<String> {
+    pick_file_with_filter("所有文件 (*.*)\0*.*\0\0")
+}
+
+/// 单选隐私屏保图片对话框（仅放行 PNG / JPEG / WebP）；取消返回 `None`。
+pub fn pick_image_file() -> Option<String> {
+    pick_file_with_filter("图片文件 (*.png;*.jpg;*.jpeg;*.webp)\0*.png;*.jpg;*.jpeg;*.webp\0\0")
+}
+
+fn pick_file_with_filter(filter_spec: &str) -> Option<String> {
     let mut buf = [0u16; 1024];
     // 过滤器为 NUL 分隔的双 NUL 结尾串，手工构造（HSTRING 不支持内嵌 NUL）
-    let mut filter: Vec<u16> = "所有文件 (*.*)\0*.*\0\0".encode_utf16().collect();
+    let mut filter: Vec<u16> = filter_spec.encode_utf16().collect();
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: windows::Win32::Foundation::HWND::default(),

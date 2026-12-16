@@ -6,10 +6,10 @@
 use super::{super::actions::*, super::App};
 use rc_client_core::app_prefs::{self, ConnectionMode, PeripheralsPrefsPatch, PrivacyPrefsPatch};
 use rc_client_core::codec_selector::CodecSelectionPref;
-use rc_client_core::display_ctrl::{base64_encode, DisplayControlMsg};
+use rc_client_core::display_ctrl::DisplayControlMsg;
 use windows::core::{Interface, Result};
 use windows::UI::Xaml::Controls::Primitives::{ButtonBase, ToggleButton};
-use windows::UI::Xaml::Controls::{Control, Image, StackPanel};
+use windows::UI::Xaml::Controls::{Control, StackPanel};
 use windows::UI::Xaml::RoutedEventHandler;
 
 use crate::app::{as_ui_element, panel_children};
@@ -17,9 +17,6 @@ use crate::biz::session::{self as sess, NetworkSignalLevel, SessionView};
 use crate::ui::widgets;
 
 const SESSION_TOOLBAR_HEIGHT: f64 = 40.0;
-const PRIVACY_PRESET_COLORS: [&str; 6] = [
-    "#1D3557", "#1F2937", "#1B4332", "#311B58", "#2B303A", "#0B0D11",
-];
 
 impl App {
     /// 统一接管 `sync_quality_menu` 入口：刷新顶部控制中心按钮、双栏浮层与顶栏状态。
@@ -851,26 +848,68 @@ impl App {
         self.label("PopNetCapture", &model.capture_text)
     }
 
-    /// 刷新 S2 安全状态浮层及盾徽警告圆点（仅当防窥=关 且 自动锁屏=关 提示「需关注」）。
+    /// 刷新 S2 安全状态浮层及盾徽指示圆点（顶栏 `SessionShieldBtn` 与窗口选择器 `AppPickerShieldBtn` 共用同一口径）。
     pub(crate) fn sync_security_popover_ui(&mut self) -> Result<()> {
-        self.session_syncing_security_ui = true;
-        let privacy_idx = match self.session_privacy_mode.as_str() {
+        struct SuppressGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for SuppressGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.session_security_ui_suppress
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _suppress_guard = SuppressGuard(&self.session_security_ui_suppress);
+        let mode = sess::normalize_privacy_mode(&self.session_privacy_mode);
+        let privacy_idx = match mode {
             "privacy" => 0,
             "black" => 1,
             _ => 2,
         };
         let _ = self.set_combo_index("SecPrivacyCombo", privacy_idx);
-        let desc = match self.session_privacy_mode.as_str() {
-            "privacy" => "被控端屏幕已防护，遮挡屏幕内容",
-            "black" => "被控端已黑屏，防止周围窥视",
-            _ => "被控端屏幕内容当前可见",
+        let desc = if !self.session_privacy_supported && mode == "off" {
+            "被控端系统暂不支持物理防窥幕布"
+        } else {
+            match mode {
+                "privacy" => "被控端屏幕已防护，遮挡屏幕内容",
+                "black" => "被控端已黑屏，防止周围窥视",
+                _ => "被控端屏幕内容当前可见",
+            }
         };
         let _ = self.label("SecPrivacyDesc", desc);
 
-        let lock_on_exit = self.prefs.lock().unwrap().lock_on_exit;
-        let show_warn = self.session_privacy_mode == "off" && !lock_on_exit;
-        let _ = self.set_visible("SecurityWarningPill", show_warn);
-        let _ = self.set_visible("SessionShieldWarnDot", show_warn);
+        let (lock_on_exit, saved_privacy_mode) = {
+            let p = self.prefs.lock().unwrap();
+            (p.lock_on_exit, p.privacy_mode.clone())
+        };
+        let shield = sess::privacy_shield_indicator(mode, lock_on_exit);
+        let _ = self.set_visible("SecurityWarningPill", shield.show_warning_pill);
+        for dot_name in ["SessionShieldWarnDot", "AppPickerShieldDot"] {
+            let _ = self.set_visible(dot_name, shield.dot_visible);
+            if shield.dot_visible {
+                if let (Some(shape), Ok(brush)) = (
+                    self.find_opt::<windows::UI::Xaml::Shapes::Shape>(dot_name),
+                    widgets::solid_brush(shield.dot_color_hex),
+                ) {
+                    let _ = shape.SetFill(&brush);
+                }
+            }
+        }
+        let _ = self.tooltip("SessionShieldBtn", shield.tooltip);
+        let _ = self.tooltip("AppPickerShieldBtn", shield.tooltip);
+        if let Some(check) =
+            self.find_opt::<windows::UI::Xaml::Controls::ContentControl>("SecUnlockPrivacyCheck")
+        {
+            let label = if sess::normalize_privacy_mode(&saved_privacy_mode) == "black" {
+                "解锁后立即开启黑屏防窥"
+            } else {
+                "解锁后立即开启隐私屏保"
+            };
+            if let Ok(text) = windows::Foundation::PropertyValue::CreateString(
+                windows::core::HSTRING::from(label),
+            ) {
+                let _ = check.SetContent(&text);
+            }
+        }
         let _ = self.set_switch_on("SecHostMuteToggle", self.session_host_muted);
         let _ = self.label(
             "SecHostMuteValue",
@@ -927,7 +966,6 @@ impl App {
                 let _ = ctrl.SetIsEnabled(!watch_only);
             }
         }
-        self.session_syncing_security_ui = false;
         Ok(())
     }
 
@@ -1092,52 +1130,6 @@ impl App {
         self.show_session_toast("已发起硬件编解码能力重新检测…")
     }
 
-    pub(crate) fn apply_privacy_mode_and_send(
-        &mut self,
-        mode: &str,
-        preset_override: Option<String>,
-    ) -> Result<()> {
-        let preset = preset_override.unwrap_or_else(|| self.session_privacy_preset.clone());
-        let custom_b64 = if preset == "custom" {
-            let prefs = self.prefs.lock().unwrap();
-            prefs
-                .privacy_custom_image
-                .as_deref()
-                .and_then(|file| {
-                    app_prefs::load_privacy_custom_image(&app_prefs::default_privacy_dir(), file)
-                })
-                .map(|bytes| base64_encode(&bytes))
-        } else {
-            None
-        };
-        self.session_privacy_mode = mode.to_string();
-        self.session_privacy_preset = preset.clone();
-        self.save_prefs_patch(|prefs| {
-            prefs.apply_privacy_patch(PrivacyPrefsPatch {
-                privacy_mode: Some(mode.to_string()),
-                privacy_preset: Some(preset.clone()),
-                ..Default::default()
-            })
-        })?;
-        if let Some(active) = self.session.as_ref() {
-            active
-                .handle
-                .send_display_ctrl(DisplayControlMsg::SetPrivacyMode {
-                    mode: mode.to_string(),
-                    preset,
-                    custom_image_base64: custom_b64,
-                });
-        }
-        self.sync_security_popover_ui()?;
-        self.sync_quality_menu()?;
-        let msg = match mode {
-            "privacy" => "已开启被控端隐私屏保",
-            "black" => "已开启被控端黑屏防窥",
-            _ => "已关闭被控端防窥模式",
-        };
-        self.show_session_toast(msg)
-    }
-
     pub(crate) fn apply_host_mute_and_send(
         &mut self,
         muted: bool,
@@ -1171,103 +1163,6 @@ impl App {
             })?;
         }
         Ok(())
-    }
-
-    pub(crate) fn open_privacy_modal(&mut self) -> Result<()> {
-        self.release_pressed_input();
-        self.dismiss_session_popovers()?;
-        self.session_privacy_draft_preset = self.session_privacy_preset.clone();
-        self.render_privacy_modal()?;
-        self.set_visible("PrivacyModalOverlay", true)
-    }
-
-    pub(crate) fn render_privacy_modal(&self) -> Result<()> {
-        let custom_data_url = {
-            let prefs = self.prefs.lock().unwrap();
-            prefs.privacy_custom_data_url(&app_prefs::default_privacy_dir())
-        };
-        self.set_visible("PrivacyUseCustomBtn", custom_data_url.is_some())?;
-        if let Some(url) = custom_data_url.as_deref() {
-            self.label("PrivacyCustomStatus", "已上传自定义图片")?;
-            if let Some(bytes) = sess::parse_data_url_image(url) {
-                if let Some(bmp) = crate::ui::brand::decode_image_bitmap(&bytes) {
-                    if let Ok(src) = bmp.cast::<windows::UI::Xaml::Media::ImageSource>() {
-                        if let Some(img) = self.find_opt::<Image>("PrivacyCustomPreviewImg") {
-                            let _ = img.SetSource(&src);
-                        }
-                        self.set_visible("PrivacyCustomPreviewBox", true)?;
-                    }
-                }
-            }
-        } else {
-            self.label(
-                "PrivacyCustomStatus",
-                "支持 JPG / PNG（自动压缩 ≤ 220 KiB）",
-            )?;
-            self.set_visible("PrivacyCustomPreviewBox", false)?;
-        }
-
-        let Some(panel) = self.find_opt::<StackPanel>("PrivacyPresetsPanel") else {
-            return Ok(());
-        };
-        let children = panel_children(&panel)?;
-        children.Clear()?;
-        for chunk in sess::PRIVACY_PRESETS
-            .iter()
-            .enumerate()
-            .collect::<Vec<_>>()
-            .chunks(3)
-        {
-            let row = StackPanel::new()?;
-            row.SetOrientation(windows::UI::Xaml::Controls::Orientation::Horizontal)?;
-            row.SetSpacing(8.0)?;
-            let row_children = panel_children(&row)?;
-            for &(idx, (id, title)) in chunk {
-                let selected = self.session_privacy_draft_preset == *id;
-                let (tile, btn) = widgets::session_privacy_preset(
-                    title,
-                    PRIVACY_PRESET_COLORS[idx % PRIVACY_PRESET_COLORS.len()],
-                    selected,
-                )?;
-                let sender = self.sender();
-                let preset_id = id.to_string();
-                btn.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::SessionPrivacySelectPreset(
-                        preset_id.clone(),
-                    )));
-                    Ok(())
-                }))?;
-                row_children.Append(&as_ui_element(&tile)?)?;
-            }
-            children.Append(&row.cast::<windows::UI::Xaml::UIElement>()?)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn pick_privacy_custom_image(&mut self) -> Result<()> {
-        let Some(path) = crate::ui::dialogs::pick_file() else {
-            return Ok(());
-        };
-        let Some(jpeg) =
-            rc_win32core::image::scale_file_to_jpeg(std::path::Path::new(&path), 1280, 720)
-        else {
-            return self.show_session_toast("所选文件无法解析为图片");
-        };
-        let filename =
-            match app_prefs::save_privacy_custom_image(&app_prefs::default_privacy_dir(), &jpeg) {
-                Ok(name) => name,
-                Err(err) => return self.show_session_toast(&format!("保存图片失败：{err}")),
-            };
-        {
-            let mut prefs = self.prefs.lock().unwrap();
-            prefs.privacy_custom_image = Some(filename);
-            if let Err(err) = app_prefs::save_to_path(&app_prefs::default_prefs_path(), &prefs) {
-                tracing::warn!("[privacy] 落盘自定义图片配置失败：{err}");
-            }
-        }
-        self.session_privacy_draft_preset = "custom".to_string();
-        self.render_privacy_modal()?;
-        self.show_session_toast("自定义屏保图片已保存")
     }
 
     pub(crate) fn open_shortcuts_modal(&mut self) -> Result<()> {
