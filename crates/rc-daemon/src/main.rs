@@ -27,6 +27,7 @@ mod service;
 mod supervisor;
 mod updater;
 mod vdd;
+mod vdd_setup;
 
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -65,6 +66,29 @@ fn main() {
             let purge = args.iter().skip(2).any(|arg| arg == "--purge");
             report(service::teardown(purge));
         }
+        Some("vdd-install") => {
+            let Some(path) = args.get(2) else {
+                eprintln!("用法：rc-daemon vdd-install <installer_path>");
+                std::process::exit(2);
+            };
+            report(vdd_setup::cli_vdd_install(path));
+        }
+        Some("vdd-uninstall") => match vdd_setup::cli_vdd_uninstall() {
+            Ok(outcome) => {
+                if let Some(detail) = outcome.detail {
+                    println!("{detail}");
+                } else {
+                    println!("完成");
+                }
+                if outcome.reboot_required {
+                    std::process::exit(3010);
+                }
+            }
+            Err(err) => {
+                eprintln!("失败：{err}");
+                std::process::exit(1);
+            }
+        },
         Some("ping") => match rc_appcore::daemon_ipc::call(r#"{"op":"ping"}"#, 3_000) {
             Ok(reply) => println!("pong：{reply}"),
             Err(err) => {

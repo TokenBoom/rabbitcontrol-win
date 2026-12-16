@@ -352,8 +352,18 @@ pub(crate) enum Action {
     UpdateMirrorSave,
     /// 设置页：重新检测本机虚拟显示器驱动（Parsec VDD）状态。
     VddRefreshStatus,
-    /// 设置页：打开 Parsec VDD 微软签名官方驱动下载页。
-    VddOpenInstallPage,
+    /// 设置页：弹出「安装官方虚拟显示器驱动」显式确认弹窗。
+    VddInstallAsk,
+    /// 设置页：弹出「卸载虚拟显示器驱动」显式确认弹窗。
+    VddUninstallAsk,
+    /// 虚拟显示器驱动确认弹窗：用户显式点击确认提交。
+    VddConfirmSubmit,
+    /// 虚拟显示器驱动确认弹窗：取消关闭。
+    VddConfirmCancel,
+    /// 设置页：取消在途的虚拟显示器驱动安装包下载。
+    VddCancelDownload,
+    /// 设置页：通过默认浏览器手动下载 Parsec VDD 官方驱动安装包（离线兜底）。
+    VddOpenManualDownload,
     /// 菜单/设置页：完全退出整套应用（含后台托管进程）。
     QuitApp,
     /// 占位按钮统一轻提示。
@@ -425,6 +435,10 @@ pub(crate) enum Event {
     AutoStartProbed(u64, crate::biz::autostart::AutoStartResult),
     /// 后台线程探测到的虚拟显示器驱动状态（携带单调代次防乱序覆写，零阻塞 UI 线程）。
     VddStatusProbed(u64, rc_vdd_win::types::VddStatusSnapshot),
+    /// 虚拟显示器驱动下载/安装/卸载实时阶段提示（`cancellable = false` 时立即收起取消按钮）。
+    VddOpProgress(u64, String, bool),
+    /// 虚拟显示器驱动安装或卸载执行完毕结果。
+    VddOpFinished(u64, VddOpKind, std::result::Result<VddOpOutcome, String>),
     AutoStartFinished(std::result::Result<crate::biz::autostart::AutoStartResult, (String, bool)>),
     /// 代理模式后台 500ms 同步线程投递的精简快照或离线事件。
     AgentSync(crate::biz::agent_proxy::AgentSyncUpdate),
@@ -467,6 +481,20 @@ pub(crate) enum Event {
     NetworkChanged,
     /// 轻提示淡出完了，可以收起来（见 `motion.rs`）。
     ToastFaded,
+}
+
+/// 虚拟显示器驱动显式操作类型（安装或卸载）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VddOpKind {
+    Install,
+    Uninstall,
+}
+
+/// 虚拟显示器驱动安装/卸载结果摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VddOpOutcome {
+    pub(crate) reboot_required: bool,
+    pub(crate) detail: Option<String>,
 }
 
 /// 会话启动结果（Box 降低 Event 枚举整体尺寸）。
@@ -657,7 +685,11 @@ impl Action {
                 | Action::DefaultConnModeChanged
                 | Action::UpnpToggled(_)
                 | Action::UpdateMirrorSave
-                | Action::VddOpenInstallPage
+                | Action::VddInstallAsk
+                | Action::VddUninstallAsk
+                | Action::VddConfirmSubmit
+                | Action::VddCancelDownload
+                | Action::VddOpenManualDownload
                 | Action::UpdateDownload
                 | Action::UpdateCancel
                 | Action::QuitApp
@@ -832,6 +864,11 @@ mod switch_tests {
             Action::AutoStartToggled(true),
             Action::ProxyApply,
             Action::LockAutoStartToggled(true),
+            Action::VddInstallAsk,
+            Action::VddUninstallAsk,
+            Action::VddConfirmSubmit,
+            Action::VddCancelDownload,
+            Action::VddOpenManualDownload,
         ];
         for (index, action) in blocked.iter().enumerate() {
             assert!(

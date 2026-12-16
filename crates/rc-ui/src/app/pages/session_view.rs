@@ -1015,6 +1015,7 @@ impl App {
             self.runtime.stop();
         }
         self.cancel_in_flight_connect();
+        self.cancel_vdd_download_if_any();
         self.session_switch_reconnect = None;
         self.pending_reconnect_tick = None;
         self.release_pressed_input();

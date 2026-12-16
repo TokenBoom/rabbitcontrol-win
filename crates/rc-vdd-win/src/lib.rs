@@ -98,6 +98,7 @@ pub fn probe_status() -> VddStatusSnapshot {
                     backend: "parsec-vdd".to_string(),
                     driver_version: None,
                     via_daemon: true,
+                    driver_installed: false,
                     active_count: registry::count(),
                     detail: Some(format!("守护服务通信暂时异常：{err}")),
                 },
@@ -126,6 +127,7 @@ fn probe_local_snapshot() -> VddStatusSnapshot {
         backend: "parsec-vdd".to_string(),
         driver_version: res.version,
         via_daemon: false,
+        driver_installed: res.state != VddDriverState::NotInstalled,
         active_count: registry::count(),
         detail: res.detail,
     }
@@ -303,6 +305,27 @@ pub fn destroy_all_virtual_displays() {
     if !all.is_empty() {
         invalidate_status_cache();
     }
+}
+
+/// 强制清空本进程全部虚拟屏（含守护槽位）并无条件关闭可能残留的本地驱动句柄（供卸载驱动前清理）。
+pub fn force_release_local_driver() {
+    let _op_guard = op_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let all = registry::take_all();
+    let has_daemon_slots = all.iter().any(|r| r.via_daemon);
+    let local_slots: Vec<u32> = all
+        .iter()
+        .filter(|r| !r.via_daemon)
+        .map(|r| r.driver_slot)
+        .collect();
+    if has_daemon_slots {
+        if let Some(proxy) = DAEMON_PROXY.get() {
+            if let Some(Err(err)) = proxy.unplug_all_owned() {
+                tracing::warn!("[rc-vdd-win] 强制释放阶段经守护服务清空虚拟屏失败：{err}");
+            }
+        }
+    }
+    local_driver().remove_displays_and_reset(&local_slots);
+    invalidate_status_cache();
 }
 
 /// 查询当前本进程托管的全部虚拟显示器快照（纯内存微秒级只读，零 I/O）。

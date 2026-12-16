@@ -11,6 +11,11 @@
 //!
 //! 保存结果写在页内的状态行上（失败时开关拨回原位），不再写到别的页去。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::chrome::Modal;
 use super::{super::actions::*, super::App};
 use windows::core::Result;
 
@@ -24,7 +29,7 @@ use rc_client_core::codec_selector::CodecSelectionPref;
 use rc_client_core::proxy::ProxyMode;
 use windows::core::HSTRING;
 use windows::UI::Xaml::Controls::Primitives::ToggleButton;
-use windows::UI::Xaml::Controls::{PasswordBox, TextBox, ToggleSwitch};
+use windows::UI::Xaml::Controls::{ContentControl, PasswordBox, TextBox, ToggleSwitch};
 
 /// 「被控验证方式」下拉：临时验证码。
 const VERIFY_MODE_TEMP: i32 = 0;
@@ -87,6 +92,18 @@ fn wol_caption(on: bool, mac: Option<&str>) -> String {
     }
 }
 
+/// 虚拟显示器驱动下载/安装/卸载单飞状态机（防双击风暴、防卸载中途切后台服务、驱动取消与关窗守卫）。
+#[derive(Default)]
+pub(crate) enum VddOpState {
+    #[default]
+    Idle,
+    Downloading {
+        cancel: Arc<AtomicBool>,
+    },
+    Installing,
+    Uninstalling,
+}
+
 /// 格式化虚拟显示器驱动状态说明文案（纯函数，单测与 UI 共用）。
 pub(crate) fn format_vdd_status_caption(snap: &rc_vdd_win::types::VddStatusSnapshot) -> String {
     let channel = if snap.via_daemon {
@@ -113,7 +130,7 @@ pub(crate) fn format_vdd_status_caption(snap: &rc_vdd_win::types::VddStatusSnaps
             }
         }
         rc_vdd_win::types::VddDriverState::NotInstalled => {
-            "未检测到已签名虚拟显示器驱动（Parsec VDD）；安装微软 WHQL 签名官方驱动后即可启用扩展虚拟屏与 2× 窗口隔离".to_string()
+            "未安装虚拟显示器驱动（Parsec VDD，微软 WHQL 签名）。如需使用扩展虚拟屏与 2× 窗口隔离，可在此确认安装，随时支持一键卸载".to_string()
         }
         rc_vdd_win::types::VddDriverState::PermissionDenied => {
             let reason = snap.detail.as_deref().unwrap_or("拒绝访问");
@@ -130,9 +147,61 @@ pub(crate) fn format_vdd_status_caption(snap: &rc_vdd_win::types::VddStatusSnaps
 }
 
 impl App {
+    /// 当前是否正处于虚拟显示器驱动下载/安装/卸载在途态。
+    pub(crate) fn is_vdd_op_busy(&self) -> bool {
+        !matches!(self.vdd_op_state, VddOpState::Idle)
+    }
+
+    /// 当前是否正处于可取消的驱动下载阶段。
+    pub(crate) fn is_vdd_download_cancellable(&self) -> bool {
+        matches!(
+            self.vdd_op_state,
+            VddOpState::Downloading { ref cancel } if !cancel.load(Ordering::Acquire)
+        )
+    }
+
+    /// 进程退出收尾时主动置位取消标志，立即终止在途的 `curl.exe` 下载子进程。
+    pub(crate) fn cancel_vdd_download_if_any(&self) {
+        if let VddOpState::Downloading { ref cancel } = self.vdd_op_state {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    /// 统一同步设置页虚拟显示器驱动操作按钮的显隐与启用状态（单一真源）。
+    pub(crate) fn apply_vdd_buttons_from_state(&mut self) -> Result<()> {
+        match self.vdd_op_state {
+            VddOpState::Downloading { .. } => {
+                self.set_visible("VddInstallBtn", false)?;
+                self.set_visible("VddManualDownloadBtn", false)?;
+                self.set_visible("VddUninstallBtn", false)?;
+                self.set_visible("VddCancelBtn", true)?;
+            }
+            VddOpState::Installing | VddOpState::Uninstalling => {
+                self.set_visible("VddInstallBtn", false)?;
+                self.set_visible("VddManualDownloadBtn", false)?;
+                self.set_visible("VddUninstallBtn", false)?;
+                self.set_visible("VddCancelBtn", false)?;
+            }
+            VddOpState::Idle => {
+                let (show_install, show_uninstall) = match self.vdd_last_status.as_ref() {
+                    Some(snap) => (
+                        rc_vdd_win::needs_driver_install(snap),
+                        snap.driver_installed,
+                    ),
+                    None => (false, false),
+                };
+                self.set_visible("VddInstallBtn", show_install)?;
+                self.set_visible("VddManualDownloadBtn", show_install)?;
+                self.set_visible("VddUninstallBtn", show_uninstall)?;
+                self.set_visible("VddCancelBtn", false)?;
+            }
+        }
+        self.apply_client_lock_ui()
+    }
+
     /// 在后台线程探测虚拟显示器驱动状态，零阻塞 UI 线程、防并发风暴并按单调代次淘汰旧回调。
     pub(crate) fn trigger_vdd_status_probe(&self, force_refresh: bool) {
-        if self.vdd_probe_in_flight.get() {
+        if self.is_vdd_op_busy() || self.vdd_probe_in_flight.get() {
             return;
         }
         let next_gen = self.vdd_probe_gen.get().wrapping_add(1).max(1);
@@ -162,7 +231,7 @@ impl App {
     }
 
     pub(crate) fn on_vdd_status_probed(
-        &self,
+        &mut self,
         probe_gen: u64,
         snap: rc_vdd_win::types::VddStatusSnapshot,
     ) {
@@ -170,18 +239,209 @@ impl App {
             return;
         }
         self.vdd_probe_in_flight.set(false);
+        if self.is_vdd_op_busy() {
+            return;
+        }
         let caption = format_vdd_status_caption(&snap);
+        self.vdd_last_status = Some(snap);
         let _ = self.label("VddStatusCaption", &caption);
-        let show_install = rc_vdd_win::needs_driver_install(&snap);
-        let _ = self.set_visible("VddInstallBtn", show_install);
+        let _ = self.apply_vdd_buttons_from_state();
     }
 
-    pub(crate) fn on_vdd_open_install_page(&mut self) -> Result<()> {
+    /// 设置页「手动下载」：通过系统浏览器打开微软 WHQL 官方驱动安装包直链（离线/故障兜底）。
+    pub(crate) fn on_vdd_open_manual_download(&mut self) -> Result<()> {
         match rc_vdd_win::installer::open_official_driver_download_page() {
-            Ok(()) => self
-                .show_toast("已打开 Parsec VDD 官方驱动下载页，安装完成后点击「重新检测」即可启用"),
-            Err(err) => self.show_toast(&format!("打开官方驱动下载页失败：{err}")),
+            Ok(()) => self.show_toast(
+                "已打开 Parsec VDD 官方驱动下载链接，安装完成后点击「重新检测」即可启用",
+            ),
+            Err(err) => self.show_toast(&format!("打开官方驱动下载链接失败：{err}")),
         }
+    }
+
+    /// 设置页「安装虚拟屏驱动」：弹出显式确认模态框，绝不静默下载或安装。
+    pub(crate) fn on_vdd_install_ask(&mut self) -> Result<()> {
+        if self.is_vdd_op_busy() {
+            return self.show_toast("虚拟显示器驱动操作正在进行中，请稍候");
+        }
+        if self.busy || self.handoff_in_flight {
+            return self.show_toast("当前有其他系统操作正在执行，请稍候再试");
+        }
+        self.vdd_confirm_mode = Some(VddOpKind::Install);
+        self.label(
+            "VddConfirmDesc",
+            "将从 Parsec 官方服务器下载微软 WHQL 签名的虚拟显示器驱动（Parsec VDD v0.45，约 505 KB），经本地 SHA-256 哈希与数字签名双重校验后自动安装，用于启用被控端扩展虚拟屏与 2× 窗口隔离。\n\n· 仅在本机电脑安装，需要管理员权限（已开启后台服务时免 UAC 弹窗）\n· 不会默认静默安装，后续随时可在本页点击「卸载驱动」彻底移除",
+        )?;
+        if let Some(btn) = self.find_opt::<ContentControl>("VddConfirmSubmitBtn") {
+            btn.SetContent(&windows::Foundation::PropertyValue::CreateString(
+                HSTRING::from("确认下载并安装"),
+            )?)?;
+        }
+        self.open_modal(Modal::VddDriverConfirm, "确认安装虚拟显示器驱动")
+    }
+
+    /// 设置页「卸载驱动」：弹出显式确认模态框，说明窗口救援与影响范围。
+    pub(crate) fn on_vdd_uninstall_ask(&mut self) -> Result<()> {
+        if self.is_vdd_op_busy() {
+            return self.show_toast("虚拟显示器驱动操作正在进行中，请稍候");
+        }
+        if self.busy || self.handoff_in_flight {
+            return self.show_toast("当前有其他系统操作正在执行，请稍候再试");
+        }
+        self.vdd_confirm_mode = Some(VddOpKind::Uninstall);
+        self.label(
+            "VddConfirmDesc",
+            "确认卸载本机 Parsec Virtual Display Driver 虚拟显示器驱动吗？\n\n· 卸载前将自动把虚拟屏上的窗口安全移回主显示器并关闭所有虚拟屏\n· 若本机同时使用 Parsec 客户端，卸载可能影响其虚拟显示器功能\n· 卸载完成后可随时在本页重新确认安装",
+        )?;
+        if let Some(btn) = self.find_opt::<ContentControl>("VddConfirmSubmitBtn") {
+            btn.SetContent(&windows::Foundation::PropertyValue::CreateString(
+                HSTRING::from("确认卸载驱动"),
+            )?)?;
+        }
+        self.open_modal(Modal::VddDriverConfirm, "确认卸载虚拟显示器驱动")
+    }
+
+    /// 显式确认弹窗点击「确认」后真正启动后台单飞下载/安装或救援/卸载线程。
+    pub(crate) fn on_vdd_confirm_submit(&mut self) -> Result<()> {
+        let Some(kind) = self.vdd_confirm_mode.take() else {
+            return self.close_modal();
+        };
+        self.close_modal()?;
+        if self.is_vdd_op_busy() || self.busy || self.handoff_in_flight {
+            return self.show_toast("当前有其他系统操作正在执行，请稍候再试");
+        }
+
+        // 递增操作代次并淘汰任何在途旧状态探测，杜绝乱序回调覆盖进度文案
+        self.vdd_op_gen = self.vdd_op_gen.wrapping_add(1).max(1);
+        let op_gen = self.vdd_op_gen;
+        let next_probe = self.vdd_probe_gen.get().wrapping_add(1).max(1);
+        self.vdd_probe_gen.set(next_probe);
+        self.vdd_probe_in_flight.set(false);
+
+        match kind {
+            VddOpKind::Install => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.vdd_op_state = VddOpState::Downloading {
+                    cancel: Arc::clone(&cancel),
+                };
+                self.label(
+                    "VddStatusCaption",
+                    "正在从 Parsec 官方源下载虚拟显示器驱动（v0.45）…",
+                )?;
+                self.apply_vdd_buttons_from_state()?;
+                let events = self.sender();
+                if std::thread::Builder::new()
+                    .name("rc-ui-vdd-install".to_string())
+                    .spawn(move || {
+                        let outcome = run_vdd_install_worker(op_gen, &cancel, &events);
+                        events.send(Event::VddOpFinished(op_gen, VddOpKind::Install, outcome));
+                    })
+                    .is_err()
+                {
+                    self.vdd_op_state = VddOpState::Idle;
+                    self.apply_vdd_buttons_from_state()?;
+                    return self.show_toast("无法启动驱动安装后台线程");
+                }
+            }
+            VddOpKind::Uninstall => {
+                self.vdd_op_state = VddOpState::Uninstalling;
+                self.label(
+                    "VddStatusCaption",
+                    "正在将虚拟屏窗口安全移回主屏并卸载虚拟显示器驱动…",
+                )?;
+                self.apply_vdd_buttons_from_state()?;
+                let events = self.sender();
+                if std::thread::Builder::new()
+                    .name("rc-ui-vdd-uninstall".to_string())
+                    .spawn(move || {
+                        let outcome = run_vdd_uninstall_worker(op_gen, &events);
+                        events.send(Event::VddOpFinished(op_gen, VddOpKind::Uninstall, outcome));
+                    })
+                    .is_err()
+                {
+                    self.vdd_op_state = VddOpState::Idle;
+                    self.apply_vdd_buttons_from_state()?;
+                    return self.show_toast("无法启动驱动卸载后台线程");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 点击「取消下载」：原子置位取消标记并立即禁用按钮防重复点击。
+    pub(crate) fn on_vdd_cancel_download(&mut self) -> Result<()> {
+        if let VddOpState::Downloading { ref cancel } = self.vdd_op_state {
+            cancel.store(true, Ordering::Release);
+            let _ = self.label("VddStatusCaption", "正在取消驱动下载…");
+            let _ = self.apply_client_lock_ui();
+        }
+        Ok(())
+    }
+
+    /// 消费后台线程发回的驱动下载/安装/卸载阶段提示。
+    pub(crate) fn on_vdd_op_progress(
+        &mut self,
+        op_gen: u64,
+        text: String,
+        cancellable: bool,
+    ) -> Result<()> {
+        if op_gen != self.vdd_op_gen || !self.is_vdd_op_busy() {
+            return Ok(());
+        }
+        if !cancellable && matches!(self.vdd_op_state, VddOpState::Downloading { .. }) {
+            self.vdd_op_state = VddOpState::Installing;
+            self.apply_vdd_buttons_from_state()?;
+        }
+        self.label("VddStatusCaption", &text)
+    }
+
+    /// 驱动安装或卸载结束：回 Idle、恢复按钮与后台服务开关、弹明确提示并立即复测真实状态。
+    pub(crate) fn on_vdd_op_finished(
+        &mut self,
+        op_gen: u64,
+        kind: VddOpKind,
+        result: std::result::Result<VddOpOutcome, String>,
+    ) -> Result<()> {
+        if op_gen != self.vdd_op_gen {
+            return Ok(());
+        }
+        self.vdd_op_state = VddOpState::Idle;
+        if result.is_ok() {
+            // 操作成功后先清空旧快照，防止复测完成前的瞬间闪烁旧状态按钮（如安装完闪现「安装」）
+            self.vdd_last_status = None;
+        }
+        self.apply_vdd_buttons_from_state()?;
+        match (kind, result) {
+            (VddOpKind::Install, Ok(_)) => {
+                self.show_toast("虚拟显示器驱动（Parsec VDD）安装成功，已就绪")?;
+            }
+            (VddOpKind::Uninstall, Ok(outcome)) => {
+                let msg = if outcome.reboot_required {
+                    outcome
+                        .detail
+                        .as_deref()
+                        .unwrap_or("虚拟显示器驱动已卸载，重启电脑后完全生效")
+                } else {
+                    "虚拟显示器驱动已彻底卸载"
+                };
+                self.show_toast(msg)?;
+            }
+            (VddOpKind::Install, Err(err)) => {
+                if err.contains("已取消") {
+                    self.show_toast(&err)?;
+                } else {
+                    self.show_toast(&format!("安装虚拟显示器驱动失败：{err}"))?;
+                }
+            }
+            (VddOpKind::Uninstall, Err(err)) => {
+                if err.contains("已取消") {
+                    self.show_toast(&err)?;
+                } else {
+                    self.show_toast(&format!("卸载虚拟显示器驱动失败：{err}"))?;
+                }
+            }
+        }
+        self.trigger_vdd_status_probe(true);
+        Ok(())
     }
 
     pub(crate) fn apply_settings_tab(&self, index: u8) -> Result<()> {
@@ -961,6 +1221,141 @@ fn keep_awake_duration(mode: &str) -> Option<std::time::Duration> {
         "1h" => Some(std::time::Duration::from_secs(60 * 60)),
         _ => None,
     }
+}
+
+/// 后台安装工作线程：下载官方包 + SHA-256 & Authenticode 校验 + 优先走 `rc-daemon` 免 UAC（便携态 UAC 委托 `rc-daemon vdd-install`）。
+fn run_vdd_install_worker(
+    op_gen: u64,
+    cancel: &AtomicBool,
+    events: &Events,
+) -> std::result::Result<VddOpOutcome, String> {
+    if !rc_vdd_win::installer::is_trusted_vdd_download_url(
+        rc_vdd_win::installer::PARSEC_VDD_OFFICIAL_SETUP_URL,
+    ) {
+        return Err("官方驱动下载地址校验失败".to_string());
+    }
+    let mut progress_cb = |cur: u64, total: u64| {
+        let msg = if let Some(raw_pct) = cur.saturating_mul(100).checked_div(total) {
+            let pct = raw_pct.min(100);
+            format!(
+                "正在下载官方虚拟显示器驱动：{} / {}（{pct}%）",
+                rc_appcore::updater::format_bytes(cur),
+                rc_appcore::updater::format_bytes(total),
+            )
+        } else {
+            format!(
+                "正在下载官方虚拟显示器驱动：{}…",
+                rc_appcore::updater::format_bytes(cur)
+            )
+        };
+        events.send(Event::VddOpProgress(op_gen, msg, true));
+    };
+
+    let downloaded = rc_appcore::updater::download_verified_vdd_installer(
+        rc_vdd_win::installer::PARSEC_VDD_OFFICIAL_SETUP_URL,
+        rc_vdd_win::installer::PARSEC_VDD_045_SHA256,
+        rc_vdd_win::installer::MAX_VDD_INSTALLER_BYTES,
+        cancel,
+        &mut progress_cb,
+    )?;
+
+    struct CleanupFile(std::path::PathBuf);
+    impl Drop for CleanupFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = CleanupFile(downloaded.clone());
+
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消下载".to_string());
+    }
+
+    events.send(Event::VddOpProgress(
+        op_gen,
+        "校验通过（SHA-256 + 官方签名），正在安装虚拟显示器驱动…".to_string(),
+        false,
+    ));
+
+    let outcome = match rc_appcore::daemon_ipc::vdd_install_driver(&downloaded) {
+        Some(Ok(res)) => Ok(VddOpOutcome {
+            reboot_required: res.reboot_required,
+            detail: res.detail,
+        }),
+        Some(Err(err)) => Err(err),
+        None => {
+            events.send(Event::VddOpProgress(
+                op_gen,
+                "未运行后台服务，正在请求管理员权限安装虚拟显示器驱动…".to_string(),
+                false,
+            ));
+            match rc_vdd_win::installer::run_elevated_daemon_subcommand(
+                "vdd-install",
+                Some(&downloaded),
+                Duration::from_secs(65),
+            )? {
+                0 => Ok(VddOpOutcome {
+                    reboot_required: false,
+                    detail: None,
+                }),
+                code => Err(format!("驱动安装程序异常退出（退出码 {code}）")),
+            }
+        }
+    };
+    rc_vdd_win::invalidate_status_cache();
+    outcome
+}
+
+/// 后台卸载工作线程：跨进程救援窗口并关闭虚拟屏句柄 + 优先走 `rc-daemon` 免 UAC（便携态 UAC 委托 `rc-daemon vdd-uninstall`）。
+fn run_vdd_uninstall_worker(
+    op_gen: u64,
+    events: &Events,
+) -> std::result::Result<VddOpOutcome, String> {
+    // 1. 先通知后台被控代理无锁快路径把虚拟屏窗口救回主屏并释放代理侧驱动句柄；同时在本地进程兜底执行一次
+    let _ = rc_appcore::agent_ipc::call(
+        &rc_appcore::agent_ipc::Request::RescueAndCloseVirtualDisplays,
+        10_000,
+    );
+    let _ = rc_platform_win::rescue_all_windows_to_main();
+    rc_vdd_win::force_release_local_driver();
+
+    events.send(Event::VddOpProgress(
+        op_gen,
+        "正在移除 Parsec VDD 虚拟显示器驱动与设备节点…".to_string(),
+        false,
+    ));
+
+    let outcome = match rc_appcore::daemon_ipc::vdd_uninstall_driver() {
+        Some(Ok(res)) => Ok(VddOpOutcome {
+            reboot_required: res.reboot_required,
+            detail: res.detail,
+        }),
+        Some(Err(err)) => Err(err),
+        None => {
+            events.send(Event::VddOpProgress(
+                op_gen,
+                "未运行后台服务，正在请求管理员权限卸载虚拟显示器驱动…".to_string(),
+                false,
+            ));
+            match rc_vdd_win::installer::run_elevated_daemon_subcommand(
+                "vdd-uninstall",
+                None,
+                Duration::from_secs(65),
+            )? {
+                0 => Ok(VddOpOutcome {
+                    reboot_required: false,
+                    detail: None,
+                }),
+                3010 => Ok(VddOpOutcome {
+                    reboot_required: true,
+                    detail: Some("虚拟显示器驱动已卸载，重启电脑后完全生效".to_string()),
+                }),
+                code => Err(format!("驱动卸载程序异常退出（退出码 {code}）")),
+            }
+        }
+    };
+    rc_vdd_win::invalidate_status_cache();
+    outcome
 }
 
 /// 异步通知后台托管代理热重载偏好文件（无代理或超时时静默忽略）。

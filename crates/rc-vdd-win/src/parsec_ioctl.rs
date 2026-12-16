@@ -188,7 +188,8 @@ fn open_parsec_device() -> Result<OwnedHandle, (VddDriverState, String)> {
     let Some(path) = find_parsec_device_path() else {
         return Err((
             VddDriverState::NotInstalled,
-            "未检测到 Parsec Virtual Display Driver 设备接口，请先安装虚拟显示器驱动".to_string(),
+            "未检测到虚拟显示器驱动（Parsec VDD），请在被控端 Windows 的「设置 → 常规 → 虚拟显示器驱动」中确认安装后重试"
+                .to_string(),
         ));
     };
 

@@ -365,6 +365,7 @@ impl App {
             || self.handoff_in_flight
             || self.password_change_in_flight
             || self.cert_renew_in_flight
+            || self.is_vdd_op_busy()
             || self.auto_lock_on_start_unlocked_this_session;
         crate::ui::shell::set_hide_instead_of_close_ui(hide_instead);
     }

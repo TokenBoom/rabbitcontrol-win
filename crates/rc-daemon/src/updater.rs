@@ -16,8 +16,36 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::registry;
 
-/// 进程级远程更新安装互斥锁（防止 GUI 与后台代理并发触发重复安装）。
+/// 进程级系统安装/驱动变更互斥锁（远程更新与 VDD 驱动装卸共享互斥，防并发写 `UpdateStage` 与服务停机碰撞）。
 static INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// 跨模块共享的进程级系统安装互斥守卫（RAII 自动释放，支持 `disarm` 转交异步拉起线程）。
+pub struct SystemInstallGuard {
+    armed: bool,
+}
+
+impl SystemInstallGuard {
+    /// 尝试获取全局系统安装/驱动变更互斥锁（非阻塞单次 CAS，零死锁风险）。
+    pub fn try_acquire() -> Option<Self> {
+        INSTALL_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { armed: true })
+    }
+
+    /// 解除 RAII 自动释放（由已成功启动的后台拉起线程接管生命周期）。
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SystemInstallGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            INSTALL_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+}
 
 /// 延迟启动安装程序前的等待时间（毫秒）：留给 `HostUpdateWorker` 送出 `UpdateStatus(Restarting)`
 /// 及 `ByeReason::SessionSwitching`，再由安装程序停服覆盖。
@@ -123,22 +151,9 @@ pub fn handle_install_update(
     expected_sha256: &str,
     target_version: &str,
 ) -> Result<(), String> {
-    if INSTALL_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err("守护服务已有远程更新安装任务正在执行，请勿重复触发".to_string());
-    }
-
-    struct InFlightGuard(bool);
-    impl Drop for InFlightGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                INSTALL_IN_FLIGHT.store(false, Ordering::Release);
-            }
-        }
-    }
-    let mut in_flight_guard = InFlightGuard(true);
+    let Some(mut in_flight_guard) = SystemInstallGuard::try_acquire() else {
+        return Err("守护服务已有系统更新或驱动安装任务正在执行，请勿重复触发".to_string());
+    };
 
     let src_path = validate_install_request_inputs(package_path, expected_sha256, target_version)?;
     if rc_win32core::pe_version::is_reparse_point(&src_path)? {
@@ -210,7 +225,7 @@ pub fn handle_install_update(
 
     // 校验通过且拉起线程已就绪：解除清理与互斥回滚守卫，交由新安装程序停服接管。
     staged_guard.0 = None;
-    in_flight_guard.0 = false;
+    in_flight_guard.disarm();
     Ok(())
 }
 

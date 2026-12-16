@@ -60,6 +60,9 @@ impl App {
         if page == Page::Settings {
             self.settings_tab_current()?;
             self.sync_gpu_settings_ui()?;
+            if self.chrome.settings_tab.get().unwrap_or(0) == 0 {
+                self.trigger_vdd_status_probe(false);
+            }
         }
         // 切到哪个页面，哪个页面淡入
         let root = match page {

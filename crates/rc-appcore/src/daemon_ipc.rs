@@ -9,8 +9,8 @@ mod types;
 pub use types::{
     device_key_sha256_prefix, prelogin_mutex_name, prelogin_pipe_name, prelogin_revoked_event_name,
     BindingState, BindingStatus, ChangePasswordResult, DaemonAuthError, DaemonCertBundle,
-    DaemonManagedMarker, DaemonStatusInfo, DaemonVddSlot, DaemonVddStatus, EnrollBundle,
-    EnrollMode, PreloginControlRequest, PreloginControlResponse, PublicDeviceCert,
+    DaemonManagedMarker, DaemonStatusInfo, DaemonVddOpResult, DaemonVddSlot, DaemonVddStatus,
+    EnrollBundle, EnrollMode, PreloginControlRequest, PreloginControlResponse, PublicDeviceCert,
     SanitizedAuthSession, ServicePrefs,
 };
 
@@ -281,6 +281,8 @@ pub fn prepare_user_takeover() -> Result<(), DaemonAuthError> {
 const VDD_STATUS_TIMEOUT_MS: u32 = 1_500;
 /// 守护服务虚拟显示器插拔操作超时（毫秒；高于驱动 3s ADD + 0.8s UPDATE + 排队耗时，杜绝超时遗留幽灵槽位）。
 const VDD_OP_TIMEOUT_MS: u32 = 8_000;
+/// 守护服务虚拟显示器驱动安装/卸载超时（毫秒；严格大于服务端 55s 总 deadline）。
+const VDD_DRIVER_SETUP_TIMEOUT_MS: u32 = 70_000;
 
 /// 查询守护服务侧托管的虚拟显示器驱动状态；仅当守护服务未运行时返回 `None`。
 pub fn vdd_status() -> Option<Result<DaemonVddStatus, String>> {
@@ -321,6 +323,32 @@ pub fn vdd_unplug_slot(slot: u32) -> Option<Result<(), String>> {
 pub fn vdd_unplug_all_owned() -> Option<Result<(), String>> {
     match call_typed::<Value>(r#"{"op":"vdd-unplug-all-owned"}"#, VDD_OP_TIMEOUT_MS) {
         Ok(_) => Some(Ok(())),
+        Err(DaemonAuthError::NotRunning) => None,
+        Err(err) => Some(Err(err.to_string())),
+    }
+}
+
+/// 请求守护服务隔离拷贝、复核 SHA-256 与 Authenticode 签名并安装官方 Parsec VDD 驱动；守护服务未运行时返回 `None`。
+pub fn vdd_install_driver(installer_path: &Path) -> Option<Result<DaemonVddOpResult, String>> {
+    let frame = serde_json::json!({
+        "op": "vdd-install-driver",
+        "installer_path": installer_path.to_string_lossy(),
+    })
+    .to_string();
+    match call_typed::<DaemonVddOpResult>(&frame, VDD_DRIVER_SETUP_TIMEOUT_MS) {
+        Ok(res) => Some(Ok(res)),
+        Err(DaemonAuthError::NotRunning) => None,
+        Err(err) => Some(Err(err.to_string())),
+    }
+}
+
+/// 请求守护服务清空全部虚拟屏槽位并彻底卸载 Parsec VDD 驱动；守护服务未运行时返回 `None`。
+pub fn vdd_uninstall_driver() -> Option<Result<DaemonVddOpResult, String>> {
+    match call_typed::<DaemonVddOpResult>(
+        r#"{"op":"vdd-uninstall-driver"}"#,
+        VDD_DRIVER_SETUP_TIMEOUT_MS,
+    ) {
+        Ok(res) => Some(Ok(res)),
         Err(DaemonAuthError::NotRunning) => None,
         Err(err) => Some(Err(err.to_string())),
     }

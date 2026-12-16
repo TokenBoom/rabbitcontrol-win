@@ -38,6 +38,9 @@ pub const SYSTEM_ADMIN_ONLY_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 /// 允许访问桌面辅助器与 `send-sas`/12 项凭据业务 IPC 的最小同目录可执行文件白名单（严禁包含 `rc-cli.exe`）。
 pub const ALLOWED_CLIENT_EXES: [&str; 2] = ["rabbitcontrol-win.exe", "rc-host-agent.exe"];
 
+/// 仅允许本机主界面（`rabbitcontrol-win.exe`）触发的显式用户确认高危操作白名单（严格排除面对网络的 `rc-host-agent.exe`）。
+pub const ALLOWED_GUI_ONLY_EXES: [&str; 1] = ["rabbitcontrol-win.exe"];
+
 /// 允许以 `LocalSystem` 身份连入 `desktop-helper` 的唯一登录前代理白名单。
 pub const ALLOWED_PRELOGIN_HELPER_EXES: [&str; 1] = ["rc-host-agent.exe"];
 
@@ -100,6 +103,8 @@ pub struct CallerIdentity {
     pub at_least_medium: bool,
     /// 可执行文件是否命中同目录最小白名单（`rabbitcontrol-win.exe` / `rc-host-agent.exe`）。
     pub same_dir_allowed: bool,
+    /// 可执行文件是否为同目录主界面（严格仅限 `rabbitcontrol-win.exe`，排除 `rc-host-agent.exe`）。
+    pub same_dir_gui: bool,
     /// 可执行文件是否为同目录 `rc-daemon.exe`（仅用于 `setup`/`status`/`ping` 等运维控制自检）。
     pub same_dir_daemon: bool,
 }
@@ -261,6 +266,7 @@ fn process_identity(pid: u32) -> Option<CallerIdentity> {
     let elevated = is_system || token_u32(token.0, TokenElevation).is_some_and(|v| v != 0);
     let at_least_medium = caller_integrity_at_least_medium(token.0);
     let same_dir_allowed = verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_CLIENT_EXES);
+    let same_dir_gui = verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_GUI_ONLY_EXES);
     let same_dir_daemon =
         verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_DAEMON_SELF_EXES);
 
@@ -273,6 +279,7 @@ fn process_identity(pid: u32) -> Option<CallerIdentity> {
         is_admin,
         at_least_medium,
         same_dir_allowed,
+        same_dir_gui,
         same_dir_daemon,
     })
 }

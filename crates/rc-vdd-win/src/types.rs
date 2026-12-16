@@ -46,6 +46,9 @@ pub struct VddStatusSnapshot {
     /// 当前是否经由 `rc-daemon` Session 0 后台服务单点代理托管。
     #[serde(default)]
     pub via_daemon: bool,
+    /// 本机是否已检测到虚拟显示器驱动已安装（与 `Unavailable` 中的瞬态管道异常区分，供设置页决定是否展示卸载入口）。
+    #[serde(default)]
+    pub driver_installed: bool,
     /// 当前由本服务/本进程托管的活跃虚拟屏数量。
     #[serde(default)]
     pub active_count: usize,

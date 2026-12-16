@@ -367,6 +367,14 @@ pub struct App {
     vdd_probe_gen: std::cell::Cell<u64>,
     /// 后台虚拟显示器驱动状态探测在途标记（防连续点击「重新检测」或反复切页引发线程风暴）。
     vdd_probe_in_flight: std::cell::Cell<bool>,
+    /// 最近一次探测到的虚拟显示器驱动状态快照（驱动按钮显隐与卸载入口判定）。
+    vdd_last_status: Option<rc_vdd_win::types::VddStatusSnapshot>,
+    /// 虚拟显示器驱动下载/安装/卸载单飞状态机（13 项关窗守卫之一）。
+    vdd_op_state: pages::settings_page::VddOpState,
+    /// 虚拟显示器驱动安装/卸载操作单调代次（淘汰过期后台事件）。
+    vdd_op_gen: u64,
+    /// 当前确认弹窗待执行的驱动操作类型（安装或卸载；关弹窗或切弹窗必清空）。
+    vdd_confirm_mode: Option<actions::VddOpKind>,
     /// 当前登录用户是否处于守护服务单点纳管态（由后台线程更新，供 UI 线程零阻塞读取）。
     daemon_managed_cached: bool,
     /// 当前已知的最新守护认证代次（用于屏蔽改密瞬间旧连接的自踢线）。
@@ -671,6 +679,10 @@ impl App {
             autostart_probe_gen: 0,
             vdd_probe_gen: std::cell::Cell::new(0),
             vdd_probe_in_flight: std::cell::Cell::new(false),
+            vdd_last_status: None,
+            vdd_op_state: pages::settings_page::VddOpState::Idle,
+            vdd_op_gen: 0,
+            vdd_confirm_mode: None,
             daemon_managed_cached: startup_daemon_managed,
             known_auth_epoch: 0,
             handoff_in_flight: false,
@@ -975,8 +987,13 @@ impl App {
         }
         self.click("ChooseFileTransferDirBtn", Action::ChooseFileTransferDir)?;
         self.click("ResetFileTransferDirBtn", Action::ResetFileTransferDir)?;
-        self.click("VddInstallBtn", Action::VddOpenInstallPage)?;
+        self.click("VddInstallBtn", Action::VddInstallAsk)?;
+        self.click("VddManualDownloadBtn", Action::VddOpenManualDownload)?;
+        self.click("VddUninstallBtn", Action::VddUninstallAsk)?;
+        self.click("VddCancelBtn", Action::VddCancelDownload)?;
         self.click("VddRefreshBtn", Action::VddRefreshStatus)?;
+        self.click("VddConfirmCancelBtn", Action::VddConfirmCancel)?;
+        self.click("VddConfirmSubmitBtn", Action::VddConfirmSubmit)?;
         self.click("SettingsQuitAppBtn", Action::QuitApp)?;
         self.switch_toggled("UpnpToggle", Action::UpnpToggled(true))?;
         self.click("UpdateMirrorSaveBtn", Action::UpdateMirrorSave)?;
@@ -2011,6 +2028,12 @@ impl App {
                 }
                 Event::VddStatusProbed(probe_gen, snap) => {
                     self.on_vdd_status_probed(probe_gen, snap);
+                }
+                Event::VddOpProgress(op_gen, msg, cancellable) => {
+                    self.on_vdd_op_progress(op_gen, msg, cancellable)?;
+                }
+                Event::VddOpFinished(op_gen, kind, result) => {
+                    self.on_vdd_op_finished(op_gen, kind, result)?;
                 }
                 Event::AutoStartFinished(result) => self.on_autostart_finished(result)?,
                 Event::AgentSync(update) => self.on_agent_sync_update(update)?,
@@ -3519,6 +3542,11 @@ impl App {
                 if on == self.autostart_running {
                     return Ok(());
                 }
+                if self.is_vdd_op_busy() {
+                    let _ = self.set_switch_on("AutoStartToggle", self.autostart_running);
+                    return self
+                        .show_toast("正在安装或卸载虚拟显示器驱动，请等待完成后再切换后台服务");
+                }
                 self.autostart_probe_gen = self.autostart_probe_gen.wrapping_add(1).max(1);
                 self.handoff_in_flight = true;
                 let events = self.sender();
@@ -4189,7 +4217,12 @@ impl App {
                 self.trigger_vdd_status_probe(true);
                 Ok(())
             }
-            Action::VddOpenInstallPage => self.on_vdd_open_install_page(),
+            Action::VddInstallAsk => self.on_vdd_install_ask(),
+            Action::VddUninstallAsk => self.on_vdd_uninstall_ask(),
+            Action::VddConfirmSubmit => self.on_vdd_confirm_submit(),
+            Action::VddConfirmCancel => self.close_modal(),
+            Action::VddCancelDownload => self.on_vdd_cancel_download(),
+            Action::VddOpenManualDownload => self.on_vdd_open_manual_download(),
             Action::QuitApp => {
                 crate::ui::shell::request_force_exit(self.hwnd);
                 Ok(())

@@ -27,6 +27,16 @@ fn request_roundtrip_all_ops() {
             r#"{"op":"vdd-unplug-all-owned"}"#,
             Request::VddUnplugAllOwned,
         ),
+        (
+            r#"{"op":"vdd-install-driver","installer_path":"C:\\Users\\Alice\\VddStage\\parsec.exe"}"#,
+            Request::VddInstallDriver {
+                installer_path: r"C:\Users\Alice\VddStage\parsec.exe".to_string(),
+            },
+        ),
+        (
+            r#"{"op":"vdd-uninstall-driver"}"#,
+            Request::VddUninstallDriver,
+        ),
     ] {
         assert_eq!(parse_request(frame).expect(frame), expect);
     }
@@ -51,6 +61,7 @@ fn caller(session_id: u32, sid: &[u8], elevated: bool, same_dir_allowed: bool) -
         is_admin: elevated,
         at_least_medium: true,
         same_dir_allowed,
+        same_dir_gui: same_dir_allowed,
         same_dir_daemon: false,
     }
 }
@@ -224,5 +235,35 @@ fn new_auth_ops_redact_debug_and_enforce_owner_and_same_dir() {
         assert!(authorize_with_owner(&vdd_req, Some(&owner), Some(console), None).is_ok());
         assert!(authorize_with_owner(&vdd_req, Some(&system_agent), Some(console), None).is_ok());
         assert!(authorize_with_owner(&vdd_req, Some(&non_allowed), Some(console), None).is_err());
+    }
+
+    // 驱动安装与卸载严格仅放行本机主界面 rabbitcontrol-win.exe（活跃控制台或提权管理员），
+    // 明确拒绝面对网络的 rc-host-agent.exe（即使提权或 SYSTEM）、其他非白名单进程与非管理员 RDP 会话。
+    let mut host_agent_console = caller(1, b"S-1-5-21-a", true, true);
+    host_agent_console.same_dir_gui = false;
+    let mut host_agent_system = system_agent.clone();
+    host_agent_system.same_dir_gui = false;
+    let gui_console = caller(1, b"S-1-5-21-a", false, true);
+    let gui_rdp_non_admin = caller(2, b"S-1-5-21-a", false, true);
+    let gui_rdp_admin = caller(2, b"S-1-5-21-a", true, true);
+
+    for drv_req in [
+        Request::VddInstallDriver {
+            installer_path: r"C:\Users\a\AppData\Local\RabbitControl\VddStage\vdd.exe".to_string(),
+        },
+        Request::VddUninstallDriver,
+    ] {
+        assert!(authorize_with_owner(&drv_req, Some(&gui_console), Some(console), None).is_ok());
+        assert!(authorize_with_owner(&drv_req, Some(&gui_rdp_admin), Some(console), None).is_ok());
+        assert!(
+            authorize_with_owner(&drv_req, Some(&host_agent_console), Some(console), None).is_err()
+        );
+        assert!(
+            authorize_with_owner(&drv_req, Some(&host_agent_system), Some(console), None).is_err()
+        );
+        assert!(
+            authorize_with_owner(&drv_req, Some(&gui_rdp_non_admin), Some(console), None).is_err()
+        );
+        assert!(authorize_with_owner(&drv_req, Some(&non_allowed), Some(console), None).is_err());
     }
 }

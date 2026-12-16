@@ -34,6 +34,14 @@ impl ChildJobGuard {
     /// 若系统策略禁止嵌套 Job（如旧版容器/受限宿主）导致 `AssignProcessToJobObject` 失败，
     /// 返回 `None` 并安全关闭句柄，调用方仍可退回直接 `child.kill()`。
     pub fn attach(child: &Child) -> Option<Self> {
+        Self::attach_raw(HANDLE(child.as_raw_handle()))
+    }
+
+    /// 创建带 `KILL_ON_JOB_CLOSE` 的 Job Object 并把原始进程句柄 `proc_handle` 纳入管理。
+    pub fn attach_raw(proc_handle: HANDLE) -> Option<Self> {
+        if proc_handle.is_invalid() {
+            return None;
+        }
         let handle = unsafe { CreateJobObjectW(None, None) }.ok()?;
         let guard = Self { handle };
 
@@ -53,7 +61,6 @@ impl ChildJobGuard {
             return None;
         }
 
-        let proc_handle = HANDLE(child.as_raw_handle());
         if unsafe { AssignProcessToJobObject(guard.handle, proc_handle) }.is_err() {
             return None;
         }

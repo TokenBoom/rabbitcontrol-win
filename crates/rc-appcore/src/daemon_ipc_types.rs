@@ -585,10 +585,24 @@ pub struct DaemonVddStatus {
     /// 可选驱动版本字符串（如 `"0.45"`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_version: Option<String>,
+    /// 守护服务侧探测本机是否已安装虚拟显示器驱动（与临时异常区分）。
+    #[serde(default)]
+    pub driver_installed: bool,
     /// 当前由守护服务托管的活跃虚拟屏数量。
     #[serde(default)]
     pub active_count: usize,
     /// 可选诊断/引导文案。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// 守护服务执行虚拟显示器驱动安装或卸载的返回载荷（`op = "vdd-install-driver" | "vdd-uninstall-driver"`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DaemonVddOpResult {
+    /// 是否需要重启电脑才能完全生效（例如驱动卸载触发 `3010`）。
+    pub reboot_required: bool,
+    /// 可选可读说明。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

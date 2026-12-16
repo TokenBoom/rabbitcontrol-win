@@ -58,6 +58,7 @@ pub mod sysinfo;
 pub mod thread;
 pub mod timer;
 pub mod token;
+pub mod wintrust;
 
 pub use com::ApartmentModel;
 pub use com::ComApartment;

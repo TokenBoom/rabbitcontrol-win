@@ -984,7 +984,10 @@
                   <TextBlock x:Name="VddStatusCaption" Text="正在检测本机虚拟显示器驱动状态…" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                  <Button x:Name="VddInstallBtn" Content="下载官方驱动" Style="{StaticResource SecondaryButton}" Height="32"/>
+                  <Button x:Name="VddInstallBtn" Content="安装虚拟屏驱动" Style="{StaticResource PrimaryButton}" Height="32" Visibility="Collapsed"/>
+                  <Button x:Name="VddManualDownloadBtn" Content="手动下载" Style="{StaticResource SecondaryButton}" Height="32" Visibility="Collapsed"/>
+                  <Button x:Name="VddUninstallBtn" Content="卸载驱动" Style="{StaticResource SecondaryButton}" Height="32" Visibility="Collapsed"/>
+                  <Button x:Name="VddCancelBtn" Content="取消下载" Style="{StaticResource SecondaryButton}" Height="32" Visibility="Collapsed"/>
                   <Button x:Name="VddRefreshBtn" Content="重新检测" Style="{StaticResource SecondaryButton}" Height="32"/>
                 </StackPanel>
               </Grid>
@@ -1663,6 +1666,15 @@
                 <Button x:Name="TransferConflictSkip" Content="跳过" Style="{StaticResource SecondaryButton}" MinWidth="88"/>
                 <Button x:Name="TransferConflictRename" Content="自动重命名" Style="{StaticResource SecondaryButton}" MinWidth="104"/>
                 <Button x:Name="TransferConflictOverwrite" Content="覆盖" Style="{StaticResource PrimaryButton}" MinWidth="88"/>
+              </StackPanel>
+            </StackPanel>
+
+            <!-- 虚拟显示器驱动显式确认弹窗（安装 / 卸载共用，绝不静默执行） -->
+            <StackPanel x:Name="ModalVddDriverConfirm" Spacing="12" Visibility="Collapsed">
+              <TextBlock x:Name="VddConfirmDesc" Text="" FontSize="13.5" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" MaxWidth="380"/>
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,6,0,0">
+                <Button x:Name="VddConfirmCancelBtn" Content="取消" Style="{StaticResource SecondaryButton}" MinWidth="88"/>
+                <Button x:Name="VddConfirmSubmitBtn" Content="确认" Style="{StaticResource PrimaryButton}" MinWidth="112"/>
               </StackPanel>
             </StackPanel>
 

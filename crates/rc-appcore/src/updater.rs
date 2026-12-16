@@ -662,7 +662,7 @@ fn redact_proxy_secret(text: &str, secret: Option<&str>) -> String {
     }
 }
 
-/// 通过系统 `curl.exe` 下载单个已解析 HTTPS URL 至 `dest_path` 并完成 SHA-256 校验。
+/// 通过系统 `curl.exe` 下载单个已解析 HTTPS URL 至 `dest_path` 并完成 SHA-256 校验（默认上限 200 MiB）。
 pub fn download_once_with_curl(
     url: &str,
     expected_sha256: &str,
@@ -670,17 +670,40 @@ pub fn download_once_with_curl(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<u64, String> {
+    download_verified_https_file_with_limit(
+        url,
+        expected_sha256,
+        rc_client_core::updater::MAX_UPDATE_PACKAGE_BYTES,
+        dest_path,
+        cancel,
+        on_progress,
+    )
+}
+
+/// 通过系统 `curl.exe` 下载单个已解析 HTTPS URL 至 `dest_path`，强制执行自定义体积上限与 SHA-256 校验。
+pub fn download_verified_https_file_with_limit(
+    url: &str,
+    expected_sha256: &str,
+    max_bytes: u64,
+    dest_path: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64, String> {
+    if max_bytes == 0 {
+        return Err("下载体积上限无效".to_string());
+    }
     rc_client_core::updater::validate_update_https_url(url)?;
     if !rc_client_core::updater::is_valid_sha256_hex(expected_sha256) {
         return Err("期望 SHA-256 摘要格式无效".to_string());
     }
     let Some(curl) = system_curl() else {
-        return Err("当前系统缺少 curl.exe，请点击查看发布页面手动下载".to_string());
+        return Err("当前系统缺少 curl.exe，请使用手动下载".to_string());
     };
     if cancel.load(Ordering::Acquire) {
-        return Err("已取消更新下载".to_string());
+        return Err("已取消下载".to_string());
     }
     if let Some(parent) = dest_path.parent() {
+        rc_win32core::session_probe::verify_no_reparse_points(parent)?;
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建下载目录失败 {}: {e}", parent.display()))?;
     }
@@ -692,7 +715,7 @@ pub fn download_once_with_curl(
         .unwrap_or(0);
     let header_dir = dest_path
         .parent()
-        .ok_or_else(|| format!("更新包路径缺少父目录: {}", dest_path.display()))?;
+        .ok_or_else(|| format!("下载路径缺少父目录: {}", dest_path.display()))?;
     let header_path = header_dir.join(format!("rc-update-hdr-{}-{stamp}.txt", std::process::id()));
     struct CleanupFile(PathBuf);
     impl Drop for CleanupFile {
@@ -703,7 +726,7 @@ pub fn download_once_with_curl(
     let _hdr_guard = CleanupFile(header_path.clone());
 
     let resolved_proxy = rc_client_core::updater::resolve_updater_proxy(url)
-        .map_err(|e| format!("更新下载代理配置无效：{e}"))?;
+        .map_err(|e| format!("下载代理配置无效：{e}"))?;
     let curl_proxy_cfg = build_curl_proxy_config(resolved_proxy.as_ref())?;
 
     let mut child = Command::new(&curl)
@@ -728,7 +751,7 @@ pub fn download_once_with_curl(
             "--max-time",
             &DOWNLOAD_TIMEOUT_SECS.to_string(),
             "--max-filesize",
-            &rc_client_core::updater::MAX_UPDATE_PACKAGE_BYTES.to_string(),
+            &max_bytes.to_string(),
             "--user-agent",
             &format!("rabbitcontrol-win/{CURRENT_VERSION}"),
             "-D",
@@ -743,13 +766,21 @@ pub fn download_once_with_curl(
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| format!("启动 curl 下载更新包失败：{e}"))?;
+        .map_err(|e| format!("启动 curl 下载失败：{e}"))?;
+    let child_job = rc_win32core::job::ChildJobGuard::attach(&child);
+    let kill_child = |child: &mut std::process::Child,
+                      job: &Option<rc_win32core::job::ChildJobGuard>| {
+        if let Some(ref g) = job {
+            g.terminate(1);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
 
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(e) = stdin.write_all(curl_proxy_cfg.as_bytes()) {
             drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child(&mut child, &child_job);
             let _ = fs::remove_file(dest_path);
             return Err(format!("向 curl 写入下载代理配置失败：{e}"));
         }
@@ -761,10 +792,9 @@ pub fn download_once_with_curl(
 
     loop {
         if cancel.load(Ordering::Acquire) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child(&mut child, &child_job);
             let _ = fs::remove_file(dest_path);
-            return Err("已取消更新下载".to_string());
+            return Err("已取消下载".to_string());
         }
 
         if let Ok(hdr) = fs::read_to_string(&header_path) {
@@ -773,11 +803,13 @@ pub fn download_once_with_curl(
 
         if let Ok(meta) = fs::symlink_metadata(dest_path) {
             let cur = meta.len();
-            if cur > rc_client_core::updater::MAX_UPDATE_PACKAGE_BYTES {
-                let _ = child.kill();
-                let _ = child.wait();
+            if cur > max_bytes {
+                kill_child(&mut child, &child_job);
                 let _ = fs::remove_file(dest_path);
-                return Err("下载文件体积超出 200 MiB 安全上限".to_string());
+                return Err(format!(
+                    "下载文件体积超出安全上限（{}）",
+                    format_bytes(max_bytes)
+                ));
             }
             if cur != last_reported || last_tick.elapsed() >= Duration::from_millis(500) {
                 last_reported = cur;
@@ -799,17 +831,16 @@ pub fn download_once_with_curl(
                         resolved_proxy.as_ref().and_then(|p| p.password.as_deref()),
                     );
                     return Err(if detail.is_empty() {
-                        format!("下载更新包失败（退出码 {:?}）", status.code())
+                        format!("下载失败（退出码 {:?}）", status.code())
                     } else {
-                        format!("下载更新包失败：{detail}")
+                        format!("下载失败：{detail}")
                     });
                 }
                 break;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(120)),
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child(&mut child, &child_job);
                 let _ = fs::remove_file(dest_path);
                 return Err(format!("等待下载进程失败：{e}"));
             }
@@ -818,14 +849,10 @@ pub fn download_once_with_curl(
 
     if cancel.load(Ordering::Acquire) {
         let _ = fs::remove_file(dest_path);
-        return Err("已取消更新下载".to_string());
+        return Err("已取消下载".to_string());
     }
 
-    let final_size = match verify_file_sha256(
-        dest_path,
-        expected_sha256,
-        rc_client_core::updater::MAX_UPDATE_PACKAGE_BYTES,
-    ) {
+    let final_size = match verify_file_sha256(dest_path, expected_sha256, max_bytes) {
         Ok(sz) => sz,
         Err(e) => {
             let _ = fs::remove_file(dest_path);
@@ -834,6 +861,54 @@ pub fn download_once_with_curl(
     };
     on_progress(final_size, final_size);
     Ok(final_size)
+}
+
+/// 下载并双重校验官方虚拟显示器驱动安装包至 `%LOCALAPPDATA%\RabbitControl\VddStage`。
+///
+/// 安全不变量：
+/// - 绝不叠加 GitHub 更新镜像前缀（严格直连或遵循系统/App 代理下载官方直链）；
+/// - 创建目录前先调用 `verify_no_reparse_points` 防止 Junction 劫持，并自动清理历史残留；
+/// - 强制执行 `max_bytes` 体积上限 + 固定 SHA-256 校验 + Win32 `WinVerifyTrust` Authenticode 离线签名复核。
+pub fn download_verified_vdd_installer(
+    url: &str,
+    expected_sha256: &str,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    const PINNED_PARSEC_VDD_URL: &str = "https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe";
+    const MAX_ALLOWED_VDD_BYTES: u64 = 16 * 1024 * 1024;
+    if url.trim() != PINNED_PARSEC_VDD_URL {
+        return Err("驱动下载地址未命中官方锁定白名单，已拒绝下载".to_string());
+    }
+    if max_bytes == 0 || max_bytes > MAX_ALLOWED_VDD_BYTES {
+        return Err("驱动安装包体积上限参数异常，已拒绝下载".to_string());
+    }
+    let base_dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or_else(|| "无法读取 LOCALAPPDATA 环境变量，无法暂存驱动安装包".to_string())?;
+    let stage_dir = base_dir.join("RabbitControl").join("VddStage");
+    rc_win32core::session_probe::verify_no_reparse_points(&stage_dir)?;
+    let dest_path = prepare_download_path_in(&stage_dir, "parsec-vdd-0.45.0.0.exe")?;
+
+    let _size = download_verified_https_file_with_limit(
+        PINNED_PARSEC_VDD_URL,
+        expected_sha256,
+        max_bytes,
+        &dest_path,
+        cancel,
+        on_progress,
+    )?;
+
+    if let Err(err) = rc_win32core::wintrust::verify_authenticode_signature(&dest_path) {
+        let _ = fs::remove_file(&dest_path);
+        return Err(err);
+    }
+    if cancel.load(Ordering::Acquire) {
+        let _ = fs::remove_file(&dest_path);
+        return Err("已取消下载".to_string());
+    }
+    Ok(dest_path)
 }
 
 /// 下载更新安装包至 `dest_path` 并校验 SHA-256（镜像优先，失败且未取消时回退直连重试一次）。

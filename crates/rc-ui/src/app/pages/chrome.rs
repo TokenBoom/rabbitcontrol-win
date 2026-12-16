@@ -72,10 +72,12 @@ pub(crate) enum Modal {
     MoreTools,
     /// 文件传输同名冲突确认（跳过 / 自动重命名 / 覆盖）。
     TransferConflict,
+    /// 虚拟显示器驱动安装/卸载显式用户确认弹窗。
+    VddDriverConfirm,
 }
 
 /// 模态框的面板与它的名字（XAML 里同名的 `StackPanel`）。
-const MODAL_PANELS: [(&str, Modal); 12] = [
+const MODAL_PANELS: [(&str, Modal); 13] = [
     ("ModalAccount", Modal::Account),
     ("ModalChangePassword", Modal::ChangePassword),
     ("ModalUpdate", Modal::Update),
@@ -88,6 +90,7 @@ const MODAL_PANELS: [(&str, Modal); 12] = [
     ("ModalRemoveConfirm", Modal::RemoveConfirm),
     ("ModalMoreTools", Modal::MoreTools),
     ("ModalTransferConflict", Modal::TransferConflict),
+    ("ModalVddDriverConfirm", Modal::VddDriverConfirm),
 ];
 
 /// 关模态框时顺手清空的密码框（不清的话下次打开还留着上次输到一半的）。
@@ -452,6 +455,9 @@ impl App {
     /// 打开模态框并切到指定面板。模态框本来没开时带一段入场（遮罩淡入、卡片放大到位）。
     pub(crate) fn open_modal(&mut self, modal: Modal, title: &str) -> Result<()> {
         let was_open = self.chrome.modal.is_some();
+        if modal != Modal::VddDriverConfirm {
+            self.vdd_confirm_mode = None;
+        }
         self.chrome.modal = Some(modal);
         self.label("ModalTitle", title)?;
         for (name, panel) in MODAL_PANELS {
@@ -474,6 +480,7 @@ impl App {
         self.device_info_target = None;
         self.remove_target = None;
         self.more_tools_target = None;
+        self.vdd_confirm_mode = None;
         for name in MODAL_SECRETS {
             if let Some(box_) = self.find_opt::<PasswordBox>(name) {
                 box_.SetPassword("")?;

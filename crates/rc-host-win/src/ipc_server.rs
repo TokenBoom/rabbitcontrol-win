@@ -476,6 +476,11 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
             (ctx.hooks.shutdown)(session_switching);
             return Response::ok(serde_json::Value::Null);
         }
+        Request::RescueAndCloseVirtualDisplays => {
+            let rescued = rc_platform_win::rescue_all_windows_to_main().unwrap_or(0);
+            rc_vdd_win::force_release_local_driver();
+            return Response::ok(json!({ "rescued": rescued }));
+        }
         Request::ReloadMediaCaps => {
             let is_idle = {
                 let guard = ctx.engine.lock().unwrap_or_else(|e| e.into_inner());
@@ -690,6 +695,7 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
         | Request::OpenGui
         | Request::ReloadAuthAndCerts { .. }
         | Request::Shutdown { .. }
+        | Request::RescueAndCloseVirtualDisplays
         | Request::ReloadMediaCaps
         | Request::RequestConnect { .. }
         | Request::SendConnectCancel { .. }

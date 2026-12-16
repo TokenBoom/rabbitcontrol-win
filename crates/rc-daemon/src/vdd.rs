@@ -11,8 +11,8 @@
 #![allow(unsafe_code)] // OpenProcess / WaitForMultipleObjects / CloseHandle FFI 边界
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,9 @@ struct SharedVddState {
     op_lock: Mutex<()>,
     owners: Mutex<HashMap<u32, OwnerEntry>>,
     status_cache: Mutex<Option<(Instant, ParsecProbeResult)>>,
+    status_cache_gen: AtomicU64,
+    /// 与 `vdd_setup` 卸载协同的读/写隔离栅栏（绝不与 `op_lock`/`owners` 嵌套，杜绝死锁与卸载中途重开句柄）。
+    probe_gate: RwLock<()>,
     next_serial: AtomicU32,
     wake_event: Arc<OwnedEvent>,
     shutting_down: AtomicBool,
@@ -61,6 +64,7 @@ struct SharedVddState {
 
 impl SharedVddState {
     fn invalidate_status_cache(&self) {
+        self.status_cache_gen.fetch_add(1, Ordering::AcqRel);
         *self.status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -101,6 +105,8 @@ impl DaemonVddManager {
             op_lock: Mutex::new(()),
             owners: Mutex::new(HashMap::new()),
             status_cache: Mutex::new(None),
+            status_cache_gen: AtomicU64::new(1),
+            probe_gate: RwLock::new(()),
             next_serial: AtomicU32::new(1),
             wake_event,
             shutting_down: AtomicBool::new(false),
@@ -121,6 +127,18 @@ impl DaemonVddManager {
 
     /// 探测驱动状态（带 3s 短缓存防高频 SetupAPI 阻塞，绝不阻塞看门狗或改变槽位）。
     pub fn status(&self) -> DaemonVddStatus {
+        let in_flight_status = || DaemonVddStatus {
+            state: "unavailable".to_string(),
+            backend: "parsec-vdd".to_string(),
+            driver_version: None,
+            driver_installed: false,
+            active_count: self.shared.total_active_slots(),
+            detail: Some("虚拟显示器驱动正在安装或卸载，请稍候...".to_string()),
+        };
+        // 驱动正在安装或卸载时绝不调用 `CreateFileW` 打开设备句柄，避免与 `pnputil` 卸载发生句柄占锁竞态（且不写入缓存）。
+        if crate::vdd_setup::is_driver_op_in_flight() {
+            return in_flight_status();
+        }
         let probe = {
             let cached = self
                 .shared
@@ -135,12 +153,29 @@ impl DaemonVddManager {
         let probe = match probe {
             Some(hit) => hit,
             None => {
-                let fresh = probe_parsec_driver();
-                *self
+                let start_gen = self.shared.status_cache_gen.load(Ordering::Acquire);
+                // 持 `probe_gate` 读锁并二次核对 `is_driver_op_in_flight()`：与 `drain_in_flight_probes()` 构成完整同步栅栏
+                let fresh = {
+                    let _probe_read = self
+                        .shared
+                        .probe_gate
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if crate::vdd_setup::is_driver_op_in_flight() {
+                        return in_flight_status();
+                    }
+                    probe_parsec_driver()
+                };
+                let mut cache = self
                     .shared
                     .status_cache
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
+                    .unwrap_or_else(|e| e.into_inner());
+                if self.shared.status_cache_gen.load(Ordering::Acquire) == start_gen
+                    && !crate::vdd_setup::is_driver_op_in_flight()
+                {
+                    *cache = Some((Instant::now(), fresh.clone()));
+                }
                 fresh
             }
         };
@@ -155,9 +190,27 @@ impl DaemonVddManager {
             state: state_str.to_string(),
             backend: "parsec-vdd".to_string(),
             driver_version: probe.version,
+            driver_installed: probe.state != VddDriverState::NotInstalled,
             active_count: self.shared.total_active_slots(),
             detail: probe.detail,
         }
+    }
+
+    /// 等待所有在途的只读驱动状态探测（`probe_parsec_driver`）释放句柄后返回（供卸载前同步栅栏使用）。
+    ///
+    /// 须在 `VDD_DRIVER_OP_IN_FLIGHT = true` 置位之后、且不持有 `op_lock` 时调用，确保此后零并发探测打开驱动句柄。
+    pub fn drain_in_flight_probes(&self) {
+        let _write_barrier = self
+            .shared
+            .probe_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        self.shared.invalidate_status_cache();
+    }
+
+    /// 主动失效守护服务侧的驱动状态缓存（安装/卸载完成后立即反映真实状态）。
+    pub fn invalidate_status_cache(&self) {
+        self.shared.invalidate_status_cache();
     }
 
     /// 为指定 `owner_pid` 分配并插入一个虚拟显示器槽位（受全局 `MAX_VIRTUAL_DISPLAYS = 4` 上限保护）。
@@ -170,6 +223,11 @@ impl DaemonVddManager {
             .op_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+
+        // 驱动正在安装或卸载期间禁止重新打开设备句柄（与 `unplug_all_global` 共享 `op_lock` 严格序列化，零竞态窗口）
+        if crate::vdd_setup::is_driver_op_in_flight() {
+            return Err("虚拟显示器驱动正在安装或卸载，请稍候重试".to_string());
+        }
 
         // 防 PID 复用竞态：若旧同号进程刚退出但看门狗尚未回收，先同步回收其已死槽位并清理陈旧句柄。
         let stale_slots: Vec<u32> = {
@@ -305,6 +363,31 @@ impl DaemonVddManager {
         } else {
             Ok(())
         }
+    }
+
+    /// 清空全局所有进程的活跃虚拟显示器槽位并强制关闭底层驱动句柄，**不停止看门狗线程**。
+    ///
+    /// 供驱动卸载前释放内核占用使用（与 [`Self::shutdown`] 区分：卸载完成后服务仍继续运行并服务后续安装）。
+    pub fn unplug_all_global(&self) {
+        let _op = self
+            .shared
+            .op_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let all_slots: Vec<u32> = {
+            let mut owners = self.shared.owners.lock().unwrap_or_else(|e| e.into_inner());
+            owners
+                .drain()
+                .flat_map(|(_, entry)| entry.slots.into_iter().map(|s| s.slot))
+                .collect()
+        };
+        tracing::info!(
+            count = all_slots.len(),
+            "[rc-daemon-vdd] 驱动卸载前全局拔除虚拟显示器槽位并释放驱动句柄"
+        );
+        self.shared.driver.remove_displays_and_reset(&all_slots);
+        self.shared.invalidate_status_cache();
+        self.shared.wake_event.set();
     }
 
     /// 服务停机清理：唤醒看门狗退出并拔除全局全部残留虚拟屏槽位（幂等，可安全经 `Arc` 调用）。

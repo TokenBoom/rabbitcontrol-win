@@ -1013,6 +1013,7 @@ impl rc_vdd_win::VddDaemonProxy for DaemonVddProxyBridge {
                     backend: status.backend,
                     driver_version: status.driver_version,
                     via_daemon: true,
+                    driver_installed: status.driver_installed,
                     active_count: status.active_count,
                     detail: status.detail,
                 }

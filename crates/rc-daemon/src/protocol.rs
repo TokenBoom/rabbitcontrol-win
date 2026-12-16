@@ -101,6 +101,13 @@ pub enum Request {
     },
     /// 16. 拔除当前受控进程名下全部虚拟显示器槽位。
     VddUnplugAllOwned,
+    /// 17. 在被控端用户显式确认后，隔离复核并安装官方 Parsec VDD 驱动（仅限同目录主界面 `rabbitcontrol-win.exe`）。
+    VddInstallDriver {
+        /// 主界面下载并预检后的安装包绝对路径。
+        installer_path: String,
+    },
+    /// 18. 在被控端用户显式确认后，清空全部虚拟屏并彻底卸载 Parsec VDD 驱动（仅限同目录主界面 `rabbitcontrol-win.exe`）。
+    VddUninstallDriver,
 }
 
 impl Request {
@@ -130,6 +137,8 @@ impl Request {
             Request::VddPlugSlot => "vdd-plug-slot",
             Request::VddUnplugSlot { .. } => "vdd-unplug-slot",
             Request::VddUnplugAllOwned => "vdd-unplug-all-owned",
+            Request::VddInstallDriver { .. } => "vdd-install-driver",
+            Request::VddUninstallDriver => "vdd-uninstall-driver",
         }
     }
 }
@@ -163,6 +172,8 @@ pub enum Privilege {
     SameDirActiveConsoleOwner,
     /// 同目录受控进程 + `owner_sid`（含 RDP 同用户；未绑定态放行交互用户以支持平滑交接）。
     SameDirOwnerOrUnboundInteractive,
+    /// 仅限同目录主界面（`rabbitcontrol-win.exe`，严格排除 `rc-host-agent.exe`）+ 活跃控制台用户或提权管理员。
+    SameDirGuiInteractive,
 }
 
 impl Request {
@@ -192,6 +203,9 @@ impl Request {
                 Privilege::SameDirActiveConsoleOwner
             }
             Request::PrepareUserTakeover => Privilege::SameDirOwnerOrUnboundInteractive,
+            Request::VddInstallDriver { .. } | Request::VddUninstallDriver => {
+                Privilege::SameDirGuiInteractive
+            }
         }
     }
 }
@@ -318,6 +332,22 @@ pub fn authorize_with_owner(
                 Ok(())
             } else {
                 Err("仅限当前绑定用户请求用户态代理交接".to_string())
+            }
+        }
+        Privilege::SameDirGuiInteractive => {
+            if !caller.same_dir_gui {
+                return Err(
+                    "仅限本机主界面（rabbitcontrol-win.exe）在用户显式确认后安装或卸载虚拟显示器驱动"
+                        .to_string(),
+                );
+            }
+            if is_active_console || caller.is_admin {
+                Ok(())
+            } else {
+                Err(
+                    "仅限当前活跃控制台登录用户或提权管理员通过本机主界面执行虚拟显示器驱动操作"
+                        .to_string(),
+                )
             }
         }
     }

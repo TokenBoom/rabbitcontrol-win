@@ -715,6 +715,22 @@ fn execute(
                 Err(err) => Response::err(err),
             }
         }
+        Request::VddInstallDriver { installer_path } => {
+            match crate::vdd_setup::handle_vdd_install_driver(
+                &installer_path,
+                vdd,
+                signals.stop_event.raw(),
+            ) {
+                Ok(result) => Response::ok_value(&result),
+                Err(err) => Response::err(err),
+            }
+        }
+        Request::VddUninstallDriver => {
+            match crate::vdd_setup::handle_vdd_uninstall_driver(vdd, signals.stop_event.raw()) {
+                Ok(result) => Response::ok_value(&result),
+                Err(err) => Response::err(err),
+            }
+        }
     };
     (resp, false)
 }

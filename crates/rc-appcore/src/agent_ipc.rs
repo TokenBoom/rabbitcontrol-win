@@ -168,6 +168,8 @@ pub enum Request {
         /// 是否为退出登录。
         logout: bool,
     },
+    /// 卸载虚拟显示器驱动前请后台代理将所有虚拟屏窗口救援回主屏并立即释放驱动句柄（无锁快路径）。
+    RescueAndCloseVirtualDisplays,
     /// 自更新安装程序启动前通知后台向在途被控会话发送 `ByeReason::SessionSwitching`。
     PrepareUpdateRestart,
     /// 优雅停机（发送指定 `ByeReason` 后退出，**不置 `USER_QUIT`、不调 `standdown()`**）。
@@ -442,6 +444,10 @@ mod tests {
             (
                 Request::ReleaseP2pUdpPort { lease_id: 7 },
                 r#"{"op":"release-p2p-udp-port","lease_id":7}"#,
+            ),
+            (
+                Request::RescueAndCloseVirtualDisplays,
+                r#"{"op":"rescue-and-close-virtual-displays"}"#,
             ),
         ];
         for (request, wire) in cases {

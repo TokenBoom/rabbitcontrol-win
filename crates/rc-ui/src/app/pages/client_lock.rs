@@ -17,7 +17,7 @@ use super::chrome::Modal;
 
 /// 锁定期间禁用的控件：设置页的开关与输入、本设备卡片上和验证有关的控件。
 /// 日志的「打开目录 / 导出 / 清空」不在其中——它们不改设置。
-const LOCKED_CONTROLS: [&str; 29] = [
+const LOCKED_CONTROLS: [&str; 32] = [
     "HostSwitch",
     "AssistRotateCode",
     "AssistVerifySettings",
@@ -47,6 +47,9 @@ const LOCKED_CONTROLS: [&str; 29] = [
     "NetworkOrigin",
     "NetworkSignalPort",
     "NetworkRelayPort",
+    "VddInstallBtn",
+    "VddManualDownloadBtn",
+    "VddUninstallBtn",
 ];
 
 /// 设了安全密钥才有意义的两个开关。
@@ -422,15 +425,31 @@ impl App {
                 "安全锁定"
             }))?;
         }
+        let vdd_busy = self.is_vdd_op_busy();
         for name in LOCKED_CONTROLS {
             if let Some(control) = self.find_opt::<Control>(name) {
                 let busy_disabled = self.busy && BUSY_CONTROLS.contains(&name);
                 let no_gpu_disabled = matches!(name, "EncodeGpuBox" | "DecodeGpuBox")
                     && self.chrome.gpu_adapters.is_empty();
+                let vdd_op_disabled = vdd_busy
+                    && matches!(
+                        name,
+                        "VddInstallBtn"
+                            | "VddManualDownloadBtn"
+                            | "VddUninstallBtn"
+                            | "AutoStartToggle"
+                    );
                 control
-                    .SetIsEnabled(!locked && !busy_disabled && !no_gpu_disabled)
+                    .SetIsEnabled(!locked && !busy_disabled && !no_gpu_disabled && !vdd_op_disabled)
                     .ctx(|| format!("设置 {name} {}", if locked { "锁定禁用" } else { "启用" }))?;
             }
+        }
+        if let Some(control) = self.find_opt::<Control>("VddCancelBtn") {
+            let cancel_allowed = !locked && self.is_vdd_download_cancellable();
+            control.SetIsEnabled(cancel_allowed)?;
+        }
+        if let Some(control) = self.find_opt::<Control>("VddRefreshBtn") {
+            control.SetIsEnabled(!vdd_busy)?;
         }
         let has_key = self.lock_has_key();
         for name in KEY_REQUIRED_CONTROLS {
