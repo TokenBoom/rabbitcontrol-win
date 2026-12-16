@@ -17,6 +17,7 @@ pub mod session_chrome;
 pub mod session_privacy;
 pub mod session_view;
 pub mod settings_page;
+pub mod terminal;
 pub mod terminal_view;
 pub mod tools;
 

@@ -949,6 +949,9 @@ impl App {
 
     /// 「静音」开关的外观跟着偏好走：选中 = 静音（喇叭划线），否则是喇叭。
     pub(crate) fn sync_mute_button(&self) -> Result<()> {
+        if self.session_host.is_none() {
+            return Ok(());
+        }
         let muted = self.chrome.local_prefs.audio_muted;
         self.set_checked_named("SessionMute", muted)?;
         self.set_icon(
@@ -990,6 +993,8 @@ impl App {
             }
         }
         self.session_panel_raw = None;
+        self.tool_panel_visible = false;
+        self.tool_splitter_drag = None;
         self.stage_sync.detach_window();
         crate::ui::shortcut_hook::set_overlay_open(false);
         if let Some(host) = self.session_host.take() {
@@ -1020,6 +1025,8 @@ impl App {
         self.pending_reconnect_tick = None;
         self.release_pressed_input();
         self.window_mode.reset();
+        // 先分离并关闭独立远程终端窗口（发 Detach 保留远端后台 PTY，且必须在 WindowsXamlManager 析构前完成）
+        self.close_terminal_window(true);
         if let Some(active) = self.session.take() {
             sess::disconnect(&active.handle);
         }
@@ -1044,79 +1051,126 @@ impl App {
         &mut self,
         code: &str,
         watch_only_override: Option<bool>,
-        tool_tab: Option<u8>,
+        launch_target: Option<crate::app::actions::LaunchUiTarget>,
     ) -> Result<bool> {
         if !self.check_signaling_ready()? || !self.guard_remote_control_target(code)? {
-            self.pending_tool_tab = None;
+            self.pending_launch_target = None;
             return Ok(false);
         }
         let self_id = self.effective_signal_device_id();
         let controllers = self.controlled.get(code).map(Vec::as_slice).unwrap_or(&[]);
         if sess::takeover_needed(controllers, self_id.as_deref()) {
-            // 触发接管前同步记录工具 tab，确认接管后可按原模式继续
-            self.pending_tool_tab = tool_tab;
+            // 触发接管前同步记录启动目标，确认接管后可按原模式继续
+            self.pending_launch_target = launch_target;
             self.open_takeover_prompt(code, None, watch_only_override)?;
             return Ok(false);
         }
-        self.pending_tool_tab = tool_tab;
+        self.pending_launch_target = launch_target;
         Ok(true)
+    }
+
+    pub(crate) fn sync_proxy_hide_guard(&self) {
+        self.sync_close_ui_only_guard();
+    }
+
+    pub(crate) fn device_name_by_id(&self, code: &str) -> String {
+        self.devices
+            .iter()
+            .find(|d| d.device_id == code)
+            .map(|d| self.device_name_of(d))
+            .unwrap_or_else(|| code.to_string())
     }
 
     pub(crate) fn start_session(&mut self, code: &str) -> Result<()> {
         if let Some(active) = self.session.as_ref() {
             if active.target_id == code && active.handle.is_running() {
-                if active.tools_only {
+                if active.tools_only || self.session_host.is_none() {
                     return self.upgrade_current_session_to_desktop(Some(false));
                 }
                 return self.focus_session_window();
             }
         }
-        if !self.prepare_controlled_launch(code, None, None)? {
+        if !self.prepare_controlled_launch(
+            code,
+            None,
+            Some(crate::app::actions::LaunchUiTarget::Desktop),
+        )? {
             return Ok(());
         }
         self.session_switch_reconnect = None;
         self.pending_reconnect_tick = None;
-        self.launch_session_with_options(code, false, None, false)
+        self.launch_session_with_options(
+            code,
+            false,
+            None,
+            false,
+            crate::app::actions::LaunchUiTarget::Desktop,
+        )
     }
 
     /// 以仅观看模式连接指定设备（供 P1/O1 观看桌面入口调用）。
     pub(crate) fn start_watch_session(&mut self, code: &str) -> Result<()> {
         if let Some(active) = self.session.as_ref() {
             if active.target_id == code && active.handle.is_running() {
-                if active.tools_only {
+                if active.tools_only || self.session_host.is_none() {
                     return self.upgrade_current_session_to_desktop(Some(true));
                 }
                 return self.focus_session_window();
             }
         }
-        if !self.prepare_controlled_launch(code, Some(true), None)? {
+        if !self.prepare_controlled_launch(
+            code,
+            Some(true),
+            Some(crate::app::actions::LaunchUiTarget::Desktop),
+        )? {
             return Ok(());
         }
         self.session_switch_reconnect = None;
         self.pending_reconnect_tick = None;
-        self.launch_session_with_options(code, false, Some(true), false)
+        self.launch_session_with_options(
+            code,
+            false,
+            Some(true),
+            false,
+            crate::app::actions::LaunchUiTarget::Desktop,
+        )
     }
 
-    /// 针对目标设备打开工具面板（已有会话直接聚焦并切 Tab，否则先建纯工具后台会话并随时支持原地升级桌面）。
+    /// 针对目标设备打开工具（`0` 路由至独立远程终端窗口；`1` 文件 / `2` 端口映射打开会话窗工具抽屉）。
     pub(crate) fn start_tool_for_device(&mut self, code: &str, tab: u8) -> Result<()> {
+        if tab == 0 {
+            return self.open_terminal_for_device(code);
+        }
         let same_running = self
             .session
             .as_ref()
             .is_some_and(|s| s.target_id == code && s.handle.is_running());
         if same_running {
-            self.pending_tool_tab = None;
+            self.pending_launch_target = None;
+            if self.session_host.is_none() {
+                let target_name = self
+                    .session
+                    .as_ref()
+                    .map(|s| s.target_name.clone())
+                    .unwrap_or_else(|| self.device_name_by_id(code));
+                self.ensure_session_window(&target_name)?;
+                self.apply_session_view();
+                self.sync_quality_menu()?;
+                self.sync_session_timer()?;
+            }
             self.focus_session_window()?;
             if !self.tool_panel_visible {
                 self.on_tool_toggle()?;
             }
             return self.on_tool_tab(tab);
         }
-        if !self.prepare_controlled_launch(code, Some(false), Some(tab))? {
+        let target = crate::app::actions::LaunchUiTarget::ToolPanel(tab);
+        if !self.prepare_controlled_launch(code, Some(false), Some(target))? {
             return Ok(());
         }
         self.session_switch_reconnect = None;
         self.pending_reconnect_tick = None;
-        self.launch_session_with_options(code, false, Some(false), true)
+        self.launch_session_with_options(code, false, Some(false), true, target)
     }
 
     /// 执行一个「更多工具」：弹层的行与预览台工具条的槽位共用这一套分发
@@ -1135,23 +1189,35 @@ impl App {
         }
     }
 
-    /// 将正在运行的纯工具会话原地热升级为完整远程桌面会话（不断开连接与现有工具）。
+    /// 将正在运行的纯工具/无头终端会话原地热升级为完整远程桌面会话（不断开连接与现有工具）。
     pub(crate) fn upgrade_current_session_to_desktop(
         &mut self,
         watch_only_override: Option<bool>,
     ) -> Result<()> {
-        let can_upgrade = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.tools_only && s.handle.is_running());
+        let Some((target_name, can_upgrade)) = self.session.as_ref().map(|s| {
+            (
+                s.target_name.clone(),
+                s.handle.is_running() && (s.tools_only || self.session_host.is_none()),
+            )
+        }) else {
+            return Ok(());
+        };
         if !can_upgrade {
             return Ok(());
+        }
+        self.pending_launch_target = None;
+        if self.session_host.is_none() {
+            self.ensure_session_window(&target_name)?;
         }
         self.release_pressed_input();
         self.host_screen_hint.reset();
         self.stage_sync
             .switch_target(rc_render_win::panel::RenderTargetKind::Panel);
-        let surface = self.session_surface()?;
+        let upgrade_surface = if self.try_rebind_preserved_panel_surface()? {
+            None
+        } else {
+            Some(self.session_surface()?)
+        };
         let mut watch_only_updated = None;
         if let Some(active) = self.session.as_mut() {
             if let Some(watch_only) = watch_only_override {
@@ -1189,14 +1255,13 @@ impl App {
             };
             active.still_refinement_enabled = still_refinement;
             active.handle.set_still_refinement_enabled(still_refinement);
-            active.handle.upgrade_to_desktop(Some(surface));
+            active.handle.upgrade_to_desktop(upgrade_surface);
         }
         if let Some(watch_only) = watch_only_updated {
             self.window_mode
                 .set_watch_only(watch_only, self.session.as_ref().map(|a| &a.handle));
         }
-        // 退出只读观看 / 纯工具：锁定态此刻就对齐一次（MediaResumed 到达后还会再对齐；
-        // 这里的 tools_only 仍为 true，走的是核心会话侧自查过的直接下发）
+        self.sync_terminal_allowed();
         if !self.client_lock.locked {
             let snap = rc_win32core::keyboard::keyboard_lock_state();
             if let Some(active) = self.session.as_ref() {
@@ -1210,14 +1275,21 @@ impl App {
         self.last_connect_tools_only = false;
         self.session_view = SessionView::Connecting("正在开启远程桌面画面…".to_string());
         self.apply_session_view();
+        self.sync_terminal_window_ui()?;
         self.focus_session_window()?;
         self.show_session_toast("正在无断开切换至远程桌面…")
     }
 
-    /// 将当前会话窗口（或活跃沉浸全屏窗口）从最小化或后台恢复并聚焦到前台。
+    /// 将当前会话窗口（或活跃沉浸全屏窗口 / 独立终端窗口）恢复并聚焦到前台。
     pub(crate) fn focus_session_window(&mut self) -> Result<()> {
         if let Some(imm) = self.immersive_window.as_ref() {
             imm.bring_to_foreground();
+            return Ok(());
+        }
+        if self.session_host.is_none() {
+            if let Some(th) = self.term.host.as_ref() {
+                th.show();
+            }
             return Ok(());
         }
         let Some(host) = self.session_host.as_ref() else {
@@ -1348,6 +1420,18 @@ impl App {
         if let Some(prev) = self.session.take() {
             sess::disconnect(&prev.handle);
         }
+        // 新建底层连接前无条件释放旧会话持有的 panel surface（含 session_host 复用场景），防止新会话热升级桌面误复用旧交换链黑屏
+        if let Some(ui_handle) = self.ui_panel_surface.take() {
+            ui_handle.state().control().hud().set_visible(false);
+            if self.retiring_immersive.is_none() {
+                ui_handle.state().clear_pending_retarget();
+                ui_handle.state().set_ui_waker(None);
+            }
+            if let Some(panel) = self.find_opt::<SwapChainPanel>("SessionPanel") {
+                crate::media::graphics::unbind_panel_swapchain(&panel);
+            }
+        }
+        self.session_panel_raw = None;
         self.stage_sync.begin_new_session();
         self.sync_pointer_context();
         // 换目标重连：上一个会话的冲突队列与占位记录一并作废（#38）
@@ -1366,6 +1450,7 @@ impl App {
         self.manual_disconnect = false;
         let cancel = Arc::new(AtomicBool::new(false));
         self.connect_cancel_flag = Some(Arc::clone(&cancel));
+        self.reset_terminal_for_new_connect(&target_id);
         self.last_connect_target = Some((target_id, watch_only));
         self.last_connect_tools_only = tools_only;
         self.session_ended_busy_controlled = false;
@@ -1397,6 +1482,7 @@ impl App {
         title: &str,
         connecting_label: &str,
         tools_only: bool,
+        launch_target: crate::app::actions::LaunchUiTarget,
     ) -> Result<Option<PreallocatedRenderSurface>> {
         // 新会话前清理上一次屏幕挂起与接管标记
         self.host_screen_hint.reset();
@@ -1409,6 +1495,13 @@ impl App {
         self.session_net_diag = None;
         crate::ui::cursor::reset();
         self.session_view = SessionView::Connecting(connecting_label.to_string());
+        if launch_target == crate::app::actions::LaunchUiTarget::HeadlessTerminal {
+            if self.session_host.is_some() || self.ui_panel_surface.is_some() {
+                self.close_session_windows();
+            }
+            self.ensure_terminal_window(title)?;
+            return Ok(None);
+        }
         self.ensure_session_window(title)?;
         self.apply_session_view();
         if tools_only {
@@ -1418,27 +1511,29 @@ impl App {
         }
     }
 
-    /// 真正发起连接：建会话窗口，后台线程向服务端要连接凭据。
-    ///
-    /// `takeover`：带着「接管」去要凭据（目标正被控制时只有同账号带接管才放行）。
+    /// 真正发起连接：按 `launch_target` 准备桌面窗或独立终端窗，后台线程向服务端要连接凭据。
     pub(crate) fn launch_session_with_options(
         &mut self,
         code: &str,
         takeover: bool,
         watch_only_override: Option<bool>,
         tools_only: bool,
+        launch_target: crate::app::actions::LaunchUiTarget,
     ) -> Result<()> {
         // 接管确认框开着的时候登录态可能已经变了（登出、被顶下线）
         if !self.check_signaling_ready()? {
+            self.pending_launch_target = None;
+            if self.term.host.is_some()
+                && self.session.is_none()
+                && self.connect_cancel_flag.is_none()
+                && self.pending_reconnect_tick.is_none()
+            {
+                let _ = self.on_terminal_session_disconnected("信令尚未在线，请稍候重试", false);
+            }
             return Ok(());
         }
         let params = self.build_connect_params(Some(code), watch_only_override, tools_only);
-        let name = self
-            .devices
-            .iter()
-            .find(|d| d.device_id == code)
-            .map(|d| self.device_name_of(d))
-            .unwrap_or_else(|| code.to_string());
+        let name = self.device_name_by_id(code);
         let (attempt_id, cancel) =
             self.begin_connect_attempt(code.to_string(), params.watch_only, tools_only);
         let connecting_label = if takeover {
@@ -1448,7 +1543,8 @@ impl App {
         } else {
             "正在连接…"
         };
-        let surface = self.prepare_session_window(&name, connecting_label, tools_only)?;
+        let surface =
+            self.prepare_session_window(&name, connecting_label, tools_only, launch_target)?;
         let manager = self.auth.manager();
         let server_path = self.auth.server_path();
         let runtime = Arc::clone(&self.runtime);
@@ -1510,6 +1606,7 @@ impl App {
                     takeover,
                     attempt_id,
                     tools_only,
+                    launch_target,
                     watch_only: params.watch_only,
                     still_refinement_enabled: params.still_refinement_enabled,
                 }),
@@ -1536,8 +1633,13 @@ impl App {
         self.host_screen_hint.reset();
         self.reset_transfer_conflict_state();
         self.session_ended_busy_controlled = false;
+        self.pending_launch_target = None;
         self.session_view = SessionView::Ended("已取消连接".to_string());
         self.apply_session_view();
+        if self.term.host.is_some() {
+            self.term.last_session_running = false;
+            let _ = self.on_terminal_session_disconnected("已取消连接", false);
+        }
         self.render_p2_session_bar()?;
         if self.page == super::super::Page::DeviceDetail {
             self.render_p1()?;
@@ -1584,12 +1686,20 @@ impl App {
     pub(crate) fn trigger_stage_reconnect(&mut self, force_takeover: Option<bool>) -> Result<()> {
         let takeover =
             force_takeover.unwrap_or(self.session_preempted || self.session_ended_busy_controlled);
+        let launch_target = if self.last_connect_tools_only && self.session_host.is_none() {
+            crate::app::actions::LaunchUiTarget::HeadlessTerminal
+        } else if self.last_connect_tools_only {
+            crate::app::actions::LaunchUiTarget::ToolPanel(self.tool_tab.max(1))
+        } else {
+            crate::app::actions::LaunchUiTarget::Desktop
+        };
         if let Some((target_id, watch_only)) = self.last_connect_target.clone() {
             return self.launch_session_with_options(
                 &target_id,
                 takeover,
                 Some(watch_only),
                 self.last_connect_tools_only,
+                launch_target,
             );
         }
         if let Some(target_id) = self.session.as_ref().map(|s| s.target_id.clone()) {
@@ -1598,6 +1708,7 @@ impl App {
                 takeover,
                 None,
                 self.last_connect_tools_only,
+                launch_target,
             );
         }
         Ok(())
@@ -1605,7 +1716,7 @@ impl App {
 
     /// 断开并关闭会话窗口：释放输入、按设置决定是否锁屏并销毁独立窗口。
     pub(crate) fn stage_close_action(&mut self, apply_lock_on_exit: bool) -> Result<()> {
-        self.pending_tool_tab = None;
+        self.pending_launch_target = None;
         self.release_pressed_input();
         self.window_mode.reset();
         self.manual_disconnect = true;
@@ -1626,6 +1737,23 @@ impl App {
         self.sync_pointer_context();
         self.reset_tools_state();
         self.close_session_windows();
+        if self.term.host.is_some() {
+            let need_final_disconnect = self.term.last_session_running
+                || (self.takeover_target.is_none()
+                    && self.term.manager.notice_message.is_some()
+                    && !self.term.manager.notice_allow_reconnect);
+            if need_final_disconnect {
+                self.term.last_session_running = false;
+                let reason = if self.term.manager.last_ended_reason.is_empty() {
+                    "连接已断开".to_string()
+                } else {
+                    self.term.manager.last_ended_reason.clone()
+                };
+                let _ = self.on_terminal_session_disconnected(&reason, false);
+            } else {
+                let _ = self.sync_terminal_window_ui();
+            }
+        }
         self.fullscreen = false;
         self.session_view = SessionView::Idle;
         self.session_hud = None;
@@ -1865,6 +1993,7 @@ impl App {
                     false,
                     Some(false),
                     self.last_connect_tools_only,
+                    crate::app::actions::LaunchUiTarget::Desktop,
                 );
             }
         }
@@ -1889,6 +2018,8 @@ impl App {
         self.apply_session_view();
         self.sync_stage_cursor()?;
         self.sync_quality_menu()?;
+        self.sync_terminal_allowed();
+        let _ = self.sync_terminal_window_ui();
         self.show_session_toast(if next {
             "已进入仅观看模式（暂停键鼠输入）"
         } else {
@@ -1936,15 +2067,33 @@ impl App {
                 }
             ),
         )?;
-        // 彻底收尾旧会话、在途拨号与桌面切换退避，但保留本次接管待打开的工具页签
-        let saved_tool_tab = self.pending_tool_tab.take();
+        // 彻底收尾旧会话、在途拨号与桌面切换退避，但保留本次接管待打开的启动目标
+        let saved_target = self.pending_launch_target.take();
         let close_res = self.stage_close_action(false);
-        self.pending_tool_tab = saved_tool_tab;
+        self.pending_launch_target = saved_target;
         close_res?;
+        // 若主窗口此前隐藏到托盘（例如从独立终端窗口触发重连遇接管），必须先唤回前台以展示接管确认弹窗
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            };
+            let _ = ShowWindow(
+                self.hwnd,
+                if IsIconic(self.hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            let _ = SetForegroundWindow(self.hwnd);
+        }
         self.open_modal(super::chrome::Modal::Takeover, "接管设备")
     }
 
     pub(crate) fn apply_session_view(&mut self) {
+        if self.session_host.is_none() {
+            return;
+        }
         let view = self.session_view.clone();
         let target = self
             .session
@@ -2440,12 +2589,4 @@ const ENDED_DOT: windows::UI::Color = windows::UI::Color {
     R: 0xFF,
     G: 0x6B,
     B: 0x6B,
-};
-/// 终端演示窗口的状态点：品牌蓝——不是在连，也不是连上了，只是「演示」。
-#[cfg(debug_assertions)]
-pub(super) const DEMO_DOT: windows::UI::Color = windows::UI::Color {
-    A: 255,
-    R: 0x7F,
-    G: 0xA6,
-    B: 0xFF,
 };

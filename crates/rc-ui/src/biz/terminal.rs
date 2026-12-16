@@ -231,9 +231,7 @@ impl Terminal {
     }
 
     /// 一个字都没写过（缓冲区里的每一行都是空白）。
-    ///
-    /// 面板据此决定摆不摆「打开终端」的引导：终端结束后输出要留着给人看
-    /// （退出信息、报错），这时再叠一块居中的引导只会糊在一起。
+    #[cfg(test)]
     pub fn is_blank(&self) -> bool {
         (0..self.screen.line_count()).all(|index| match self.screen.render_row(index) {
             Some(row) => row.spans.iter().all(|span| span.text.trim().is_empty()),
@@ -1005,19 +1003,23 @@ mod tests {
         assert_eq!(
             terminal.scroll_range(),
             ScrollRange {
-                offset: 1000,
-                scrollable: 1000,
+                offset: vt::SCROLLBACK_CAP,
+                scrollable: vt::SCROLLBACK_CAP,
                 page: 2
             }
         );
         // 钉在一行很早的历史上，再被裁掉：视口夹到现存最早的一行，选区里已经不在缓冲区的行取不到字
         terminal.select_at((11, 0), 3);
         terminal.scroll_by(-100);
-        assert_eq!(terminal.viewport_top(), 911, "从底部向上翻 100 行");
+        assert_eq!(
+            terminal.viewport_top(),
+            vt::SCROLLBACK_CAP + 11 - 100,
+            "从底部向上翻 100 行"
+        );
         assert_eq!(terminal.selected_text(), "line11");
         terminal.scroll_by(-1_000_000);
         assert_eq!(terminal.viewport_top(), 11, "夹在现存最早的一行");
-        for n in 1012..1032 {
+        for n in (vt::SCROLLBACK_CAP + 12)..(vt::SCROLLBACK_CAP + 32) {
             terminal.feed_output(format!("line{n}\r\n").as_bytes());
         }
         assert_eq!(terminal.screen().first_line(), 31);

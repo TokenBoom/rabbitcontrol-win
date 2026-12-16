@@ -55,6 +55,8 @@ mod qos;
 pub mod sas;
 pub mod session_probe;
 pub mod sysinfo;
+pub mod terminal_cred;
+pub mod terminal_font_win;
 pub mod thread;
 pub mod timer;
 pub mod token;

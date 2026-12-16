@@ -11,6 +11,7 @@ pub mod immersive_window;
 pub mod session_window;
 pub mod shell;
 pub mod shortcut_hook;
+pub mod terminal_window;
 pub mod title_drag;
 pub mod widgets;
 

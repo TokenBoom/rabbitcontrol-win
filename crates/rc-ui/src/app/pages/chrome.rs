@@ -474,7 +474,14 @@ impl App {
         self.chrome.modal = None;
         // 接管确认框关掉（取消、右上角 ×、或者被别的弹窗顶替）就清掉接管目标、观看模式和待开工具栏
         if self.takeover_target.take().is_some() {
-            self.pending_tool_tab = None;
+            self.pending_launch_target = None;
+            if self.term.host.is_some()
+                && self.session.is_none()
+                && self.connect_cancel_flag.is_none()
+                && self.pending_reconnect_tick.is_none()
+            {
+                let _ = self.on_terminal_session_disconnected("连接已断开", false);
+            }
         }
         self.takeover_watch_only = None;
         self.device_info_target = None;

@@ -198,6 +198,7 @@ impl App {
         // 锁定后验证码不该还亮着
         self.client_lock.host_code_revealed = false;
         self.apply_client_lock_ui()?;
+        let _ = self.sync_terminal_lock_ui();
         self.refresh_host_code()?;
         if auto {
             Ok(())
@@ -221,7 +222,10 @@ impl App {
             // 开启了「启动时自动锁定」且本次会话用户已手动解锁：点 × 降级隐藏避免下次重开反复要求解锁
             self.auto_lock_on_start_unlocked_this_session = true;
         }
-        self.apply_client_lock_ui()
+        self.apply_client_lock_ui()?;
+        self.maybe_resume_terminal_auto_unlock();
+        let _ = self.sync_terminal_lock_ui();
+        Ok(())
     }
 
     fn open_unlock_dialog(&mut self) -> Result<()> {
@@ -229,9 +233,26 @@ impl App {
         self.open_modal(Modal::LockUnlock, "客户端已安全锁定")
     }
 
-    /// 锁定期间有人去动受保护的设置：弹解锁框，并说清楚为什么被拦下。
+    /// 锁定期间有人去动受保护的设置：唤回主窗口弹解锁框，并说清楚为什么被拦下。
     pub(crate) fn explain_lock(&mut self) -> Result<()> {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+            };
+            let _ = ShowWindow(
+                self.hwnd,
+                if IsIconic(self.hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                },
+            );
+            let _ = SetForegroundWindow(self.hwnd);
+        }
         self.open_unlock_dialog()?;
+        if self.term.host.is_some() {
+            let _ = self.show_terminal_toast("客户端已安全锁定，请先在主窗口解锁");
+        }
         self.show_toast("客户端已安全锁定，解锁后才能修改设置")
     }
 

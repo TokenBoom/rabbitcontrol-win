@@ -132,13 +132,16 @@ impl App {
             // 名单过期了：重新拉一遍，设备的「被控中」标记跟上
             self.refresh_devices_silently()?;
             if !tools_only {
-                self.pending_tool_tab = None;
+                self.pending_launch_target = None;
             }
             if self.session_host.is_some() {
-                self.pending_tool_tab = None;
+                self.pending_launch_target = None;
                 self.session_ended_busy_controlled = true;
-                self.session_view = SessionView::Ended(message);
+                self.session_view = SessionView::Ended(message.clone());
                 self.apply_session_view();
+                if self.term.host.is_some() {
+                    let _ = self.on_terminal_session_disconnected(&message, false);
+                }
             } else {
                 self.open_takeover_prompt(
                     target_id,
@@ -151,15 +154,23 @@ impl App {
                 )?;
             }
         } else {
-            self.pending_tool_tab = None;
+            self.pending_launch_target = None;
             self.label("AssistError", &format!("连接失败：{message}"))?;
             if is_switch_retry {
-                // 桌面交接重试耗尽或遇终态错误：收掉会话窗口避免留下空白僵尸窗
-                self.stage_close_action(false)?;
+                // 桌面交接重试耗尽或遇终态错误：若存在桌面窗必须显式关闭防僵尸窗；终端窗保留并展示断线提示
+                if self.session_host.is_some() {
+                    self.stage_close_action(false)?;
+                }
+                if self.term.host.is_some() {
+                    let _ = self.on_terminal_session_disconnected(&message, false);
+                }
                 self.show_toast(&format!("重连失败：{message}"))?;
             } else {
-                self.session_view = SessionView::Ended(message);
+                self.session_view = SessionView::Ended(message.clone());
                 self.apply_session_view();
+                if self.term.host.is_some() {
+                    let _ = self.on_terminal_session_disconnected(&message, false);
+                }
             }
         }
         Ok(())
@@ -221,8 +232,22 @@ impl App {
             let watch_only = sw.watch_only;
             let tools_only = sw.tools_only;
             sw.mark_attempt_dispatched();
-            if self.prepare_controlled_launch(&sw_target, Some(watch_only), None)? {
-                self.launch_session_with_options(&sw_target, false, Some(watch_only), tools_only)?;
+            let launch_target =
+                if tools_only && self.session_host.is_none() && self.term.host.is_some() {
+                    crate::app::actions::LaunchUiTarget::HeadlessTerminal
+                } else if tools_only {
+                    crate::app::actions::LaunchUiTarget::ToolPanel(self.tool_tab.max(1))
+                } else {
+                    crate::app::actions::LaunchUiTarget::Desktop
+                };
+            if self.prepare_controlled_launch(&sw_target, Some(watch_only), Some(launch_target))? {
+                self.launch_session_with_options(
+                    &sw_target,
+                    false,
+                    Some(watch_only),
+                    tools_only,
+                    launch_target,
+                )?;
             } else if self.logged_in
                 && self.takeover_target.is_none()
                 && self.effective_signal_device_id().is_none()
@@ -233,14 +258,39 @@ impl App {
             } else {
                 self.session_switch_reconnect = None;
                 if self.takeover_target.is_none() {
-                    // 耗尽或不可恢复时显式关闭会话窗口，防止留下空白僵尸窗与卡住 HIDE_INSTEAD_OF_CLOSE_UI
-                    self.stage_close_action(false)?;
+                    if self.term.host.is_some() && self.session_host.is_none() {
+                        let _ =
+                            self.on_terminal_session_disconnected("远端桌面切换后重连失败", false);
+                    } else {
+                        // 耗尽或不可恢复时显式关闭会话窗口，防止留下空白僵尸窗与卡住 HIDE_INSTEAD_OF_CLOSE_UI
+                        self.stage_close_action(false)?;
+                    }
                     self.show_toast("远端桌面切换后重连失败")?;
                 }
             }
         } else {
             self.reconnect_attempts += 1;
-            self.start_session(&target)?;
+            let tools_only = self.last_connect_tools_only;
+            let watch_only = self.last_connect_target.as_ref().map(|(_, w)| *w);
+            let launch_target =
+                if tools_only && self.session_host.is_none() && self.term.host.is_some() {
+                    crate::app::actions::LaunchUiTarget::HeadlessTerminal
+                } else if tools_only {
+                    crate::app::actions::LaunchUiTarget::ToolPanel(self.tool_tab.max(1))
+                } else {
+                    crate::app::actions::LaunchUiTarget::Desktop
+                };
+            if self.prepare_controlled_launch(&target, watch_only, Some(launch_target))? {
+                self.launch_session_with_options(
+                    &target,
+                    false,
+                    watch_only,
+                    tools_only,
+                    launch_target,
+                )?;
+            } else if self.takeover_target.is_none() && self.term.host.is_some() {
+                let _ = self.on_terminal_session_disconnected("连接已断开", false);
+            }
         }
         Ok(())
     }

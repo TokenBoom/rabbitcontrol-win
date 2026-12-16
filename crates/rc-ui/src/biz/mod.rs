@@ -18,6 +18,10 @@ pub mod settings;
 pub mod terminal;
 #[cfg(debug_assertions)]
 pub mod terminal_demo;
+pub mod terminal_fonts;
+pub mod terminal_input_queue;
 pub mod terminal_keys;
+pub mod terminal_lock;
+pub mod terminal_manager;
 pub mod update_check;
 pub mod vt;

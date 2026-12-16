@@ -37,12 +37,6 @@
     <Storyboard x:Name="PaneIn">
       <DoubleAnimation Storyboard.TargetName="PaneHost" Storyboard.TargetProperty="Opacity" From="0.35" To="1" Duration="0:0:0.16"/>
     </Storyboard>
-    <Storyboard x:Name="ToastIn">
-      <DoubleAnimation Storyboard.TargetName="TerminalToast" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.18"/>
-      <DoubleAnimation Storyboard.TargetName="TerminalToast" Storyboard.TargetProperty="(UIElement.RenderTransform).(CompositeTransform.TranslateY)" From="-10" To="0" Duration="0:0:0.2">
-        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
-      </DoubleAnimation>
-    </Storyboard>
     <Storyboard x:Name="SpinnerPulse">
       <DoubleAnimationUsingKeyFrames Storyboard.TargetName="Dot1" Storyboard.TargetProperty="Opacity" RepeatBehavior="Forever">
         <DiscreteDoubleKeyFrame KeyTime="0:0:0" Value="0.3"/>
@@ -109,7 +103,7 @@
           <TextBlock x:Name="SessionBackend" Text="" FontSize="11" Foreground="{ThemeResource DarkText2Brush}" VerticalAlignment="Center"/>
         </Border>
         <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="2,0,4,0"/>
-        <ToggleButton x:Name="ToolToggle" Style="{StaticResource GhostToggleButton}" AutomationProperties.Name="工具面板" ToolTipService.ToolTip="工具（终端 / 文件 / 端口映射）">
+        <ToggleButton x:Name="ToolToggle" Style="{StaticResource GhostToggleButton}" AutomationProperties.Name="工具面板" ToolTipService.ToolTip="工具（文件 / 端口映射）">
           <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.box}"/></Viewbox>
         </ToggleButton>
         <ToggleButton x:Name="SessionMute" Style="{StaticResource GhostToggleButton}" AutomationProperties.Name="静音" ToolTipService.ToolTip="静音远端声音">
@@ -161,13 +155,7 @@
         <Grid Margin="10,7,8,3">
           <Border Background="{ThemeResource DarkInsetBrush}" CornerRadius="8" Padding="2" HorizontalAlignment="Left">
             <StackPanel Orientation="Horizontal">
-              <ToggleButton x:Name="ToolTabTerminal" Style="{StaticResource SegmentTab}" IsChecked="True">
-                <StackPanel Orientation="Horizontal" Spacing="6">
-                  <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.terminal}"/></Viewbox>
-                  <TextBlock Text="终端" FontSize="12" VerticalAlignment="Center"/>
-                </StackPanel>
-              </ToggleButton>
-              <ToggleButton x:Name="ToolTabFiles" Style="{StaticResource SegmentTab}">
+              <ToggleButton x:Name="ToolTabFiles" Style="{StaticResource SegmentTab}" IsChecked="True">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                   <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="13" Height="13"><PathIcon Data="{StaticResource Geo.folder}"/></Viewbox>
                   <TextBlock Text="文件" FontSize="12" VerticalAlignment="Center"/>
@@ -182,15 +170,7 @@
             </StackPanel>
           </Border>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="2">
-            <StackPanel x:Name="TerminalActions" Orientation="Horizontal" Spacing="2">
-              <Button x:Name="TerminalClose" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="结束终端" ToolTipService.ToolTip="结束当前终端" Visibility="Collapsed">
-                <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
-              </Button>
-              <Button x:Name="TerminalNew" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="新终端" ToolTipService.ToolTip="新终端">
-                <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.plus}"/></Viewbox>
-              </Button>
-            </StackPanel>
-            <StackPanel x:Name="FileActions" Orientation="Horizontal" Spacing="2" Visibility="Collapsed">
+            <StackPanel x:Name="FileActions" Orientation="Horizontal" Spacing="2">
               <Button x:Name="FileUploadPick" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="上传到远端" ToolTipService.ToolTip="上传文件到远端">
                 <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.arrow-up}"/></Viewbox>
               </Button>
@@ -202,59 +182,7 @@
         </Grid>
 
         <Grid x:Name="PaneHost" Grid.Row="1">
-          <Grid x:Name="TerminalPane" Margin="4,0,4,4">
-            <Border Background="{ThemeResource DarkTerminalBrush}" CornerRadius="8" Padding="8,6">
-              <Grid x:Name="TerminalHost" Background="Transparent">
-                <Canvas x:Name="TerminalBg"/>
-                <Canvas x:Name="TerminalFg"/>
-                <Canvas x:Name="TerminalOverlay">
-                  <Rectangle x:Name="TerminalThumb" Fill="{ThemeResource DarkStrokeStrongBrush}" RadiusX="2" RadiusY="2" Width="4" Visibility="Collapsed"/>
-                  <TextBox x:Name="TerminalIme" Opacity="0" Width="2" Height="2" MinWidth="0" MinHeight="0" Padding="0" BorderThickness="0"
-                           Background="Transparent" Foreground="Transparent" FontSize="1" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"
-                           AcceptsReturn="True" TextWrapping="NoWrap" ScrollViewer.HorizontalScrollBarVisibility="Hidden" ScrollViewer.VerticalScrollBarVisibility="Hidden"
-                           AutomationProperties.Name="终端输入"/>
-                </Canvas>
-                <StackPanel x:Name="TerminalEmpty" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="2">
-                  <Border Width="52" Height="52" CornerRadius="14" Background="{ThemeResource DarkAccentTintBrush}" HorizontalAlignment="Center">
-                    <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="22" Height="22"><PathIcon Data="{StaticResource Geo.terminal}" Foreground="{ThemeResource DarkAccentBrush}"/></Viewbox>
-                  </Border>
-                  <TextBlock Text="远程终端" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}" HorizontalAlignment="Center" Margin="0,12,0,0"/>
-                  <TextBlock Text="在远端设备上打开命令行，直接在这里敲命令" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" HorizontalAlignment="Center"/>
-                  <Button x:Name="TerminalOpenCta" Content="打开终端" Style="{StaticResource DarkPrimaryButton}" Margin="0,14,0,0" HorizontalAlignment="Center"/>
-                </StackPanel>
-                <Border x:Name="TerminalToast" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,10,16,0" MaxWidth="480"
-                        Background="{ThemeResource DarkCardBrush}" BorderBrush="{ThemeResource DarkStrokeStrongBrush}" BorderThickness="1" CornerRadius="8" Padding="12,6"
-                        Visibility="Collapsed" Canvas.ZIndex="6">
-                  <Border.RenderTransform>
-                    <CompositeTransform/>
-                  </Border.RenderTransform>
-                  <TextBlock x:Name="TerminalHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" MaxWidth="456"/>
-                </Border>
-                <Button x:Name="TerminalBehind" Content="↓ 新输出" Style="{StaticResource DarkSoftButton}" Height="28" Padding="12,0" FontSize="12"
-                        HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,18,8" Visibility="Collapsed" Canvas.ZIndex="5"/>
-                <Border x:Name="TerminalLock" Background="{ThemeResource DarkCardBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="1" CornerRadius="8" Padding="18,16" Visibility="Collapsed" Canvas.ZIndex="8">
-                  <StackPanel Spacing="8" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal" Spacing="10">
-                      <Border Width="36" Height="36" CornerRadius="10" Background="#33F0B429">
-                        <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="16" Height="16"><PathIcon Data="{StaticResource Geo.lock}" Foreground="#F5C242"/></Viewbox>
-                      </Border>
-                      <StackPanel Spacing="2" VerticalAlignment="Center">
-                        <TextBlock Text="被控端已锁屏" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"/>
-                        <TextBlock Text="验证系统密码后可以继续用终端（不会解锁屏幕）" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
-                      </StackPanel>
-                    </StackPanel>
-                    <TextBlock x:Name="TerminalLockUser" Text="" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" Visibility="Collapsed"/>
-                    <TextBox x:Name="TerminalLockUsername" Style="{StaticResource SoftTextBox}" PlaceholderText="系统用户名" Visibility="Collapsed"/>
-                    <PasswordBox x:Name="TerminalLockPassword" Style="{StaticResource SoftPasswordBox}" PlaceholderText="系统登录密码"/>
-                    <TextBlock x:Name="TerminalLockError" Text="" FontSize="12" Foreground="{ThemeResource DarkDangerBrush}" TextWrapping="Wrap"/>
-                    <Button x:Name="TerminalLockSubmit" Content="验证并继续" Style="{StaticResource DarkPrimaryButton}" HorizontalAlignment="Right"/>
-                  </StackPanel>
-                </Border>
-              </Grid>
-            </Border>
-          </Grid>
-
-          <Grid x:Name="FilesPane" Visibility="Collapsed" Margin="10,4,4,4">
+          <Grid x:Name="FilesPane" Margin="10,4,4,4">
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
               <RowDefinition Height="*"/>

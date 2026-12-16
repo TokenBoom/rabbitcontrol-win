@@ -21,6 +21,18 @@ pub(crate) enum Page {
     Settings,
 }
 
+/// 发起连接时期望打开的前台宿主目标（区分完整桌面、工具抽屉与独立无头远程终端）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum LaunchUiTarget {
+    /// 完整远程桌面会话窗口。
+    #[default]
+    Desktop,
+    /// 会话窗口 + 工具抽屉（1 文件 / 2 端口映射）。
+    ToolPanel(u8),
+    /// 仅独立远程终端窗口（`tools_only = true`，不创建 `SessionWindow`）。
+    HeadlessTerminal,
+}
+
 /// 被控端验证方式的三档界面状态（与 macOS 设置页/P2 本设备卡片对齐）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HostVerifyUiMode {
@@ -66,6 +78,8 @@ pub(crate) enum Action {
     ProbeServer,
     BannerDisconnect,
     SessionDisconnect,
+    /// 关闭桌面会话窗口（右上角 ×）：若独立终端窗仍在运行则降级为无头纯工具会话，否则断开。
+    SessionWindowClose,
     SessionReconnect,
     /// 会话窗口「显示与画质」菜单里选了一项（哪一组、第几个选项）。
     StreamSettingPicked(StreamSetting, usize),
@@ -79,12 +93,42 @@ pub(crate) enum Action {
     ToolTab(u8),
     /// 点了已经选中的工具 tab（ToggleButton 把它取消了选中）。
     ToolTabUnchecked(u8),
-    TerminalNew,
-    TerminalClose,
     /// 翻看历史时有新输出：点一下回到底部继续跟随。
     TerminalToBottom,
-    /// 终端锁屏校验：提交被控端系统密码。
-    TerminalLockSubmit,
+    /// 独立远程终端窗口操作（W3，对齐 macOS `terminal.html`）。
+    TermWinBackToList,
+    TermWinListRefresh,
+    TermWinListCreate,
+    TermWinOpenSession(u32),
+    TermWinRenameStart(u32),
+    TermWinTerminateSession(u32),
+    TermWinMoreToggle,
+    TermWinMoreDismiss,
+    TermWinMenuRename,
+    TermWinMenuTerminate,
+    TermWinNewLive,
+    TermWinOpenDesktop,
+    TermWinMinimize,
+    TermWinToggleMaximize,
+    TermWinClose,
+    TermWinNoticeReconnect,
+    TermWinLockToggleEye,
+    TermWinLockSubmit,
+    TermWinLockClearSaved,
+    TermWinRenameClose,
+    TermWinRenameSave,
+    TermWinFontOpen,
+    TermWinFontClose,
+    TermWinFontTab(u8),
+    TermWinFontSearch(String),
+    TermWinFontMonoOnly(bool),
+    TermWinFontRefresh,
+    TermWinFontSelect(String, String),
+    TermWinFontSizeChanged(u16),
+    TermWinFontReset,
+    TermWinFontSave,
+    TermWinFontOpenDir,
+    TermWinFontDismissFallback,
     FileUploadPick,
     FileDownloadPick,
     TransferCancel(u64),
@@ -473,8 +517,51 @@ pub(crate) enum Event {
     CertRenewFinished(std::result::Result<String, String>),
     /// P2 更换本机设备 ID 结果（后台线程，返回新设备码与刷新后的设备列表）。
     AssistRefreshIdFinished(std::result::Result<(String, Vec<MyDeviceInfo>), String>),
-    /// 剪贴板文本读回来了（终端粘贴用）。
-    ClipboardRead(std::result::Result<String, String>),
+    /// 剪贴板文本读回来了（终端粘贴用；携带会话代次与目标 `term_id` 防跨会话/切标签串贴）。
+    ClipboardRead {
+        attempt_id: u64,
+        term_id: Option<u32>,
+        result: std::result::Result<String, String>,
+    },
+    /// 异步检查 DPAPI 是否已保存当前设备终端锁屏密码的结果。
+    TerminalCredChecked {
+        session_gen: u64,
+        unlock_seq: u64,
+        has_saved: bool,
+    },
+    /// 异步从 DPAPI 解密终端锁屏密码用于静默自动解锁的结果。
+    TerminalCredLoaded {
+        session_gen: u64,
+        unlock_seq: u64,
+        device_key: String,
+        result: std::result::Result<Option<zeroize::Zeroizing<String>>, String>,
+    },
+    /// 异步写入 DPAPI 终端锁屏密码的结果。
+    TerminalCredSaved {
+        session_gen: u64,
+        result: std::result::Result<(), String>,
+    },
+    /// 异步删除 DPAPI 已保存终端锁屏密码的结果。
+    TerminalCredDeleted {
+        session_gen: u64,
+        result: std::result::Result<(), String>,
+    },
+    /// 异步扫描本机系统字体目录的结果。
+    TerminalLocalFontsLoaded(std::result::Result<Vec<rc_tools::fonts::TerminalFontInfo>, String>),
+    /// 异步检查远程字体本地 LRU 磁盘缓存的结果（零阻塞 UI 线程）。
+    TerminalRemoteFontCacheChecked {
+        seq: u64,
+        font_id: String,
+        family: String,
+        cached: Option<std::path::PathBuf>,
+    },
+    /// 异步将远端拉取的字体落盘校验完成的结果（UI 线程据此注册私有字体并刷新画布）。
+    TerminalRemoteFontPrepared {
+        seq: u64,
+        font_id: String,
+        family: String,
+        result: std::result::Result<std::path::PathBuf, String>,
+    },
     /// 工具面板分隔条：按下 / 拖动（相对按下点的横向位移，逻辑像素）/ 松开。
     ToolSplitter(Option<f64>),
     /// 系统网络接口 / 路由变化（`NotifyIpInterfaceChange`，切网快恢复用）。
@@ -508,6 +595,8 @@ pub(crate) struct SessionLaunchOutcome {
     pub(crate) attempt_id: u64,
     /// 本次连接是否为仅工具模式（不启动桌面视频流）。
     pub(crate) tools_only: bool,
+    /// 本次连接期望打开的 UI 宿主目标。
+    pub(crate) launch_target: LaunchUiTarget,
     /// 本次连接是否处于仅观看模式。
     pub(crate) watch_only: bool,
     /// 本次连接初始传入 `UiSessionConfig` 的静止画面无损文字锐化开关状态。
@@ -705,6 +794,8 @@ impl Action {
                 | Action::LogLevelChanged
                 | Action::LogRetentionChanged
                 | Action::AssistRefreshId
+                | Action::TermWinFontSave
+                | Action::TermWinLockClearSaved
         )
     }
 }

@@ -91,6 +91,11 @@ impl WindowModeController {
         self.windows.is_any_window_foreground()
     }
 
+    /// 是否存在至少一扇活跃的单应用镜像窗口（不含仅打开的应用选择器弹窗）。
+    pub(crate) fn has_active_windows(&self) -> bool {
+        self.windows.has_active_windows()
+    }
+
     pub(crate) fn reset(&mut self) {
         self.held.clear();
         self.windows.close_all();

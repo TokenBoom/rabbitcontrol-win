@@ -40,49 +40,62 @@ fn set_cursor(kind: CoreCursorType) -> Result<()> {
 }
 
 impl App {
-    /// 工具面板显隐切换。
+    /// 工具面板显隐切换（仅包含文件传输 / 端口映射；终端位于独立窗口）。
     pub(crate) fn on_tool_toggle(&mut self) -> Result<()> {
+        if self.session_host.is_none() {
+            return Ok(());
+        }
         self.tool_panel_visible = !self.tool_panel_visible;
         self.set_visible("ToolPanel", self.tool_panel_visible)?;
         self.set_visible("ToolSplitter", self.tool_panel_visible)?;
-        // 面板开关是切换按钮：选中态 = 面板开着
         self.set_checked_named("ToolToggle", self.tool_panel_visible)?;
         if self.tool_panel_visible {
+            if self.tool_tab == 0 {
+                self.tool_tab = 1;
+            }
             self.apply_tool_width()?;
             self.sync_tool_actions()?;
             self.play_storyboard("PanelIn")?;
-            self.terminal_dirty = true;
+            if self.tool_tab == 1 {
+                self.render_transfers()?;
+            } else {
+                self.render_portmaps()?;
+            }
         }
         Ok(())
     }
 
-    /// 工具 tab 切换（0 终端 / 1 文件 / 2 端口）。
+    /// 工具 tab 切换（0 路由至独立终端窗口；1 文件 / 2 端口映射）。
     pub(crate) fn on_tool_tab(&mut self, tab: u8) -> Result<()> {
+        if tab == 0 {
+            return self.open_terminal_for_current_session();
+        }
+        if self.session_host.is_none() {
+            return Ok(());
+        }
         let previous = self.tool_tab;
         self.tool_tab = tab;
-        self.set_visible("TerminalPane", tab == 0)?;
         self.set_visible("FilesPane", tab == 1)?;
         self.set_visible("PortmapPane", tab == 2)?;
-        self.set_checked_named("ToolTabTerminal", tab == 0)?;
         self.set_checked_named("ToolTabFiles", tab == 1)?;
         self.set_checked_named("ToolTabPortmap", tab == 2)?;
         self.apply_tool_width()?;
         self.sync_tool_actions()?;
         if previous != tab {
-            // 换了一屏内容：轻微淡入，视线跟得上
             self.play_storyboard("PaneIn")?;
         }
         match tab {
-            0 => self.terminal_dirty = true,
             1 => self.render_transfers()?,
             _ => self.render_portmaps()?,
         }
         Ok(())
     }
 
-    /// 面板头部右侧的操作只留当前 tab 用得上的那几个（终端：＋ / ×；文件：↑ ↓）。
+    /// 面板头部右侧的操作只留当前 tab 用得上的那几个（文件：↑ ↓）。
     fn sync_tool_actions(&self) -> Result<()> {
-        self.set_visible("TerminalActions", self.tool_tab == 0)?;
+        if self.session_host.is_none() {
+            return Ok(());
+        }
         self.set_visible("FileActions", self.tool_tab == 1)?;
         // 对端给的权限：不允许的通道把入口收起来，面板里说明原因（#6 文件互传门控的控制端）
         let watch_only = self
@@ -164,10 +177,12 @@ impl App {
 
     /// 点了已经选中的 tab：ToggleButton 会把它取消选中，可面板其实还停在这个 tab 上——把选中态补回来。
     pub(crate) fn on_tool_tab_unchecked(&mut self, tab: u8) -> Result<()> {
+        if self.session_host.is_none() {
+            return Ok(());
+        }
         if self.tool_tab == tab {
             self.set_checked_named(
                 match tab {
-                    0 => "ToolTabTerminal",
                     1 => "ToolTabFiles",
                     _ => "ToolTabPortmap",
                 },
@@ -179,6 +194,9 @@ impl App {
 
     /// 按当前 tab 设定工具面板宽度（夹在可用范围里）；窗口拉大 / 缩小后可用范围变了，再调一次就会跟上。
     pub(crate) fn apply_tool_width(&self) -> Result<()> {
+        if self.session_host.is_none() {
+            return Ok(());
+        }
         let (min, max) = self.tool_width_range();
         let width = self.tool_widths[usize::from(self.tool_tab)].clamp(min, max);
         let panel: FrameworkElement = self.find("ToolPanel")?;
@@ -292,138 +310,6 @@ impl App {
     pub(crate) fn set_switch_on(&self, name: &str, on: bool) -> Result<()> {
         let switch: windows::UI::Xaml::Controls::ToggleSwitch = self.find(name)?;
         switch.SetIsOn(on)
-    }
-
-    /// 打开新终端：按画面实际放得下的行列数开（面板还没排过版就用默认值）。
-    pub(crate) fn on_terminal_new(&mut self) -> Result<()> {
-        let Some(active) = self.session.as_ref() else {
-            #[cfg(debug_assertions)]
-            if self.in_terminal_demo() {
-                return self.terminal_demo_toggle(true);
-            }
-            return self.set_terminal_hint("未连接会话。");
-        };
-        // 把要用的值先取出来：后面要可变借用 self（提示、重置画面）
-        let (watch_only, tools) = (active.watch_only, active.handle.tools());
-        if watch_only {
-            return self.set_terminal_hint("只读观看模式下不能使用终端。");
-        }
-        if !self.terminal_allowed {
-            return self.set_terminal_hint("对方不允许本会话使用终端。");
-        }
-        let (cols, rows) = if self.terminal_view.measured() {
-            self.terminal.size()
-        } else {
-            (FALLBACK_COLS, FALLBACK_ROWS)
-        };
-        // 新终端从干净的画面开始；随后远端送来的第一条就是它的提示符
-        self.terminal.reset();
-        self.terminal_dirty = true;
-        self.set_terminal_hint("正在打开终端…")?;
-        let dimension = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
-        match tools.terminal_open_with_options(dimension(cols), dimension(rows), None, true) {
-            Ok(_) => Ok(()),
-            Err(err) => self.set_terminal_hint(&format!("打开失败：{err}")),
-        }
-    }
-
-    /// 结束当前终端（远端的进程随之退出，画面留到远端报告结束）。
-    pub(crate) fn on_terminal_close(&mut self) -> Result<()> {
-        let Some(term_id) = self.terminal_id else {
-            return Ok(());
-        };
-        let Some(active) = self.session.as_ref() else {
-            #[cfg(debug_assertions)]
-            if self.in_terminal_demo() {
-                return self.terminal_demo_toggle(false);
-            }
-            return Ok(());
-        };
-        if let Err(err) = active.handle.tools().terminal_close(term_id) {
-            return self.set_terminal_hint(&format!("结束失败：{err}"));
-        }
-        Ok(())
-    }
-
-    /// 把终端当前的行列数告诉远端（画面尺寸变了 / 刚开好或附着上终端时）。
-    fn notify_terminal_resize(&mut self) -> Result<()> {
-        let (Some(term_id), Some(active)) = (self.terminal_id, self.session.as_ref()) else {
-            return Ok(());
-        };
-        let (cols, rows) = self.terminal.size();
-        let dimension = |value: usize| u16::try_from(value).unwrap_or(u16::MAX);
-        match active
-            .handle
-            .tools()
-            .terminal_resize(term_id, dimension(cols), dimension(rows))
-        {
-            Ok(()) => Ok(()),
-            Err(err) => self.set_terminal_hint(&format!("调整终端尺寸失败：{err}")),
-        }
-    }
-
-    /// 终端事件排空（on_tick 调用；终端输出交给屏幕模型，由 dirty 标志在本 tick 末统一重画）。
-    pub(crate) fn drain_terminal_events(&mut self) {
-        let mut events = Vec::new();
-        if let Some(active) = self.session.as_ref() {
-            while let Some(ev) = active.handle.try_recv_terminal_event() {
-                events.push(ev);
-            }
-        }
-        for ev in events {
-            use rc_tools::terminal::TerminalEvent;
-            match ev {
-                // 刚被结束的那个终端迟到的输出不再上屏
-                TerminalEvent::Output { term_id, bytes, .. }
-                    if Some(term_id) == self.terminal_id =>
-                {
-                    self.terminal.feed_output(&bytes);
-                    self.terminal_blink.touch(self.tick);
-                    self.terminal_dirty = true;
-                }
-                TerminalEvent::Opened {
-                    term_id, ok, error, ..
-                } => {
-                    if ok {
-                        self.open_terminal(term_id);
-                    } else {
-                        let _ = self
-                            .set_terminal_hint(&format!("打开失败：{}", error.unwrap_or_default()));
-                    }
-                }
-                TerminalEvent::Attached {
-                    term_id, ok, error, ..
-                } => {
-                    if ok {
-                        self.open_terminal(term_id);
-                    } else {
-                        let _ = self
-                            .set_terminal_hint(&format!("附着失败：{}", error.unwrap_or_default()));
-                    }
-                }
-                TerminalEvent::Exited { term_id, .. } if self.terminal_id == Some(term_id) => {
-                    self.terminal_id = None;
-                    self.terminal.feed_output(
-                        format!("\r\n\x1b[90m[终端 #{term_id} 已结束]\x1b[0m\r\n").as_bytes(),
-                    );
-                    self.terminal_dirty = true;
-                    let _ = self.set_terminal_hint("终端已结束，可点击「新终端」重开");
-                }
-                _ => {}
-            }
-        }
-        // 屏幕模型对远端查询（DA / DSR）的应答写回去：依赖应答的全屏程序不必干等
-        let replies = self.terminal.take_responses();
-        if !replies.is_empty() {
-            let _ = self.send_terminal_input(&replies);
-        }
-    }
-
-    /// 远端确认终端开好 / 附着上了：对齐它与本地的行列数。
-    fn open_terminal(&mut self, term_id: u32) {
-        self.terminal_id = Some(term_id);
-        self.terminal_dirty = true;
-        let _ = self.notify_terminal_resize();
     }
 
     /// 文件事件排空（on_tick 调用）：同 tick 同任务的冗余 `Active` 进度合并成
@@ -997,38 +883,34 @@ impl App {
         Ok(())
     }
 
-    /// 本 tick 末统一渲染工具面板（脏标志驱动）。
+    /// 本 tick 末统一渲染工具面板（文件传输；独立终端由 `terminal_tick` 单独驱动）。
     pub(crate) fn finish_tools_render(&mut self) -> Result<()> {
-        if self.tool_tab == 0 {
-            self.terminal_tick()?;
-        }
         if self.transfers_dirty {
             self.transfers_dirty = false;
-            if self.tool_tab == 1 {
+            if self.session_host.is_some() && self.tool_tab == 1 {
                 self.render_transfers()?;
             }
         }
         Ok(())
     }
 
-    /// 会话结束清理（清空终端 / 传输状态）。
+    /// 会话结束清理（清空传输状态与权限；若独立终端窗口仍开着则保留其输出与断线提示）。
     pub(crate) fn reset_tools_state(&mut self) {
-        self.terminal.reset();
-        self.terminal_view.invalidate();
-        self.terminal_id = None;
         self.terminal_allowed = true;
         self.tool_perms = rc_session::proto::ToolPermissions::default();
         self.tool_denied_notes = [None, None];
-        self.terminal_lock = Default::default();
-        self.terminal_lock_username = None;
-        self.terminal_dirty = true;
+        self.term.input_queue.clear(None);
+        if self.term.host.is_none() {
+            self.terminal.reset();
+            self.terminal_view.invalidate();
+            self.term.manager.reset_for_new_target();
+            self.term.lock.reset_for_session(String::new());
+            self.term.fonts.reset_remote_for_session();
+            self.terminal_dirty = true;
+        }
         self.transfers.clear();
         self.transfers_dirty = true;
         self.reset_transfer_conflict_state();
-        if self.session_host.is_some() {
-            let _ = self.sync_terminal_lock();
-            let _ = self.set_terminal_hint("");
-        }
     }
 }
 

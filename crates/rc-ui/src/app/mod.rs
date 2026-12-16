@@ -250,14 +250,11 @@ pub struct App {
     terminal_composing: bool,
     /// 对方是否允许本会话使用终端（被控端通告；旧版本对端默认允许）。
     terminal_allowed: bool,
-    terminal_lock: pages::terminal_view::TerminalLock,
-    terminal_lock_username: Option<String>,
-    terminal_id: Option<u32>,
+    /// W3 独立远程终端窗口的聚合状态（会话管理器、输入队列、锁屏门禁、字体管理与窗口宿主）。
+    term: pages::terminal::TerminalUiState,
     terminal_dirty: bool,
     /// 画面尺寸停稳后要把新行列数告诉远端的 tick。
     terminal_resize_due: Option<u64>,
-    /// 终端轻提示到点收起的 tick。
-    terminal_toast_until: Option<u64>,
     /// 设备搜索框的内容（小写），空 = 不过滤。
     device_filter: String,
     /// 标题栏、弹窗、轻提示这一层「外壳」的状态。
@@ -343,8 +340,8 @@ pub struct App {
     remove_target: Option<String>,
     /// O1 「更多工具」弹窗目标设备 ID。
     more_tools_target: Option<String>,
-    /// 工具快捷入口触发建连后，协商完成自动打开的目标 Tab。
-    pending_tool_tab: Option<u8>,
+    /// 建连完成后的待打开目标 UI（桌面 / 侧栏工具 Tab / 独立无头终端窗）。
+    pending_launch_target: Option<actions::LaunchUiTarget>,
     /// 登录首屏列表未命中远端计算机时，全量列表到位后再补一次 P1 落点判定。
     pending_auto_p1_route: bool,
     /// 断开控制端请求本地递增序号，防止后台乱序回调覆写状态。
@@ -599,7 +596,7 @@ impl App {
             fullscreen_exit_hide_until: None,
             session_window_state: (false, false),
             tool_panel_visible: false,
-            tool_tab: 0,
+            tool_tab: 1,
             tool_perms: rc_session::proto::ToolPermissions::default(),
             tool_denied_notes: [None, None],
             terminal: crate::biz::terminal::Terminal::new(
@@ -611,12 +608,9 @@ impl App {
             terminal_focused: false,
             terminal_composing: false,
             terminal_allowed: true,
-            terminal_lock: pages::terminal_view::TerminalLock::default(),
-            terminal_lock_username: None,
-            terminal_id: None,
+            term: pages::terminal::TerminalUiState::default(),
             terminal_dirty: false,
             terminal_resize_due: None,
-            terminal_toast_until: None,
             device_filter: String::new(),
             chrome: pages::chrome::Chrome {
                 local_prefs,
@@ -667,7 +661,7 @@ impl App {
             device_info_target: None,
             remove_target: None,
             more_tools_target: None,
-            pending_tool_tab: None,
+            pending_launch_target: None,
             pending_auto_p1_route: false,
             host_banner_disconnect_seq: 0,
             assist_refresh_restore_host: false,
@@ -708,6 +702,7 @@ impl App {
         // 登录浮层覆盖全窗：标题栏整个收起来（沉浸式）
         let _ = app.set_title_bar_visible(false);
         crate::ui::session_window::set_main_hwnd(shell.hwnd());
+        crate::ui::terminal_window::set_main_hwnd(shell.hwnd());
         crate::ui::shell::register_wts_bridge(app.sender(), app.pointer_bridge.clone());
         crate::ui::shortcut_hook::attach_events(app.sender());
         app.sync_shortcut_policy_from_prefs();
@@ -1126,15 +1121,11 @@ impl App {
         }
         self.click("SessionMinimize", Action::SessionMinimize)?;
         self.click("SessionMaximize", Action::SessionToggleMaximize)?;
-        self.click("SessionClose", Action::SessionDisconnect)?;
+        self.click("SessionClose", Action::SessionWindowClose)?;
         self.sync_session_window_buttons()?;
-        // M4 工具面板
+        // M4 工具面板（文件互传 / 端口映射；终端位于独立窗口）
         self.click("ToolToggle", Action::ToolToggle)?;
-        for (name, tab) in [
-            ("ToolTabTerminal", 0u8),
-            ("ToolTabFiles", 1),
-            ("ToolTabPortmap", 2),
-        ] {
+        for (name, tab) in [("ToolTabFiles", 1u8), ("ToolTabPortmap", 2)] {
             let sender = self.sender();
             let toggle: windows::UI::Xaml::Controls::Primitives::ToggleButton = self.find(name)?;
             let sender_on = sender.clone();
@@ -1152,18 +1143,11 @@ impl App {
                 Ok(())
             }))?;
         }
-        self.click("TerminalNew", Action::TerminalNew)?;
-        // 空态里的引导按钮与头部的「＋」是同一件事
-        self.click("TerminalOpenCta", Action::TerminalNew)?;
-        self.click("TerminalClose", Action::TerminalClose)?;
-        self.click("TerminalLockSubmit", Action::TerminalLockSubmit)?;
-        self.click("TerminalBehind", Action::TerminalToBottom)?;
         self.click("FileUploadPick", Action::FileUploadPick)?;
         self.click("FileDownloadPick", Action::FileDownloadPick)?;
         self.click("PortmapAdd", Action::PortmapAdd)?;
         self.click("PromptOk", Action::PromptOk)?;
         self.click("PromptCancel", Action::PromptCancel)?;
-        self.wire_terminal()?;
         self.wire_tool_splitter()?;
         // 会话舞台布局失效订阅（SizeChanged + CompositionScaleChanged + Loaded）与指针/焦点接线
         {
@@ -1531,12 +1515,14 @@ impl App {
         root.FindName(name).ok().and_then(|e| e.cast().ok())
     }
 
-    /// 主窗口与会话窗口两棵树里按名字换图标（`ui::icon` 负责几何与样式）。
+    /// 主窗口、会话窗口与独立终端窗口三棵树里按名字换图标（`ui::icon` 负责几何与样式）。
     pub(crate) fn set_icon(&self, element: &str, name: &str) -> Result<()> {
-        let session = self.session_host.as_ref().map(|host| &host.root);
         let mut roots = vec![&self.root];
-        if let Some(root) = session {
-            roots.push(root);
+        if let Some(host) = self.session_host.as_ref() {
+            roots.push(&host.root);
+        }
+        if let Some(host) = self.term.host.as_ref() {
+            roots.push(&host.root);
         }
         crate::ui::icon::set_icon_in(&roots, element, name)
     }
@@ -1641,9 +1627,17 @@ impl App {
         if crate::ui::shell::take_close_blocked() && self.client_lock.locked {
             self.explain_lock()?;
         }
-        // M3.6：会话窗口系统关闭请求 → 立即释放输入 + 断开 + 销毁窗口（不依赖 50ms 定时器）
+        // M3.6：会话窗口系统关闭请求 → 若独立终端窗仍开则降级为无头纯工具会话，否则断开并销毁窗口
         if crate::ui::session_window::take_close_request() {
-            self.stage_close_action(true)?;
+            if self.should_downgrade_session_to_headless() {
+                self.downgrade_session_to_headless()?;
+            } else {
+                self.stage_close_action(true)?;
+            }
+        }
+        // W3：独立终端窗口系统关闭请求 → 仅 Detach 保留远端后台 PTY，无桌面/单应用窗时断开无头会话
+        if crate::ui::terminal_window::take_close_request() {
+            self.handle_terminal_window_close_request()?;
         }
         self.handle_pending_quit_request();
         self.poll_immersive_retirement()?;
@@ -1797,7 +1791,13 @@ impl App {
                             let watch_only = self.peer_watch_only;
                             // 对端的工具权限在握手时就定了：先取一份，之后以通告为准
                             let tool_perms = handle.tool_permissions();
-                            self.ensure_session_window(&target_name)?;
+                            let headless =
+                                launch.launch_target == actions::LaunchUiTarget::HeadlessTerminal;
+                            if headless {
+                                self.ensure_terminal_window(&target_name)?;
+                            } else {
+                                self.ensure_session_window(&target_name)?;
+                            }
                             // 按设备加载单应用窗口显示方案偏好（core v0.2.66；device_key = 9 位设备码）
                             let current_prefs_still = {
                                 let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1826,6 +1826,7 @@ impl App {
                                 still_refinement_enabled: initial_still_refinement,
                             });
                             self.tool_perms = tool_perms;
+                            self.term.last_session_running = true;
                             self.session_view = SessionView::Connecting(if launch.tools_only {
                                 "正在建立纯工具通道…".to_string()
                             } else {
@@ -1843,10 +1844,15 @@ impl App {
                             self.apply_session_view();
                             self.sync_quality_menu()?;
                             self.sync_session_timer()?;
+                            self.sync_terminal_allowed();
+                            if self.term.host.is_some() {
+                                self.sync_terminal_window_ui()?;
+                                self.sync_terminal_lock_ui()?;
+                            }
                             self.render_p2_session_bar()?;
                             // 会话窗口是这一次调用里才建好的：此前触发的 SizeChanged 早于
                             // self.session 就绪被丢掉，按舞台此刻的实际尺寸补发一次
-                            if !launch.tools_only {
+                            if !launch.tools_only && self.session_host.is_some() {
                                 self.sync_stage_rect();
                             }
                             if self.page == Page::DeviceDetail {
@@ -1954,7 +1960,45 @@ impl App {
                 }
                 Event::NetworkChanged => self.on_network_changed()?,
                 Event::Terminal(event) => self.on_terminal_event(event)?,
-                Event::ClipboardRead(result) => self.on_clipboard_read(result)?,
+                Event::ClipboardRead {
+                    attempt_id,
+                    term_id,
+                    result,
+                } => self.on_clipboard_read(attempt_id, term_id, result)?,
+                Event::TerminalCredChecked {
+                    session_gen,
+                    unlock_seq,
+                    has_saved,
+                } => self.on_terminal_cred_checked(session_gen, unlock_seq, has_saved)?,
+                Event::TerminalCredLoaded {
+                    session_gen,
+                    unlock_seq,
+                    device_key,
+                    result,
+                } => self.on_terminal_cred_loaded(session_gen, unlock_seq, device_key, result)?,
+                Event::TerminalCredSaved {
+                    session_gen,
+                    result,
+                } => self.on_terminal_cred_saved(session_gen, result)?,
+                Event::TerminalCredDeleted {
+                    session_gen,
+                    result,
+                } => self.on_terminal_cred_deleted(session_gen, result)?,
+                Event::TerminalLocalFontsLoaded(result) => {
+                    self.on_terminal_local_fonts_loaded(result)?;
+                }
+                Event::TerminalRemoteFontCacheChecked {
+                    seq,
+                    font_id,
+                    family,
+                    cached,
+                } => self.on_terminal_remote_font_cache_checked(seq, font_id, family, cached)?,
+                Event::TerminalRemoteFontPrepared {
+                    seq,
+                    font_id,
+                    family,
+                    result,
+                } => self.on_terminal_remote_font_prepared(seq, font_id, family, result)?,
                 Event::ToolSplitter(delta) => self.on_tool_splitter(delta)?,
                 Event::ToastFaded => self.on_toast_faded()?,
                 Event::CertRenewFinished(result) => self.on_cert_renew_finished(result)?,
@@ -2083,8 +2127,13 @@ impl App {
         }
         if is_timer {
             self.on_tick()?;
-        } else if self.session.is_some() && (self.terminal_dirty || self.transfers_dirty) {
-            self.finish_tools_render()?;
+        } else {
+            if self.terminal_dirty && self.term.host.is_some() {
+                self.render_terminal()?;
+            }
+            if self.session.is_some() && self.transfers_dirty {
+                self.finish_tools_render()?;
+            }
         }
         self.sync_close_ui_only_guard();
         Ok(())
@@ -2419,7 +2468,7 @@ impl App {
             self.maybe_silent_update_check();
         }
         // 工具面板开着时每半秒按窗口的可用范围重夹一次面板宽度（窗口拉大 / 缩小后跟上）
-        if self.tool_panel_visible && self.tick.is_multiple_of(10) {
+        if self.session_host.is_some() && self.tool_panel_visible && self.tick.is_multiple_of(10) {
             self.apply_tool_width()?;
         }
         if !self.proxy_mode {
@@ -2593,12 +2642,23 @@ impl App {
                 if self.page == Page::DeviceDetail {
                     self.render_p1()?;
                 }
-                if let Some(tab) = self.pending_tool_tab.take() {
-                    if !self.tool_panel_visible {
-                        self.on_tool_toggle()?;
+                match self.pending_launch_target.take() {
+                    Some(actions::LaunchUiTarget::ToolPanel(tab)) => {
+                        if self.session_host.is_some() {
+                            if !self.tool_panel_visible {
+                                self.on_tool_toggle()?;
+                            }
+                            self.on_tool_tab(tab)?;
+                        }
                     }
-                    self.on_tool_tab(tab)?;
+                    Some(actions::LaunchUiTarget::HeadlessTerminal) => {
+                        if let Some(name) = self.session.as_ref().map(|s| s.target_name.clone()) {
+                            self.ensure_terminal_window(&name)?;
+                        }
+                    }
+                    Some(actions::LaunchUiTarget::Desktop) | None => {}
                 }
+                self.on_terminal_session_connected()?;
             }
             // M3.2：被控端显示能力（首次入流与每次热切换后回传）→ 画质工具条
             if let SessionUpdate::DisplayConfig {
@@ -2808,11 +2868,17 @@ impl App {
                 self.sync_pointer_context();
                 // 纯工具会话原地热升级出画面：渲染器是这一刻新建的，舞台尺寸要补发
                 self.sync_stage_rect();
-                // 画面恢复：键盘锁定态再对齐一次（core v0.2.76）
+                // 画面恢复：键盘锁定态再对齐一次（core v0.2.76），并按持久化静音偏好无条件恢复音频状态
                 self.sync_lock_state_to_session();
-                if self.chrome.local_prefs.audio_muted {
-                    let _ = self.set_audio_muted(true);
+                if let Some(active) = self.session.as_ref() {
+                    active.handle.send(
+                        rc_client_core::session_bridge::SessionCommand::SetAudioMuted {
+                            muted: self.chrome.local_prefs.audio_muted,
+                        },
+                    );
                 }
+                let _ = self.sync_mute_button();
+                let _ = self.sync_terminal_window_ui();
                 let (
                     transport,
                     mtls_active,
@@ -3074,6 +3140,16 @@ impl App {
 
         // M3.7 / S6：到点触发自动重连（会话已结束且无在途拨号时启动新连接）。
         self.tick_pending_reconnect()?;
+        // W3：会话运行态边沿跌落通知独立终端窗口（绝不销毁 TerminalWindow，保留画面与重连入口）
+        if self.term.last_session_running && !session_running {
+            self.term.last_session_running = false;
+            let will_reconnect = self.pending_reconnect_tick.is_some();
+            let reason = match &self.session_view {
+                SessionView::Ended(r) | SessionView::Connecting(r) => r.clone(),
+                _ => "连接已断开".to_string(),
+            };
+            self.on_terminal_session_disconnected(&reason, will_reconnect)?;
+        }
         // 断线且不再自动重连：直接断开会话并关掉会话窗口，不留「已断开 / 重新连接」面板。
         // 仍可恢复的断线走上面的自动重连，被占用或被接管这类不重连的会话同样直接退出。
         let close_ended_session = self.session.is_some()
@@ -3099,7 +3175,7 @@ impl App {
             self.drain_file_events()?;
             self.finish_tools_render()?;
             if !session_running {
-                self.pending_tool_tab = None;
+                self.pending_launch_target = None;
                 self.release_pressed_input();
                 self.window_mode.reset();
                 let _ = self.sync_window_mode_ui();
@@ -3111,6 +3187,8 @@ impl App {
                 }
             }
         }
+        // W3：独立终端窗口独立每拍驱动（不依赖 SessionWindow 或底层会话存活）
+        self.terminal_tick()?;
 
         // 每约 1s 刷新一次 LAN 直连候选与 P2 局域网地址提示（代理模式 LAN 候选由 DrainSignalEvents 推送）。
         if self.tick.is_multiple_of(20) {
@@ -3387,24 +3465,33 @@ impl App {
                 Ok(())
             }
             Action::DeviceConnect(code) => {
-                self.pending_tool_tab = None;
+                self.pending_launch_target = None;
                 self.start_session(&code)
             }
             Action::DeviceInfo(device_id) => self.open_device_info(&device_id),
             Action::DeviceDisconnect(device_id) => self.disconnect_device_control(&device_id),
             Action::TakeoverConfirm => {
-                // 先取出来：`close_modal` 会把接管意图连同待打开工具 tab 一起清掉
+                // 先取出来：`close_modal` 会把接管意图连同待打开目标一起清掉
                 let target = self.takeover_target.take();
                 let watch_override = self.takeover_watch_only.take();
-                let tool_tab = self.pending_tool_tab.take();
+                let launch_target = self
+                    .pending_launch_target
+                    .take()
+                    .unwrap_or(actions::LaunchUiTarget::Desktop);
                 self.close_modal()?;
                 match target {
                     Some(code) => {
                         self.session_switch_reconnect = None;
                         self.pending_reconnect_tick = None;
-                        self.pending_tool_tab = tool_tab;
-                        let tools_only = self.pending_tool_tab.is_some();
-                        self.launch_session_with_options(&code, true, watch_override, tools_only)
+                        self.pending_launch_target = Some(launch_target);
+                        let tools_only = launch_target != actions::LaunchUiTarget::Desktop;
+                        self.launch_session_with_options(
+                            &code,
+                            true,
+                            watch_override,
+                            tools_only,
+                            launch_target,
+                        )
                     }
                     None => Ok(()),
                 }
@@ -3412,7 +3499,7 @@ impl App {
             Action::TakeoverCancel => self.close_modal(),
             Action::ConnectSubmit => {
                 let text = self.find::<TextBox>("PeerCodeBox")?.Text()?.to_string();
-                self.pending_tool_tab = None;
+                self.pending_launch_target = None;
                 match rc_client_core::model::parse_connect_input(&text) {
                     Ok(rc_client_core::model::ConnectTarget::DeviceId(digits)) => {
                         self.start_session(&digits)
@@ -3431,6 +3518,14 @@ impl App {
                 let _ = self.dismiss_session_popovers();
                 self.stage_close_action(true)
             }
+            Action::SessionWindowClose => {
+                let _ = self.dismiss_session_popovers();
+                if self.should_downgrade_session_to_headless() {
+                    self.downgrade_session_to_headless()
+                } else {
+                    self.stage_close_action(true)
+                }
+            }
             Action::SessionReconnect => self.trigger_stage_reconnect(None),
             Action::StreamSettingPicked(setting, index) => {
                 self.on_stream_setting_picked(setting, index)
@@ -3438,14 +3533,11 @@ impl App {
             Action::ToolToggle => self.on_tool_toggle(),
             Action::ToolTab(tab) => self.on_tool_tab(tab),
             Action::ToolTabUnchecked(tab) => self.on_tool_tab_unchecked(tab),
-            Action::TerminalNew => self.on_terminal_new(),
-            Action::TerminalClose => self.on_terminal_close(),
             Action::TerminalToBottom => {
                 self.terminal.scroll_to_bottom();
                 self.terminal_dirty = true;
                 Ok(())
             }
-            Action::TerminalLockSubmit => self.on_terminal_lock_submit(),
             Action::FileUploadPick => self.on_file_upload_pick(),
             Action::FileDownloadPick => self.on_file_download_pick(),
             Action::TransferCancel(id) => self.on_transfer_cancel(id),
@@ -3724,7 +3816,7 @@ impl App {
                 self.disconnect_p1_controller(&did, Some(&cid), Some(&sid))
             }
             Action::P1EnterDesktop => {
-                self.pending_tool_tab = None;
+                self.pending_launch_target = None;
                 if let Some(target) = self.p1_device_id.clone() {
                     self.start_session(&target)
                 } else {
@@ -4181,6 +4273,9 @@ impl App {
             }
             Action::SessionOpenToolPanelTab(tab) => {
                 let _ = self.dismiss_session_popovers();
+                if tab == 0 {
+                    return self.open_terminal_for_current_session();
+                }
                 if !self.tool_panel_visible {
                     self.on_tool_toggle()?;
                 }
@@ -4225,6 +4320,10 @@ impl App {
             Action::VddOpenManualDownload => self.on_vdd_open_manual_download(),
             Action::QuitApp => {
                 crate::ui::shell::request_force_exit(self.hwnd);
+                Ok(())
+            }
+            other => {
+                let _ = self.dispatch_terminal_action(other)?;
                 Ok(())
             }
         }
@@ -4447,6 +4546,15 @@ mod parse_smoke_tests {
                 .map_err(|e| e.to_string())
         );
         assert!(session_win.is_ok(), "session_window.xaml 解析失败");
+        let terminal_win = XamlReader::Load(include_str!("../ui/assets/terminal_window.xaml"));
+        println!(
+            "terminal_window parse: {:?}",
+            terminal_win
+                .as_ref()
+                .map(|_| "ok".to_string())
+                .map_err(|e| e.to_string())
+        );
+        assert!(terminal_win.is_ok(), "terminal_window.xaml 解析失败");
         for (name, tpl) in [
             (
                 "session_display_tab",

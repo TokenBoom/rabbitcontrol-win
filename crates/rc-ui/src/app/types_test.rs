@@ -14,6 +14,7 @@ use std::path::Path;
 
 const MAIN_XAML: &str = include_str!("../ui/assets/view.xaml");
 const SESSION_XAML: &str = include_str!("../ui/assets/session_window.xaml");
+const TERMINAL_XAML: &str = include_str!("../ui/assets/terminal_window.xaml");
 
 /// XAML 标签 → 代码里可以安全转换过去的类型（该类自身 + UWP XAML 继承链上的基类）。
 ///
@@ -108,6 +109,13 @@ fn compatible_types(tag: &str) -> Option<&'static [&'static str]> {
             "FrameworkElement",
             "UIElement",
         ],
+        "Slider" => &[
+            "Slider",
+            "RangeBase",
+            "Control",
+            "FrameworkElement",
+            "UIElement",
+        ],
         "FontIcon" => &["FontIcon", "IconElement", "FrameworkElement", "UIElement"],
         "PathIcon" => &["PathIcon", "IconElement", "FrameworkElement", "UIElement"],
         "MenuFlyout" => &["MenuFlyout", "FlyoutBase", "DependencyObject"],
@@ -179,7 +187,10 @@ fn typed_find(source: &str) -> Vec<(String, String, usize)> {
     while let Some(pos) = source[from..].find("::<") {
         let start = from + pos;
         let head = &source[..start];
-        let is_find = head.ends_with("find") || head.ends_with("find_opt");
+        let is_find = head.ends_with("find")
+            || head.ends_with("find_opt")
+            || head.ends_with("term_find")
+            || head.ends_with("term_find_opt");
         let Some(close) = source[start..].find('>') else {
             break;
         };
@@ -206,7 +217,13 @@ fn typed_find(source: &str) -> Vec<(String, String, usize)> {
 /// → `(名字, 类型, 行)`（类型由左侧标注给出）。
 fn typed_let(source: &str) -> Vec<(String, String, usize)> {
     let mut found = Vec::new();
-    for pattern in ["= self.find(", "= self.find_opt(", "= self.root.FindName("] {
+    for pattern in [
+        "= self.find(",
+        "= self.find_opt(",
+        "= self.term_find(",
+        "= self.term_find_opt(",
+        "= self.root.FindName(",
+    ] {
         let mut from = 0;
         while let Some(pos) = source[from..].find(pattern) {
             let eq = from + pos;
@@ -240,6 +257,7 @@ fn every_lookup_type_matches_the_xaml_element() {
     let tags: std::collections::HashMap<String, String> = xaml_tags(MAIN_XAML)
         .into_iter()
         .chain(xaml_tags(SESSION_XAML))
+        .chain(xaml_tags(TERMINAL_XAML))
         .collect();
     assert!(
         tags.len() > 100,

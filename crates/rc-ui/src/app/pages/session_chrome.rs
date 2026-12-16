@@ -21,6 +21,9 @@ const SESSION_TOOLBAR_HEIGHT: f64 = 40.0;
 impl App {
     /// 统一接管 `sync_quality_menu` 入口：刷新顶部控制中心按钮、双栏浮层与顶栏状态。
     pub(crate) fn sync_quality_menu(&mut self) -> Result<()> {
+        if self.session_host.is_none() {
+            return Ok(());
+        }
         let interactive = self.quality_menu_interactive();
         if let Some(button) = self.find_opt::<Control>("SessionControlCenterBtn") {
             button.SetIsEnabled(interactive)?;
@@ -1013,6 +1016,9 @@ impl App {
 
     /// 同步顶栏等宽 `HH:MM:SS` 会话计时器。
     pub(crate) fn sync_session_timer(&self) -> Result<()> {
+        if self.session_host.is_none() {
+            return Ok(());
+        }
         let elapsed = if let Some(hud) = &self.session_hud {
             hud.elapsed.clone()
         } else if matches!(self.session_view, SessionView::Negotiated { .. }) {

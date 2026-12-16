@@ -40,14 +40,19 @@ impl App {
 
     /// 刷新 P2 顶部活跃远程会话快捷控制条（存在进行中远控会话时展示）。
     pub(crate) fn render_p2_session_bar(&self) -> Result<()> {
-        let Some(active) = self
-            .session
-            .as_ref()
-            .filter(|s| s.handle.is_running() && self.session_host.is_some())
-        else {
+        let Some(active) = self.session.as_ref().filter(|s| {
+            s.handle.is_running() && (self.session_host.is_some() || self.term.host.is_some())
+        }) else {
             return self.set_visible("P2SessionBar", false);
         };
-        let label = format!("正在远控 {}（{}）", active.target_name, active.target_id);
+        let label = if self.session_host.is_some() {
+            format!("正在远控 {}（{}）", active.target_name, active.target_id)
+        } else {
+            format!(
+                "正在使用终端 {}（{}）",
+                active.target_name, active.target_id
+            )
+        };
         self.label("P2SessionPeerText", &label)?;
         self.set_visible("P2SessionBar", true)
     }

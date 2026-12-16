@@ -36,6 +36,9 @@ const APP_ROW_XAML: &str = r##"
 impl App {
     /// 根据当前对端能力和连接态同步顶栏「应用窗口」按钮与选择器弹窗内容。
     pub(crate) fn sync_window_mode_ui(&self) -> Result<()> {
+        if self.session_host.is_none() {
+            return Ok(());
+        }
         let supported = self.window_mode.supports_window_mode()
             && matches!(
                 self.session_view,

@@ -18,6 +18,7 @@ use std::path::Path;
 
 const MAIN_XAML: &str = include_str!("../ui/assets/view.xaml");
 const SESSION_XAML: &str = include_str!("../ui/assets/session_window.xaml");
+const TERMINAL_XAML: &str = include_str!("../ui/assets/terminal_window.xaml");
 
 /// 第一个参数是元素名字的辅助函数。
 const HELPERS: &[&str] = &[
@@ -26,10 +27,14 @@ const HELPERS: &[&str] = &[
     "click",
     "set_checked_named",
     "switch_toggled",
+    "term_label",
+    "term_set_visible",
+    "term_set_enabled",
+    "term_click",
 ];
 
-/// 不带类型标注的 `find("Name"` / `find_opt("Name"`（类型由左侧推断）。
-const PLAIN_FIND: &[&str] = &["find", "find_opt"];
+/// 不带类型标注的 `find("Name"` / `find_opt("Name"` / `term_find("Name"` / `term_find_opt("Name"`（类型由左侧推断）。
+const PLAIN_FIND: &[&str] = &["find", "find_opt", "term_find", "term_find_opt"];
 
 /// 需要代码响应的控件标签。
 const INTERACTIVE_TAGS: &[&str] = &[
@@ -39,6 +44,8 @@ const INTERACTIVE_TAGS: &[&str] = &[
     "ComboBox",
     "TextBox",
     "PasswordBox",
+    "CheckBox",
+    "Slider",
 ];
 
 pub(super) fn collect_rust_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -134,11 +141,13 @@ fn lookups_via_find(source: &str) -> Vec<(String, usize)> {
         // 泛型在调用括号之前（`find::<T>("名字"`）：它前面的文本必须以 `find` / `find_opt` 结尾，
         // 且 `find` 前面不能还是标识符字符
         let head = &source[..start];
-        let is_find = ["find", "find_opt"].iter().any(|keyword| {
-            head.ends_with(keyword)
-                && !head[..head.len() - keyword.len()]
-                    .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        });
+        let is_find = ["find", "find_opt", "term_find", "term_find_opt"]
+            .iter()
+            .any(|keyword| {
+                head.ends_with(keyword)
+                    && !head[..head.len() - keyword.len()]
+                        .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            });
         if !is_find {
             from = start + 3;
             continue;
@@ -238,6 +247,7 @@ fn every_looked_up_element_exists_in_xaml() {
     let defined: std::collections::HashSet<&str> = xaml_names(MAIN_XAML)
         .into_iter()
         .chain(xaml_names(SESSION_XAML))
+        .chain(xaml_names(TERMINAL_XAML))
         .collect();
     assert!(
         defined.len() > 100,
@@ -306,6 +316,7 @@ fn every_enabled_interactive_control_is_referenced() {
     for (xaml, label) in [
         (MAIN_XAML, "view.xaml"),
         (SESSION_XAML, "session_window.xaml"),
+        (TERMINAL_XAML, "terminal_window.xaml"),
     ] {
         for (tag, name) in interactive_controls(xaml) {
             let quoted = format!("\"{name}\"");
@@ -448,6 +459,7 @@ fn every_referenced_icon_exists() {
     let mut sources = vec![
         MAIN_XAML.to_string(),
         SESSION_XAML.to_string(),
+        TERMINAL_XAML.to_string(),
         include_str!("../ui/assets/styles.xaml").to_string(),
         include_str!("../ui/widgets.rs").to_string(),
     ];
@@ -515,6 +527,16 @@ fn caption_buttons_use_window_control_icons() {
     assert!(
         SESSION_XAML.contains("Geo.window-maximize"),
         "会话窗口最大化按钮未使用窗口方框图标 Geo.window-maximize"
+    );
+    assert!(
+        TERMINAL_XAML.contains("x:Name=\"TermWinMinimize\"")
+            && TERMINAL_XAML.contains("Geo.window-minimize"),
+        "终端窗口最小化按钮未使用横线图标 Geo.window-minimize"
+    );
+    assert!(
+        TERMINAL_XAML.contains("x:Name=\"TermWinMaximize\"")
+            && TERMINAL_XAML.contains("Geo.window-maximize"),
+        "终端窗口最大化按钮未使用窗口方框图标 Geo.window-maximize"
     );
     for name in ["window-minimize", "window-maximize", "window-restore"] {
         assert!(

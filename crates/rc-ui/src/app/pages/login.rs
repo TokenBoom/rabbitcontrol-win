@@ -376,11 +376,13 @@ impl App {
         self.device_info_target = None;
         self.remove_target = None;
         self.more_tools_target = None;
-        self.pending_tool_tab = None;
+        self.pending_launch_target = None;
         self.pending_auto_p1_route = false;
         self.host_banner_disconnect_seq = 0;
         self.session_switch_reconnect = None;
         self.pending_reconnect_tick = None;
+        self.close_terminal_window(false);
+        self.reset_tools_state();
         if self.session.is_some() || self.session_host.is_some() {
             let _ = self.stage_close_action(false);
         }

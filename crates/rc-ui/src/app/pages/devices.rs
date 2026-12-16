@@ -734,10 +734,18 @@ impl App {
         // 离线时的灰罩层：默认图与真实截图同一套处理
         self.set_visible("P1OfflineTint", !online && wallpaper_loaded)?;
 
-        let has_active_session = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.target_id == device.device_id && s.handle.is_running());
+        let has_desktop_session = self.session.as_ref().is_some_and(|s| {
+            s.target_id == device.device_id
+                && s.handle.is_running()
+                && !s.tools_only
+                && self.session_host.is_some()
+        });
+        let has_tools_session = self.session.as_ref().is_some_and(|s| {
+            s.target_id == device.device_id
+                && s.handle.is_running()
+                && (s.tools_only || self.session_host.is_none())
+        });
+        let has_active_session = has_desktop_session || has_tools_session;
         let wol_inflight = self.wol_inflight.contains(&device.device_id);
 
         self.set_icon_styled("P1PreviewIcon", os_icon_for(&device.os))?;
@@ -749,8 +757,10 @@ impl App {
         // 设备名水印是白色的，只在壁纸图上显示；浅色预览台上不出现
         self.set_visible("P1Watermark", wallpaper_loaded && show_stage_text)?;
         self.label("P1Watermark", &name)?;
-        let hint = if has_active_session {
+        let hint = if has_desktop_session {
             "远程桌面连接运行中"
+        } else if has_tools_session {
+            "远程终端 / 工具通道运行中"
         } else if !has_snapshot {
             "尚未连接过该设备"
         } else if !online {
@@ -760,14 +770,14 @@ impl App {
         };
         self.label("P1PreviewHint", hint)?;
         self.set_visible("P1PreviewHint", show_stage_text)?;
-        self.set_visible("P1SessionActiveBadge", has_active_session)?;
+        self.set_visible("P1SessionActiveBadge", has_desktop_session)?;
         let show_wol = !online && !has_active_session && device.wol_capable;
         self.set_visible(
             "P1EnterDesktopBtn",
-            online && !has_active_session && !show_wol,
+            (online || has_tools_session) && !has_desktop_session && !show_wol,
         )?;
-        self.set_enabled("P1EnterDesktopBtn", online)?;
-        self.set_visible("P1FocusSessionBtn", has_active_session)?;
+        self.set_enabled("P1EnterDesktopBtn", online || has_tools_session)?;
+        self.set_visible("P1FocusSessionBtn", has_desktop_session)?;
         self.set_visible("P1WolBtn", show_wol)?;
         if show_wol {
             if let Some(btn) = self.find_opt::<windows::UI::Xaml::Controls::Control>("P1WolBtn") {

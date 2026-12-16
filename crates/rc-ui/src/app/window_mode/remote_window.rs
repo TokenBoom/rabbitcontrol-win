@@ -243,6 +243,11 @@ impl RemoteWindowManager {
         self.windows.contains_key(&window_id)
     }
 
+    /// 是否存在至少一扇活跃的远端镜像应用窗口（不含选择器弹窗本身）。
+    pub(crate) fn has_active_windows(&self) -> bool {
+        !self.windows.is_empty()
+    }
+
     /// 检查当前前台窗口是否为任意一扇托管中的单应用镜像窗（供 `on_tick` 锁屏自愈使用）。
     pub(crate) fn is_any_window_foreground(&self) -> bool {
         if self.windows.is_empty() {

@@ -355,6 +355,8 @@ impl App {
         }
         let hide_instead = self.session.is_some()
             || self.session_host.is_some()
+            || self.term.host.is_some()
+            || self.pending_launch_target.is_some()
             || self.connect_cancel_flag.is_some()
             || self.pending_reconnect_tick.is_some()
             || self.session_switch_reconnect.is_some()

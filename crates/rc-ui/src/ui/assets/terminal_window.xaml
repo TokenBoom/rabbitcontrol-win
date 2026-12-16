@@ -1,0 +1,383 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      RequestedTheme="Dark" x:Name="TerminalWindowRoot"
+      Background="{ThemeResource DarkWindowBrush}">
+  <!-- ===== W3 独立远程终端窗口（对齐 macOS terminal.html：列表/实况双视图 + 锁屏门禁 + 重命名 + 字体设置） ===== -->
+  <Grid.Resources>
+    <Color x:Key="FieldFillColor">#1A2029</Color>
+    <SolidColorBrush x:Key="FieldFillBrush" Color="{StaticResource FieldFillColor}"/>
+    <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="{StaticResource FieldFillColor}"/>
+    <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="{StaticResource FieldFillColor}"/>
+    <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="#2B3442"/>
+    <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="#5B86FF"/>
+    <SolidColorBrush x:Key="ButtonDisabledBackground" Color="#262C36"/>
+    <SolidColorBrush x:Key="ButtonDisabledForeground" Color="#5C6676"/>
+    <SolidColorBrush x:Key="ScrollBarThumbFill" Color="#3A4454"/>
+    <SolidColorBrush x:Key="ScrollBarThumbFillPointerOver" Color="#4A5668"/>
+    <SolidColorBrush x:Key="ScrollBarThumbFillPressed" Color="#5A6880"/>
+    <SolidColorBrush x:Key="ScrollBarThumbFillDisabled" Color="#262D38"/>
+    <SolidColorBrush x:Key="ScrollBarButtonBackgroundPointerOver" Color="#222A37"/>
+    <SolidColorBrush x:Key="ScrollBarButtonBackgroundPressed" Color="#2B3442"/>
+    <SolidColorBrush x:Key="ScrollBarButtonForeground" Color="#6C7A90"/>
+    <SolidColorBrush x:Key="ScrollBarButtonForegroundPointerOver" Color="#A9B4C4"/>
+    <SolidColorBrush x:Key="ScrollBarButtonForegroundPressed" Color="#E7ECF4"/>
+    <SolidColorBrush x:Key="ScrollBarButtonArrowForeground" Color="#6C7A90"/>
+    <Storyboard x:Name="TermWinToastIn">
+      <DoubleAnimation Storyboard.TargetName="TermWinToast" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.18"/>
+      <DoubleAnimation Storyboard.TargetName="TermWinToast" Storyboard.TargetProperty="(UIElement.RenderTransform).(CompositeTransform.TranslateY)" From="-10" To="0" Duration="0:0:0.2">
+        <DoubleAnimation.EasingFunction><ExponentialEase EasingMode="EaseOut" Exponent="5"/></DoubleAnimation.EasingFunction>
+      </DoubleAnimation>
+    </Storyboard>
+  </Grid.Resources>
+
+  <Grid.RowDefinitions>
+    <RowDefinition Height="Auto"/>
+    <RowDefinition Height="*"/>
+  </Grid.RowDefinitions>
+
+  <!-- ===== 顶部 40px 标题状态栏（两列 Grid 防 680px 窄窗标题与右侧按钮重叠） ===== -->
+  <Border x:Name="TermWinTopBar" Height="40" Background="{ThemeResource DarkChromeBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="0,0,0,1">
+    <Grid x:Name="TermWinDragRegion" Background="Transparent" ColumnSpacing="8">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+
+      <!-- 左侧：返回列表 + 状态点 + 可裁切标题/副标题 + 「…」更多菜单 -->
+      <Grid Grid.Column="0" Margin="10,0,0,0" ColumnSpacing="6">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="Auto" MaxWidth="220"/>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+
+        <Button x:Name="TermWinBackBtn" Grid.Column="0" Style="{StaticResource DarkTextGhostButton}" Visibility="Collapsed" VerticalAlignment="Center"
+                AutomationProperties.Name="返回终端列表" ToolTipService.ToolTip="返回终端列表（保持后台运行）">
+          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <Viewbox Width="13" Height="13" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.arrow-left}"/></Viewbox>
+            <TextBlock Text="列表" FontSize="12" VerticalAlignment="Center"/>
+          </StackPanel>
+        </Button>
+        <Ellipse x:Name="TermWinStatusDot" Grid.Column="1" Width="8" Height="8" Fill="{ThemeResource DarkPendingBrush}" VerticalAlignment="Center"/>
+        <TextBlock x:Name="TermWinTitle" Grid.Column="2" Text="远程终端" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"
+                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="TermWinSubtitle" Grid.Column="3" Text="" FontSize="11.5" Foreground="{ThemeResource DarkText3Brush}"
+                   VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+        <Button x:Name="TermWinMoreBtn" Grid.Column="4" Style="{StaticResource GhostSmallButton}" Visibility="Collapsed" VerticalAlignment="Center"
+                AutomationProperties.Name="更多终端操作" ToolTipService.ToolTip="会话操作（重命名 / 终止）">
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.ellipsis}"/></Viewbox>
+        </Button>
+      </Grid>
+
+      <!-- 右侧：计时器 + 新建 + 字体 + 打开桌面 + 系统窗口按钮 -->
+      <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="2">
+        <TextBlock x:Name="TermWinTimer" Text="00:00:00" FontFamily="Consolas" FontSize="11.5" Foreground="{ThemeResource DarkText2Brush}"
+                   VerticalAlignment="Center" Margin="0,0,6,0" Visibility="Collapsed"/>
+        <Button x:Name="TermWinNewLiveBtn" Style="{StaticResource GhostIconButton}" Visibility="Collapsed" AutomationProperties.Name="新建终端" ToolTipService.ToolTip="新建并切换到新终端">
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.plus}"/></Viewbox>
+        </Button>
+        <Button x:Name="TermWinFontBtn" Style="{StaticResource GhostIconButton}" AutomationProperties.Name="终端字体设置" ToolTipService.ToolTip="终端字体与字号设置">
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.settings}"/></Viewbox>
+        </Button>
+        <Button x:Name="TermWinOpenDesktopBtn" Style="{StaticResource DarkTextGhostButton}" Visibility="Collapsed" AutomationProperties.Name="打开远程桌面" ToolTipService.ToolTip="在同一会话上打开远程桌面画面">
+          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <Viewbox Width="13" Height="13" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.monitor}"/></Viewbox>
+            <TextBlock Text="打开桌面" FontSize="12" VerticalAlignment="Center"/>
+          </StackPanel>
+        </Button>
+        <Rectangle Width="1" Height="16" Fill="{ThemeResource DarkStrokeStrongBrush}" VerticalAlignment="Center" Margin="6,0,4,0"/>
+        <Button x:Name="TermWinMinimize" AutomationProperties.Name="最小化" ToolTipService.ToolTip="最小化" Style="{StaticResource DarkCaptionButton}">
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.window-minimize}"/></Viewbox>
+        </Button>
+        <Button x:Name="TermWinMaximize" AutomationProperties.Name="最大化" ToolTipService.ToolTip="最大化" Style="{StaticResource DarkCaptionButton}">
+          <Viewbox x:Name="TermWinMaximizeGlyph" HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.window-maximize}"/></Viewbox>
+        </Button>
+        <Button x:Name="TermWinClose" AutomationProperties.Name="关闭" ToolTipService.ToolTip="关闭窗口（保持后台终端运行）" Style="{StaticResource DarkCaptionCloseButton}">
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="10" Height="10"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
+        </Button>
+      </StackPanel>
+    </Grid>
+  </Border>
+
+  <!-- ===== 主体区域：列表视图 / 实况终端视图 ===== -->
+  <Grid Grid.Row="1">
+    <!-- ===== 视图 A：终端会话列表视图（最多 8 个后台持久化会话） ===== -->
+    <Grid x:Name="TermWinListView" Padding="24,20">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
+
+      <Grid Margin="0,0,0,16">
+        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+          <TextBlock Text="远程终端会话" FontSize="17" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+          <Border Background="{ThemeResource DarkRaisedBrush}" CornerRadius="6" Padding="8,2" VerticalAlignment="Center">
+            <TextBlock x:Name="TermWinListCount" Text="0 / 8" FontSize="11.5" FontFamily="Consolas" Foreground="{ThemeResource DarkText2Brush}"/>
+          </Border>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
+          <Button x:Name="TermWinListRefreshBtn" Style="{StaticResource DarkSoftButton}" Height="32" Padding="10,0" AutomationProperties.Name="刷新终端列表" ToolTipService.ToolTip="刷新会话列表">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <Viewbox Width="13" Height="13" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.refresh-cw}"/></Viewbox>
+              <TextBlock Text="刷新" FontSize="12" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+          <Button x:Name="TermWinListCreateBtn" Style="{StaticResource DarkPrimaryButton}" Height="32" Padding="12,0" AutomationProperties.Name="新建后台终端">
+            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <Viewbox Width="13" Height="13" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.plus}" Foreground="White"/></Viewbox>
+              <TextBlock Text="新建终端" FontSize="12.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+        </StackPanel>
+      </Grid>
+
+      <!-- 空态引导 -->
+      <StackPanel x:Name="TermWinListEmpty" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
+        <Border Width="56" Height="56" CornerRadius="16" Background="{ThemeResource DarkAccentTintBrush}" HorizontalAlignment="Center">
+          <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="24" Height="24"><PathIcon Data="{StaticResource Geo.terminal}" Foreground="{ThemeResource DarkAccentBrush}"/></Viewbox>
+        </Border>
+        <TextBlock Text="暂无运行中的终端会话" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}" HorizontalAlignment="Center" Margin="0,10,0,0"/>
+        <TextBlock Text="新建后台终端会话，关闭本窗口后仍会在被控端保持运行，随时重新接入" FontSize="12.5" Foreground="{ThemeResource DarkText3Brush}" HorizontalAlignment="Center" TextAlignment="Center" MaxWidth="420" TextWrapping="Wrap"/>
+        <Button x:Name="TermWinEmptyCreateBtn" Content="新建终端" Style="{StaticResource DarkPrimaryButton}" Margin="0,12,0,0" HorizontalAlignment="Center" MinWidth="120"/>
+      </StackPanel>
+
+      <!-- 会话卡片列表 -->
+      <ScrollViewer x:Name="TermWinSessionScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+        <StackPanel x:Name="TermWinSessionList" Spacing="8" Padding="0,0,4,12"/>
+      </ScrollViewer>
+    </Grid>
+
+    <!-- ===== 视图 B：实况终端视图 ===== -->
+    <Grid x:Name="TermWinLiveView" Visibility="Collapsed" Background="{ThemeResource DarkTerminalBrush}">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="*"/>
+      </Grid.RowDefinitions>
+
+      <!-- 远程字体回退提示条（非阻塞） -->
+      <Border x:Name="TermWinFontFallbackBar" Grid.Row="0" Background="#263B82F6" BorderBrush="#443B82F6" BorderThickness="0,0,0,1" Padding="12,6" Visibility="Collapsed">
+        <Grid ColumnSpacing="8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock x:Name="TermWinFontFallbackText" Text="" FontSize="12" Foreground="#CFE0FF" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+          <Button x:Name="TermWinOpenFontDirQuickBtn" Grid.Column="1" Content="打开字体目录" Style="{StaticResource DarkSoftButton}" Height="24" Padding="10,0" FontSize="11.5"/>
+          <Button x:Name="TermWinDismissFallbackBtn" Grid.Column="2" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="关闭字体提示">
+            <Viewbox Width="11" Height="11"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
+          </Button>
+        </Grid>
+      </Border>
+
+      <!-- 终端画布宿主（复用 TerminalView 精准列定位与 IME 跟随） -->
+      <Grid Grid.Row="1" Padding="10,8">
+        <Grid x:Name="TerminalHost" Background="Transparent">
+          <Canvas x:Name="TerminalBg"/>
+          <Canvas x:Name="TerminalFg"/>
+          <Canvas x:Name="TerminalOverlay">
+            <Rectangle x:Name="TerminalThumb" Fill="{ThemeResource DarkStrokeStrongBrush}" RadiusX="2" RadiusY="2" Width="4" Visibility="Collapsed"/>
+            <TextBox x:Name="TerminalIme" Opacity="0" Width="2" Height="2" MinWidth="0" MinHeight="0" Padding="0" BorderThickness="0"
+                     Background="Transparent" Foreground="Transparent" FontSize="1" IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"
+                     AcceptsReturn="True" TextWrapping="NoWrap" ScrollViewer.HorizontalScrollBarVisibility="Hidden" ScrollViewer.VerticalScrollBarVisibility="Hidden"
+                     AutomationProperties.Name="终端输入"/>
+          </Canvas>
+          <Button x:Name="TerminalBehind" Content="↓ 新输出" Style="{StaticResource DarkSoftButton}" Height="28" Padding="12,0" FontSize="12"
+                  HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,18,8" Visibility="Collapsed" Canvas.ZIndex="5"/>
+        </Grid>
+      </Grid>
+    </Grid>
+
+    <!-- 断线 / 重连 / 禁止状态提示浮层（同时覆盖列表视图与实况视图） -->
+    <Grid x:Name="TermWinNoticeOverlay" Background="#CC0C0F14" Visibility="Collapsed" Canvas.ZIndex="15">
+      <Border Width="380" Style="{StaticResource DarkCardBorder}" Padding="20" HorizontalAlignment="Center" VerticalAlignment="Center">
+        <StackPanel Spacing="12" HorizontalAlignment="Center">
+          <TextBlock x:Name="TermWinNoticeText" Text="连接已断开" FontSize="13.5" Foreground="{ThemeResource DarkTextBrush}" TextWrapping="Wrap" TextAlignment="Center"/>
+          <Button x:Name="TermWinNoticeReconnectBtn" Content="重新连接" Style="{StaticResource DarkPrimaryButton}" HorizontalAlignment="Center" MinWidth="112" Visibility="Collapsed"/>
+        </StackPanel>
+      </Border>
+    </Grid>
+  </Grid>
+
+  <!-- ===== 覆盖层 0：深色「…」会话操作菜单浮层（仅重命名 + 终止会话，对齐 macOS terminal.html） ===== -->
+  <Grid x:Name="TermWinMoreMenuOverlay" Grid.Row="1" Visibility="Collapsed" Canvas.ZIndex="25">
+    <Button x:Name="TermWinMoreMenuBackdrop" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Background="Transparent" BorderThickness="0" Padding="0"/>
+    <Border Width="176" Style="{StaticResource DarkCardBorder}" Padding="6" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="86,6,0,0">
+      <StackPanel Spacing="2">
+        <Button x:Name="TermWinMenuRename" Style="{StaticResource DarkRowButton}" Height="34" Padding="10,0">
+          <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Viewbox Width="13" Height="13" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.pencil}" Foreground="{ThemeResource DarkText2Brush}"/></Viewbox>
+            <TextBlock Text="重命名" FontSize="12.5" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+          </StackPanel>
+        </Button>
+        <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}" Margin="4,2"/>
+        <Button x:Name="TermWinMenuTerminate" Style="{StaticResource DarkRowButton}" Background="{ThemeResource DarkDangerHoverBrush}" Height="34" Padding="10,0">
+          <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Viewbox Width="13" Height="13" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.trash-2}" Foreground="{ThemeResource DarkDangerBrush}"/></Viewbox>
+            <TextBlock Text="终止会话" FontSize="12.5" FontWeight="SemiBold" Foreground="{ThemeResource DarkDangerBrush}" VerticalAlignment="Center"/>
+          </StackPanel>
+        </Button>
+      </StackPanel>
+    </Border>
+  </Grid>
+
+  <!-- ===== 覆盖层 1：锁屏二次验证门禁（严格仅遮罩 Row 1，保留顶部 40px 标题栏拖动/最小化/关闭，对齐 macOS） ===== -->
+  <Grid x:Name="TermWinLockOverlay" Grid.Row="1" Visibility="Collapsed" Background="{ThemeResource DarkScrimBrush}" Canvas.ZIndex="30">
+    <Border Width="420" Style="{StaticResource DarkCardBorder}" Padding="22" HorizontalAlignment="Center" VerticalAlignment="Center">
+      <StackPanel Spacing="12">
+        <StackPanel Orientation="Horizontal" Spacing="12">
+          <Border Width="38" Height="38" CornerRadius="10" Background="#33F0B429">
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="17" Height="17"><PathIcon Data="{StaticResource Geo.lock}" Foreground="#F5C242"/></Viewbox>
+          </Border>
+          <StackPanel Spacing="2" VerticalAlignment="Center">
+            <TextBlock Text="被控端已锁屏" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}"/>
+            <TextBlock Text="验证系统登录密码后可继续使用远程终端（不会解锁物理屏幕）" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap" MaxWidth="320"/>
+          </StackPanel>
+        </StackPanel>
+
+        <TextBlock x:Name="TermWinLockUserHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+        <TextBox x:Name="TermWinLockUsername" Style="{StaticResource SoftTextBox}" PlaceholderText="被控端系统用户名" Visibility="Collapsed"/>
+
+        <Grid ColumnSpacing="6">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <PasswordBox x:Name="TermWinLockPassword" Style="{StaticResource SoftPasswordBox}" PasswordRevealMode="Hidden" PlaceholderText="被控端系统登录密码"/>
+          <TextBox x:Name="TermWinLockPasswordPlain" Style="{StaticResource SoftTextBox}" PlaceholderText="被控端系统登录密码" Visibility="Collapsed"/>
+          <Button x:Name="TermWinLockEyeBtn" Grid.Column="1" Style="{StaticResource DarkSoftButton}" Width="34" Height="34" Padding="0" AutomationProperties.Name="显示或隐藏密码" ToolTipService.ToolTip="显示/隐藏密码">
+            <Viewbox x:Name="TermWinLockEyeGlyph" HorizontalAlignment="Center" VerticalAlignment="Center" Width="15" Height="15"><PathIcon Data="{StaticResource Geo.eye}"/></Viewbox>
+          </Button>
+        </Grid>
+
+        <Grid>
+          <CheckBox x:Name="TermWinLockRemember" Content="记住该设备密码（Windows DPAPI 加密）" Style="{StaticResource DarkCheckBox}" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" VerticalAlignment="Center"/>
+          <Button x:Name="TermWinLockClearSavedBtn" Content="清除已保存" Style="{StaticResource DarkTextGhostButton}" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed"/>
+        </Grid>
+
+        <TextBlock x:Name="TermWinLockError" Text="" FontSize="12" Foreground="{ThemeResource DarkDangerBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,4,0,0">
+          <Button x:Name="TermWinLockSubmitBtn" Content="验证并继续" Style="{StaticResource DarkPrimaryButton}" MinWidth="112"/>
+        </StackPanel>
+      </StackPanel>
+    </Border>
+  </Grid>
+
+  <!-- ===== 覆盖层 2：重命名终端会话弹窗 ===== -->
+  <Grid x:Name="TermWinRenameOverlay" Grid.Row="1" Visibility="Collapsed" Background="{ThemeResource DarkScrimBrush}" Canvas.ZIndex="40">
+    <Border Width="380" Style="{StaticResource DarkCardBorder}" Padding="20" HorizontalAlignment="Center" VerticalAlignment="Center">
+      <StackPanel Spacing="12">
+        <Grid>
+          <TextBlock Text="重命名终端会话" Style="{StaticResource DarkSubtitleText}" VerticalAlignment="Center"/>
+          <Button x:Name="TermWinRenameCloseBtn" Style="{StaticResource GhostSmallButton}" HorizontalAlignment="Right" VerticalAlignment="Center" AutomationProperties.Name="关闭重命名">
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="11" Height="11"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
+          </Button>
+        </Grid>
+        <TextBox x:Name="TermWinRenameInput" Style="{StaticResource SoftTextBox}" MaxLength="64" PlaceholderText="输入新的会话名称"/>
+        <TextBlock x:Name="TermWinRenameError" Text="" FontSize="12" Foreground="{ThemeResource DarkDangerBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8" Margin="0,4,0,0">
+          <Button x:Name="TermWinRenameCancelBtn" Content="取消" Style="{StaticResource DarkSoftButton}" MinWidth="76"/>
+          <Button x:Name="TermWinRenameSaveBtn" Content="保存" Style="{StaticResource DarkPrimaryButton}" MinWidth="84"/>
+        </StackPanel>
+      </StackPanel>
+    </Border>
+  </Grid>
+
+  <!-- ===== 覆盖层 3：终端字体与字号设置弹窗（自适应 460px 最小高度，头部与底栏绝不裁切） ===== -->
+  <Grid x:Name="TermWinFontOverlay" Grid.Row="1" Visibility="Collapsed" Background="{ThemeResource DarkScrimBrush}" Canvas.ZIndex="45" Padding="16">
+    <Border Width="520" MaxHeight="520" Style="{StaticResource DarkCardBorder}" Padding="18" HorizontalAlignment="Center" VerticalAlignment="Center">
+      <Grid RowSpacing="10">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <Grid Grid.Row="0">
+          <TextBlock Text="终端字体设置" Style="{StaticResource DarkSubtitleText}" VerticalAlignment="Center"/>
+          <Button x:Name="TermWinFontCloseBtn" Style="{StaticResource GhostSmallButton}" HorizontalAlignment="Right" VerticalAlignment="Center" AutomationProperties.Name="关闭字体设置">
+            <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="11" Height="11"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
+          </Button>
+        </Grid>
+
+        <!-- 字体来源切换 -->
+        <Border Grid.Row="1" Background="{ThemeResource DarkInsetBrush}" CornerRadius="8" Padding="3" HorizontalAlignment="Left">
+          <StackPanel Orientation="Horizontal" Spacing="2">
+            <ToggleButton x:Name="TermWinFontTabDefault" Content="默认等宽" Style="{StaticResource SegmentTab}" IsChecked="True"/>
+            <ToggleButton x:Name="TermWinFontTabLocal" Content="本机字体" Style="{StaticResource SegmentTab}"/>
+            <ToggleButton x:Name="TermWinFontTabRemote" Content="远程字体" Style="{StaticResource SegmentTab}" Margin="0"/>
+          </StackPanel>
+        </Border>
+
+        <!-- 字号滑块（11–24px） -->
+        <Grid Grid.Row="2" ColumnSpacing="10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="48"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Text="字号" FontSize="12.5" Foreground="{ThemeResource DarkText2Brush}" VerticalAlignment="Center"/>
+          <Slider x:Name="TermWinFontSizeSlider" Grid.Column="1" Minimum="11" Maximum="24" StepFrequency="1" Value="13" IsThumbToolTipEnabled="False" VerticalAlignment="Center"/>
+          <TextBlock x:Name="TermWinFontSizeValue" Grid.Column="2" Text="13 px" FontFamily="Consolas" FontSize="12" Foreground="{ThemeResource DarkTextBrush}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+        </Grid>
+
+        <!-- 本地/远程字体选择器（占据弹性 * 行，小窗下自动压缩滚动列表而不裁切底栏） -->
+        <Grid x:Name="TermWinFontPickerPanel" Grid.Row="3" RowSpacing="6" Visibility="Collapsed">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+          </Grid.RowDefinitions>
+          <Grid Grid.Row="0" ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBox x:Name="TermWinFontSearch" Style="{StaticResource SoftTextBox}" PlaceholderText="搜索字体家族名称…"/>
+            <CheckBox x:Name="TermWinFontMonoOnly" Grid.Column="1" Content="仅等宽" Style="{StaticResource DarkCheckBox}" IsChecked="True" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" VerticalAlignment="Center"/>
+            <Button x:Name="TermWinFontRefreshBtn" Grid.Column="2" Style="{StaticResource DarkSoftButton}" Width="34" Height="34" Padding="0" AutomationProperties.Name="刷新字体列表" ToolTipService.ToolTip="刷新字体列表">
+              <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.refresh-cw}"/></Viewbox>
+            </Button>
+          </Grid>
+          <TextBlock x:Name="TermWinFontListStatus" Grid.Row="1" Text="" FontSize="11.5" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
+          <Border Grid.Row="2" Background="{ThemeResource DarkInsetBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="1" CornerRadius="8" Padding="6" MinHeight="80">
+            <ScrollViewer MaxHeight="200" VerticalScrollBarVisibility="Auto">
+              <StackPanel x:Name="TermWinFontList" Spacing="4"/>
+            </ScrollViewer>
+          </Border>
+        </Grid>
+
+        <!-- 预览条 -->
+        <Border Grid.Row="4" Background="{ThemeResource DarkTerminalBrush}" BorderBrush="{ThemeResource DarkStrokeBrush}" BorderThickness="1" CornerRadius="8" Padding="12,8">
+          <TextBlock x:Name="TermWinFontPreview" Text="AaBbCc 0123456789 中文终端预览 $ ls -la" FontFamily="Cascadia Mono, Consolas, Courier New" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" TextTrimming="CharacterEllipsis"/>
+        </Border>
+
+        <Grid Grid.Row="5" Margin="0,2,0,0">
+          <Button x:Name="TermWinFontOpenDirBtn" Content="打开字体目录" Style="{StaticResource DarkSoftButton}" HorizontalAlignment="Left"/>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+            <Button x:Name="TermWinFontResetBtn" Content="恢复默认" Style="{StaticResource DarkSoftButton}"/>
+            <Button x:Name="TermWinFontCancelBtn" Content="取消" Style="{StaticResource DarkSoftButton}"/>
+            <Button x:Name="TermWinFontSaveBtn" Content="保存设置" Style="{StaticResource DarkPrimaryButton}"/>
+          </StackPanel>
+        </Grid>
+      </Grid>
+    </Border>
+  </Grid>
+
+  <!-- ===== 顶部轻量 Toast（置于所有浮层之上且不拦截点击） ===== -->
+  <Border x:Name="TermWinToast" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,12,0,0" MaxWidth="520"
+          Background="{ThemeResource DarkCardBrush}" BorderBrush="{ThemeResource DarkStrokeStrongBrush}" BorderThickness="1" CornerRadius="8" Padding="14,7"
+          IsHitTestVisible="False" Visibility="Collapsed" Canvas.ZIndex="60">
+    <Border.RenderTransform>
+      <CompositeTransform/>
+    </Border.RenderTransform>
+    <TextBlock x:Name="TermWinToastText" Text="" FontSize="12.5" Foreground="{ThemeResource DarkTextBrush}" TextWrapping="Wrap" MaxWidth="492"/>
+  </Border>
+</Grid>

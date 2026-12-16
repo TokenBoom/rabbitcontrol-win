@@ -41,6 +41,96 @@ thread_local! {
     /// 主窗口 WTS 锁屏/解锁事件转发桥（仅 UI 线程读写，绝不跨借用做外部调用）。
     static MAIN_WTS_BRIDGE: RefCell<Option<(crate::app::actions::Events, crate::app::session_pointer::SessionPointerBridge)>> =
         const { RefCell::new(None) };
+    /// 辅助独立窗口（如远程终端窗口）的 XAML Island 预翻译表（仅 UI 线程读写；调用前先克隆并释放借用防重入）。
+    static AUX_XAML_ISLANDS: RefCell<Vec<(HWND, IDesktopWindowXamlSourceNative2)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// 登记辅助窗口的 XAML Island `PreTranslateMessage` 桥接（仅 UI 线程调用）。
+pub fn register_aux_xaml_source(hwnd: HWND, native: IDesktopWindowXamlSourceNative2) {
+    if hwnd.0 == 0 {
+        return;
+    }
+    let mut replaced: Option<IDesktopWindowXamlSourceNative2> = None;
+    AUX_XAML_ISLANDS.with(|slot| {
+        if let Ok(mut list) = slot.try_borrow_mut() {
+            if let Some((_, existing)) = list.iter_mut().find(|(h, _)| *h == hwnd) {
+                replaced = Some(std::mem::replace(existing, native));
+            } else {
+                list.push((hwnd, native));
+            }
+        }
+    });
+    // 借用释放后再丢弃旧 COM 引用，避免 IUnknown::Release 重入 WndProc 造成 BorrowMutError。
+    drop(replaced);
+}
+
+/// 注销辅助窗口的 XAML Island 预翻译桥接（在 `source.Close()` 与 `DestroyWindow` 之前调用）。
+pub fn unregister_aux_xaml_source(hwnd: HWND) {
+    if hwnd.0 == 0 {
+        return;
+    }
+    let mut removed: Vec<IDesktopWindowXamlSourceNative2> = Vec::new();
+    AUX_XAML_ISLANDS.with(|slot| {
+        if let Ok(mut list) = slot.try_borrow_mut() {
+            let mut idx = 0;
+            while idx < list.len() {
+                if list[idx].0 == hwnd {
+                    removed.push(list.swap_remove(idx).1);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    });
+    drop(removed);
+}
+
+fn clear_aux_xaml_sources() {
+    let drained = AUX_XAML_ISLANDS.with(|slot| {
+        slot.try_borrow_mut()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default()
+    });
+    drop(drained);
+}
+
+fn hwnd_belongs_to_host(msg_hwnd: HWND, host: HWND) -> bool {
+    if msg_hwnd.0 == 0 || host.0 == 0 {
+        return false;
+    }
+    if msg_hwnd == host {
+        return true;
+    }
+    unsafe {
+        if IsChild(host, msg_hwnd).as_bool() {
+            return true;
+        }
+        GetAncestor(msg_hwnd, GA_ROOTOWNER) == host
+    }
+}
+
+fn find_aux_xaml_source(msg_hwnd: HWND) -> Option<IDesktopWindowXamlSourceNative2> {
+    if msg_hwnd.0 == 0 {
+        return None;
+    }
+    AUX_XAML_ISLANDS.with(|slot| {
+        let list = slot.try_borrow().ok()?;
+        for (host, native) in list.iter() {
+            if hwnd_belongs_to_host(msg_hwnd, *host) {
+                return Some(native.clone());
+            }
+        }
+        None
+    })
+}
+
+fn snapshot_aux_xaml_sources() -> Vec<IDesktopWindowXamlSourceNative2> {
+    AUX_XAML_ISLANDS.with(|slot| {
+        slot.try_borrow()
+            .map(|list| list.iter().map(|(_, n)| n.clone()).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// 合并投递一次 `UI_EVENT` 至主窗口（无锁、零风暴、失败自动回滚）。
@@ -472,7 +562,21 @@ impl Shell {
                     }
                     _ => {
                         let mut handled = BOOL::default();
-                        self.native.PreTranslateMessage(&msg, &mut handled)?;
+                        if let Some(aux_native) = find_aux_xaml_source(msg.hwnd) {
+                            let _ = aux_native.PreTranslateMessage(&msg, &mut handled);
+                        } else {
+                            self.native.PreTranslateMessage(&msg, &mut handled)?;
+                            // 独立 XAML Island 弹出的无主 Popup（如 ToolTip/Menu）兜底按快照轮询
+                            if !handled.as_bool() && !hwnd_belongs_to_host(msg.hwnd, self.window.0)
+                            {
+                                for aux_native in snapshot_aux_xaml_sources() {
+                                    let _ = aux_native.PreTranslateMessage(&msg, &mut handled);
+                                    if handled.as_bool() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         // 会话舞台上的系统光标（鼠标模式）：XAML 的输入站点自己设光标，宿主窗口
                         // 管不到，所以在这里接管（见 `ui::cursor` 的模块文档）
                         if crate::ui::cursor::swallow(msg.hwnd.0, msg.message, msg.lParam.0) {
@@ -492,6 +596,7 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
+        clear_aux_xaml_sources();
         crate::ui::title_drag::unregister_window_gen(self.window.0 .0, self.drag_gen);
         unregister_wts_bridge();
         unsafe {
