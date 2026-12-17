@@ -8,6 +8,7 @@ pub mod dialogs;
 pub mod icon;
 pub mod icons;
 pub mod immersive_window;
+pub mod markdown;
 pub mod session_window;
 pub mod shell;
 pub mod shortcut_hook;

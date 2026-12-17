@@ -1039,6 +1039,8 @@ impl App {
         crate::ui::shortcut_hook::uninstall();
         // 先撤掉系统网络变化监听：它的回调还挂着往事件通道发消息，得赶在界面框架收尾之前
         self.net_monitor.take();
+        // 显式摘除更新说明富文本中已注册的 Hyperlink.Click 句柄，避免回调闭包滞留到 XAML 宿主析构之后
+        self.chrome.update_notes_cache.clear_handlers();
         Ok(())
     }
 

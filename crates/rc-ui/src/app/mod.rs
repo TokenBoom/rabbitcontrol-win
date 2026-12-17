@@ -3697,6 +3697,14 @@ impl App {
             Action::UpdateDownload => self.on_start_self_update(),
             Action::UpdateCancel => self.on_cancel_self_update(),
             Action::UpdateOpenPage => self.open_update_link(false),
+            Action::OpenExternalUrl(url) => {
+                if let Some(safe) = crate::ui::markdown::is_safe_https_url(&url) {
+                    self.open_url(&safe)
+                } else {
+                    tracing::warn!("[ui] 拒绝打开未通过安全校验的外链");
+                    Ok(())
+                }
+            }
             Action::UpdateAutoCheckToggled(on) => self.on_update_auto_check_toggled(on),
             // 关弹窗：安全解锁框需提示锁定；更新下载或安装中不允许关闭弹窗
             Action::ModalClose => match self.chrome.modal {

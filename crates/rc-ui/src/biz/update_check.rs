@@ -79,11 +79,6 @@ impl UpdateCheck {
             .as_deref()
             .is_some_and(|name| name.to_ascii_lowercase().ends_with(".exe"))
     }
-
-    /// 弹窗里的更新说明：去掉 Markdown 符号的纯文本。
-    pub fn plain_notes(&self) -> String {
-        plain_notes(&self.notes)
-    }
 }
 
 /// 检查 GitHub Releases 是否有新版本（支持直连失败后按镜像前缀回退重试，并拉取 SHA-256 摘要）。

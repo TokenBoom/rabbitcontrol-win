@@ -1503,9 +1503,9 @@
                     <TextBlock x:Name="UpdateDate" Text="" Style="{StaticResource CaptionText}"/>
                   </StackPanel>
                 </StackPanel>
-                <Border Background="{ThemeResource PageBackgroundBrush}" CornerRadius="8" Padding="12" MaxHeight="220">
-                  <ScrollViewer VerticalScrollBarVisibility="Auto">
-                    <TextBlock x:Name="UpdateNotes" Text="" FontSize="13" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+                <Border Background="{ThemeResource PageBackgroundBrush}" CornerRadius="8" Padding="12,10,4,10" MaxHeight="240">
+                  <ScrollViewer x:Name="UpdateNotesScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" HorizontalScrollMode="Disabled">
+                    <StackPanel x:Name="UpdateNotesHost" Spacing="6" Padding="0,0,10,0"/>
                   </ScrollViewer>
                 </Border>
                 <StackPanel x:Name="UpdateProgressBox" Spacing="6" Visibility="Collapsed">

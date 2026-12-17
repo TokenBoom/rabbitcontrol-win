@@ -47,7 +47,10 @@ fn newer_release_is_reported_with_everything_the_dialog_shows() {
         check.effective_install_url("https://mirror.example.com/"),
         "https://mirror.example.com/https://example.com/rabbitcontrol-win-v99.0.0.zip",
     );
-    assert_eq!(check.plain_notes(), "【更新内容】\n• 真终端\n• 界面改版");
+    assert_eq!(
+        plain_notes(&check.notes),
+        "【更新内容】\n• 真终端\n• 界面改版"
+    );
 }
 
 #[test]

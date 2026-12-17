@@ -17,7 +17,7 @@ use windows::UI::Text::FontWeights;
 use windows::UI::Xaml::Controls::Primitives::RangeBase;
 use windows::UI::Xaml::Controls::{
     Border, ContentControl, Control, Image, MenuFlyoutItem, PasswordBox, PathIcon, ProgressBar,
-    TextBlock, Viewbox,
+    ScrollViewer, StackPanel, TextBlock, Viewbox,
 };
 use windows::UI::Xaml::Media::Animation::Storyboard;
 use windows::UI::Xaml::RoutedEventHandler;
@@ -248,6 +248,8 @@ pub(crate) struct Chrome {
     pub update_cancel: Arc<AtomicBool>,
     /// 本机自更新最新进度快照。
     pub update_progress: Option<UpdateProgress>,
+    /// 更新说明富文本渲染缓存与 `Hyperlink.Click` 句柄表。
+    pub update_notes_cache: crate::ui::markdown::MarkdownRenderCache,
     /// 后台静默检查更新是否正在进行中。
     pub silent_update_inflight: bool,
     /// 最近一次静默或手动检查成功的时间点。
@@ -1521,15 +1523,19 @@ impl App {
                 String::new()
             };
             self.label("UpdateDate", &format!("发布于 {date}{size_hint}"))?;
-            let notes = check.plain_notes();
-            self.label(
-                "UpdateNotes",
-                if notes.is_empty() {
-                    "这次更新没有写更新说明"
-                } else {
-                    &notes
-                },
-            )?;
+            if let Some(host) = self.find_opt::<StackPanel>("UpdateNotesHost") {
+                let scroll = self.find_opt::<ScrollViewer>("UpdateNotesScroll");
+                let events = self.sender();
+                if let Err(err) = crate::ui::markdown::render_update_notes(
+                    &host,
+                    scroll.as_ref(),
+                    &mut self.chrome.update_notes_cache,
+                    &check.notes,
+                    move |url| events.send(Event::Click(Action::OpenExternalUrl(url))),
+                ) {
+                    tracing::warn!("[update] 渲染更新说明失败：{err}");
+                }
+            }
 
             let has_verified_asset = check.download_url.is_some()
                 && check
@@ -1623,6 +1629,14 @@ impl App {
                     dl_ctrl.SetIsEnabled(has_verified_asset && !is_downloading && !is_installing);
             }
         } else {
+            if let Some(host) = self.find_opt::<StackPanel>("UpdateNotesHost") {
+                if let Err(err) = crate::ui::markdown::clear_update_notes(
+                    &host,
+                    &mut self.chrome.update_notes_cache,
+                ) {
+                    tracing::warn!("[update] 清空更新说明失败：{err}");
+                }
+            }
             self.set_visible("UpdateProgressBox", false)?;
             self.set_visible("UpdateErrorText", false)?;
             self.set_visible("UpdateCancel", false)?;

@@ -94,6 +94,8 @@ tracing = "0.1"
 unicode-width = "0.2"
 # 终端锁屏系统密码内存安全清零
 zeroize = "1"
+# 更新说明 Markdown 解析（关闭默认 html/getopts 特性，仅保留纯 Rust 事件流解析器）
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [profile.dev]
 opt-level = 0

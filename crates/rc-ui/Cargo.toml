@@ -38,6 +38,7 @@ rc-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+pulldown-cmark.workspace = true
 unicode-width.workspace = true
 zeroize.workspace = true
 # 0.37 is the last windows-rs release with the inbox Windows.UI.Xaml projections.

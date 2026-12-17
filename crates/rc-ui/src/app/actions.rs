@@ -188,6 +188,8 @@ pub(crate) enum Action {
     UpdateCancel,
     UpdateOpenPage,
     UpdateRetry,
+    /// 打开经安全白名单校验的外链（如更新说明 Markdown 中的 `https://` 链接；不关闭当前弹窗）。
+    OpenExternalUrl(String),
     OpenChangePassword,
     ChangePasswordSubmit,
     ChangePasswordCancel,
