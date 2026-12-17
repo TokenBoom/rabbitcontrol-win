@@ -1,0 +1,23 @@
+[package]
+name = "rc-pty-win"
+description = "RabbitControl Windows ConPTY pseudo-terminal host backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rc-tools.workspace = true
+rc-win32core = { path = "../rc-win32core" }
+tracing.workspace = true
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }

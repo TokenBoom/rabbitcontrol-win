@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "rc-appcore"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
@@ -855,15 +855,15 @@ dependencies = [
 
 [[package]]
 name = "rc-audio"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-audio-win"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-appcore",
  "rc-audio",
@@ -875,15 +875,15 @@ dependencies = [
 
 [[package]]
 name = "rc-capture"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-capture-win"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-appcore",
  "rc-capture",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "rc-cli"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "clap",
  "rc-appcore",
@@ -924,8 +924,8 @@ dependencies = [
 
 [[package]]
 name = "rc-client-core"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "base64",
  "libc",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "rc-clipboard-win"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-session",
  "rc-types",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "rc-d3d11"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-win32core",
  "tracing",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "rc-daemon"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-appcore",
  "rc-capture-win",
@@ -991,8 +991,8 @@ dependencies = [
 
 [[package]]
 name = "rc-decode"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-capture",
  "rc-types",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "rc-decode-amf"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "rc-decode-mf"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1030,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "rc-decode-nvdec"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1045,11 +1045,11 @@ dependencies = [
 
 [[package]]
 name = "rc-decode-sync"
-version = "0.2.33"
+version = "0.2.34"
 
 [[package]]
 name = "rc-decode-vpl"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1065,16 +1065,16 @@ dependencies = [
 
 [[package]]
 name = "rc-diff"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-encode"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-capture",
  "rc-types",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-amf"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-mf"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-nvenc"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-vpl"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-win"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-capture",
  "rc-encode",
@@ -1149,15 +1149,15 @@ dependencies = [
 
 [[package]]
 name = "rc-fec"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-host-win"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "embed-resource",
  "rc-appcore",
@@ -1174,8 +1174,8 @@ dependencies = [
 
 [[package]]
 name = "rc-input"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-net",
  "rc-types",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "rc-input-win"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-appcore",
  "rc-input",
@@ -1195,8 +1195,8 @@ dependencies = [
 
 [[package]]
 name = "rc-net"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "bytes",
  "quinn",
@@ -1213,8 +1213,8 @@ dependencies = [
 
 [[package]]
 name = "rc-pipeline"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-capture",
  "rc-decode",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "rc-platform-win"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-appcore",
  "rc-audio",
@@ -1256,6 +1256,7 @@ dependencies = [
  "rc-input",
  "rc-input-win",
  "rc-pipeline",
+ "rc-pty-win",
  "rc-render",
  "rc-render-win",
  "rc-types",
@@ -1270,17 +1271,27 @@ dependencies = [
 
 [[package]]
 name = "rc-proto"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-encode",
  "rc-types",
 ]
 
 [[package]]
+name = "rc-pty-win"
+version = "0.2.34"
+dependencies = [
+ "rc-tools",
+ "rc-win32core",
+ "tracing",
+ "windows 0.58.0",
+]
+
+[[package]]
 name = "rc-render"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-capture",
  "rc-decode",
@@ -1289,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "rc-render-win"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-appcore",
  "rc-capture",
@@ -1304,8 +1315,8 @@ dependencies = [
 
 [[package]]
 name = "rc-sched"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-types",
  "thiserror 1.0.69",
@@ -1313,8 +1324,8 @@ dependencies = [
 
 [[package]]
 name = "rc-session"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rand 0.8.8",
  "rc-capture",
@@ -1332,8 +1343,8 @@ dependencies = [
 
 [[package]]
 name = "rc-tools"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "base64",
  "libc",
@@ -1344,23 +1355,23 @@ dependencies = [
 
 [[package]]
 name = "rc-trace"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "rc-types",
 ]
 
 [[package]]
 name = "rc-types"
-version = "0.2.86"
-source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.86#2b5daa18ba8692bb2bad41125a0c9a7684050dff"
+version = "0.2.87"
+source = "git+https://github.com/TokenBoom/rabbitcontrol-core.git?tag=v0.2.87#d8c226d3592ab1e6afc53b9e6c92f32f48ff5694"
 dependencies = [
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "rc-ui"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "embed-resource",
  "pulldown-cmark",
@@ -1391,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "rc-vdd-win"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "rc-win32core",
  "serde",
@@ -1401,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "rc-win32core"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "tracing",
  "windows 0.58.0",

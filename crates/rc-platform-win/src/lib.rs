@@ -1076,6 +1076,7 @@ pub fn register_all() {
     media_caps::invalidate_legacy_cache_if_migrating();
     let _ = rc_audio_win::register();
     let _ = rc_clipboard_win::register();
+    let _ = rc_pty_win::register();
     let _ = rc_vdd_win::register_daemon_proxy(Arc::new(DaemonVddProxyBridge));
     rc_win32core::privacy_curtain::register_virtual_monitor_filter(Arc::new(
         rc_vdd_win::registry::is_managed_device_name,
