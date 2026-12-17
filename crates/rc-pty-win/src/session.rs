@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::{
     InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
     WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
     EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW, STARTUPINFOW,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 use windows::Win32::System::IO::CancelSynchronousIo;
 
@@ -309,6 +309,13 @@ impl WinConPtySession {
             let si_ex = STARTUPINFOEXW {
                 StartupInfo: STARTUPINFOW {
                     cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
+                    // 关键：显式置位 `STARTF_USESTDHANDLES` 并将三路标准句柄清零（NULL），
+                    // 彻底斩断父进程（如守护服务/日志重定向/CI runner）重定向 stdio 句柄的隐式继承，
+                    // 强制子进程 stdin/stdout/stderr 100% 绑定至 ConPTY 伪终端通道。
+                    dwFlags: STARTF_USESTDHANDLES,
+                    hStdInput: HANDLE::default(),
+                    hStdOutput: HANDLE::default(),
+                    hStdError: HANDLE::default(),
                     ..Default::default()
                 },
                 lpAttributeList: attr_list.as_raw(),
@@ -324,7 +331,7 @@ impl WinConPtySession {
             // - `app_wide` / `cwd_wide` 为 NUL 结尾 UTF-16；`cmd_wide` 为可变 NUL 结尾 UTF-16；
             // - `env_block` 为双 NUL 结尾排序去重 UTF-16 环境块（配 `CREATE_UNICODE_ENVIRONMENT`）；
             // - `si_ex` 的 `StartupInfo.cb == size_of::<STARTUPINFOEXW>()`，且以整个 `STARTUPINFOEXW` 指针转换传入；
-            // - `bInheritHandles = false` 杜绝父进程句柄泄漏；不传 `CREATE_NO_WINDOW` 且不设 `STARTF_USESTDHANDLES`。
+            // - `bInheritHandles = false` + `STARTF_USESTDHANDLES`（三路句柄置 NULL）杜绝父进程句柄与重定向 stdio 泄漏；不传 `CREATE_NO_WINDOW`。
             unsafe {
                 CreateProcessW(
                     PCWSTR(app_wide.as_ptr()),
