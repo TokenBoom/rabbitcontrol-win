@@ -40,7 +40,7 @@ use crate::security::{
 use crate::supervisor::{helper_mutex_name, helper_stop_event_name};
 
 use self::capture::{CaptureReply, HelperCaptureDispatcher};
-use self::input::HelperInputDispatcher;
+use self::input::{HelperInputDispatcher, ScreenBounds};
 use self::prelogin_gate::PreloginGate;
 
 /// 首帧握手超时（毫秒）：已连入但长时间不发首条指令的空闲连接直接断开。
@@ -432,6 +432,7 @@ fn run_input_connection(
     } else {
         vec![shared.stop_event.raw()]
     };
+    let mut conn_bounds = ScreenBounds::default();
     let mut next_req = Some(first_req);
     while !shared.stop_event.is_signaled() {
         if client.is_prelogin_client && shared.prelogin_gate.is_revoked_signaled() {
@@ -466,7 +467,10 @@ fn run_input_connection(
             },
         };
 
-        let (resp, should_close) = shared.input.execute(req, client.is_prelogin_client);
+        let (resp, should_close) =
+            shared
+                .input
+                .execute(&mut conn_bounds, req, client.is_prelogin_client);
         if should_close {
             let _ = send_simple_response(&conn, &resp, &[shared.stop_event.raw()]);
             tracing::info!(

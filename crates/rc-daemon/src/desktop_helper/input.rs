@@ -39,8 +39,9 @@ const INPUT_QUEUE_CAPACITY: usize = 64;
 /// 单次 `InjectUnicode` 允许的最大 UTF-16 码元数量（防恶意超大字符串阻塞线程）。
 const MAX_UNICODE_UNITS: usize = 4_096;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ScreenBounds {
+/// 单条输入管道连接的坐标映射边界（按连接隔离，避免全屏桥与单应用窗口桥互相覆盖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenBounds {
     pub(crate) origin_x: i32,
     pub(crate) origin_y: i32,
     pub(crate) width: u32,
@@ -80,11 +81,18 @@ impl ScreenBounds {
     }
 }
 
+struct InputReply {
+    response: DesktopResponse,
+    updated_bounds: Option<ScreenBounds>,
+    should_close: bool,
+}
+
 enum InputCmd {
     Request {
+        bounds: ScreenBounds,
         request: DesktopRequest,
         is_prelogin_client: bool,
-        reply: mpsc::SyncSender<(DesktopResponse, bool)>,
+        reply: mpsc::SyncSender<InputReply>,
     },
     Shutdown,
 }
@@ -114,8 +122,12 @@ impl HelperInputDispatcher {
     }
 
     /// 同步执行一条输入请求并等待回执；返回值第二项为 `true` 表示触发登录前零泄露门禁需立即断连。
+    ///
+    /// 每条输入管道连接在各自线程栈上持有独立的 `bounds`，仅在通过门禁且收到有效
+    /// `SetScreenBounds` 回执后就地更新，杜绝全屏桌面桥与单应用窗口桥跨连接互相覆写坐标映射范围。
     pub fn execute(
         &self,
+        bounds: &mut ScreenBounds,
         request: DesktopRequest,
         is_prelogin_client: bool,
     ) -> (DesktopResponse, bool) {
@@ -123,6 +135,7 @@ impl HelperInputDispatcher {
         if self
             .tx
             .send(InputCmd::Request {
+                bounds: *bounds,
                 request,
                 is_prelogin_client,
                 reply: reply_tx,
@@ -136,15 +149,25 @@ impl HelperInputDispatcher {
                 true,
             );
         }
-        reply_rx.recv().unwrap_or_else(|_| {
-            (
+        match reply_rx.recv() {
+            Ok(reply) => apply_input_reply(bounds, reply),
+            Err(_) => (
                 DesktopResponse::Error {
                     message: "输入工作线程未返回响应".to_string(),
                 },
                 true,
-            )
-        })
+            ),
+        }
     }
+}
+
+fn apply_input_reply(bounds: &mut ScreenBounds, reply: InputReply) -> (DesktopResponse, bool) {
+    if !reply.should_close {
+        if let Some(next) = reply.updated_bounds {
+            *bounds = next;
+        }
+    }
+    (reply.response, reply.should_close)
 }
 
 impl Drop for HelperInputDispatcher {
@@ -171,12 +194,11 @@ fn input_worker_loop(
             return;
         }
     };
-    let mut bounds = ScreenBounds::default();
-
     while let Ok(cmd) = rx.recv() {
         match cmd {
             InputCmd::Shutdown => break,
             InputCmd::Request {
+                bounds,
                 request,
                 is_prelogin_client,
                 reply,
@@ -188,35 +210,98 @@ fn input_worker_loop(
                         Ok(DesktopSwitch::Switched { .. }) => true,
                         Ok(DesktopSwitch::Unchanged { .. }) => false,
                         Err(err) => {
-                            let _ = reply.send((
-                                DesktopResponse::Error {
+                            let _ = reply.send(InputReply {
+                                response: DesktopResponse::Error {
                                     message: format!("登录前输入桌面不可用：{err}"),
                                 },
-                                true,
-                            ));
+                                updated_bounds: None,
+                                should_close: true,
+                            });
                             continue;
                         }
                     };
                     if let Err(reason) = prelogin_gate.check_allowed(&desktop_guard, switched) {
                         // 严禁向已登录 Default 桌面注入任何输入或修饰键抬起事件
-                        let _ = reply.send((
-                            DesktopResponse::Error {
+                        let _ = reply.send(InputReply {
+                            response: DesktopResponse::Error {
                                 message: reason.to_string(),
                             },
-                            true,
-                        ));
+                            updated_bounds: None,
+                            should_close: true,
+                        });
                         continue;
                     }
                 }
-                let resp = handle_input_request(&mut bounds, request);
-                let _ = reply.send((resp, false));
+                let (response, updated_bounds) = handle_input_request(bounds, request);
+                let _ = reply.send(InputReply {
+                    response,
+                    updated_bounds,
+                    should_close: false,
+                });
             }
         }
     }
     drop(desktop_guard);
 }
 
-fn handle_input_request(bounds: &mut ScreenBounds, req: DesktopRequest) -> DesktopResponse {
+fn build_injected_inputs(
+    bounds: ScreenBounds,
+    events: &[HelperInputEvent],
+    vrect: (i32, i32, i32, i32),
+) -> Vec<INPUT> {
+    let (vx, vy, vw, vh) = vrect;
+    let mut inputs = Vec::with_capacity(events.len() * 2);
+    for &ev in events {
+        match ev {
+            HelperInputEvent::MouseMove { x, y } => {
+                let (nx, ny) = bounds.to_virtual_coords(x, y, vx, vy, vw, vh);
+                inputs.push(mouse_input(
+                    (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).0,
+                    0,
+                    nx,
+                    ny,
+                ));
+            }
+            HelperInputEvent::MouseButton { button, pressed } => {
+                let (down, up, data) = match button {
+                    0 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                    1 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                    2 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                    3 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+                    _ => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+                };
+                let flag = if pressed { down.0 } else { up.0 };
+                inputs.push(mouse_input(flag, data, 0, 0));
+            }
+            HelperInputEvent::MouseWheel { delta, horizontal } => {
+                let data = i32::from(delta) * WHEEL_DELTA;
+                let flag = if horizontal {
+                    MOUSEEVENTF_HWHEEL.0
+                } else {
+                    MOUSEEVENTF_WHEEL.0
+                };
+                inputs.push(mouse_input(flag, data, 0, 0));
+            }
+            HelperInputEvent::MouseWheelPixel { dx, dy } => {
+                if dy != 0 {
+                    inputs.push(mouse_input(MOUSEEVENTF_WHEEL.0, i32::from(dy), 0, 0));
+                }
+                if dx != 0 {
+                    inputs.push(mouse_input(MOUSEEVENTF_HWHEEL.0, -i32::from(dx), 0, 0));
+                }
+            }
+            HelperInputEvent::Key { scancode, pressed } => {
+                inputs.push(key_input(scancode, pressed));
+            }
+        }
+    }
+    inputs
+}
+
+fn handle_input_request(
+    bounds: ScreenBounds,
+    req: DesktopRequest,
+) -> (DesktopResponse, Option<ScreenBounds>) {
     match req {
         DesktopRequest::SetScreenBounds {
             origin_x,
@@ -225,27 +310,30 @@ fn handle_input_request(bounds: &mut ScreenBounds, req: DesktopRequest) -> Deskt
             height,
         } => {
             if width == 0 || height == 0 {
-                return DesktopResponse::Error {
-                    message: format!("非法的屏幕尺寸：{width}x{height}"),
-                };
+                return (
+                    DesktopResponse::Error {
+                        message: format!("非法的屏幕尺寸：{width}x{height}"),
+                    },
+                    None,
+                );
             }
-            *bounds = ScreenBounds {
+            let updated = ScreenBounds {
                 origin_x,
                 origin_y,
                 width,
                 height,
             };
-            DesktopResponse::Ok
+            (DesktopResponse::Ok, Some(updated))
         }
         DesktopRequest::InjectEvents { wire_bytes } => {
             let events = match decode_input_events(&wire_bytes) {
                 Ok(e) => e,
-                Err(err) => return DesktopResponse::Error { message: err },
+                Err(err) => return (DesktopResponse::Error { message: err }, None),
             };
             if events.is_empty() {
-                return DesktopResponse::Ok;
+                return (DesktopResponse::Ok, None);
             }
-            let (vx, vy, vw, vh) = unsafe {
+            let vrect = unsafe {
                 (
                     GetSystemMetrics(SM_XVIRTUALSCREEN),
                     GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -253,64 +341,20 @@ fn handle_input_request(bounds: &mut ScreenBounds, req: DesktopRequest) -> Deskt
                     GetSystemMetrics(SM_CYVIRTUALSCREEN),
                 )
             };
-            let mut inputs = Vec::with_capacity(events.len() * 2);
-            for ev in events {
-                match ev {
-                    HelperInputEvent::MouseMove { x, y } => {
-                        let (nx, ny) = bounds.to_virtual_coords(x, y, vx, vy, vw, vh);
-                        inputs.push(mouse_input(
-                            (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).0,
-                            0,
-                            nx,
-                            ny,
-                        ));
-                    }
-                    HelperInputEvent::MouseButton { button, pressed } => {
-                        let (down, up, data) = match button {
-                            0 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
-                            1 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
-                            2 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
-                            3 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
-                            _ => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
-                        };
-                        let flag = if pressed { down.0 } else { up.0 };
-                        inputs.push(mouse_input(flag, data, 0, 0));
-                    }
-                    HelperInputEvent::MouseWheel { delta, horizontal } => {
-                        let data = i32::from(delta) * WHEEL_DELTA;
-                        let flag = if horizontal {
-                            MOUSEEVENTF_HWHEEL.0
-                        } else {
-                            MOUSEEVENTF_WHEEL.0
-                        };
-                        inputs.push(mouse_input(flag, data, 0, 0));
-                    }
-                    HelperInputEvent::MouseWheelPixel { dx, dy } => {
-                        if dy != 0 {
-                            inputs.push(mouse_input(MOUSEEVENTF_WHEEL.0, i32::from(dy), 0, 0));
-                        }
-                        if dx != 0 {
-                            inputs.push(mouse_input(MOUSEEVENTF_HWHEEL.0, -i32::from(dx), 0, 0));
-                        }
-                    }
-                    HelperInputEvent::Key { scancode, pressed } => {
-                        inputs.push(key_input(scancode, pressed));
-                    }
-                }
-            }
-            send_inputs(&inputs)
+            let inputs = build_injected_inputs(bounds, &events, vrect);
+            (send_inputs(&inputs), None)
         }
         DesktopRequest::InjectUnicode { text } => {
             let units: Vec<u16> = text.encode_utf16().take(MAX_UNICODE_UNITS).collect();
             if units.is_empty() {
-                return DesktopResponse::Ok;
+                return (DesktopResponse::Ok, None);
             }
             let mut inputs = Vec::with_capacity(units.len() * 2);
             for unit in units {
                 inputs.push(unicode_input(unit, false));
                 inputs.push(unicode_input(unit, true));
             }
-            send_inputs(&inputs)
+            (send_inputs(&inputs), None)
         }
         DesktopRequest::SyncLockState { caps, num, scroll } => {
             let keys = [
@@ -330,25 +374,31 @@ fn handle_input_request(bounds: &mut ScreenBounds, req: DesktopRequest) -> Deskt
             }
             if !flips.is_empty() {
                 if let DesktopResponse::Error { message } = send_inputs(&flips) {
-                    return DesktopResponse::Error { message };
+                    return (DesktopResponse::Error { message }, None);
                 }
             }
-            DesktopResponse::LockState {
-                caps: lock_toggle_state(VK_CAPITAL.0),
-                num: lock_toggle_state(VK_NUMLOCK.0),
-                scroll: lock_toggle_state(VK_SCROLL.0),
-            }
+            (
+                DesktopResponse::LockState {
+                    caps: lock_toggle_state(VK_CAPITAL.0),
+                    num: lock_toggle_state(VK_NUMLOCK.0),
+                    scroll: lock_toggle_state(VK_SCROLL.0),
+                },
+                None,
+            )
         }
         DesktopRequest::WakeDisplayNudge => {
             let inputs = [
                 mouse_input(MOUSEEVENTF_MOVE.0, 0, 1, 0),
                 mouse_input(MOUSEEVENTF_MOVE.0, 0, -1, 0),
             ];
-            send_inputs(&inputs)
+            (send_inputs(&inputs), None)
         }
-        _ => DesktopResponse::Error {
-            message: "输入会话不接受采集指令".to_string(),
-        },
+        _ => (
+            DesktopResponse::Error {
+                message: "输入会话不接受采集指令".to_string(),
+            },
+            None,
+        ),
     }
 }
 

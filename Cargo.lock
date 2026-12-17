@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "rc-appcore"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "rc-audio-win"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-appcore",
  "rc-audio",
@@ -883,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "rc-capture-win"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-appcore",
  "rc-capture",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "rc-cli"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "clap",
  "rc-appcore",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "rc-clipboard-win"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-session",
  "rc-types",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "rc-d3d11"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-win32core",
  "tracing",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "rc-daemon"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-appcore",
  "rc-capture-win",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "rc-decode-amf"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "rc-decode-mf"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "rc-decode-nvdec"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1044,11 +1044,11 @@ dependencies = [
 
 [[package]]
 name = "rc-decode-sync"
-version = "0.2.31"
+version = "0.2.32"
 
 [[package]]
 name = "rc-decode-vpl"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-amf"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1094,7 +1094,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-mf"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-nvenc"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1123,7 +1123,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-vpl"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-capture",
  "rc-d3d11",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "rc-encode-win"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-capture",
  "rc-encode",
@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "rc-host-win"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "embed-resource",
  "rc-appcore",
@@ -1182,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "rc-input-win"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-appcore",
  "rc-input",
@@ -1231,7 +1231,7 @@ dependencies = [
 
 [[package]]
 name = "rc-platform-win"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-appcore",
  "rc-audio",
@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "rc-render-win"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-appcore",
  "rc-capture",
@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "rc-ui"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "embed-resource",
  "pulldown-cmark",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "rc-vdd-win"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "rc-win32core",
  "serde",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "rc-win32core"
-version = "0.2.31"
+version = "0.2.32"
 dependencies = [
  "tracing",
  "windows 0.58.0",
