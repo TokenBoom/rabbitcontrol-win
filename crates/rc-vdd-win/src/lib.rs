@@ -240,12 +240,12 @@ pub fn is_available_fast() -> bool {
     cached_status().is_ready()
 }
 
-/// 供后台低频刷新路径（如 `WindowListAppsReq`）调用的驱动可用性刷新：
-/// `Ready` 态复用 5 秒缓存；非 `Ready` 态（含守护瞬态/鉴权拒绝短缓存）遵守 1 秒最小防风暴间隔穿透负缓存实探，
-/// 严禁持锁执行 I/O，确保在用户刚装好驱动点击「刷新列表」时及时恢复虚拟屏能力。
+/// 供后台低频刷新路径（如 `WindowListAppsReq` 与无头自动挂屏能力判定）调用的驱动状态快照刷新：
+/// `Ready` 态复用 5 秒缓存；非 `Ready` 态（含未安装与守护瞬态/鉴权拒绝短缓存）遵守 1 秒最小
+/// 防风暴间隔穿透负缓存实探，严禁持锁执行 I/O，确保用户刚装好驱动 1 秒内立即可用。
 #[must_use]
-pub fn refresh_available_fast() -> bool {
-    let cached_ready = {
+pub fn refresh_status_fast() -> VddStatusSnapshot {
+    let cached_snap = {
         let guard = status_cache_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -255,10 +255,18 @@ pub fn refresh_available_fast() -> bool {
         if should_reprobe_for_refresh(meta) {
             None
         } else {
-            guard.as_ref().map(|e| e.snap.is_ready())
+            guard.as_ref().map(|e| e.snap.clone())
         }
     };
-    cached_ready.unwrap_or_else(|| probe_status().is_ready())
+    cached_snap.unwrap_or_else(probe_status)
+}
+
+/// 供后台低频刷新路径（如 `WindowListAppsReq`）调用的驱动可用性刷新：
+/// `Ready` 态复用 5 秒缓存；非 `Ready` 态（含守护瞬态/鉴权拒绝短缓存）遵守 1 秒最小防风暴间隔穿透负缓存实探，
+/// 严禁持锁执行 I/O，确保在用户刚装好驱动点击「刷新列表」时及时恢复虚拟屏能力。
+#[must_use]
+pub fn refresh_available_fast() -> bool {
+    refresh_status_fast().is_ready()
 }
 
 /// 创建一块新的虚拟显示器，自动完成扩展排布、目标分辨率与 200% DPI 激活（含两级回退与失败原子拔屏）。
@@ -415,6 +423,10 @@ pub fn destroy_all_virtual_displays() {
     }
     if !all.is_empty() {
         invalidate_status_cache();
+        let detached_names: Vec<String> = all.iter().map(|r| r.device_name.clone()).collect();
+        // 在 OP_LOCK 内有界等待已拔除设备脱离 attached（仅调只读 GDI 枚举，不触碰任何其他锁），
+        // 阻止紧随其后的 Replaced / 重连 create_virtual_display 撞上尚未摘除的同名设备。
+        win_display::wait_devices_detached(&detached_names, Duration::from_millis(400));
     }
 }
 

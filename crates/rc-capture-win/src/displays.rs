@@ -138,7 +138,7 @@ fn assign_ids(device_names: &[String]) -> Vec<u32> {
 }
 
 /// 主显示器的设备名（主显示器的左上角固定在虚拟桌面原点）。
-fn primary_device_name() -> Option<String> {
+pub(crate) fn primary_device_name() -> Option<String> {
     let monitor = unsafe {
         MonitorFromPoint(
             windows::Win32::Foundation::POINT { x: 0, y: 0 },
@@ -252,7 +252,12 @@ fn normalize_refresh_hz(hz: u32) -> Option<u32> {
 /// 查询指定显示器的物理刷新率上限（Hz）；找不到指定显示器时返回 `None`，当前模式缺失时兜底 `60`。
 pub fn display_max_refresh_hz(display_id: Option<u32>) -> Option<u32> {
     let device_name = match display_id {
-        None | Some(0) => primary_device_name()?,
+        None | Some(0) => {
+            if is_headless_no_dxgi_output() {
+                return None;
+            }
+            primary_device_name()?
+        }
         Some(target_id) => {
             let attached = enumerate_attached().ok()?;
             let names: Vec<String> = attached.iter().map(|o| o.device_name.clone()).collect();
@@ -510,6 +515,12 @@ pub fn list_online_displays() -> Vec<OnlineDisplay> {
 /// `display` 为 `0` 时取主显示器，否则取 [`list_online_displays`] 里同一 ID 的那个。
 pub fn open_output_with_luid(display: u32) -> Result<(IDXGIOutput1, u64)> {
     let attached = enumerate_attached()?;
+    if attached.is_empty() {
+        return Err(Error::Capture {
+            recoverable: false,
+            msg: "当前没有任何活动显示输出（显示器可能已关闭或断开连接）".to_string(),
+        });
+    }
     let ids = assign_ids(
         &attached
             .iter()
@@ -612,8 +623,23 @@ pub fn display_info_for(display: u32) -> Result<rc_capture::DisplayInfo> {
     })
 }
 
+/// 判断当前是否处于「非锁屏且 DXGI 零活动输出」的无头状态（防 `WinDisc` 占位模式污染握手参数）。
+///
+/// 注意：不因 `display_is_asleep()` 短路——有物理屏正常熄屏且保留 HPD 时 `enumerate_attached()`
+/// 非空，依然返回 `false`；而无头主机熄屏超时或物理屏断电掉 HPD 时 `enumerate_attached()` 为空，
+/// 必须返回 `true` 阻断 `WinDisc` 伪模式污染。
+fn is_headless_no_dxgi_output() -> bool {
+    if rc_win32core::is_prelogin_mode() || rc_win32core::is_secure_desktop_or_locked() {
+        return false;
+    }
+    matches!(enumerate_attached(), Ok(ref v) if v.is_empty())
+}
+
 /// 主显示器物理分辨率。
 pub fn main_display_backing_resolution() -> Option<Resolution> {
+    if is_headless_no_dxgi_output() {
+        return None;
+    }
     let mode = primary_mode()?;
     Some(Resolution::new(mode.width, mode.height))
 }
@@ -639,6 +665,9 @@ pub struct DisplayModePreset {
 ///
 /// 从大到小排列；查不到主显示器时返回空表（core 此时只给控制端原生分辨率一档）。
 pub fn list_main_display_modes() -> Vec<DisplayModePreset> {
+    if is_headless_no_dxgi_output() {
+        return Vec::new();
+    }
     let Some(device_name) = primary_device_name() else {
         return Vec::new();
     };

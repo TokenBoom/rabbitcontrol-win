@@ -24,10 +24,10 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Foundation::{ERROR_SUCCESS, LUID, POINT, POINTL};
 use windows::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplaySettingsW, GetMonitorInfoW,
-    MonitorFromPoint, CDS_TYPE, DEVMODEW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
-    DISPLAY_DEVICE_PRIMARY_DEVICE, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT,
-    DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, MONITORINFO,
-    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    MonitorFromPoint, CDS_SET_PRIMARY, CDS_TYPE, DEVMODEW, DISPLAY_DEVICEW,
+    DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISP_CHANGE_SUCCESSFUL,
+    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
+    ENUM_DISPLAY_SETTINGS_MODE, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
@@ -462,7 +462,7 @@ fn apply_mode_for_virtual_device(
     width: u32,
     height: u32,
     refresh_hz: u32,
-    _set_primary: bool,
+    set_primary: bool,
 ) -> bool {
     let wide: Vec<u16> = device_name
         .encode_utf16()
@@ -482,7 +482,23 @@ fn apply_mode_for_virtual_device(
     };
 
     // Win32 规范：`CDS_NORESET` 必须与 `CDS_UPDATEREGISTRY` 同用，单独传入必然返回 DISP_CHANGE_BADFLAGS(-4)。
-    // 传入 `CDS_TYPE(0)` 即刻动态生效且不写注册表，虚拟屏拔除后零残留。
+    // 绝不写 `CDS_UPDATEREGISTRY`，保证虚拟屏拔除后零注册表残留；
+    // 仅无头单屏且原点在 `(0, 0)` 时先尝试 `CDS_SET_PRIMARY`，失败则回退 `CDS_TYPE(0)`（所有回退绝不带 `CDS_SET_PRIMARY`）。
+    if set_primary && origin == (0, 0) {
+        let primary_res = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&dm),
+                None,
+                CDS_SET_PRIMARY,
+                None,
+            )
+        };
+        if primary_res == DISP_CHANGE_SUCCESSFUL {
+            return true;
+        }
+    }
+
     let direct = unsafe {
         ChangeDisplaySettingsExW(PCWSTR(wide.as_ptr()), Some(&dm), None, CDS_TYPE(0), None)
     };
@@ -872,4 +888,24 @@ pub fn is_device_parsec_adapter(device_name: &str) -> bool {
     enumerate_display_devices().into_iter().any(|d| {
         d.device_name.eq_ignore_ascii_case(device_name) && is_parsec_vdd_adapter(&d.adapter_string)
     })
+}
+
+/// 拔除虚拟屏槽位后有界等待指定 GDI 设备脱离 `attached` 态（防紧接重插时设备名复用竞态）。
+pub fn wait_devices_detached(device_names: &[String], timeout: Duration) {
+    if device_names.is_empty() || timeout.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let devices = enumerate_display_devices();
+        let any_attached = device_names.iter().any(|name| {
+            devices
+                .iter()
+                .any(|d| d.attached && d.device_name.eq_ignore_ascii_case(name))
+        });
+        if !any_attached {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
 }

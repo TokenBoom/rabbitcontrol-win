@@ -204,8 +204,9 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
     let mut negotiated: Option<String> = None;
     let mut frames_seen = 0u32;
     let mut ended: Option<String> = None;
-    // 被控端最近一次上报的（锁屏，采集挂起）
+    // 被控端最近一次上报的（锁屏，采集挂起）及无显示输出提示
     let mut host_screen: Option<(bool, bool)> = None;
+    let mut no_display_hint_seen: Option<String> = None;
     // 与会话窗口画质菜单同一条路的两项操作（见模块文档）：被控端能力、下发时刻、是否生效
     let switch_fps = flag_value(args, "--switch-fps").and_then(|value| value.parse::<u32>().ok());
     let auto_bitrate = args.iter().any(|arg| arg == "--auto-bitrate");
@@ -342,16 +343,28 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
                 SessionUpdate::HostScreenState {
                     locked,
                     capture_suspended,
+                    no_display_output,
+                    no_display_hint,
                     ..
                 } => {
-                    if host_screen != Some((locked, capture_suspended)) {
-                        host_screen = Some((locked, capture_suspended));
-                        eprintln!(
-                            "[probe] 远端状态：锁屏 {locked} · 采集挂起 {capture_suspended}{}",
-                            sess::host_screen_hint(locked, capture_suspended)
-                                .map(|hint| format!("（{hint}）"))
-                                .unwrap_or_default()
-                        );
+                    if no_display_output {
+                        let hint_text =
+                            no_display_hint.unwrap_or_else(|| "被控端没有活动显示输出".to_string());
+                        if no_display_hint_seen.as_deref() != Some(hint_text.as_str()) {
+                            eprintln!("[probe] 远端无显示输出：{hint_text}");
+                            no_display_hint_seen = Some(hint_text);
+                        }
+                    } else {
+                        no_display_hint_seen = None;
+                        if host_screen != Some((locked, capture_suspended)) {
+                            host_screen = Some((locked, capture_suspended));
+                            eprintln!(
+                                "[probe] 远端状态：锁屏 {locked} · 采集挂起 {capture_suspended}{}",
+                                sess::host_screen_hint(locked, capture_suspended)
+                                    .map(|hint| format!("（{hint}）"))
+                                    .unwrap_or_default()
+                            );
+                        }
                     }
                 }
                 SessionUpdate::Ended { reason, .. } => ended = Some(reason),
@@ -376,8 +389,12 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
         ));
     }
     if frames_seen == 0 {
-        let suspended = host_screen
-            .and_then(|(locked, suspended)| sess::host_screen_hint(locked, suspended))
+        let suspended = no_display_hint_seen
+            .as_deref()
+            .or_else(|| {
+                host_screen
+                    .and_then(|(locked, suspended)| sess::host_screen_hint(locked, suspended))
+            })
             .map(|hint| format!("；{hint}"))
             .unwrap_or_default();
         return Err(format!(

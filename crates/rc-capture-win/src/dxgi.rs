@@ -124,6 +124,31 @@ fn recoverable(msg: impl Into<String>) -> Error {
     }
 }
 
+/// 判断目标采集显示器是否属于本进程托管的虚拟显示器（兼容 `display == 0` 指向无头主虚拟屏的场景）。
+fn target_is_managed_virtual_display(display: u32) -> bool {
+    if display != 0 {
+        return rc_vdd_win::registry::is_managed_display_id(display);
+    }
+    let managed = rc_vdd_win::registry::snapshot();
+    if managed.is_empty() {
+        return false;
+    }
+    if let Some(primary) = crate::displays::primary_device_name() {
+        if managed
+            .iter()
+            .any(|r| r.device_name.eq_ignore_ascii_case(&primary))
+        {
+            return true;
+        }
+    }
+    managed.iter().any(|r| r.is_main)
+}
+
+/// 目标采集显示器是否因物理显示器熄屏而应进入挂起态（托管虚拟屏不受物理显示器电源态阻塞）。
+fn target_display_is_asleep(display: u32) -> bool {
+    rc_win32core::display_is_asleep() && !target_is_managed_virtual_display(display)
+}
+
 /// 纹理尺寸。
 pub(crate) fn texture_size(texture: &ID3D11Texture2D) -> (u32, u32) {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -811,7 +836,7 @@ impl DxgiBackend {
     pub fn new(cfg: DxgiConfig) -> Result<Self> {
         let encode_pin = rc_d3d11::pin_encode_device().map_err(Error::InvalidConfig)?;
         let encode_device = Arc::clone(encode_pin.device());
-        let (source, display, invalidation) = if rc_win32core::display_is_asleep() {
+        let (source, display, invalidation) = if target_display_is_asleep(cfg.display) {
             let info = crate::displays::display_info_for(cfg.display).unwrap_or(DisplayInfo {
                 id: DisplayId(cfg.display),
                 resolution: Resolution::new(1920, 1080),
@@ -1328,7 +1353,7 @@ impl DxgiBackend {
             return;
         }
         self.state_checked_at_us = Some(now);
-        if rc_win32core::display_is_asleep() {
+        if target_display_is_asleep(self.cfg.display) {
             tracing::info!("[capture] 显示器熄屏：采集挂起并通知上层亮屏唤醒");
             self.silent_healed_resolution_pending = false;
             self.invalidation = Some(InvalidationReason::SessionLocked);
@@ -1380,7 +1405,7 @@ impl DxgiBackend {
     /// - 自愈失败或新源 0 帧再次失效时，交回 `HostPipeline` + [`RecoveryBackoff`]，绝不自旋、不阻塞停机。
     fn try_silent_direct_self_heal(&mut self) -> bool {
         let now = Instant::now();
-        let display_asleep = rc_win32core::display_is_asleep();
+        let display_asleep = target_display_is_asleep(self.cfg.display);
         let prelogin_mode = rc_win32core::is_prelogin_mode();
         let locked_or_secure = rc_win32core::is_secure_desktop_or_locked();
         let desktop_not_default = rc_win32core::desktop::input_desktop_is_not_default();
@@ -1422,7 +1447,7 @@ impl DxgiBackend {
             Err(in_place_err) => {
                 drop(src);
                 // 原地重建失败期间若恰好熄屏或切入锁屏/UAC，立即中止静默自愈，交由正常挂起/Helper 路径处理
-                if rc_win32core::display_is_asleep()
+                if target_display_is_asleep(self.cfg.display)
                     || rc_win32core::is_secure_desktop_or_locked_fresh()
                 {
                     return false;
@@ -1737,7 +1762,7 @@ impl CaptureBackend for DxgiBackend {
         match &mut self.source {
             CaptureSource::Suspended => {
                 self.invalidation = Some(
-                    if rc_win32core::display_is_asleep()
+                    if target_display_is_asleep(self.cfg.display)
                         || rc_win32core::is_prelogin_mode()
                         || rc_win32core::is_secure_desktop_or_locked()
                     {
@@ -1923,7 +1948,7 @@ impl CaptureBackend for DxgiBackend {
         if std::mem::take(&mut self.silent_healed_resolution_pending)
             && self.invalidation == Some(InvalidationReason::ResolutionChanged)
             && matches!(self.source, CaptureSource::Direct(_))
-            && !rc_win32core::display_is_asleep()
+            && !target_display_is_asleep(self.cfg.display)
             && !rc_win32core::is_secure_desktop_or_locked_fresh()
         {
             self.invalidation = None;
@@ -1953,8 +1978,8 @@ impl CaptureBackend for DxgiBackend {
             }
         }
 
-        // 1. 显示器熄屏：先释放旧源，保持 SessionLocked 触发上层亮屏唤醒
-        if rc_win32core::display_is_asleep() {
+        // 1. 显示器熄屏：先释放旧源，保持 SessionLocked 触发上层亮屏唤醒（托管虚拟屏不受物理屏电源态阻塞）
+        if target_display_is_asleep(self.cfg.display) {
             self.source = CaptureSource::Suspended;
             self.invalidation = Some(InvalidationReason::SessionLocked);
             return Err(InvalidationReason::SessionLocked

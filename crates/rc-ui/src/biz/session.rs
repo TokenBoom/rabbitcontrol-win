@@ -1738,6 +1738,8 @@ pub fn host_screen_hint(locked: bool, capture_suspended: bool) -> Option<&'stati
 pub struct HostScreenHintTracker {
     locked: bool,
     capture_suspended: bool,
+    no_display_output: bool,
+    no_display_hint: Option<String>,
     suspended_since: Option<std::time::Instant>,
     hud_heal_grace_since: Option<std::time::Instant>,
     last_active_hud_at: Option<std::time::Instant>,
@@ -1749,19 +1751,53 @@ impl HostScreenHintTracker {
     pub fn reset(&mut self) {
         self.locked = false;
         self.capture_suspended = false;
+        self.no_display_output = false;
+        self.no_display_hint = None;
         self.suspended_since = None;
         self.hud_heal_grace_since = None;
         self.last_active_hud_at = None;
         self.post_grace_active_hud_ticks = 0;
     }
 
-    /// 消费一条来自被控端的 `HostScreenState` 状态更新。
+    /// 消费一条来自被控端的 `HostScreenState` 状态更新（仅单测兼容入口）。
+    #[cfg(test)]
     pub fn on_host_screen_state(
         &mut self,
         locked: bool,
         capture_suspended: bool,
         now: std::time::Instant,
     ) {
+        self.on_host_screen_state_detailed(locked, capture_suspended, false, None, now);
+    }
+
+    /// 消费一条完整的 `HostScreenState` 更新（含无显示输出状态与引导文案）。
+    pub fn on_host_screen_state_detailed(
+        &mut self,
+        locked: bool,
+        capture_suspended: bool,
+        no_display_output: bool,
+        no_display_hint: Option<&str>,
+        now: std::time::Instant,
+    ) {
+        let was_no_display = self.no_display_output;
+        self.no_display_output = no_display_output;
+        self.no_display_hint = if no_display_output {
+            no_display_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        if no_display_output {
+            self.locked = locked;
+            self.capture_suspended = true;
+            self.suspended_since = Some(now);
+            self.hud_heal_grace_since = None;
+            self.last_active_hud_at = None;
+            self.post_grace_active_hud_ticks = 0;
+            return;
+        }
         if !capture_suspended {
             self.locked = locked;
             self.capture_suspended = false;
@@ -1771,7 +1807,7 @@ impl HostScreenHintTracker {
             self.post_grace_active_hud_ticks = 0;
             return;
         }
-        if !self.capture_suspended || self.suspended_since.is_none() {
+        if !self.capture_suspended || self.suspended_since.is_none() || was_no_display {
             self.suspended_since = Some(now);
             self.hud_heal_grace_since = Some(now);
             self.last_active_hud_at = None;
@@ -1789,9 +1825,9 @@ impl HostScreenHintTracker {
         self.capture_suspended = true;
     }
 
-    /// 消费一条 HUD 快照：仅用于未锁屏挂起提示的过期自愈兜底。
+    /// 消费一条 HUD 快照：仅用于未锁屏挂起提示的过期自愈兜底（无显示输出态不自愈）。
     pub fn on_hud(&mut self, fps: f64, now: std::time::Instant) {
-        if !self.capture_suspended || self.locked {
+        if !self.capture_suspended || self.locked || self.no_display_output {
             self.post_grace_active_hud_ticks = 0;
             self.last_active_hud_at = None;
             return;
@@ -1827,7 +1863,14 @@ impl HostScreenHintTracker {
     }
 
     /// 返回当前时刻应当展示的遮罩文案（防抖未满或未挂起时返回 `None`）。
-    pub fn active_hint(&self, now: std::time::Instant) -> Option<&'static str> {
+    pub fn active_hint(&self, now: std::time::Instant) -> Option<&str> {
+        if self.no_display_output {
+            return Some(
+                self.no_display_hint
+                    .as_deref()
+                    .unwrap_or("被控端当前没有可用的显示输出，请打开显示器或安装虚拟显示器驱动"),
+            );
+        }
         if !self.capture_suspended {
             return None;
         }

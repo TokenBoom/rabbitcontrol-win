@@ -30,7 +30,7 @@ use rc_capture::CaptureBackend;
 use rc_client_core::platform::{
     ClientPlatformHooks, DesktopUnlockOutcome, DeviceHardwareInfo, DisplayModeSessionGuard,
     HardwareRendererOutput, HostCursorSnapshot, PlatformDisplayInfo, PlatformDisplayMode,
-    PreallocatedRenderSurface,
+    PreallocatedRenderSurface, VirtualDisplayCapability,
 };
 use rc_decode::Decoder;
 use rc_encode::{Encoder, EncoderConfig};
@@ -691,6 +691,40 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
                 is_virtual: display.is_virtual,
             })
             .collect()
+    }
+
+    fn virtual_display_capability(&self) -> VirtualDisplayCapability {
+        if rc_win32core::is_prelogin_mode() || rc_win32core::screen_is_locked() {
+            return VirtualDisplayCapability::Unavailable {
+                detail: "锁屏或登录界面下不支持自动创建虚拟显示器".to_string(),
+            };
+        }
+        let snap = rc_vdd_win::refresh_status_fast();
+        match snap.state {
+            rc_vdd_win::types::VddDriverState::Ready => VirtualDisplayCapability::Ready,
+            rc_vdd_win::types::VddDriverState::NotInstalled => {
+                VirtualDisplayCapability::DriverNotInstalled {
+                    detail: snap
+                        .detail
+                        .unwrap_or_else(|| "未检测到 Parsec VDD 虚拟显示器驱动".to_string()),
+                }
+            }
+            rc_vdd_win::types::VddDriverState::BusyByOtherApp => {
+                VirtualDisplayCapability::Unavailable {
+                    detail: snap
+                        .detail
+                        .unwrap_or_else(|| "虚拟显示器驱动正被其他进程占用".to_string()),
+                }
+            }
+            rc_vdd_win::types::VddDriverState::PermissionDenied
+            | rc_vdd_win::types::VddDriverState::Unavailable => {
+                VirtualDisplayCapability::Unavailable {
+                    detail: snap
+                        .detail
+                        .unwrap_or_else(|| "虚拟显示器驱动当前不可用或权限不足".to_string()),
+                }
+            }
+        }
     }
 
     fn create_virtual_display(

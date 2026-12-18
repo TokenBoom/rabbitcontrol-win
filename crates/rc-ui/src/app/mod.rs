@@ -2829,10 +2829,6 @@ impl App {
                     let _ = self.show_session_toast("被控端暂不支持远控静音控制");
                 }
             }
-            // 虚拟屏操作失败提示
-            if let SessionUpdate::VirtualDisplayError { message } = &update {
-                let _ = self.show_session_toast(&format!("虚拟屏操作失败：{message}"));
-            }
             // 纯工具会话暂停状态 / 从纯工具原地热升级恢复桌面画面
             if let SessionUpdate::MediaState { paused } = &update {
                 if let Some(active) = self.session.as_mut() {
@@ -2992,18 +2988,22 @@ impl App {
                 self.session_codec_feedback_key.clear();
                 chrome_dirty = true;
             }
-            // 被控端锁屏 / 熄屏 → 采集挂起、没有画面，说明原因并同步 S2 安全盾锁屏解锁能力
+            // 被控端锁屏 / 熄屏 / 无显示输出 → 采集挂起、没有画面，说明原因并同步 S2 安全盾锁屏解锁能力
             if let SessionUpdate::HostScreenState {
                 locked,
                 capture_suspended,
                 login_window,
                 username,
                 supports_desktop_unlock,
+                no_display_output,
+                no_display_hint,
             } = &update
             {
-                self.host_screen_hint.on_host_screen_state(
+                self.host_screen_hint.on_host_screen_state_detailed(
                     *locked,
                     *capture_suspended,
+                    *no_display_output,
+                    no_display_hint.as_deref(),
                     std::time::Instant::now(),
                 );
                 self.host_unlock_caps = Some(sess::HostUnlockCaps {
@@ -3019,14 +3019,20 @@ impl App {
                     let _ = self.sync_desktop_unlock_card();
                 }
             }
-            // core v0.2.66：远端虚拟屏创建 / 切换失败 → 当次会话回退物理屏（不覆写按设备持久化偏好）
+            // core v0.2.66：远端虚拟屏创建 / 切换失败 → 仅当窗口模式处于虚拟屏方案时回退物理屏，其余全屏/无头场景直接展示原原因
             if let SessionUpdate::VirtualDisplayError { message } = &update {
-                self.window_mode.set_display_scheme(
-                    rc_client_core::display_ctrl::WindowDisplaySchemeMode::PhysicalScreen,
-                );
-                self.show_session_toast(&format!(
-                    "远端虚拟屏不可用，本次会话回退到物理屏：{message}"
-                ))?;
+                if self.window_mode.display_scheme()
+                    == rc_client_core::display_ctrl::WindowDisplaySchemeMode::VirtualDisplay
+                {
+                    self.window_mode.set_display_scheme(
+                        rc_client_core::display_ctrl::WindowDisplaySchemeMode::PhysicalScreen,
+                    );
+                    self.show_session_toast(&format!(
+                        "远端虚拟屏不可用，本次会话回退到物理屏：{message}"
+                    ))?;
+                } else {
+                    self.show_session_toast(message)?;
+                }
             }
             // core v0.2.63：远程密码解锁物理桌面的结果（被控端支持远程密码解锁时触发）
             if let SessionUpdate::DesktopUnlockResult {

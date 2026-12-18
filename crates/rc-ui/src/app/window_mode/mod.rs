@@ -198,6 +198,11 @@ impl WindowModeController {
         self.state.display_hidpi = true;
     }
 
+    /// 读取当前会话生效的窗口模式显示方案。
+    pub(crate) fn display_scheme(&self) -> WindowDisplaySchemeMode {
+        self.state.display_scheme
+    }
+
     /// 更新本次会话的显示方案（选择器下拉变更时持久化，虚拟屏失败时当次回退）。
     pub(crate) fn set_display_scheme(&mut self, scheme: WindowDisplaySchemeMode) {
         self.state.display_scheme = scheme;
