@@ -215,3 +215,20 @@ fn read_frame_rejects_zero_length_and_oversized_frames() {
     let _raw2 = send_raw_header(4_096); // 超过服务端 max_frame_bytes=2048
     srv_thread.join().expect("server thread join");
 }
+
+#[test]
+fn pipe_server_exists_tracks_live_and_absent_pipes() {
+    let name = format!(
+        r"\\.\pipe\rc-test-exists-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    assert!(!pipe_server_exists(&name));
+    let server = ConcurrentPipeServer::create(&name, None, 2, 1024).expect("create pipe server");
+    assert!(pipe_server_exists(&name));
+    drop(server);
+    assert!(!pipe_server_exists(&name));
+}

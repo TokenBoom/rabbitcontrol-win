@@ -12,6 +12,7 @@ rc-client-core.workspace = true
 rc-session.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
 # 客户端安全锁定的密钥校验：PBKDF2-HMAC-SHA256 + 随机盐
 sha2 = "0.10"
 hmac = "0.12"

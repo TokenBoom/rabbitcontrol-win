@@ -63,3 +63,13 @@ fn secure_desktop_cache_rejects_stale_and_same_us_overwrites_and_expires_at_50ms
     assert!(try_update_secure_desktop_cache(&cache, 100_201, false));
     assert_eq!(read_secure_desktop_cache(&cache, 100_500), Some(false));
 }
+
+#[test]
+fn wts_session_locked_and_cancellable_wake_behave_safely() {
+    let _ = is_wts_session_locked();
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    match wake_display_if_asleep_cancellable("unit test", Duration::from_secs(1), &cancel) {
+        Err(err) => assert!(err.contains("取消")),
+        Ok(_) => panic!("pre-cancelled wake must return Err immediately"),
+    }
+}

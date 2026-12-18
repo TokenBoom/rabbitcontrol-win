@@ -199,3 +199,63 @@ fn multi_monitor_negative_origin_isolates_secondary_display_and_primary_window()
     assert_eq!(mouse_move_virtual_coords(&win_inputs[0]), (32768, 8192));
     assert_eq!(mouse_move_virtual_coords(&win_inputs[1]), (51492, 40959));
 }
+
+#[test]
+fn lock_screen_gate_blocks_password_leak_and_distinguishes_winlogon_not_ready() {
+    // 普通输入不受锁屏门禁限制
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::None, false, "Default"),
+        LockScreenGateVerdict::Allow
+    );
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::None, true, "Winlogon"),
+        LockScreenGateVerdict::Allow
+    );
+
+    // WtsLocked：仅需 WTS 仍处于锁屏态（兼容 Win11 LockApp.exe 幕布在 Default 桌面）
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::WtsLocked, true, "Default"),
+        LockScreenGateVerdict::Allow
+    );
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::WtsLocked, true, "Winlogon"),
+        LockScreenGateVerdict::Allow
+    );
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::WtsLocked, false, "Winlogon"),
+        LockScreenGateVerdict::LockScreenCleared
+    );
+
+    // WinlogonLocked：仅当 WTS 已锁屏且桌面名精确匹配 Winlogon（大小写无关）才放行
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::WinlogonLocked, true, "Winlogon"),
+        LockScreenGateVerdict::Allow
+    );
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::WinlogonLocked, true, "winlogon"),
+        LockScreenGateVerdict::Allow
+    );
+    // LockApp 幕布仍在 Default / SwitchDesktop(Default) 领先 WTS_SESSION_UNLOCK 时，返回 WinlogonNotReady（绝不误判为已解锁）
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::WinlogonLocked, true, "Default"),
+        LockScreenGateVerdict::WinlogonNotReady
+    );
+    // UOI_NAME 失败返回空名或屏保桌面均必须 fail-closed 拒绝注入
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::WinlogonLocked, true, ""),
+        LockScreenGateVerdict::WinlogonNotReady
+    );
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::WinlogonLocked, true, "Screen-saver"),
+        LockScreenGateVerdict::WinlogonNotReady
+    );
+    // WTS 已解锁时返回 LockScreenCleared
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::WinlogonLocked, false, "Winlogon"),
+        LockScreenGateVerdict::LockScreenCleared
+    );
+    assert_eq!(
+        evaluate_lock_screen_gate(LockScreenGate::WinlogonLocked, false, "Default"),
+        LockScreenGateVerdict::LockScreenCleared
+    );
+}

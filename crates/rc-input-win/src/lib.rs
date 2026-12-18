@@ -19,6 +19,7 @@
 mod display_probe;
 mod held_state;
 mod helper_client;
+mod lock_screen_unlock;
 mod wheel_axis;
 mod worker;
 
@@ -30,7 +31,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY,
 };
 
-pub use helper_client::wake_display_nudge_via_helper;
+pub use helper_client::{is_desktop_helper_available, wake_display_nudge_via_helper};
+pub use lock_screen_unlock::{type_password_into_lock_screen, LockScreenTypeOutcome};
 
 /// Windows 输入注入桥（对应 macOS `InputBridge`；`Drop` 自动停机并 `join` 专用工作线程）。
 pub struct InputBridge {

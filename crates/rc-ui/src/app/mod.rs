@@ -2992,8 +2992,7 @@ impl App {
                 self.session_codec_feedback_key.clear();
                 chrome_dirty = true;
             }
-            // 被控端锁屏 / 熄屏 → 采集挂起、没有画面，说明原因而不是让人对着黑屏等
-            // （core v0.2.63 给锁屏状态加了 macOS 专属的登录窗口 / 用户名 / 桌面解锁字段，win 不用）
+            // 被控端锁屏 / 熄屏 → 采集挂起、没有画面，说明原因并同步 S2 安全盾锁屏解锁能力
             if let SessionUpdate::HostScreenState {
                 locked,
                 capture_suspended,
@@ -3029,7 +3028,7 @@ impl App {
                     "远端虚拟屏不可用，本次会话回退到物理屏：{message}"
                 ))?;
             }
-            // core v0.2.63：远程密码解锁物理桌面的结果（仅控 macOS 被控端且它支持该能力时会出现）
+            // core v0.2.63：远程密码解锁物理桌面的结果（被控端支持远程密码解锁时触发）
             if let SessionUpdate::DesktopUnlockResult {
                 ok,
                 already_unlocked,

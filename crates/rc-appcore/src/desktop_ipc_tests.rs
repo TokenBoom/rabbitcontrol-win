@@ -31,9 +31,11 @@ fn request_and_response_round_trip_all_variants() {
                     pressed: true,
                 },
             ]),
+            lock_gate: LockScreenGate::WinlogonLocked,
         },
         DesktopRequest::InjectUnicode {
             text: "密码123!".to_string(),
+            lock_gate: LockScreenGate::WinlogonLocked,
         },
         DesktopRequest::SyncLockState {
             caps: Some(true),
@@ -96,6 +98,8 @@ fn request_and_response_round_trip_all_variants() {
         },
         DesktopResponse::AccessLost,
         DesktopResponse::Ok,
+        DesktopResponse::LockScreenCleared,
+        DesktopResponse::WinlogonNotReady,
         DesktopResponse::LockState {
             caps: true,
             num: true,
@@ -174,4 +178,27 @@ fn shm_and_cursor_validation_enforces_strict_bounds() {
         bgra: vec![0; 257 * 32 * 4],
     };
     assert!(bad_dim.validate().is_err());
+}
+
+#[test]
+fn legacy_inject_json_without_lock_gate_defaults_to_none() {
+    let legacy_events = br#"{"op":"inject_events","wire_bytes":[1,2,3]}"#;
+    let parsed_events = decode_request(legacy_events).expect("decode legacy inject_events");
+    assert_eq!(
+        parsed_events,
+        DesktopRequest::InjectEvents {
+            wire_bytes: vec![1, 2, 3],
+            lock_gate: LockScreenGate::None,
+        }
+    );
+
+    let legacy_unicode = br#"{"op":"inject_unicode","text":"hi"}"#;
+    let parsed_unicode = decode_request(legacy_unicode).expect("decode legacy inject_unicode");
+    assert_eq!(
+        parsed_unicode,
+        DesktopRequest::InjectUnicode {
+            text: "hi".to_string(),
+            lock_gate: LockScreenGate::None,
+        }
+    );
 }

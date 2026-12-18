@@ -26,9 +26,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use rc_appcore::desktop_ipc::{
-    decode_input_events, DesktopRequest, DesktopResponse, HelperInputEvent,
+    decode_input_events, DesktopRequest, DesktopResponse, HelperInputEvent, LockScreenGate,
 };
 use rc_win32core::desktop::{DesktopSwitch, InputDesktopGuard};
+use zeroize::Zeroize;
 
 use super::prelogin_gate::PreloginGate;
 
@@ -132,16 +133,15 @@ impl HelperInputDispatcher {
         is_prelogin_client: bool,
     ) -> (DesktopResponse, bool) {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if self
-            .tx
-            .send(InputCmd::Request {
+        if let Err(mpsc::SendError(InputCmd::Request { mut request, .. })) =
+            self.tx.send(InputCmd::Request {
                 bounds: *bounds,
                 request,
                 is_prelogin_client,
                 reply: reply_tx,
             })
-            .is_err()
         {
+            zeroize_sensitive_request(&mut request);
             return (
                 DesktopResponse::Error {
                     message: "输入工作线程已退出".to_string(),
@@ -179,6 +179,59 @@ impl Drop for HelperInputDispatcher {
     }
 }
 
+/// 服务端原子锁屏注入门禁判定结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockScreenGateVerdict {
+    /// 放行本次 `SendInput`。
+    Allow,
+    /// WTS 会话已解除锁屏（严禁再向普通桌面投递密码）。
+    LockScreenCleared,
+    /// WTS 仍处于锁屏态，但当前活动输入桌面并非 `"Winlogon"`（fail-closed：拒绝空名、`Default`、`Screen-saver`）。
+    WinlogonNotReady,
+}
+
+/// 判定服务端原子锁屏注入门禁是否放行（纯逻辑，供单测覆盖 `SwitchDesktop` 领先 `WTS_SESSION_UNLOCK`
+/// 与 `UOI_NAME` 失败返回空名等 fail-closed 场景）。
+pub(crate) fn evaluate_lock_screen_gate(
+    gate: LockScreenGate,
+    wts_locked: bool,
+    desktop_name: &str,
+) -> LockScreenGateVerdict {
+    match gate {
+        LockScreenGate::None => LockScreenGateVerdict::Allow,
+        LockScreenGate::WtsLocked => {
+            if wts_locked {
+                LockScreenGateVerdict::Allow
+            } else {
+                LockScreenGateVerdict::LockScreenCleared
+            }
+        }
+        LockScreenGate::WinlogonLocked => {
+            if !wts_locked {
+                LockScreenGateVerdict::LockScreenCleared
+            } else if desktop_name.eq_ignore_ascii_case("winlogon") {
+                LockScreenGateVerdict::Allow
+            } else {
+                LockScreenGateVerdict::WinlogonNotReady
+            }
+        }
+    }
+}
+
+fn request_lock_gate(req: &DesktopRequest) -> LockScreenGate {
+    match req {
+        DesktopRequest::InjectEvents { lock_gate, .. }
+        | DesktopRequest::InjectUnicode { lock_gate, .. } => *lock_gate,
+        _ => LockScreenGate::None,
+    }
+}
+
+fn zeroize_sensitive_request(req: &mut DesktopRequest) {
+    if let DesktopRequest::InjectUnicode { text, .. } = req {
+        text.zeroize();
+    }
+}
+
 fn input_worker_loop(
     rx: mpsc::Receiver<InputCmd>,
     init_tx: mpsc::SyncSender<Result<(), String>>,
@@ -199,28 +252,30 @@ fn input_worker_loop(
             InputCmd::Shutdown => break,
             InputCmd::Request {
                 bounds,
-                request,
+                mut request,
                 is_prelogin_client,
                 reply,
             } => {
-                // 每次执行输入前切到当前活动输入桌面（锁屏 Winlogon / UAC / Default）
+                // 每次执行输入前切到当前活动输入桌面（锁屏 Winlogon / UAC / Default）；失败严格 fail-closed
                 let switch_res = desktop_guard.attach_input_desktop();
+                let switched = match switch_res {
+                    Ok(DesktopSwitch::Switched { .. }) => true,
+                    Ok(DesktopSwitch::Unchanged { .. }) => false,
+                    Err(err) => {
+                        zeroize_sensitive_request(&mut request);
+                        let _ = reply.send(InputReply {
+                            response: DesktopResponse::Error {
+                                message: format!("活动输入桌面不可用：{err}"),
+                            },
+                            updated_bounds: None,
+                            should_close: is_prelogin_client,
+                        });
+                        continue;
+                    }
+                };
                 if is_prelogin_client {
-                    let switched = match &switch_res {
-                        Ok(DesktopSwitch::Switched { .. }) => true,
-                        Ok(DesktopSwitch::Unchanged { .. }) => false,
-                        Err(err) => {
-                            let _ = reply.send(InputReply {
-                                response: DesktopResponse::Error {
-                                    message: format!("登录前输入桌面不可用：{err}"),
-                                },
-                                updated_bounds: None,
-                                should_close: true,
-                            });
-                            continue;
-                        }
-                    };
                     if let Err(reason) = prelogin_gate.check_allowed(&desktop_guard, switched) {
+                        zeroize_sensitive_request(&mut request);
                         // 严禁向已登录 Default 桌面注入任何输入或修饰键抬起事件
                         let _ = reply.send(InputReply {
                             response: DesktopResponse::Error {
@@ -230,6 +285,33 @@ fn input_worker_loop(
                             should_close: true,
                         });
                         continue;
+                    }
+                }
+                // 锁屏密码注入原子门禁：在 attach_input_desktop 之后、SendInput 之前当场复核 WTS 与桌面名
+                let gate = request_lock_gate(&request);
+                if gate != LockScreenGate::None {
+                    let wts_locked = rc_win32core::is_wts_session_locked();
+                    match evaluate_lock_screen_gate(gate, wts_locked, desktop_guard.current_name())
+                    {
+                        LockScreenGateVerdict::Allow => {}
+                        LockScreenGateVerdict::LockScreenCleared => {
+                            zeroize_sensitive_request(&mut request);
+                            let _ = reply.send(InputReply {
+                                response: DesktopResponse::LockScreenCleared,
+                                updated_bounds: None,
+                                should_close: false,
+                            });
+                            continue;
+                        }
+                        LockScreenGateVerdict::WinlogonNotReady => {
+                            zeroize_sensitive_request(&mut request);
+                            let _ = reply.send(InputReply {
+                                response: DesktopResponse::WinlogonNotReady,
+                                updated_bounds: None,
+                                should_close: false,
+                            });
+                            continue;
+                        }
                     }
                 }
                 let (response, updated_bounds) = handle_input_request(bounds, request);
@@ -325,7 +407,7 @@ fn handle_input_request(
             };
             (DesktopResponse::Ok, Some(updated))
         }
-        DesktopRequest::InjectEvents { wire_bytes } => {
+        DesktopRequest::InjectEvents { wire_bytes, .. } => {
             let events = match decode_input_events(&wire_bytes) {
                 Ok(e) => e,
                 Err(err) => return (DesktopResponse::Error { message: err }, None),
@@ -344,17 +426,25 @@ fn handle_input_request(
             let inputs = build_injected_inputs(bounds, &events, vrect);
             (send_inputs(&inputs), None)
         }
-        DesktopRequest::InjectUnicode { text } => {
-            let units: Vec<u16> = text.encode_utf16().take(MAX_UNICODE_UNITS).collect();
+        DesktopRequest::InjectUnicode { mut text, .. } => {
+            let mut units: Vec<u16> = text.encode_utf16().take(MAX_UNICODE_UNITS).collect();
+            text.zeroize();
             if units.is_empty() {
                 return (DesktopResponse::Ok, None);
             }
             let mut inputs = Vec::with_capacity(units.len() * 2);
-            for unit in units {
+            for &unit in &units {
                 inputs.push(unicode_input(unit, false));
                 inputs.push(unicode_input(unit, true));
             }
-            (send_inputs(&inputs), None)
+            units.zeroize();
+            let resp = send_inputs(&inputs);
+            for inp in &mut inputs {
+                unsafe {
+                    std::ptr::write_volatile(inp, INPUT::default());
+                }
+            }
+            (resp, None)
         }
         DesktopRequest::SyncLockState { caps, num, scroll } => {
             let keys = [

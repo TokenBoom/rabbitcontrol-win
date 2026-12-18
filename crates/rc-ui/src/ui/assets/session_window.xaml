@@ -383,7 +383,7 @@
           <TextBlock x:Name="SecPeerFingerprint" Text="对端证书指纹：--" FontSize="11" FontFamily="Consolas" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
         </StackPanel>
         <Rectangle Height="1" Fill="{ThemeResource DarkStrokeBrush}"/>
-        <!-- 本人自控解锁（core v0.2.63）：只在被控端支持远程密码解锁（当前仅 macOS）且非观看模式、
+        <!-- 本人自控解锁（core v0.2.63）：只在被控端支持远程密码解锁（macOS 辅助功能 / Windows 后台服务）且非观看模式、
              非登录前界面时显示（session_view::sync_desktop_unlock_card 控显隐）；提交走
              SessionHandle::submit_desktop_unlock，owner-only 与防爆破由 core 与被控端二次校验 -->
         <StackPanel x:Name="SecUnlockPanel" Spacing="6" Visibility="Collapsed">

@@ -32,6 +32,7 @@ use rc_appcore::named_pipe::{
     encode_wide, AtomicWriteError, ConcurrentPipeServer, LengthPrefixedPipe, OwnedEvent, PipeError,
     PipeSecurity, MAX_LENGTH_PREFIXED_FRAME_BYTES,
 };
+use zeroize::Zeroize;
 
 use crate::registry::ensure_programdata_logs_dir;
 use crate::security::{
@@ -228,7 +229,7 @@ fn handle_connection(conn: LengthPrefixedPipe, shared: Arc<HelperShared>) {
     } else {
         vec![shared.stop_event.raw()]
     };
-    let first_raw = match conn.read_frame(FIRST_FRAME_TIMEOUT_MS, &first_cancels) {
+    let mut first_raw = match conn.read_frame(FIRST_FRAME_TIMEOUT_MS, &first_cancels) {
         Ok(raw) => raw,
         Err(PipeError::Cancelled | PipeError::BrokenPipe) => return,
         Err(err) => {
@@ -236,7 +237,9 @@ fn handle_connection(conn: LengthPrefixedPipe, shared: Arc<HelperShared>) {
             return;
         }
     };
-    let first_req = match decode_request(&first_raw) {
+    let first_decoded = decode_request(&first_raw);
+    first_raw.zeroize();
+    let first_req = match first_decoded {
         Ok(req) => req,
         Err(err) => {
             let _ = send_simple_response(
@@ -315,17 +318,21 @@ fn run_capture_connection(
         let req = match next_req.take() {
             Some(r) => r,
             None => match conn.read_frame(INFINITE, &cancel_handles) {
-                Ok(raw) => match decode_request(&raw) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let _ = send_simple_response(
-                            &conn,
-                            &DesktopResponse::Error { message: err },
-                            &cancel_handles,
-                        );
-                        break;
+                Ok(mut raw) => {
+                    let decoded = decode_request(&raw);
+                    raw.zeroize();
+                    match decoded {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let _ = send_simple_response(
+                                &conn,
+                                &DesktopResponse::Error { message: err },
+                                &cancel_handles,
+                            );
+                            break;
+                        }
                     }
-                },
+                }
                 Err(PipeError::Cancelled | PipeError::BrokenPipe) => break,
                 Err(err) => {
                     tracing::debug!(
@@ -445,17 +452,21 @@ fn run_input_connection(
         let req = match next_req.take() {
             Some(r) => r,
             None => match conn.read_frame(INFINITE, &cancel_handles) {
-                Ok(raw) => match decode_request(&raw) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let _ = send_simple_response(
-                            &conn,
-                            &DesktopResponse::Error { message: err },
-                            &cancel_handles,
-                        );
-                        break;
+                Ok(mut raw) => {
+                    let decoded = decode_request(&raw);
+                    raw.zeroize();
+                    match decoded {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let _ = send_simple_response(
+                                &conn,
+                                &DesktopResponse::Error { message: err },
+                                &cancel_handles,
+                            );
+                            break;
+                        }
                     }
-                },
+                }
                 Err(PipeError::Cancelled | PipeError::BrokenPipe) => break,
                 Err(err) => {
                     tracing::debug!(

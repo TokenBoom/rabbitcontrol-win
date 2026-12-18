@@ -19,7 +19,8 @@ pub use message_pool::{
     MAX_MESSAGE_FRAME_BYTES,
 };
 pub use stream::{
-    ConcurrentPipeServer, LengthPrefixedPipe, PersistentPipeClient, MAX_LENGTH_PREFIXED_FRAME_BYTES,
+    pipe_server_exists, ConcurrentPipeServer, LengthPrefixedPipe, PersistentPipeClient,
+    MAX_LENGTH_PREFIXED_FRAME_BYTES,
 };
 
 use std::fmt;

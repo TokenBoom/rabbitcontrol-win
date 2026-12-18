@@ -118,6 +118,21 @@ pub fn validate_shm_dimensions(width: u32, height: u32, size_bytes: u32) -> Resu
     Ok(expected)
 }
 
+/// `desktop-helper` 服务端原子锁屏注入门禁级别（零 TOCTOU 防明文密码泄入已解锁 `Default` 桌面）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockScreenGate {
+    /// 普通输入路径（不附加锁屏门禁）。
+    #[default]
+    None,
+    /// 仅要求 WTS 会话仍处于锁屏态（供锁屏唤醒 `Space`/释放修饰键使用，兼容 Win11 `LockApp` 幕布）。
+    WtsLocked,
+    /// 强制要求 WTS 会话处于锁屏态**且**当前活动输入桌面精确匹配 `"Winlogon"`（大小写无关），
+    /// 供清框、逐字符密码与 `Enter` 使用，彻底阻断 `SwitchDesktop` 领先 `WTS_SESSION_UNLOCK`、
+    /// `UOI_NAME` 返回空名或屏保桌面时的密码泄漏。
+    WinlogonLocked,
+}
+
 /// 客户端发往 `desktop-helper` 的受限请求帧。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -155,11 +170,17 @@ pub enum DesktopRequest {
     InjectEvents {
         /// 紧凑二进制编码的 [`HelperInputEvent`] 序列。
         wire_bytes: Vec<u8>,
+        /// 可选服务端原子锁屏门禁（默认 `LockScreenGate::None` 保持向后兼容）。
+        #[serde(default)]
+        lock_gate: LockScreenGate,
     },
     /// 在当前活动输入桌面通过 `KEYEVENTF_UNICODE` 注入 UTF-8 文本（支持密码框/中文）。
     InjectUnicode {
         /// 待注入文本。
         text: String,
+        /// 可选服务端原子锁屏门禁（默认 `LockScreenGate::None` 保持向后兼容）。
+        #[serde(default)]
+        lock_gate: LockScreenGate,
     },
     /// 在当前活动输入桌面同步 CapsLock / NumLock / ScrollLock 状态，并返回同步后的硬件快照。
     SyncLockState {
@@ -223,6 +244,11 @@ pub enum DesktopResponse {
     AccessLost,
     /// 控制或输入指令执行成功。
     Ok,
+    /// 携带 [`LockScreenGate`] 的锁屏密码注入在 `desktop-helper` 侧检测到 WTS 会话已解锁，未执行 `SendInput`。
+    LockScreenCleared,
+    /// 携带 `LockScreenGate::WinlogonLocked` 时 WTS 仍处于锁屏态，但当前活动输入桌面并非 `"Winlogon"`
+    /// （如 Win11 `LockApp.exe` 幕布仍在 `"Default"`、屏保桌面或桌面切换竞态），未执行 `SendInput`。
+    WinlogonNotReady,
     /// 同步键盘锁定键后重读的实际硬件锁定状态。
     LockState {
         /// 当前 CapsLock 硬件状态。

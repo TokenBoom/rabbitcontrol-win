@@ -751,6 +751,9 @@ impl WorkerState {
                 let (px, py) = self.to_physical(x, y);
                 self.last_mouse = Some((x, y, px, py));
                 let locked = is_secure_desktop_or_locked();
+                if locked && crate::lock_screen_unlock::is_lock_screen_unlock_active() {
+                    return;
+                }
                 let use_helper = locked
                     || self.held.has_helper_held_buttons()
                     || self.checker.foreground_is_elevated();
@@ -794,6 +797,9 @@ impl WorkerState {
             InputEvent::MouseButton { button, pressed } => {
                 let locked = is_secure_desktop_or_locked();
                 if pressed {
+                    if locked && crate::lock_screen_unlock::is_lock_screen_unlock_active() {
+                        return;
+                    }
                     let (px, py) = self.current_pointer_physical();
                     let use_helper = locked || self.checker.point_or_foreground_is_elevated(px, py);
                     let mut helper_batch = Vec::with_capacity(2);
@@ -846,6 +852,9 @@ impl WorkerState {
             InputEvent::MouseWheel { delta, horizontal } => {
                 let (px, py) = self.current_pointer_physical();
                 let locked = is_secure_desktop_or_locked();
+                if locked && crate::lock_screen_unlock::is_lock_screen_unlock_active() {
+                    return;
+                }
                 let use_helper = locked || self.checker.point_or_foreground_is_elevated(px, py);
                 let flag = if horizontal {
                     MOUSEEVENTF_HWHEEL.0
@@ -876,6 +885,9 @@ impl WorkerState {
                 }
                 let (px, py) = self.current_pointer_physical();
                 let locked = is_secure_desktop_or_locked();
+                if locked && crate::lock_screen_unlock::is_lock_screen_unlock_active() {
+                    return;
+                }
                 let use_helper = locked || self.checker.point_or_foreground_is_elevated(px, py);
                 let mut inputs = Vec::with_capacity(2);
                 if dy != 0 {
@@ -908,6 +920,11 @@ impl WorkerState {
                 modifiers: _,
             } => {
                 let locked = is_secure_desktop_or_locked();
+                // 锁屏密码自动注入进行中：优先抑制一切实时键按下（含 Ctrl+Alt+Del），
+                // 避免干扰 Winlogon 密码焦点或消耗 2s SendSAS 冷却；键抬起仍放行以防粘键。
+                if pressed && locked && crate::lock_screen_unlock::is_lock_screen_unlock_active() {
+                    return;
+                }
                 // 检测 Ctrl+Alt+Del：先向当前活跃路径释放已按下修饰键，再通知 Session 0 SendSAS
                 if let Some((held_mods, should_trigger)) =
                     self.sas_tracker
@@ -1072,6 +1089,9 @@ impl WorkerState {
 
     fn handle_unicode(&mut self, text: &str) -> Result<()> {
         let locked = is_secure_desktop_or_locked();
+        if locked && crate::lock_screen_unlock::is_lock_screen_unlock_active() {
+            return Ok(());
+        }
         let use_helper = locked || self.checker.foreground_is_elevated();
         if use_helper {
             match self.helper.inject_unicode(text) {
@@ -1107,6 +1127,9 @@ impl WorkerState {
         scroll: Option<bool>,
     ) -> Result<Option<KeyboardLockState>> {
         let locked = is_secure_desktop_or_locked();
+        if locked && crate::lock_screen_unlock::is_lock_screen_unlock_active() {
+            return Ok(None);
+        }
         let use_helper = locked || self.checker.foreground_is_elevated();
         let mut helper_tried = false;
         if use_helper {

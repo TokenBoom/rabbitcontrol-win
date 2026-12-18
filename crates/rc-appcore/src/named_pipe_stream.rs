@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    ERROR_SEM_TIMEOUT, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -21,11 +21,12 @@ use windows::Win32::Storage::FileSystem::{
     PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
-    PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, NMPWAIT_NOWAIT,
+    PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject, INFINITE};
 use windows::Win32::System::IO::OVERLAPPED;
+use zeroize::Zeroizing;
 
 use super::{
     any_event_signaled, classify_io_error, encode_wide, is_broken_pipe_error, run_overlapped_io,
@@ -273,14 +274,14 @@ impl LengthPrefixedPipe {
         let body_deadline = deadline.unwrap_or_else(|| {
             Instant::now() + Duration::from_millis(u64::from(BODY_TIMEOUT_ON_INFINITE_HEADER_MS))
         });
-        let mut payload = vec![0u8; payload_len];
+        let mut payload = Zeroizing::new(vec![0u8; payload_len]);
         self.read_exact_with_deadline(
             &mut payload,
             Some(body_deadline),
             cancel_events,
             "读取帧体",
         )?;
-        Ok(payload)
+        Ok(std::mem::take(&mut *payload))
     }
 
     fn read_exact_with_deadline(
@@ -355,7 +356,7 @@ impl LengthPrefixedPipe {
                 ),
             )));
         }
-        let mut framed = Vec::with_capacity(4 + payload.len());
+        let mut framed = Zeroizing::new(Vec::with_capacity(4 + payload.len()));
         framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         framed.extend_from_slice(payload);
 
@@ -530,4 +531,18 @@ impl PersistentPipeClient {
         let rem_ms = rem.as_millis().min(u128::from(u32::MAX - 1)) as u32;
         self.pipe.read_frame(rem_ms.max(1), &[])
     }
+}
+
+/// 零阻塞快速探测命名管道服务端是否已存在（供热路径判定 `desktop-helper` 可用性）。
+///
+/// 使用 `WaitNamedPipeW(..., NMPWAIT_NOWAIT)`（0 ms 立即返回，避免传 0 触发 `NMPWAIT_USE_DEFAULT_WAIT`）：
+/// - 有空闲监听实例时立即返回 `true`（约数十微秒，不占用连接实例）；
+/// - 返回 `ERROR_SEM_TIMEOUT` 说明管道存在但瞬时满载，同样返回 `true`；
+/// - 管道不存在（`ERROR_FILE_NOT_FOUND`）或无权访问（`ERROR_ACCESS_DENIED`）立即返回 `false`。
+pub fn pipe_server_exists(pipe_name: &str) -> bool {
+    let wide = encode_wide(pipe_name);
+    if unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), NMPWAIT_NOWAIT) }.as_bool() {
+        return true;
+    }
+    windows::core::Error::from_win32().code() == ERROR_SEM_TIMEOUT.to_hresult()
 }

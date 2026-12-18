@@ -14,9 +14,11 @@
 
 mod codec_evidence;
 mod decoder_factory;
+mod desktop_unlock;
 pub mod media_caps;
 mod net_iface_win;
 mod probe_runner;
+mod virtual_display_injector;
 mod window_mode;
 
 use std::any::Any;
@@ -26,8 +28,9 @@ use std::time::{Duration, Instant};
 
 use rc_capture::CaptureBackend;
 use rc_client_core::platform::{
-    ClientPlatformHooks, DeviceHardwareInfo, DisplayModeSessionGuard, HardwareRendererOutput,
-    HostCursorSnapshot, PlatformDisplayInfo, PlatformDisplayMode, PreallocatedRenderSurface,
+    ClientPlatformHooks, DesktopUnlockOutcome, DeviceHardwareInfo, DisplayModeSessionGuard,
+    HardwareRendererOutput, HostCursorSnapshot, PlatformDisplayInfo, PlatformDisplayMode,
+    PreallocatedRenderSurface,
 };
 use rc_decode::Decoder;
 use rc_encode::{Encoder, EncoderConfig};
@@ -38,7 +41,7 @@ use rc_encode_win::{
     select_backend_order, BackendKind, EncoderBackendChoice, GuardedEncoder, SessionBudget,
     SessionPermit, SessionPriority,
 };
-use rc_input::{InputEvent, InputInjector, KeyboardLockState};
+use rc_input::InputInjector;
 use rc_pipeline::{
     CodecAccelerationEvidence, CodecAttemptPolicy, CodecCapability, CodecEvidenceSnapshot,
     CreatedDecoder, CreatedEncoder, PipelineConfig, PlatformMediaProvider, RefinementCapability,
@@ -46,6 +49,7 @@ use rc_pipeline::{
 };
 use rc_render::Renderer;
 use rc_types::{Error, Resolution, Result};
+use virtual_display_injector::VirtualDisplayScaleInjector;
 
 /// 进程级无锁编码后端覆盖槽（`0 = 未覆盖，回退读取 RC_ENCODER`；`1..=5` 对应各 `EncoderBackendChoice`）。
 static ENCODER_BACKEND_OVERRIDE: AtomicU8 = AtomicU8::new(0);
@@ -766,9 +770,7 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
         rc_audio_win::clear_host_audio_snapshot();
     }
 
-    // 被控端「熄屏 / 锁屏就不出帧」的三个钩子（DXGI 桌面复制的出帧前提，见
-    // `rc_capture_win::dxgi` 模块文档）：core 在建会话管线前唤醒显示器、
-    // 会话中每 250ms 巡检锁屏并告知控制端、熄屏且未锁屏时自动唤醒。
+    // 熄屏/锁屏出帧与远程密码解锁钩子（见 `rc_capture_win::dxgi` 与 `desktop_unlock`）。
     fn wake_display_if_asleep(&self) -> std::result::Result<Option<Box<dyn Any + Send>>, String> {
         rc_win32core::wake_display_if_asleep(
             "RabbitControl 被控会话唤醒显示器",
@@ -787,6 +789,19 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
 
     fn is_login_window_session(&self) -> bool {
         rc_win32core::is_prelogin_mode()
+    }
+
+    fn supports_desktop_unlock(&self) -> bool {
+        desktop_unlock::supports_desktop_unlock()
+    }
+
+    fn unlock_desktop_screen(
+        &self,
+        username: Option<&str>,
+        password: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> DesktopUnlockOutcome {
+        desktop_unlock::unlock_desktop_screen(username, password, cancel)
     }
 
     fn create_main_display_injector(&self) -> Option<Box<dyn InputInjector>> {
@@ -921,74 +936,6 @@ fn collect_hardware_info() -> DeviceHardwareInfo {
         gpu_model: rc_d3d11::probe::probe_device()
             .map(|device| device.adapter_description)
             .unwrap_or_default(),
-    }
-}
-
-/// 虚拟显示器逻辑边界 → 物理像素边界注入适配器（P0-2）。
-///
-/// `rabbitcontrol-core` 切屏到 2× HiDPI 虚拟显示器时会把逻辑尺寸（如 `1920×1080`）传给
-/// `set_screen_bounds`；本适配器在每次 `set_screen_bounds` 时实时查询虚拟屏台账并还原为
-/// 真实物理分辨率（如 `3840×2160`）后交给底层 `rc_input_win::InputBridge`，物理屏 100% 原样透传。
-struct VirtualDisplayScaleInjector {
-    inner: rc_input_win::InputBridge,
-}
-
-impl VirtualDisplayScaleInjector {
-    fn new(inner: rc_input_win::InputBridge) -> Self {
-        Self { inner }
-    }
-}
-
-impl InputInjector for VirtualDisplayScaleInjector {
-    fn inject(&mut self, events: &[InputEvent]) -> Result<()> {
-        self.inner.inject(events)
-    }
-
-    fn set_screen_size(&mut self, w: u32, h: u32) {
-        // 无头主机首块 2× 虚拟屏充当主屏（原点 0,0）时，同样实时还原物理分辨率边界。
-        if let Some((phys_w, phys_h)) = rc_vdd_win::resolve_injector_physical_bounds(0.0, 0.0, w, h)
-        {
-            self.inner.set_screen_size(phys_w, phys_h);
-        } else {
-            self.inner.set_screen_size(w, h);
-        }
-    }
-
-    fn set_screen_bounds(&mut self, origin_x: f64, origin_y: f64, w: u32, h: u32) {
-        if let Some((phys_w, phys_h)) =
-            rc_vdd_win::resolve_injector_physical_bounds(origin_x, origin_y, w, h)
-        {
-            tracing::debug!(
-                origin_x,
-                origin_y,
-                logical_w = w,
-                logical_h = h,
-                phys_w,
-                phys_h,
-                "[rc-platform-win] 虚拟屏输入边界已实时校正为物理像素尺寸"
-            );
-            self.inner
-                .set_screen_bounds(origin_x, origin_y, phys_w, phys_h);
-        } else {
-            self.inner.set_screen_bounds(origin_x, origin_y, w, h);
-        }
-    }
-
-    fn inject_unicode_text(&mut self, text: &str) -> Result<()> {
-        self.inner.inject_unicode_text(text)
-    }
-
-    fn sync_lock_state(
-        &mut self,
-        caps_lock: Option<bool>,
-        num_lock: Option<bool>,
-        scroll_lock: Option<bool>,
-    ) -> Result<Option<KeyboardLockState>> {
-        self.inner.sync_lock_state(caps_lock, num_lock, scroll_lock)
-    }
-
-    fn release_all_held(&mut self) -> Result<()> {
-        self.inner.release_all_held()
     }
 }
 

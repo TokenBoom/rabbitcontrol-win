@@ -1848,9 +1848,8 @@ impl HostScreenHintTracker {
 
 /// 被控端的桌面远程解锁能力快照（core v0.2.63 `SessionUpdate::HostScreenState` 摘要）。
 ///
-/// Windows 被控端不支持远程密码解锁（平台钩子保持默认 fail-closed），所以这份快照只在
-/// 控支持该能力的 macOS 被控端时才有意义；解锁提交本身由 core 二次校验（owner-only、
-/// 非观看模式、非登录前界面）。
+/// 仅在被控端具备锁屏输入权限（macOS 已授权辅助功能 / Windows 已运行 `rc-daemon` 桌面辅助器）
+/// 且为本人自控、非观看模式、非登录前界面时 `supports == true`；解锁提交本身由 core 二次校验。
 #[derive(Debug, Clone)]
 pub struct HostUnlockCaps {
     /// 被控端是否支持远程密码解锁物理桌面。

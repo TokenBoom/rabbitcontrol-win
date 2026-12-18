@@ -66,8 +66,8 @@ pub use com::ApartmentModel;
 pub use com::ComApartment;
 pub use power::{
     display_is_asleep, is_secure_desktop_or_locked, is_secure_desktop_or_locked_fresh,
-    lock_workstation, register_wake_display_nudge, screen_is_locked, wake_display_if_asleep,
-    PowerRequest, PowerThrottlingGuard,
+    is_wts_session_locked, lock_workstation, register_wake_display_nudge, screen_is_locked,
+    wake_display_if_asleep, wake_display_if_asleep_cancellable, PowerRequest, PowerThrottlingGuard,
 };
 pub use prelogin::{is_prelogin_mode, set_prelogin_mode};
 pub use qos::{promote_current_thread_audio, promote_current_thread_qos};

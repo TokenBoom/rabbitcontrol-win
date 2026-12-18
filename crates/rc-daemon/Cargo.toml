@@ -22,6 +22,7 @@ rc-vdd-win = { path = "../rc-vdd-win" }
 rc-win32core = { path = "../rc-win32core" }
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

@@ -273,6 +273,19 @@ pub fn wake_display_if_asleep(
     reason: &str,
     max_wait: Duration,
 ) -> Result<Option<PowerRequest>, String> {
+    let never_cancel = std::sync::atomic::AtomicBool::new(false);
+    wake_display_if_asleep_cancellable(reason, max_wait, &never_cancel)
+}
+
+/// 可取消版 [`wake_display_if_asleep`]：等待亮屏期间每拍检查 `cancel`，取消时立即释放电源请求守卫返回 `Err`。
+pub fn wake_display_if_asleep_cancellable(
+    reason: &str,
+    max_wait: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Option<PowerRequest>, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("显示器唤醒已取消".to_string());
+    }
     if !display_is_asleep() {
         return Ok(None);
     }
@@ -288,6 +301,9 @@ pub fn wake_display_if_asleep(
     let start = Instant::now();
     let mut nudged = false;
     while display_is_asleep() {
+        if cancel.load(Ordering::Acquire) {
+            return Err("显示器唤醒已取消".to_string());
+        }
         let elapsed = start.elapsed();
         if !nudged && elapsed >= WAKE_NUDGE_DELAY {
             nudged = true;
@@ -401,6 +417,18 @@ pub fn is_secure_desktop_or_locked_fresh() -> bool {
     }
     let now_us = crate::host_time_us();
     query_and_cache_secure_desktop_or_locked(now_us)
+}
+
+/// 当前会话是否处于 WTS 锁屏态（`WTS_SESSIONSTATE_LOCK`，不含普通桌面上的 UAC 提权弹窗）。
+///
+/// 专供远程密码解锁等需要严格区分「真实锁屏」与「UAC 安全桌面」的路径使用：
+/// - 登录前受限模式（`--prelogin`）统一返回 `false`（该阶段为 `LoginWindow`，禁止盲注密码）；
+/// - 普通桌面上弹出 UAC 提权框时返回 `false`，防止把 UAC 弹窗误判为锁屏而注入登录密码。
+pub fn is_wts_session_locked() -> bool {
+    if crate::is_prelogin_mode() {
+        return false;
+    }
+    wts_session_locked()
 }
 
 /// 当前会话是否处于锁屏或 UAC 安全桌面（统一委托至 [`is_secure_desktop_or_locked`]）。

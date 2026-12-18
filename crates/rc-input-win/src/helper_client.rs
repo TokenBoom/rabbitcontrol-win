@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use rc_appcore::desktop_ipc::{
     decode_response, desktop_pipe_name, encode_input_events, encode_request, DesktopRequest,
-    DesktopResponse, HelperInputEvent,
+    DesktopResponse, HelperInputEvent, LockScreenGate,
 };
-use rc_appcore::named_pipe::{current_session_id, PersistentPipeClient};
+use rc_appcore::named_pipe::{current_session_id, pipe_server_exists, PersistentPipeClient};
 use rc_input::{InputEvent, MouseButton};
+use zeroize::Zeroize;
 
 /// 建连超时（毫秒）。
 const CONNECT_TIMEOUT_MS: u32 = 250;
@@ -126,6 +127,7 @@ impl HelperInputClient {
         }
         let req = DesktopRequest::InjectEvents {
             wire_bytes: encode_input_events(events),
+            lock_gate: LockScreenGate::None,
         };
         match self.round_trip_with_reconnect(&req)? {
             DesktopResponse::Ok => Ok(()),
@@ -145,6 +147,7 @@ impl HelperInputClient {
         }
         let req = DesktopRequest::InjectEvents {
             wire_bytes: encode_input_events(events),
+            lock_gate: LockScreenGate::None,
         };
         match self.round_trip_with_timeouts(
             &req,
@@ -171,6 +174,7 @@ impl HelperInputClient {
         }
         let req = DesktopRequest::InjectEvents {
             wire_bytes: encode_input_events(events),
+            lock_gate: LockScreenGate::None,
         };
         match self.send_on_existing_with_timeout(&req, URGENT_IO_TIMEOUT_MS) {
             Ok(DesktopResponse::Ok) => Ok(()),
@@ -190,6 +194,7 @@ impl HelperInputClient {
         }
         let req = DesktopRequest::InjectUnicode {
             text: text.to_string(),
+            lock_gate: LockScreenGate::None,
         };
         match self.round_trip_with_reconnect(&req)? {
             DesktopResponse::Ok => Ok(()),
@@ -338,6 +343,100 @@ pub(crate) fn mouse_button_code(button: MouseButton) -> u8 {
 /// 鼠标按键对应的 5-bit 持键位掩码（追踪哪些键经辅助器按下，确保抬起也走辅助器不卡键）。
 pub(crate) fn mouse_button_mask(button: MouseButton) -> u8 {
     1u8 << mouse_button_code(button)
+}
+
+/// 快速零阻塞探测当前会话的 `desktop-helper` 管道是否在线（供 `supports_desktop_unlock` 热路径判定）。
+///
+/// Session 0（Windows 服务会话）直接返回 `false`。
+pub fn is_desktop_helper_available() -> bool {
+    let sid = current_session_id();
+    if sid == 0 {
+        return false;
+    }
+    pipe_server_exists(&desktop_pipe_name(sid))
+}
+
+/// 附带 [`LockScreenGate`] 的锁屏注入回执分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GatedInjectResult {
+    /// 服务端原子门禁放行并已完成 `SendInput`。
+    Injected,
+    /// 服务端原子门禁检测到 WTS 会话已解除锁屏（未执行 `SendInput`）。
+    LockScreenCleared,
+    /// WTS 仍处于锁屏态，但活动输入桌面尚非 `"Winlogon"`（未执行 `SendInput`）。
+    WinlogonNotReady,
+}
+
+/// 供锁屏密码解锁工作线程独占使用的一次性 `desktop-helper` 输入通道（独立连接，零竞争热输入线程）。
+pub(crate) struct OneShotHelperClient {
+    pipe: PersistentPipeClient,
+}
+
+impl OneShotHelperClient {
+    /// 连接到当前会话的 `desktop-helper` 命名管道。
+    pub(crate) fn connect() -> Result<Self, String> {
+        let sid = current_session_id();
+        if sid == 0 {
+            return Err("当前运行在 Session 0，无法连接交互会话 desktop-helper".to_string());
+        }
+        let pipe_name = desktop_pipe_name(sid);
+        let pipe = PersistentPipeClient::connect(&pipe_name, 400)
+            .map_err(|err| format!("连接 desktop-helper（{pipe_name}）失败：{err}"))?;
+        Ok(Self { pipe })
+    }
+
+    /// 经辅助器在当前活动输入桌面批量注入键鼠事件，附带服务端原子锁屏门禁。
+    pub(crate) fn inject_events_gated(
+        &self,
+        events: &[HelperInputEvent],
+        lock_gate: LockScreenGate,
+    ) -> Result<GatedInjectResult, String> {
+        if events.is_empty() {
+            return Ok(GatedInjectResult::Injected);
+        }
+        let req = DesktopRequest::InjectEvents {
+            wire_bytes: encode_input_events(events),
+            lock_gate,
+        };
+        self.send_gated(&req)
+    }
+
+    /// 经辅助器在当前活动输入桌面注入 Unicode 文本，附带服务端原子锁屏门禁并立即擦除临时缓冲。
+    pub(crate) fn inject_unicode_gated(
+        &self,
+        text: &str,
+        lock_gate: LockScreenGate,
+    ) -> Result<GatedInjectResult, String> {
+        if text.is_empty() {
+            return Ok(GatedInjectResult::Injected);
+        }
+        let mut req = DesktopRequest::InjectUnicode {
+            text: text.to_string(),
+            lock_gate,
+        };
+        let res = self.send_gated(&req);
+        if let DesktopRequest::InjectUnicode {
+            text: ref mut s, ..
+        } = req
+        {
+            s.zeroize();
+        }
+        res
+    }
+
+    fn send_gated(&self, req: &DesktopRequest) -> Result<GatedInjectResult, String> {
+        let mut bytes = encode_request(req)?;
+        let raw_res = self.pipe.round_trip(&bytes, IO_TIMEOUT_MS);
+        bytes.zeroize();
+        let raw = raw_res.map_err(|e| format!("desktop-helper 通信失败：{e}"))?;
+        match decode_response(&raw)? {
+            DesktopResponse::Ok => Ok(GatedInjectResult::Injected),
+            DesktopResponse::LockScreenCleared => Ok(GatedInjectResult::LockScreenCleared),
+            DesktopResponse::WinlogonNotReady => Ok(GatedInjectResult::WinlogonNotReady),
+            DesktopResponse::Error { message } => Err(message),
+            other => Err(format!("desktop-helper 返回非预期响应：{other:?}")),
+        }
+    }
 }
 
 /// 经 Session N `desktop-helper` 在当前活动输入桌面执行一次亮屏微移唤醒（供 `rc-platform-win` 注册）。

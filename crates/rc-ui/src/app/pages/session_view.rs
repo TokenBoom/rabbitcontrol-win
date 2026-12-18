@@ -1799,8 +1799,8 @@ impl App {
 
     /// S2 安全盾：解锁卡片的显隐与状态（打开浮层、收到解锁回执、会话状态变化时同步）。
     ///
-    /// 只在控**支持远程密码解锁**的被控端（当前仅 macOS）且非观看模式、非登录前界面时显示；
-    /// Windows 被控端保持 fail-closed，不出现这张卡片。
+    /// 只在控**支持远程密码解锁**的被控端（macOS 辅助功能就绪或 Windows 后台服务就绪）且非观看模式、
+    /// 非登录前界面时显示；不具备锁屏输入权限时保持 fail-closed，不出现这张卡片。
     pub(crate) fn sync_desktop_unlock_card(&mut self) -> Result<()> {
         let caps = self.host_unlock_caps.clone();
         let watch_only = self.session.as_ref().is_some_and(|s| s.watch_only);
