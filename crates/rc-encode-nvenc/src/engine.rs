@@ -184,6 +184,53 @@ struct PendingReconfig {
 /// 手动低码率收紧 QP 边界的码率上限（6 Mbps，与 `win_backend` 阈值一致）。
 const MANUAL_QP_CLAMP_MAX_BPS: u32 = 6_000_000;
 
+/// 墙钟耗时低于 10 分钟却出现落在 `[u32::MAX - 60s, u32::MAX]` 的模差，视为轻微倒退而非 71 分钟静置。
+const BACKWARD_JITTER_MAX_US: u32 = 60_000_000;
+const LONG_IDLE_WALL_THRESHOLD: Duration = Duration::from_secs(600);
+
+/// 将 32 位回绕会话时钟展开为单调 64 位驱动 PTS（微秒），规避 71.58 分钟跳回 0 引发 NVENC `inputTimeStamp` 倒退。
+#[derive(Default)]
+struct MonotonicDriverPts {
+    last_raw: Option<u32>,
+    unwrapped_us: u64,
+    last_pts_us: u64,
+    last_wall: Option<Instant>,
+}
+
+impl MonotonicDriverPts {
+    fn peek(&self, raw_ts: u32, wall_now: Instant) -> (u64, u64, Option<u32>) {
+        match self.last_raw {
+            None => (u64::from(raw_ts), u64::from(raw_ts), Some(raw_ts)),
+            Some(prev) => {
+                let delta = raw_ts.wrapping_sub(prev);
+                let wall_elapsed = self
+                    .last_wall
+                    .map_or(Duration::ZERO, |t| wall_now.saturating_duration_since(t));
+                let is_backward_jitter = delta > u32::MAX - BACKWARD_JITTER_MAX_US
+                    && wall_elapsed < LONG_IDLE_WALL_THRESHOLD;
+                if delta == 0 || is_backward_jitter {
+                    (
+                        self.last_pts_us.saturating_add(1),
+                        self.unwrapped_us,
+                        Some(prev),
+                    )
+                } else {
+                    let unwrapped = self.unwrapped_us.saturating_add(u64::from(delta));
+                    let pts = unwrapped.max(self.last_pts_us.saturating_add(1));
+                    (pts, unwrapped, Some(raw_ts))
+                }
+            }
+        }
+    }
+
+    fn commit(&mut self, pts_us: u64, unwrapped_us: u64, next_raw: Option<u32>, wall_now: Instant) {
+        self.last_pts_us = pts_us;
+        self.unwrapped_us = unwrapped_us;
+        self.last_raw = next_raw;
+        self.last_wall = Some(wall_now);
+    }
+}
+
 /// 平台无关的 NVENC 2-deep 异步编码器核心。
 ///
 /// **字段声明顺序即 Drop 顺序（不可随意调换）**：
@@ -215,6 +262,8 @@ pub struct NvencEngine<O: NvencOps> {
     sparse_idr: NvencSparseIdr,
     /// 动态运动帧到达时若 `in_flight > 0`，延后到队列自然排空后再切回单帧 VBV（绝不阻塞或吞帧）。
     pending_restore_single_vbv: bool,
+    /// 单调 64 位驱动时间戳展开器。
+    driver_pts: MonotonicDriverPts,
 }
 
 impl<O: NvencOps> NvencEngine<O> {
@@ -240,6 +289,7 @@ impl<O: NvencOps> NvencEngine<O> {
             sync_token: 0,
             sparse_idr,
             pending_restore_single_vbv: false,
+            driver_pts: MonotonicDriverPts::default(),
         }
     }
 
@@ -703,13 +753,15 @@ impl<O: NvencOps> Encoder for NvencEngine<O> {
         };
 
         let frame_idx = self.frame_idx;
+        let (driver_pts_us, unwrapped_us, next_raw) =
+            self.driver_pts.peek(frame.timestamp.0, submit_instant);
         let res = self.ops.encode_picture(
             slot_idx,
             mapped_ptr,
             self.cfg.resolution.width,
             self.cfg.resolution.height,
             frame_idx,
-            u64::from(frame.timestamp.0),
+            driver_pts_us,
             idr,
         );
         if let Err(err) = res {
@@ -719,6 +771,8 @@ impl<O: NvencOps> Encoder for NvencEngine<O> {
             return Err(err.into_rc_error());
         }
 
+        self.driver_pts
+            .commit(driver_pts_us, unwrapped_us, next_raw, submit_instant);
         self.sparse_idr
             .commit(frame.timestamp.0, submit_instant, sparse_plan);
         self.frame_idx = self.frame_idx.wrapping_add(1);
@@ -1144,3 +1198,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "engine_wrap_tests.rs"]
+mod engine_wrap_tests;

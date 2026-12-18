@@ -30,6 +30,8 @@ struct MockVplOps {
     discard_calls: usize,
     max_tasks: usize,
     last_remaining_budget_us: Option<i32>,
+    submitted_pts: Vec<u64>,
+    fail_encode_busy_once: bool,
 }
 
 impl Drop for MockVplOps {
@@ -54,6 +56,8 @@ impl MockVplOps {
             discard_calls: 0,
             max_tasks: MAX_IN_FLIGHT,
             last_remaining_budget_us: None,
+            submitted_pts: Vec::new(),
+            fail_encode_busy_once: false,
         }
     }
 }
@@ -88,10 +92,15 @@ impl VplOps for MockVplOps {
         &mut self,
         slot: usize,
         _tex_key: usize,
-        _timestamp_us: u64,
+        timestamp_us: u64,
         force_idr: bool,
         remaining_budget_us: i32,
     ) -> std::result::Result<(), VplErr> {
+        if self.fail_encode_busy_once {
+            self.fail_encode_busy_once = false;
+            return Err(VplErr::Busy("simulated busy".into()));
+        }
+        self.submitted_pts.push(timestamp_us);
         self.last_remaining_budget_us = Some(remaining_budget_us);
         let ftype = if force_idr {
             MFX_FRAMETYPE_IDR
@@ -317,4 +326,91 @@ fn single_task_async_depth_gates_second_submit_via_idle_drain() {
     assert!(!eng.wants_idle_drain_for_pending_update());
     eng.submit_encode(2, &fake_frame(0x200, 200), false, Timestamp(50_000))
         .unwrap();
+}
+
+#[test]
+fn driver_pts_expands_monotonically_across_u32_wrap_and_jitter() {
+    let guards = Arc::new(AtomicUsize::new(0));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let ops = MockVplOps::new(Arc::clone(&guards), log);
+    let mut eng = VplEngine::new(ops, EncoderConfig::default());
+
+    let t0 = u32::MAX - 5_000;
+    eng.submit_encode(
+        1,
+        &fake_frame(1, t0),
+        true,
+        Timestamp(t0.wrapping_add(40_000)),
+    )
+    .unwrap();
+    let _ = eng.recv_encoded(Duration::from_millis(5)).unwrap().unwrap();
+
+    // 模拟一次 Busy 失败：不能污染 MonotonicDriverPts 状态
+    eng.ops.fail_encode_busy_once = true;
+    let t_busy = 11_666u32;
+    assert!(matches!(
+        eng.submit_encode(
+            2,
+            &fake_frame(2, t_busy),
+            false,
+            Timestamp(t_busy.wrapping_add(40_000))
+        ),
+        Err(Error::EncoderDroppedFrame { .. })
+    ));
+
+    // 跨 u32::MAX 回绕后正式提交：PTS 单调展开且低 32 位精确等于 raw
+    eng.submit_encode(
+        3,
+        &fake_frame(3, t_busy),
+        false,
+        Timestamp(t_busy.wrapping_add(40_000)),
+    )
+    .unwrap();
+    let _ = eng.recv_encoded(Duration::from_millis(5)).unwrap().unwrap();
+
+    // 轻微倒退（100µs）：保底严格单调 +1µs，不回拨基准
+    let t_back = t_busy - 100;
+    eng.submit_encode(
+        4,
+        &fake_frame(4, t_back),
+        false,
+        Timestamp(t_back.wrapping_add(40_000)),
+    )
+    .unwrap();
+    let _ = eng.recv_encoded(Duration::from_millis(5)).unwrap().unwrap();
+
+    // 正常下一帧恢复精准展开（不漂移）
+    let t_next = t_busy + 16_667;
+    eng.submit_encode(
+        5,
+        &fake_frame(5, t_next),
+        false,
+        Timestamp(t_next.wrapping_add(40_000)),
+    )
+    .unwrap();
+    let _ = eng.recv_encoded(Duration::from_millis(5)).unwrap().unwrap();
+
+    // 45 分钟超长静屏（> i32::MAX）仍正向展开
+    let t_idle = t_next.wrapping_add(2_700_000_000);
+    eng.submit_encode(
+        6,
+        &fake_frame(6, t_idle),
+        true,
+        Timestamp(t_idle.wrapping_add(40_000)),
+    )
+    .unwrap();
+    let _ = eng.recv_encoded(Duration::from_millis(5)).unwrap().unwrap();
+
+    let pts = &eng.ops().submitted_pts;
+    assert_eq!(pts.len(), 5);
+    assert_eq!(pts[0], u64::from(t0));
+    let expected_wrap = (1u64 << 32) + u64::from(t_busy);
+    assert_eq!(pts[1], expected_wrap);
+    assert_eq!(pts[1] as u32, t_busy);
+    assert_eq!(pts[2], expected_wrap + 1);
+    assert_eq!(pts[3], expected_wrap + 16_667);
+    assert_eq!(pts[4], expected_wrap + 16_667 + 2_700_000_000);
+    for w in pts.windows(2) {
+        assert!(w[1] > w[0], "VPL 驱动 PTS 必须严格单调递增: {pts:?}");
+    }
 }

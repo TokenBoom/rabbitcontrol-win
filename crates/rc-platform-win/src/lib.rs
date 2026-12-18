@@ -516,6 +516,14 @@ impl PlatformMediaProvider for WinMediaProvider {
         media_caps::supports_hevc()
     }
 
+    fn supports_host_clock_wrap(&self) -> bool {
+        true
+    }
+
+    fn supports_client_clock_wrap(&self) -> bool {
+        true
+    }
+
     /// 被控端热路径只读已探测的 HEVC 硬件编码能力（与本机解码能力解耦，O(1) 非阻塞）。
     fn supports_hevc_encode(&self) -> bool {
         media_caps::supports_hevc_encode()

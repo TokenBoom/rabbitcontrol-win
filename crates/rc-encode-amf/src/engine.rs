@@ -141,6 +141,53 @@ pub fn remaining_budget_us(deadline_ts: Timestamp, frame_ts: Timestamp) -> i32 {
     deadline_ts.0.wrapping_sub(frame_ts.0) as i32
 }
 
+/// 墙钟耗时低于 10 分钟却出现落在 `[u32::MAX - 60s, u32::MAX]` 的模差，视为轻微倒退而非 71 分钟静置。
+const BACKWARD_JITTER_MAX_US: u32 = 60_000_000;
+const LONG_IDLE_WALL_THRESHOLD: Duration = Duration::from_secs(600);
+
+/// 将 32 位回绕会话时钟展开为单调 64 位驱动 PTS（微秒），规避 71.58 分钟跳回 0 引发 AMF HRD/码控异常。
+#[derive(Default)]
+struct MonotonicDriverPts {
+    last_raw: Option<u32>,
+    unwrapped_us: u64,
+    last_pts_us: u64,
+    last_wall: Option<Instant>,
+}
+
+impl MonotonicDriverPts {
+    fn peek(&self, raw_ts: u32, wall_now: Instant) -> (u64, u64, Option<u32>) {
+        match self.last_raw {
+            None => (u64::from(raw_ts), u64::from(raw_ts), Some(raw_ts)),
+            Some(prev) => {
+                let delta = raw_ts.wrapping_sub(prev);
+                let wall_elapsed = self
+                    .last_wall
+                    .map_or(Duration::ZERO, |t| wall_now.saturating_duration_since(t));
+                let is_backward_jitter = delta > u32::MAX - BACKWARD_JITTER_MAX_US
+                    && wall_elapsed < LONG_IDLE_WALL_THRESHOLD;
+                if delta == 0 || is_backward_jitter {
+                    (
+                        self.last_pts_us.saturating_add(1),
+                        self.unwrapped_us,
+                        Some(prev),
+                    )
+                } else {
+                    let unwrapped = self.unwrapped_us.saturating_add(u64::from(delta));
+                    let pts = unwrapped.max(self.last_pts_us.saturating_add(1));
+                    (pts, unwrapped, Some(raw_ts))
+                }
+            }
+        }
+    }
+
+    fn commit(&mut self, pts_us: u64, unwrapped_us: u64, next_raw: Option<u32>, wall_now: Instant) {
+        self.last_pts_us = pts_us;
+        self.unwrapped_us = unwrapped_us;
+        self.last_raw = next_raw;
+        self.last_wall = Some(wall_now);
+    }
+}
+
 /// AMD AMF 2-deep 异步编码核心状态机。
 pub struct AmfEngine<O: AmfOps> {
     ops: O,
@@ -152,6 +199,7 @@ pub struct AmfEngine<O: AmfOps> {
     manual_qp_active: bool,
     dynamic_bitrate_enabled: bool,
     session_poisoned: bool,
+    driver_pts: MonotonicDriverPts,
 }
 
 impl<O: AmfOps> AmfEngine<O> {
@@ -168,6 +216,7 @@ impl<O: AmfOps> AmfEngine<O> {
             manual_qp_active: false,
             dynamic_bitrate_enabled,
             session_poisoned: false,
+            driver_pts: MonotonicDriverPts::default(),
         }
     }
 
@@ -462,10 +511,9 @@ impl<O: AmfOps> Encoder for AmfEngine<O> {
 
         let submit_instant = Instant::now();
         let idr = force_idr || self.idr_pending;
-        if let Err(err) = self
-            .ops
-            .submit_input(tex_key, u64::from(frame.timestamp.0), idr)
-        {
+        let (driver_pts_us, unwrapped_us, next_raw) =
+            self.driver_pts.peek(frame.timestamp.0, submit_instant);
+        if let Err(err) = self.ops.submit_input(tex_key, driver_pts_us, idr) {
             drop(guard);
             if !matches!(err, AmfErr::Busy(_)) {
                 self.poison_and_clear();
@@ -473,6 +521,8 @@ impl<O: AmfOps> Encoder for AmfEngine<O> {
             return Err(err.into_rc_error());
         }
 
+        self.driver_pts
+            .commit(driver_pts_us, unwrapped_us, next_raw, submit_instant);
         if idr {
             self.idr_pending = false;
         }
@@ -828,3 +878,7 @@ mod tests {
         assert!(remaining_budget_us(deadline, past) < 0);
     }
 }
+
+#[cfg(test)]
+#[path = "engine_wrap_tests.rs"]
+mod engine_wrap_tests;

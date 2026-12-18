@@ -1762,8 +1762,8 @@ impl MfEncoder {
         force_idr: bool,
         deadline_ts: Timestamp,
     ) -> Result<(EncodedFrame, Option<bool>)> {
-        // E5：预算 = deadline_ts - 帧时间戳（同一注入时间域），从进入本函数起算
-        let budget_us = deadline_ts.0.saturating_sub(frame.timestamp.0);
+        // E5：预算 = deadline_ts - 帧时间戳（同一注入时间域，按模 2^32 回绕安全计算），从进入本函数起算
+        let budget_us = frame.timestamp.wrapping_budget_us(deadline_ts);
         if budget_us == 0 {
             return Err(encoder_overload_drop(
                 "MF 编码入口实时预算耗尽，丢弃未提交帧",
@@ -1853,8 +1853,8 @@ impl MfEncoder {
                     FrameKind::P
                 },
                 is_keyframe,
-                // 完成时刻按注入时间域估算（契约允许的模型，见 rc-encode 文档）
-                encode_done_ts: Timestamp(frame.timestamp.0.saturating_add(elapsed_us)),
+                // 完成时刻按注入时间域估算（契约允许的模型，见 rc-encode 文档，按模 2^32 回绕）
+                encode_done_ts: Timestamp(frame.timestamp.0.wrapping_add(elapsed_us)),
             },
             detected,
         ))

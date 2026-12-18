@@ -113,9 +113,8 @@ pub fn run(opts: LoopbackOpts) -> Result<(), String> {
         .map_err(|err| format!("被控管线创建失败：{err}"))?;
     let mut controller = ControllerPipeline::with_backends(pcfg, decoder, renderer)
         .map_err(|err| format!("控制端管线创建失败：{err}"))?;
-    let clock: Arc<dyn Fn() -> u32 + Send + Sync> = Arc::new(move || {
-        u32::try_from(rc_win32core::host_time_us().saturating_sub(origin_us)).unwrap_or(u32::MAX)
-    });
+    let clock: Arc<dyn Fn() -> u32 + Send + Sync> =
+        Arc::new(move || rc_win32core::host_time_us().saturating_sub(origin_us) as u32);
     host.set_clock(Arc::clone(&clock));
     controller.set_clock(Arc::clone(&clock));
 
@@ -479,10 +478,8 @@ impl CaptureBackend for SyntheticCapture {
         let now_us = rc_win32core::host_time_us();
         Ok(Some(CapturedFrame {
             texture: FrameTexture::D3D11(Interface::as_raw(&self.textures[slot])),
-            // 与真实采集一样：内容变化时刻，会话时钟域
-            timestamp: Timestamp(
-                u32::try_from(now_us.saturating_sub(self.origin_us)).unwrap_or(u32::MAX),
-            ),
+            // 与真实采集一样：内容变化时刻，会话时钟域（按模 2^32 回绕）
+            timestamp: Timestamp(now_us.saturating_sub(self.origin_us) as u32),
             dirty: None,
             seq: rc_types::CaptureSeq(self.seq),
             is_repeat: false,
