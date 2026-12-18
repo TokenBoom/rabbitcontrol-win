@@ -1,7 +1,7 @@
 //! 设置页「常规」里的「日志」几项：开关、级别、保留时间，以及打开目录 / 导出 / 清空。
 //!
-//! 设置落在主界面自己的偏好文件（`ui-prefs.json`）里，后台被控进程启动时读同一份——
-//! 所以主界面上改了开关和级别，本进程立刻生效；后台进程要等它下次启动。
+//! 设置落在主界面自己的偏好文件（`ui-prefs.json`）里，后台被控进程启动时读同一份；
+//! 主界面修改开关、级别或保留时间后，本进程立即生效并异步通知后台进程热重载。
 //! 保留时间在每个进程启动时和主界面跨天时各清一次（见 [`daily_cleanup`]）。
 
 use std::sync::Mutex;
@@ -67,6 +67,7 @@ impl App {
             return Ok(());
         }
         app_log::reconfigure(&self.chrome.local_prefs.log_config());
+        crate::biz::agent_proxy::proxy_reload_log_config_async();
         self.sync_log_settings_ui()?;
         self.show_toast(if on {
             "已开启运行日志"
@@ -111,6 +112,7 @@ impl App {
             return Ok(());
         }
         app_log::reconfigure(&self.chrome.local_prefs.log_config());
+        crate::biz::agent_proxy::proxy_reload_log_config_async();
         tracing::info!("日志级别改为「{}」", level.label());
         self.show_toast(&format!("日志级别：{}", level.label()))
     }
@@ -132,6 +134,7 @@ impl App {
             return Ok(());
         }
         app_log::reconfigure(&self.chrome.local_prefs.log_config());
+        crate::biz::agent_proxy::proxy_reload_log_config_async();
         tracing::info!("日志保留时间改为「{}」", retention_label(days));
         self.show_toast(&format!("日志保留：{}", retention_label(days)))
     }

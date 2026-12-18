@@ -390,7 +390,14 @@ fn handle_connection(conn: MessagePipeConnection, ctx: &WorkerCtx) {
         Ok(caller) => match serde_json::from_str::<Request>(frame.trim_end_matches(['\n', '\r'])) {
             Ok(request) => {
                 is_stop_op = matches!(request, Request::Shutdown { .. } | Request::Quit);
-                tracing::debug!("管道请求：{request:?}");
+                if matches!(
+                    request,
+                    Request::Snapshot | Request::DrainSignalEvents { .. } | Request::Ping
+                ) {
+                    tracing::trace!("管道请求：{request:?}");
+                } else {
+                    tracing::debug!("管道请求：{request:?}");
+                }
                 handle_request(ctx, &caller, request)
             }
             Err(err) => Response::err(format!("无法识别的请求：{err}")),
@@ -502,6 +509,21 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
                 ok
             };
             return Response::ok(json!({ "reloaded": core_ok || win_ok, "idle": true }));
+        }
+        Request::ReloadLogConfig => {
+            if rc_win32core::is_prelogin_mode() {
+                return Response::ok(serde_json::Value::Null);
+            }
+            // 串行化读盘与热更新，防止 8 管道工作线程并发乱序导致旧值覆盖最新 ui-prefs.json（叶锁，绝不与 ctx.engine 嵌套）。
+            static LOG_CONFIG_RELOAD_LOCK: Mutex<()> = Mutex::new(());
+            let _guard = LOG_CONFIG_RELOAD_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prefs = rc_appcore::local_prefs::LocalPrefs::load_from(
+                &rc_appcore::local_prefs::LocalPrefs::path(),
+            );
+            rc_appcore::app_log::reconfigure(&prefs.log_config());
+            return Response::ok(serde_json::Value::Null);
         }
         Request::RequestConnect {
             request_id,
@@ -697,6 +719,7 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
         | Request::Shutdown { .. }
         | Request::RescueAndCloseVirtualDisplays
         | Request::ReloadMediaCaps
+        | Request::ReloadLogConfig
         | Request::RequestConnect { .. }
         | Request::SendConnectCancel { .. }
         | Request::RequestWol { .. }

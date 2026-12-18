@@ -12,32 +12,27 @@
 
 #![allow(missing_docs, non_camel_case_types, non_snake_case, dead_code)]
 
-use std::ffi::c_void;
-
 pub use rc_encode_vpl::abi::{
-    mfxBitstream, mfxConfig, mfxExtBuffer, mfxFrameAllocRequest, mfxFrameData, mfxFrameInfo,
-    mfxFrameSurface1, mfxHDL, mfxHDLPair, mfxIMPL, mfxInitParam, mfxLoader, mfxMemId, mfxSession,
-    mfxStatus, mfxSyncPoint, mfxVariant, mfxVersion, mfx_struct_version, FnMfxClose,
-    FnMfxCreateConfig, FnMfxCreateSession, FnMfxInitEx, FnMfxLoad, FnMfxSetConfigFilterProperty,
-    FnMfxUnload, FnMfxVideoCoreSetHandle, FnMfxVideoCoreSyncOperation, MFX_ACCEL_MODE_VIA_D3D11,
+    mfxBitstream, mfxConfig, mfxDeviceDescription, mfxExtBuffer, mfxExtendedDeviceId,
+    mfxFrameAllocRequest, mfxFrameData, mfxFrameInfo, mfxFrameSurface1, mfxHDL, mfxHDLPair,
+    mfxIMPL, mfxImplDescriptionPrefix, mfxImplType, mfxInitParam, mfxLoader, mfxMemId, mfxSession,
+    mfxStatus, mfxSyncPoint, mfxVariant, mfxVersion, mfx_struct_version, struct_version_major,
+    FnMfxClose, FnMfxCreateConfig, FnMfxCreateSession, FnMfxDispReleaseImplDescription,
+    FnMfxEnumImplementations, FnMfxInitEx, FnMfxLoad, FnMfxSetConfigFilterProperty, FnMfxUnload,
+    FnMfxVideoCoreSetHandle, FnMfxVideoCoreSyncOperation, MFX_ACCEL_MODE_VIA_D3D11,
     MFX_BITSTREAM_COMPLETE_FRAME, MFX_CHROMAFORMAT_YUV420, MFX_CODEC_AV1, MFX_CODEC_AVC,
     MFX_CODEC_HEVC, MFX_ERR_ABORTED, MFX_ERR_DEVICE_FAILED, MFX_ERR_DEVICE_LOST, MFX_ERR_GPU_HANG,
     MFX_ERR_INCOMPATIBLE_VIDEO_PARAM, MFX_ERR_INVALID_HANDLE, MFX_ERR_INVALID_VIDEO_PARAM,
     MFX_ERR_LOCK_MEMORY, MFX_ERR_MEMORY_ALLOC, MFX_ERR_MORE_BITSTREAM, MFX_ERR_MORE_DATA,
     MFX_ERR_MORE_SURFACE, MFX_ERR_NONE, MFX_ERR_NOT_ENOUGH_BUFFER, MFX_ERR_NOT_FOUND,
     MFX_ERR_NOT_INITIALIZED, MFX_ERR_NULL_PTR, MFX_ERR_UNDEFINED_BEHAVIOR, MFX_ERR_UNKNOWN,
-    MFX_ERR_UNSUPPORTED, MFX_FOURCC_NV12, MFX_HANDLE_D3D11_DEVICE, MFX_IMPL_TYPE_HARDWARE,
-    MFX_PICSTRUCT_PROGRESSIVE, MFX_WRN_DEVICE_BUSY, MFX_WRN_INCOMPATIBLE_VIDEO_PARAM,
-    MFX_WRN_IN_EXECUTION, MFX_WRN_OUT_OF_RANGE, MFX_WRN_PARTIAL_ACCELERATION,
-    MFX_WRN_VALUE_NOT_CHANGED, MFX_WRN_VIDEO_PARAM_CHANGED,
+    MFX_ERR_UNSUPPORTED, MFX_FOURCC_NV12, MFX_HANDLE_D3D11_DEVICE, MFX_IMPLCAPS_DEVICE_ID_EXTENDED,
+    MFX_IMPLCAPS_IMPLDESCSTRUCTURE, MFX_IMPLCAPS_IMPLEMENTEDFUNCTIONS, MFX_IMPLCAPS_IMPLPATH,
+    MFX_IMPL_NAME_LEN, MFX_IMPL_TYPE_HARDWARE, MFX_PICSTRUCT_PROGRESSIVE, MFX_STRFIELD_LEN,
+    MFX_WRN_DEVICE_BUSY, MFX_WRN_INCOMPATIBLE_VIDEO_PARAM, MFX_WRN_IN_EXECUTION,
+    MFX_WRN_OUT_OF_RANGE, MFX_WRN_PARTIAL_ACCELERATION, MFX_WRN_VALUE_NOT_CHANGED,
+    MFX_WRN_VIDEO_PARAM_CHANGED,
 };
-
-/// 从 `mfxStructVersion` 打包值（`MFX_STRUCT_VERSION(MAJOR, MINOR) = (MAJOR << 8) | MINOR`）
-/// 提取主版本号 `Major`（见 `mfxdefs.h`）。
-#[inline]
-pub const fn struct_version_major(version: u16) -> u8 {
-    (version >> 8) as u8
-}
 
 // ---------------------------------------------------------------------------
 // 补充常量（mfxdefs.h / mfxstructures.h / mfxcommon.h）
@@ -61,15 +56,6 @@ pub type mfxResourceType = u32;
 pub const MFX_RESOURCE_SYSTEM_SURFACE: mfxResourceType = 1;
 pub const MFX_RESOURCE_DX11_TEXTURE: mfxResourceType = 5;
 
-/// `mfxImplType`（`mfxcommon.h`）值为 `MFX_IMPL_TYPE_HARDWARE`（复用的 `u32` 常量）。
-pub type mfxImplType = u32;
-
-/// `mfxImplCapsDeliveryFormat`（`mfxcommon.h`）。
-pub const MFX_IMPLCAPS_IMPLDESCSTRUCTURE: u32 = 1;
-pub const MFX_IMPLCAPS_IMPLEMENTEDFUNCTIONS: u32 = 2;
-pub const MFX_IMPLCAPS_IMPLPATH: u32 = 3;
-pub const MFX_IMPLCAPS_DEVICE_ID_EXTENDED: u32 = 4;
-
 /// `mfxMemoryFlags`（`mfxstructures.h`）。
 pub const MFX_MAP_READ: u32 = 0x1;
 pub const MFX_MAP_WRITE: u32 = 0x2;
@@ -85,10 +71,6 @@ pub const MFX_PROFILE_AVC_HIGH: u16 = 100;
 pub const MFX_PROFILE_HEVC_MAIN: u16 = 1;
 pub const MFX_PROFILE_HEVC_MAIN10: u16 = 2;
 pub const MFX_PROFILE_AV1_MAIN: u16 = 1;
-
-/// `MFX_IMPL_NAME_LEN` / `MFX_STRFIELD_LEN`（`mfxcommon.h`）。
-pub const MFX_IMPL_NAME_LEN: usize = 32;
-pub const MFX_STRFIELD_LEN: usize = 128;
 
 // ---------------------------------------------------------------------------
 // 解码视图的 mfxVideoParam / mfxInfoMFX
@@ -249,41 +231,8 @@ pub fn frame_interface_of(surface: &mfxFrameSurface1) -> *mut mfxFrameSurfaceInt
 }
 
 // ---------------------------------------------------------------------------
-// 设备 / 实现描述（mfxcommon.h，仅到 `Dec` 为止的前缀）
+// 设备 / 实现描述（mfxcommon.h，复用编码侧公共前缀 + 解码 `Dec` 描述）
 // ---------------------------------------------------------------------------
-
-/// `mfxExtendedDeviceId`（sizeof=196, align=4；pack 4）。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct mfxExtendedDeviceId {
-    pub Version: u16,
-    pub VendorID: u16,
-    pub DeviceID: u16,
-    pub PCIDomain: u32,
-    pub PCIBus: u32,
-    pub PCIDevice: u32,
-    pub PCIFunction: u32,
-    pub DeviceLUID: [u8; 8],
-    pub LUIDDeviceNodeMask: u32,
-    pub LUIDValid: u32,
-    pub DRMRenderNodeNum: u32,
-    pub DRMPrimaryNodeNum: u32,
-    pub RevisionID: u16,
-    pub reserved1: [u8; 18],
-    pub DeviceName: [u8; MFX_STRFIELD_LEN],
-}
-
-/// `mfxDeviceDescription`（sizeof=160, align=8）。
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct mfxDeviceDescription {
-    pub Version: u16,
-    pub reserved: [u16; 6],
-    pub MediaAdapterType: u16,
-    pub DeviceID: [u8; MFX_STRFIELD_LEN],
-    pub NumSubDevices: u16,
-    pub SubDevices: *mut c_void,
-}
 
 /// `mfxDecoderDescription::decoder::decprofile::decmemdesc`（sizeof=56, align=8）。
 #[repr(C)]
@@ -389,10 +338,6 @@ pub type FnMfxVideoDecodeDecodeFrameAsync = unsafe extern "C" fn(
 ) -> mfxStatus;
 pub type FnMfxMemoryGetSurfaceForDecode =
     unsafe extern "C" fn(session: mfxSession, surface: *mut *mut mfxFrameSurface1) -> mfxStatus;
-pub type FnMfxEnumImplementations =
-    unsafe extern "C" fn(loader: mfxLoader, i: u32, format: u32, idesc: *mut mfxHDL) -> mfxStatus;
-pub type FnMfxDispReleaseImplDescription =
-    unsafe extern "C" fn(loader: mfxLoader, hdl: mfxHDL) -> mfxStatus;
 
 // ---------------------------------------------------------------------------
 // 编译期尺寸/偏移断言（Windows x64 / 任意 LP64 目标布局一致；仅 64 位）

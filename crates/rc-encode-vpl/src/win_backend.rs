@@ -38,6 +38,9 @@ mod params;
 mod recovery;
 
 use crate::abi::*;
+use crate::adapter_match::{
+    classify_adapter_match, impl_prefix_is_hw_d3d11, luid_from_bytes, AdapterMatch,
+};
 use crate::desktop_brc::{initial_brc, SlowResetGuard, SparseIdr};
 use crate::engine::{VplEngine, VplErr, VplOps, VplProbeInfo, MAX_IN_FLIGHT};
 pub use params::probe_vpl;
@@ -87,18 +90,22 @@ impl AlignedBuffer {
 // 动态库符号表
 // ---------------------------------------------------------------------------
 
+/// 枚举 oneVPL 实现数量上限（防御异常 runtime 无限返回成功）。
+const MAX_VPL_IMPLS: u32 = 64;
+
 struct VplDispatchApi {
     load: FnMfxLoad,
     unload: FnMfxUnload,
     create_config: FnMfxCreateConfig,
     set_config_filter_property: FnMfxSetConfigFilterProperty,
     create_session: FnMfxCreateSession,
+    enum_implementations: FnMfxEnumImplementations,
+    release_impl_description: FnMfxDispReleaseImplDescription,
 }
 
 struct VplLibrary {
     hmodule: HMODULE,
-    dispatch: Option<VplDispatchApi>,
-    init_ex: Option<FnMfxInitEx>,
+    dispatch: VplDispatchApi,
     close: FnMfxClose,
     core_set_handle: FnMfxVideoCoreSetHandle,
     core_set_frame_allocator: FnMfxVideoCoreSetFrameAllocator,
@@ -184,38 +191,19 @@ impl VplLibrary {
         let encode_frame_async: FnMfxVideoEncodeEncodeFrameAsync =
             load_sym(hmodule, c"MFXVideoENCODE_EncodeFrameAsync")?;
 
-        let dispatch = match (
-            load_sym(hmodule, c"MFXLoad"),
-            load_sym(hmodule, c"MFXUnload"),
-            load_sym(hmodule, c"MFXCreateConfig"),
-            load_sym(hmodule, c"MFXSetConfigFilterProperty"),
-            load_sym(hmodule, c"MFXCreateSession"),
-        ) {
-            (
-                Some(load),
-                Some(unload),
-                Some(create_config),
-                Some(set_config_filter_property),
-                Some(create_session),
-            ) => Some(VplDispatchApi {
-                load,
-                unload,
-                create_config,
-                set_config_filter_property,
-                create_session,
-            }),
-            _ => None,
+        let dispatch = VplDispatchApi {
+            load: load_sym(hmodule, c"MFXLoad")?,
+            unload: load_sym(hmodule, c"MFXUnload")?,
+            create_config: load_sym(hmodule, c"MFXCreateConfig")?,
+            set_config_filter_property: load_sym(hmodule, c"MFXSetConfigFilterProperty")?,
+            create_session: load_sym(hmodule, c"MFXCreateSession")?,
+            enum_implementations: load_sym(hmodule, c"MFXEnumImplementations")?,
+            release_impl_description: load_sym(hmodule, c"MFXDispReleaseImplDescription")?,
         };
-
-        let init_ex: Option<FnMfxInitEx> = load_sym(hmodule, c"MFXInitEx");
-        if dispatch.is_none() && init_ex.is_none() {
-            return None;
-        }
 
         Some(Self {
             hmodule,
             dispatch,
-            init_ex,
             close,
             core_set_handle,
             core_set_frame_allocator,
@@ -232,104 +220,246 @@ impl VplLibrary {
     fn open_d3d11_session(
         &self,
         adapter_luid: u64,
+        adapter_device_id: u32,
     ) -> std::result::Result<(mfxLoader, mfxSession), VplErr> {
-        // 优先走 oneVPL 2.x dispatcher（严格校验过滤条件返回码，杜绝静默回落软编）
-        if let Some(d) = &self.dispatch {
-            let set_filter =
-                |loader: mfxLoader, prop: &'static std::ffi::CStr, val: mfxVariant| -> bool {
-                    let cfg = unsafe { (d.create_config)(loader) };
-                    if cfg.is_null() {
-                        return false;
-                    }
-                    let st =
-                        unsafe { (d.set_config_filter_property)(cfg, prop.as_ptr().cast(), val) };
-                    st == MFX_ERR_NONE
-                };
+        if adapter_luid == 0 {
+            return Err(VplErr::Unsupported(
+                "adapter LUID is 0; cannot locate Intel oneVPL hardware adapter".into(),
+            ));
+        }
 
-            // 先按 LUID 精确匹配当前 SharedDevice 显卡；仅当旧版 runtime 本身拒绝 DeviceLUID
-            // 过滤属性时才退回 VendorID + D3D11 过滤，严禁在 LUID 过滤器生效但该卡无实现时静默跨卡打开。
-            let mut luid_filter_unsupported = false;
-            let mut luid_filter_enforced = false;
-            let attempts: &[bool] = if adapter_luid != 0 {
-                &[true, false]
-            } else {
-                &[false]
+        struct LoaderGuard<'a> {
+            dispatch: &'a VplDispatchApi,
+            loader: mfxLoader,
+        }
+        impl Drop for LoaderGuard<'_> {
+            fn drop(&mut self) {
+                if !self.loader.is_null() {
+                    unsafe { (self.dispatch.unload)(self.loader) };
+                }
+            }
+        }
+
+        struct ImplDescGuard<'a> {
+            dispatch: &'a VplDispatchApi,
+            loader: mfxLoader,
+            hdl: mfxHDL,
+        }
+        impl Drop for ImplDescGuard<'_> {
+            fn drop(&mut self) {
+                if !self.hdl.is_null() {
+                    unsafe {
+                        let _ = (self.dispatch.release_impl_description)(self.loader, self.hdl);
+                    }
+                }
+            }
+        }
+
+        let d = &self.dispatch;
+        let loader = unsafe { (d.load)() };
+        if loader.is_null() {
+            return Err(VplErr::Unsupported("MFXLoad returned null".into()));
+        }
+        let mut loader_guard = LoaderGuard {
+            dispatch: d,
+            loader,
+        };
+
+        let set_filter = |prop: &'static std::ffi::CStr, val: mfxVariant| -> bool {
+            let cfg = unsafe { (d.create_config)(loader_guard.loader) };
+            if cfg.is_null() {
+                return false;
+            }
+            let st = unsafe { (d.set_config_filter_property)(cfg, prop.as_ptr().cast(), val) };
+            st == MFX_ERR_NONE
+        };
+
+        // oneVPL 2.x dispatcher 不支持按 DeviceLUID 过滤属性名；此处只过滤 HARDWARE + VIA_D3D11，
+        // 随后经 MFXEnumImplementations + DEVICE_ID_EXTENDED 做逐卡 LUID 精确匹配（杜绝跨卡误连与软编回落）。
+        if !set_filter(
+            c"mfxImplDescription.Impl",
+            mfxVariant::from_u32(MFX_IMPL_TYPE_HARDWARE),
+        ) || !set_filter(
+            c"mfxImplDescription.AccelerationMode",
+            mfxVariant::from_u32(MFX_ACCEL_MODE_VIA_D3D11),
+        ) {
+            return Err(VplErr::Unsupported(
+                "MFXSetConfigFilterProperty(HARDWARE + VIA_D3D11) failed".into(),
+            ));
+        }
+
+        let mut exact_idx: Option<u32> = None;
+        let mut fallback_idx: Option<u32> = None;
+
+        for i in 0..MAX_VPL_IMPLS {
+            let mut desc_hdl: mfxHDL = std::ptr::null_mut();
+            let st_desc = unsafe {
+                (d.enum_implementations)(
+                    loader_guard.loader,
+                    i,
+                    MFX_IMPLCAPS_IMPLDESCSTRUCTURE,
+                    &mut desc_hdl,
+                )
             };
-            for &match_luid in attempts {
-                if !match_luid && adapter_luid != 0 && !luid_filter_unsupported {
+            if st_desc == MFX_ERR_NOT_FOUND {
+                break;
+            }
+            if st_desc != MFX_ERR_NONE || desc_hdl.is_null() {
+                if !desc_hdl.is_null() {
+                    unsafe {
+                        let _ = (d.release_impl_description)(loader_guard.loader, desc_hdl);
+                    }
+                }
+                tracing::debug!(
+                    index = i,
+                    status = st_desc,
+                    "[rc-encode-vpl] MFXEnumImplementations(IMPLDESCSTRUCTURE) failed"
+                );
+                continue;
+            }
+            let desc_guard = ImplDescGuard {
+                dispatch: d,
+                loader: loader_guard.loader,
+                hdl: desc_hdl,
+            };
+            let prefix = unsafe { &*(desc_guard.hdl as *const mfxImplDescriptionPrefix) };
+            if !impl_prefix_is_hw_d3d11(prefix) {
+                tracing::debug!(
+                    index = i,
+                    "[rc-encode-vpl] skipping non-HW/D3D11 or unsupported-version oneVPL impl"
+                );
+                continue;
+            }
+            let head_vendor_id = prefix.VendorID;
+            let head_device_id = prefix.Dev.DeviceID;
+            drop(desc_guard);
+
+            let mut ext_hdl: mfxHDL = std::ptr::null_mut();
+            let st_ext = unsafe {
+                (d.enum_implementations)(
+                    loader_guard.loader,
+                    i,
+                    MFX_IMPLCAPS_DEVICE_ID_EXTENDED,
+                    &mut ext_hdl,
+                )
+            };
+            let ext_guard = if st_ext == MFX_ERR_NONE && !ext_hdl.is_null() {
+                Some(ImplDescGuard {
+                    dispatch: d,
+                    loader: loader_guard.loader,
+                    hdl: ext_hdl,
+                })
+            } else {
+                if !ext_hdl.is_null() {
+                    unsafe {
+                        let _ = (d.release_impl_description)(loader_guard.loader, ext_hdl);
+                    }
+                }
+                None
+            };
+
+            let match_tier = match &ext_guard {
+                Some(g) => {
+                    let dev = unsafe { &*(g.hdl as *const mfxExtendedDeviceId) };
+                    let tier = classify_adapter_match(
+                        head_vendor_id,
+                        &head_device_id,
+                        Some(dev),
+                        adapter_luid,
+                        adapter_device_id,
+                    );
+                    tracing::debug!(
+                        index = i,
+                        head_vendor = format_args!("0x{head_vendor_id:04x}"),
+                        ext_vendor = format_args!("0x{:04x}", dev.VendorID),
+                        ext_device = format_args!("0x{:04x}", dev.DeviceID),
+                        luid_valid = dev.LUIDValid,
+                        dev_luid = format_args!("0x{:016x}", luid_from_bytes(dev.DeviceLUID)),
+                        target_luid = format_args!("0x{adapter_luid:016x}"),
+                        ?tier,
+                        "[rc-encode-vpl] adapter match evaluation"
+                    );
+                    tier
+                }
+                None => {
+                    let tier = classify_adapter_match(
+                        head_vendor_id,
+                        &head_device_id,
+                        None,
+                        adapter_luid,
+                        adapter_device_id,
+                    );
+                    tracing::debug!(
+                        index = i,
+                        status = st_ext,
+                        head_vendor = format_args!("0x{head_vendor_id:04x}"),
+                        ?tier,
+                        "[rc-encode-vpl] DEVICE_ID_EXTENDED unavailable; evaluated via Vendor/DeviceID"
+                    );
+                    tier
+                }
+            };
+            drop(ext_guard);
+
+            match match_tier {
+                AdapterMatch::ExactLuid => {
+                    exact_idx = Some(i);
                     break;
                 }
-                let loader = unsafe { (d.load)() };
-                if loader.is_null() {
-                    continue;
-                }
-                let ok_core = set_filter(
-                    loader,
-                    c"mfxImplDescription.Impl",
-                    mfxVariant::from_u32(MFX_IMPL_TYPE_HARDWARE),
-                ) && set_filter(
-                    loader,
-                    c"mfxImplDescription.AccelerationMode",
-                    mfxVariant::from_u32(MFX_ACCEL_MODE_VIA_D3D11),
-                ) && set_filter(
-                    loader,
-                    c"mfxImplDescription.VendorID",
-                    mfxVariant::from_u32(VENDOR_INTEL),
-                );
-                let ok_luid = if match_luid {
-                    let ok = set_filter(
-                        loader,
-                        c"mfxImplDescription.mfxDeviceDescription.DeviceLUID",
-                        mfxVariant::from_u64(adapter_luid),
-                    );
-                    if !ok {
-                        luid_filter_unsupported = true;
-                    }
-                    ok
-                } else {
-                    true
-                };
-                if ok_core && ok_luid {
-                    if match_luid {
-                        luid_filter_enforced = true;
-                    }
-                    let mut session: mfxSession = std::ptr::null_mut();
-                    let st = unsafe { (d.create_session)(loader, 0, &mut session) };
-                    if st >= MFX_ERR_NONE && !session.is_null() {
-                        return Ok((loader, session));
+                AdapterMatch::IntelFallback => {
+                    if fallback_idx.is_none() {
+                        fallback_idx = Some(i);
                     }
                 }
-                unsafe { (d.unload)(loader) };
+                AdapterMatch::Reject => {}
             }
-            if luid_filter_enforced {
-                return Err(VplErr::Unsupported(
-                    "Intel oneVPL hardware D3D11 session unavailable on target adapter LUID".into(),
+        }
+
+        let Some(chosen) = exact_idx.or(fallback_idx) else {
+            tracing::warn!(
+                target_luid = format_args!("0x{adapter_luid:016x}"),
+                target_device = format_args!("0x{adapter_device_id:04x}"),
+                "[rc-encode-vpl] no matching Intel oneVPL hardware D3D11 implementation found for target adapter"
+            );
+            return Err(VplErr::Unsupported(format!(
+                "Intel oneVPL hardware D3D11 session unavailable on target adapter LUID 0x{adapter_luid:016x}"
+            )));
+        };
+
+        if exact_idx.is_none() {
+            tracing::info!(
+                impl_index = chosen,
+                target_luid = format_args!("0x{adapter_luid:016x}"),
+                target_device = format_args!("0x{adapter_device_id:04x}"),
+                "[rc-encode-vpl] runtime omitted valid LUID; falling back to verified Intel hardware D3D11 impl"
+            );
+        }
+
+        let mut session: mfxSession = std::ptr::null_mut();
+        let st = unsafe { (d.create_session)(loader_guard.loader, chosen, &mut session) };
+        if st != MFX_ERR_NONE || session.is_null() {
+            if !session.is_null() {
+                // 必须在 loader_guard.drop() 执行 MFXUnload 之前先关闭 session，避免残留句柄泄漏/UAF。
+                unsafe {
+                    let _ = (self.close)(session);
+                }
+            }
+            if st == MFX_ERR_NONE {
+                return Err(VplErr::Fatal(
+                    "MFXCreateSession returned MFX_ERR_NONE with null session".into(),
                 ));
             }
-        }
-
-        // 回退至 `MFXInitEx`（驱动内置 `libmfx-gen.dll` / `libmfxhw64.dll` 直接入口）
-        if let Some(init_ex) = self.init_ex {
-            for (major, minor) in [(2u16, 0u16), (1, 35), (1, 25)] {
-                let par = mfxInitParam {
-                    Implementation: MFX_IMPL_HARDWARE_ANY | MFX_IMPL_VIA_D3D11,
-                    Version: mfxVersion {
-                        Minor: minor,
-                        Major: major,
-                    },
-                    ..Default::default()
-                };
-                let mut session: mfxSession = std::ptr::null_mut();
-                let st = unsafe { init_ex(par, &mut session) };
-                if st >= MFX_ERR_NONE && !session.is_null() {
-                    return Ok((std::ptr::null_mut(), session));
-                }
+            if st == MFX_WRN_PARTIAL_ACCELERATION {
+                return Err(VplErr::Unsupported(
+                    "MFXCreateSession returned MFX_WRN_PARTIAL_ACCELERATION (refusing software fallback)".into(),
+                ));
             }
+            return Err(map_vpl_status("MFXCreateSession", st));
         }
 
-        Err(VplErr::Unsupported(
-            "failed to open Intel oneVPL hardware D3D11 session".into(),
-        ))
+        let out_loader = loader_guard.loader;
+        loader_guard.loader = std::ptr::null_mut();
+        Ok((out_loader, session))
     }
 }
 
@@ -730,9 +860,7 @@ impl Drop for WinVplOps {
                 self.session = std::ptr::null_mut();
             }
             if !self.loader.is_null() {
-                if let Some(d) = &self.lib.dispatch {
-                    (d.unload)(self.loader);
-                }
+                (self.lib.dispatch.unload)(self.loader);
                 self.loader = std::ptr::null_mut();
             }
         }
@@ -775,16 +903,14 @@ impl WinVplOps {
         }
 
         let lib = VplLibrary::load()?;
-        let (loader, session) = lib.open_d3d11_session(adapter.luid)?;
+        let (loader, session) = lib.open_d3d11_session(adapter.luid, adapter.device_id)?;
 
         let cleanup_session = |lib: &VplLibrary, loader: mfxLoader, session: mfxSession| unsafe {
             if !session.is_null() {
                 let _ = (lib.close)(session);
             }
             if !loader.is_null() {
-                if let Some(d) = &lib.dispatch {
-                    (d.unload)(loader);
-                }
+                (lib.dispatch.unload)(loader);
             }
         };
 
@@ -1233,6 +1359,10 @@ impl Encoder for VplEncoder {
 
     fn supports_pipelined_encode(&self) -> bool {
         self.engine.supports_pipelined_encode()
+    }
+
+    fn max_in_flight(&self) -> Option<usize> {
+        self.engine.max_in_flight()
     }
 
     fn submit_encode(

@@ -12,6 +12,7 @@
 #![deny(missing_docs)]
 
 pub mod abi;
+pub mod adapter_match;
 #[cfg(any(windows, test))]
 mod desktop_brc;
 pub mod engine;

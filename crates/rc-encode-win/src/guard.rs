@@ -233,6 +233,10 @@ impl<E: Encoder> Encoder for GuardedEncoder<E> {
         self.inner.supports_pipelined_encode()
     }
 
+    fn max_in_flight(&self) -> Option<usize> {
+        self.inner.max_in_flight()
+    }
+
     fn submit_encode(
         &mut self,
         token: u64,
@@ -288,6 +292,7 @@ mod tests {
         queue: VecDeque<(u64, EncodedFrame)>,
         flush_frames: Vec<EncodedFrame>,
         idr_requests: usize,
+        max_in_flight_override: Option<usize>,
     }
 
     impl MockPipelinedEncoder {
@@ -297,6 +302,7 @@ mod tests {
                 queue: VecDeque::new(),
                 flush_frames: Vec::new(),
                 idr_requests: 0,
+                max_in_flight_override: None,
             }
         }
     }
@@ -339,6 +345,10 @@ mod tests {
 
         fn supports_pipelined_encode(&self) -> bool {
             true
+        }
+
+        fn max_in_flight(&self) -> Option<usize> {
+            self.max_in_flight_override
         }
 
         fn submit_encode(
@@ -499,5 +509,17 @@ mod tests {
         assert_eq!(flushed[0].kind, FrameKind::Idr);
         assert!(guarded.awaiting_idr);
         assert!(!guarded.tracker.has_cached());
+    }
+
+    #[test]
+    fn guard_forwards_max_in_flight_from_inner_encoder() {
+        let mut mock = MockPipelinedEncoder::new(Codec::H264);
+        mock.max_in_flight_override = Some(2);
+        let guarded = GuardedEncoder::new(mock, None);
+        assert_eq!(guarded.max_in_flight(), Some(2));
+
+        let mock_none = MockPipelinedEncoder::new(Codec::Hevc);
+        let guarded_none = GuardedEncoder::new(mock_none, None);
+        assert_eq!(guarded_none.max_in_flight(), None);
     }
 }

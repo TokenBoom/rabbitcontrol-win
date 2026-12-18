@@ -414,3 +414,29 @@ fn driver_pts_expands_monotonically_across_u32_wrap_and_jitter() {
         assert!(w[1] > w[0], "VPL 驱动 PTS 必须严格单调递增: {pts:?}");
     }
 }
+
+#[test]
+fn max_in_flight_declares_2_and_throttles_burst_error_logs() {
+    let guards = Arc::new(AtomicUsize::new(0));
+    let drop_log = Arc::new(Mutex::new(Vec::new()));
+    let mut ops = MockVplOps::new(Arc::clone(&guards), drop_log);
+    ops.max_tasks = 1;
+    let mut eng = VplEngine::new(ops, EncoderConfig::default());
+    // 即使硬件 max_concurrent_tasks == 1，max_in_flight 仍保持 Some(2) 保留 req_rx 1 帧预备槽
+    assert_eq!(eng.max_in_flight(), Some(MAX_IN_FLIGHT));
+    eng.submit_encode(1, &fake_frame(0x100, 100), true, Timestamp(50_000))
+        .unwrap();
+    for tok in 2..=5 {
+        assert!(matches!(
+            eng.submit_encode(
+                tok,
+                &fake_frame(0x200 + tok as usize, 200),
+                false,
+                Timestamp(50_000)
+            ),
+            Err(Error::EncoderDroppedFrame { .. })
+        ));
+    }
+    assert!(eng.last_err_log_at.is_some());
+    assert_eq!(eng.suppressed_err_logs, 3);
+}

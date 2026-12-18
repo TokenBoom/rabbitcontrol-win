@@ -157,6 +157,7 @@ pub fn build_session_config(
         self_os: None,
         still_refinement_enabled: params.still_refinement_enabled,
         codec_selection_pref: params.codec_selection_pref,
+        initial_mouse_mode: None,
     })
 }
 

@@ -1236,6 +1236,10 @@ impl Encoder for AmfEncoder {
         self.engine.supports_pipelined_encode()
     }
 
+    fn max_in_flight(&self) -> Option<usize> {
+        self.engine.max_in_flight()
+    }
+
     fn submit_encode(
         &mut self,
         token: u64,

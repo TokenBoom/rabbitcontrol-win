@@ -25,6 +25,8 @@ use crate::abi::MFX_FRAMETYPE_IDR;
 pub const MAX_IN_FLIGHT: usize = 2;
 /// `flush` / `Drop` 排空每个在途槽位的最大等待时间（防驱动异常卡死销毁线程）。
 const FLUSH_SLOT_TIMEOUT: Duration = Duration::from_millis(50);
+/// 编码错误告警限频窗口（防止高刷/驱动异常时刷爆日志）。
+const ERR_LOG_THROTTLE: Duration = Duration::from_secs(5);
 
 /// oneVPL 后端语义化错误分类。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +216,8 @@ pub struct VplEngine<O: VplOps> {
     dynamic_bitrate_enabled: bool,
     session_poisoned: bool,
     driver_pts: MonotonicDriverPts,
+    last_err_log_at: Option<Instant>,
+    suppressed_err_logs: u64,
 }
 
 impl<O: VplOps> VplEngine<O> {
@@ -232,7 +236,170 @@ impl<O: VplOps> VplEngine<O> {
             dynamic_bitrate_enabled,
             session_poisoned: false,
             driver_pts: MonotonicDriverPts::default(),
+            last_err_log_at: None,
+            suppressed_err_logs: 0,
         }
+    }
+
+    /// 零锁 5 秒限频输出编码错误告警，避免 `enc_err` 静默吞掉或高刷刷爆日志。
+    fn log_encode_err_throttled(&mut self, stage: &'static str, err: &Error) {
+        let now = Instant::now();
+        let should_log = self
+            .last_err_log_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= ERR_LOG_THROTTLE);
+        if should_log {
+            let suppressed = std::mem::take(&mut self.suppressed_err_logs);
+            self.last_err_log_at = Some(now);
+            tracing::warn!(
+                stage,
+                codec = ?self.cfg.codec,
+                in_flight = self.in_flight.len(),
+                suppressed,
+                error = %err,
+                "[rc-encode-vpl] encode error"
+            );
+        } else {
+            self.suppressed_err_logs = self.suppressed_err_logs.saturating_add(1);
+        }
+    }
+
+    fn submit_encode_inner(
+        &mut self,
+        token: u64,
+        frame: &CapturedFrame,
+        force_idr: bool,
+        deadline_ts: Timestamp,
+    ) -> Result<()> {
+        if self.session_poisoned {
+            return Err(Error::Encoder("vpl 会话已失效，需要重建".into()));
+        }
+        if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
+            self.apply_pending_reconfig()?;
+        }
+        let max_tasks = self.ops.max_concurrent_tasks().clamp(1, MAX_IN_FLIGHT);
+        if self.in_flight.len() >= max_tasks {
+            return Err(Error::EncoderDroppedFrame {
+                msg: format!("vpl {max_tasks}-deep in-flight queue full"),
+            });
+        }
+        let Some(slot_idx) = self.alloc_free_slot() else {
+            return Err(Error::EncoderDroppedFrame {
+                msg: "vpl 2-deep in-flight queue full".into(),
+            });
+        };
+        let rem_budget_us = remaining_budget_us(deadline_ts, frame.timestamp);
+        if rem_budget_us < 0 {
+            return Err(Error::Timeout(Duration::ZERO));
+        }
+
+        let (tex_key, guard) = self
+            .ops
+            .prepare_input(frame, self.cfg.resolution)
+            .map_err(VplErr::into_rc_error)?;
+
+        if self.in_flight.iter().any(|s| s.tex_key == tex_key) {
+            drop(guard);
+            return Err(Error::EncoderDroppedFrame {
+                msg: "vpl texture already in flight".into(),
+            });
+        }
+
+        let submit_instant = Instant::now();
+        let idr = force_idr || self.idr_pending;
+        let (driver_pts_us, unwrapped_us, next_raw) =
+            self.driver_pts.peek(frame.timestamp.0, submit_instant);
+        if let Err(err) =
+            self.ops
+                .encode_frame_async(slot_idx, tex_key, driver_pts_us, idr, rem_budget_us)
+        {
+            self.ops.discard_slot(slot_idx);
+            if matches!(err, VplErr::DeviceLost(_) | VplErr::Fatal(_)) {
+                // 表面可能已被驱动锁定：推入 deferred_guards，待会话关闭后再释放！
+                self.deferred_guards.push(guard);
+                self.poison_and_defer_in_flight();
+            } else {
+                drop(guard);
+            }
+            return Err(err.into_rc_error());
+        }
+
+        self.driver_pts
+            .commit(driver_pts_us, unwrapped_us, next_raw, submit_instant);
+        if idr {
+            self.idr_pending = false;
+        }
+        self.slot_busy[slot_idx] = true;
+        self.in_flight.push_back(InFlightSlot {
+            slot_idx,
+            token,
+            tex_key,
+            submit_instant,
+            frame_ts: frame.timestamp,
+            force_idr: idr,
+            guard,
+        });
+        Ok(())
+    }
+
+    fn recv_encoded_inner(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<(u64, Result<EncodedFrame>)>> {
+        if self.session_poisoned {
+            return Err(Error::Encoder("vpl 会话已失效，需要重建".into()));
+        }
+        let Some(front_slot_idx) = self.in_flight.front().map(|s| s.slot_idx) else {
+            return Ok(None);
+        };
+        let ready = match self.ops.sync_slot(front_slot_idx, timeout) {
+            Ok(r) => r,
+            Err(err) => {
+                self.poison_and_defer_in_flight();
+                return Err(err.into_rc_error());
+            }
+        };
+        if !ready {
+            return Ok(None);
+        }
+
+        let slot = self.in_flight.pop_front().expect("front checked non-empty");
+        let take_res = self.ops.take_bitstream(slot.slot_idx);
+        self.slot_busy[slot.slot_idx] = false;
+        drop(slot.guard);
+
+        let elapsed_us =
+            u32::try_from(slot.submit_instant.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let done_ts = Timestamp(slot.frame_ts.0.wrapping_add(elapsed_us));
+
+        if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
+            self.apply_pending_reconfig()?;
+        }
+
+        let out = match take_res {
+            Ok((data, ftype)) if !data.is_empty() => {
+                let is_idr = Self::classify_idr(ftype, slot.force_idr);
+                Ok(EncodedFrame {
+                    data,
+                    kind: if is_idr { FrameKind::Idr } else { FrameKind::P },
+                    is_keyframe: is_idr,
+                    encode_done_ts: done_ts,
+                })
+            }
+            Ok(_) => {
+                self.idr_pending = true;
+                Err(Error::EncoderDroppedFrame {
+                    msg: "vpl produced empty bitstream".into(),
+                })
+            }
+            Err(err) => {
+                self.idr_pending = true;
+                if matches!(err, VplErr::DeviceLost(_) | VplErr::Fatal(_)) {
+                    self.poison_and_defer_in_flight();
+                }
+                Err(err.into_rc_error())
+            }
+        };
+        Ok(Some((slot.token, out)))
     }
 
     /// 借用底层 ops（测试或诊断用）。
@@ -499,6 +666,12 @@ impl<O: VplOps> Encoder for VplEngine<O> {
         true
     }
 
+    fn max_in_flight(&self) -> Option<usize> {
+        // 保持返回 Some(MAX_IN_FLIGHT)（2），令上层 Scheduler 在 req_rx 保留 1 帧预备槽
+        // 避免 DropReason::Budget；底层硬件单并发由 wants_idle_drain_for_pending_update() 精确门控。
+        Some(MAX_IN_FLIGHT)
+    }
+
     fn submit_encode(
         &mut self,
         token: u64,
@@ -506,133 +679,21 @@ impl<O: VplOps> Encoder for VplEngine<O> {
         force_idr: bool,
         deadline_ts: Timestamp,
     ) -> Result<()> {
-        if self.session_poisoned {
-            return Err(Error::Encoder("vpl 会话已失效，需要重建".into()));
+        let res = self.submit_encode_inner(token, frame, force_idr, deadline_ts);
+        if let Err(ref err) = res {
+            self.log_encode_err_throttled("submit_encode", err);
         }
-        if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
-            self.apply_pending_reconfig()?;
-        }
-        let max_tasks = self.ops.max_concurrent_tasks().clamp(1, MAX_IN_FLIGHT);
-        if self.in_flight.len() >= max_tasks {
-            return Err(Error::EncoderDroppedFrame {
-                msg: format!("vpl {max_tasks}-deep in-flight queue full"),
-            });
-        }
-        let Some(slot_idx) = self.alloc_free_slot() else {
-            return Err(Error::EncoderDroppedFrame {
-                msg: "vpl 2-deep in-flight queue full".into(),
-            });
-        };
-        let rem_budget_us = remaining_budget_us(deadline_ts, frame.timestamp);
-        if rem_budget_us < 0 {
-            return Err(Error::Timeout(Duration::ZERO));
-        }
-
-        let (tex_key, guard) = self
-            .ops
-            .prepare_input(frame, self.cfg.resolution)
-            .map_err(VplErr::into_rc_error)?;
-
-        if self.in_flight.iter().any(|s| s.tex_key == tex_key) {
-            drop(guard);
-            return Err(Error::EncoderDroppedFrame {
-                msg: "vpl texture already in flight".into(),
-            });
-        }
-
-        let submit_instant = Instant::now();
-        let idr = force_idr || self.idr_pending;
-        let (driver_pts_us, unwrapped_us, next_raw) =
-            self.driver_pts.peek(frame.timestamp.0, submit_instant);
-        if let Err(err) =
-            self.ops
-                .encode_frame_async(slot_idx, tex_key, driver_pts_us, idr, rem_budget_us)
-        {
-            self.ops.discard_slot(slot_idx);
-            if matches!(err, VplErr::DeviceLost(_) | VplErr::Fatal(_)) {
-                // 表面可能已被驱动锁定：推入 deferred_guards，待会话关闭后再释放！
-                self.deferred_guards.push(guard);
-                self.poison_and_defer_in_flight();
-            } else {
-                drop(guard);
-            }
-            return Err(err.into_rc_error());
-        }
-
-        self.driver_pts
-            .commit(driver_pts_us, unwrapped_us, next_raw, submit_instant);
-        if idr {
-            self.idr_pending = false;
-        }
-        self.slot_busy[slot_idx] = true;
-        self.in_flight.push_back(InFlightSlot {
-            slot_idx,
-            token,
-            tex_key,
-            submit_instant,
-            frame_ts: frame.timestamp,
-            force_idr: idr,
-            guard,
-        });
-        Ok(())
+        res
     }
 
     fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<EncodedFrame>)>> {
-        if self.session_poisoned {
-            return Err(Error::Encoder("vpl 会话已失效，需要重建".into()));
+        let res = self.recv_encoded_inner(timeout);
+        match &res {
+            Err(err) => self.log_encode_err_throttled("recv_encoded", err),
+            Ok(Some((_, Err(err)))) => self.log_encode_err_throttled("recv_encoded_frame", err),
+            _ => {}
         }
-        let Some(front_slot_idx) = self.in_flight.front().map(|s| s.slot_idx) else {
-            return Ok(None);
-        };
-        let ready = match self.ops.sync_slot(front_slot_idx, timeout) {
-            Ok(r) => r,
-            Err(err) => {
-                self.poison_and_defer_in_flight();
-                return Err(err.into_rc_error());
-            }
-        };
-        if !ready {
-            return Ok(None);
-        }
-
-        let slot = self.in_flight.pop_front().expect("front checked non-empty");
-        let take_res = self.ops.take_bitstream(slot.slot_idx);
-        self.slot_busy[slot.slot_idx] = false;
-        drop(slot.guard);
-
-        let elapsed_us =
-            u32::try_from(slot.submit_instant.elapsed().as_micros()).unwrap_or(u32::MAX);
-        let done_ts = Timestamp(slot.frame_ts.0.wrapping_add(elapsed_us));
-
-        if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
-            self.apply_pending_reconfig()?;
-        }
-
-        let out = match take_res {
-            Ok((data, ftype)) if !data.is_empty() => {
-                let is_idr = Self::classify_idr(ftype, slot.force_idr);
-                Ok(EncodedFrame {
-                    data,
-                    kind: if is_idr { FrameKind::Idr } else { FrameKind::P },
-                    is_keyframe: is_idr,
-                    encode_done_ts: done_ts,
-                })
-            }
-            Ok(_) => {
-                self.idr_pending = true;
-                Err(Error::EncoderDroppedFrame {
-                    msg: "vpl produced empty bitstream".into(),
-                })
-            }
-            Err(err) => {
-                self.idr_pending = true;
-                if matches!(err, VplErr::DeviceLost(_) | VplErr::Fatal(_)) {
-                    self.poison_and_defer_in_flight();
-                }
-                Err(err.into_rc_error())
-            }
-        };
-        Ok(Some((slot.token, out)))
+        res
     }
 
     fn in_flight_count(&self) -> usize {

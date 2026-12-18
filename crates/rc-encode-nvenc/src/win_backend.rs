@@ -1014,6 +1014,9 @@ impl Encoder for NvencEncoder {
     fn supports_pipelined_encode(&self) -> bool {
         self.0.supports_pipelined_encode()
     }
+    fn max_in_flight(&self) -> Option<usize> {
+        self.0.max_in_flight()
+    }
     fn submit_encode(
         &mut self,
         token: u64,

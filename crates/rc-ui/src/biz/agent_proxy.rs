@@ -424,6 +424,15 @@ pub fn proxy_cancel_connect_async(request_id: u64) {
         });
 }
 
+/// 异步通知后台代理从磁盘热重载日志开关、级别与保留天数（绝不阻塞 Win32 UI 线程）。
+pub fn proxy_reload_log_config_async() {
+    let _ = thread::Builder::new()
+        .name("rc-ui-reload-log".to_string())
+        .spawn(|| {
+            let _ = agent_ipc::call_typed(&Request::ReloadLogConfig, SHORT_IPC_TIMEOUT_MS);
+        });
+}
+
 /// 经后台代理发送 WoL 远程唤醒请求（阻塞，须在工作线程调用）。
 pub fn proxy_request_wol(target_id: &str, timeout: Duration) -> Result<String, String> {
     let timeout_ms = (timeout.as_millis() as u64).clamp(1_000, 15_000);

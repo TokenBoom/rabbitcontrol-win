@@ -795,6 +795,76 @@ pub struct mfxFrameAllocator {
 // 动态导出 C 函数类型（全量 extern "C" / MFX_CDECL）
 // ---------------------------------------------------------------------------
 
+/// 从 `mfxStructVersion` 打包值（`MFX_STRUCT_VERSION(MAJOR, MINOR) = (MAJOR << 8) | MINOR`）
+/// 提取主版本号 `Major`（见 `mfxdefs.h`）。
+#[inline]
+pub const fn struct_version_major(version: u16) -> u8 {
+    (version >> 8) as u8
+}
+
+/// `mfxImplType`（`mfxcommon.h`）。
+pub type mfxImplType = u32;
+
+/// `mfxImplCapsDeliveryFormat`（`mfxcommon.h`）。
+pub const MFX_IMPLCAPS_IMPLDESCSTRUCTURE: u32 = 1;
+pub const MFX_IMPLCAPS_IMPLEMENTEDFUNCTIONS: u32 = 2;
+pub const MFX_IMPLCAPS_IMPLPATH: u32 = 3;
+pub const MFX_IMPLCAPS_DEVICE_ID_EXTENDED: u32 = 4;
+
+/// `MFX_IMPL_NAME_LEN` / `MFX_STRFIELD_LEN`（`mfxcommon.h`）。
+pub const MFX_IMPL_NAME_LEN: usize = 32;
+pub const MFX_STRFIELD_LEN: usize = 128;
+
+/// `mfxExtendedDeviceId`（sizeof=196, align=4；pack 4）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mfxExtendedDeviceId {
+    pub Version: u16,
+    pub VendorID: u16,
+    pub DeviceID: u16,
+    pub PCIDomain: u32,
+    pub PCIBus: u32,
+    pub PCIDevice: u32,
+    pub PCIFunction: u32,
+    pub DeviceLUID: [u8; 8],
+    pub LUIDDeviceNodeMask: u32,
+    pub LUIDValid: u32,
+    pub DRMRenderNodeNum: u32,
+    pub DRMPrimaryNodeNum: u32,
+    pub RevisionID: u16,
+    pub reserved1: [u8; 18],
+    pub DeviceName: [u8; MFX_STRFIELD_LEN],
+}
+
+/// `mfxDeviceDescription`（sizeof=160, align=8）。
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct mfxDeviceDescription {
+    pub Version: u16,
+    pub reserved: [u16; 6],
+    pub MediaAdapterType: u16,
+    pub DeviceID: [u8; MFX_STRFIELD_LEN],
+    pub NumSubDevices: u16,
+    pub SubDevices: *mut c_void,
+}
+
+/// `mfxImplDescription` 前缀（`Version` … `Dev`，不含解码/编码尾部字段，sizeof=472, align=8）。
+///
+/// **只能经指针读取，不得按值构造或复制整个结构**（故不派生 `Copy`/`Clone`）。
+#[repr(C)]
+pub struct mfxImplDescriptionPrefix {
+    pub Version: u16,
+    pub Impl: mfxImplType,
+    pub AccelerationMode: u32,
+    pub ApiVersion: mfxVersion,
+    pub ImplName: [u8; MFX_IMPL_NAME_LEN],
+    pub License: [u8; MFX_STRFIELD_LEN],
+    pub Keywords: [u8; MFX_STRFIELD_LEN],
+    pub VendorID: u32,
+    pub VendorImplID: u32,
+    pub Dev: mfxDeviceDescription,
+}
+
 pub type FnMfxLoad = unsafe extern "C" fn() -> mfxLoader;
 pub type FnMfxUnload = unsafe extern "C" fn(loader: mfxLoader);
 pub type FnMfxCreateConfig = unsafe extern "C" fn(loader: mfxLoader) -> mfxConfig;
@@ -802,6 +872,10 @@ pub type FnMfxSetConfigFilterProperty =
     unsafe extern "C" fn(config: mfxConfig, name: *const u8, value: mfxVariant) -> mfxStatus;
 pub type FnMfxCreateSession =
     unsafe extern "C" fn(loader: mfxLoader, i: mfxU32, session: *mut mfxSession) -> mfxStatus;
+pub type FnMfxEnumImplementations =
+    unsafe extern "C" fn(loader: mfxLoader, i: u32, format: u32, idesc: *mut mfxHDL) -> mfxStatus;
+pub type FnMfxDispReleaseImplDescription =
+    unsafe extern "C" fn(loader: mfxLoader, hdl: mfxHDL) -> mfxStatus;
 pub type FnMfxInitEx =
     unsafe extern "C" fn(par: mfxInitParam, session: *mut mfxSession) -> mfxStatus;
 pub type FnMfxClose = unsafe extern "C" fn(session: mfxSession) -> mfxStatus;
@@ -1016,4 +1090,37 @@ mod tests {
         assert_eq!(timeout_to_wait_ms(Duration::from_micros(250)), 1);
         assert_eq!(timeout_to_wait_ms(Duration::from_millis(12)), 12);
     }
+}
+
+#[cfg(target_pointer_width = "64")]
+mod impl_desc_layout_asserts {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    const _: () = assert!(size_of::<mfxExtendedDeviceId>() == 196);
+    const _: () = assert!(align_of::<mfxExtendedDeviceId>() == 4);
+    const _: () = assert!(offset_of!(mfxExtendedDeviceId, PCIDomain) == 8);
+    const _: () = assert!(offset_of!(mfxExtendedDeviceId, DeviceLUID) == 24);
+    const _: () = assert!(offset_of!(mfxExtendedDeviceId, LUIDDeviceNodeMask) == 32);
+    const _: () = assert!(offset_of!(mfxExtendedDeviceId, LUIDValid) == 36);
+    const _: () = assert!(offset_of!(mfxExtendedDeviceId, RevisionID) == 48);
+    const _: () = assert!(offset_of!(mfxExtendedDeviceId, DeviceName) == 68);
+
+    const _: () = assert!(size_of::<mfxDeviceDescription>() == 160);
+    const _: () = assert!(align_of::<mfxDeviceDescription>() == 8);
+    const _: () = assert!(offset_of!(mfxDeviceDescription, DeviceID) == 16);
+    const _: () = assert!(offset_of!(mfxDeviceDescription, NumSubDevices) == 144);
+    const _: () = assert!(offset_of!(mfxDeviceDescription, SubDevices) == 152);
+
+    const _: () = assert!(size_of::<mfxImplDescriptionPrefix>() == 472);
+    const _: () = assert!(align_of::<mfxImplDescriptionPrefix>() == 8);
+    const _: () = assert!(offset_of!(mfxImplDescriptionPrefix, Impl) == 4);
+    const _: () = assert!(offset_of!(mfxImplDescriptionPrefix, AccelerationMode) == 8);
+    const _: () = assert!(offset_of!(mfxImplDescriptionPrefix, ApiVersion) == 12);
+    const _: () = assert!(offset_of!(mfxImplDescriptionPrefix, ImplName) == 16);
+    const _: () = assert!(offset_of!(mfxImplDescriptionPrefix, License) == 48);
+    const _: () = assert!(offset_of!(mfxImplDescriptionPrefix, Keywords) == 176);
+    const _: () = assert!(offset_of!(mfxImplDescriptionPrefix, VendorID) == 304);
+    const _: () = assert!(offset_of!(mfxImplDescriptionPrefix, VendorImplID) == 308);
+    const _: () = assert!(offset_of!(mfxImplDescriptionPrefix, Dev) == 312);
 }

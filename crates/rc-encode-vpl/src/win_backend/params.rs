@@ -189,7 +189,9 @@ pub fn probe_vpl(shared: &SharedDevice, codec: Codec) -> Option<VplProbeInfo> {
         return None;
     }
     let lib = VplLibrary::load().ok()?;
-    let (loader, session) = lib.open_d3d11_session(adapter.luid).ok()?;
+    let (loader, session) = lib
+        .open_d3d11_session(adapter.luid, adapter.device_id)
+        .ok()?;
 
     let mut result = None;
     let st_hdl = unsafe {
@@ -244,9 +246,7 @@ pub fn probe_vpl(shared: &SharedDevice, codec: Codec) -> Option<VplProbeInfo> {
     unsafe {
         let _ = (lib.close)(session);
         if !loader.is_null() {
-            if let Some(d) = &lib.dispatch {
-                (d.unload)(loader);
-            }
+            (lib.dispatch.unload)(loader);
         }
     }
 

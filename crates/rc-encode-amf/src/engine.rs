@@ -23,6 +23,8 @@ use rc_types::{Error, FrameKind, Resolution, Result, Timestamp};
 pub const MAX_IN_FLIGHT: usize = 2;
 /// `flush` / `Drop` 排空每个在途帧的最大等待时间（防驱动异常卡死销毁线程）。
 const FLUSH_SLOT_TIMEOUT: Duration = Duration::from_millis(50);
+/// 编码错误告警限频窗口（防止高刷/驱动异常时刷爆日志）。
+const ERR_LOG_THROTTLE: Duration = Duration::from_secs(5);
 /// 手动低码率收紧 QP 边界的码率上限（6 Mbps，与 NVENC 策略一致）。
 pub const MANUAL_QP_CLAMP_MAX_BPS: u32 = 6_000_000;
 
@@ -200,6 +202,8 @@ pub struct AmfEngine<O: AmfOps> {
     dynamic_bitrate_enabled: bool,
     session_poisoned: bool,
     driver_pts: MonotonicDriverPts,
+    last_err_log_at: Option<Instant>,
+    suppressed_err_logs: u64,
 }
 
 impl<O: AmfOps> AmfEngine<O> {
@@ -217,7 +221,150 @@ impl<O: AmfOps> AmfEngine<O> {
             dynamic_bitrate_enabled,
             session_poisoned: false,
             driver_pts: MonotonicDriverPts::default(),
+            last_err_log_at: None,
+            suppressed_err_logs: 0,
         }
+    }
+
+    /// 零锁 5 秒限频输出编码错误告警，避免 `enc_err` 静默吞掉或高刷刷爆日志。
+    fn log_encode_err_throttled(&mut self, stage: &'static str, err: &Error) {
+        let now = Instant::now();
+        let should_log = self
+            .last_err_log_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= ERR_LOG_THROTTLE);
+        if should_log {
+            let suppressed = std::mem::take(&mut self.suppressed_err_logs);
+            self.last_err_log_at = Some(now);
+            tracing::warn!(
+                stage,
+                codec = ?self.cfg.codec,
+                in_flight = self.in_flight.len(),
+                suppressed,
+                error = %err,
+                "[rc-encode-amf] encode error"
+            );
+        } else {
+            self.suppressed_err_logs = self.suppressed_err_logs.saturating_add(1);
+        }
+    }
+
+    fn submit_encode_inner(
+        &mut self,
+        token: u64,
+        frame: &CapturedFrame,
+        force_idr: bool,
+        deadline_ts: Timestamp,
+    ) -> Result<()> {
+        if self.session_poisoned {
+            return Err(Error::Encoder("amf 会话已失效，需要重建".into()));
+        }
+        if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
+            self.apply_pending_reconfig()?;
+        }
+        if self.in_flight.len() >= MAX_IN_FLIGHT {
+            return Err(Error::EncoderDroppedFrame {
+                msg: "amf 2-deep in-flight queue full".into(),
+            });
+        }
+        if remaining_budget_us(deadline_ts, frame.timestamp) < 0 {
+            return Err(Error::Timeout(Duration::ZERO));
+        }
+
+        let (tex_key, guard) = self
+            .ops
+            .prepare_input(frame, self.cfg.resolution)
+            .map_err(AmfErr::into_rc_error)?;
+
+        if self.in_flight.iter().any(|s| s.tex_key == tex_key) {
+            drop(guard);
+            return Err(Error::EncoderDroppedFrame {
+                msg: "amf texture already in flight".into(),
+            });
+        }
+
+        let submit_instant = Instant::now();
+        let idr = force_idr || self.idr_pending;
+        let (driver_pts_us, unwrapped_us, next_raw) =
+            self.driver_pts.peek(frame.timestamp.0, submit_instant);
+        if let Err(err) = self.ops.submit_input(tex_key, driver_pts_us, idr) {
+            drop(guard);
+            if !matches!(err, AmfErr::Busy(_)) {
+                self.poison_and_clear();
+            }
+            return Err(err.into_rc_error());
+        }
+
+        self.driver_pts
+            .commit(driver_pts_us, unwrapped_us, next_raw, submit_instant);
+        if idr {
+            self.idr_pending = false;
+        }
+        self.in_flight.push_back(InFlightItem {
+            token,
+            tex_key,
+            submit_instant,
+            frame_ts: frame.timestamp,
+            force_idr: idr,
+            _guard: guard,
+        });
+        Ok(())
+    }
+
+    fn recv_encoded_inner(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<(u64, Result<EncodedFrame>)>> {
+        if self.session_poisoned {
+            return Err(Error::Encoder("amf 会话已失效，需要重建".into()));
+        }
+        if self.in_flight.is_empty() {
+            return Ok(None);
+        }
+
+        let (data, is_key) = match self.ops.query_output(timeout) {
+            Ok(AmfQueryOutcome::Frame(d, k)) => (d, k),
+            Ok(AmfQueryOutcome::Pending) => return Ok(None),
+            Ok(AmfQueryOutcome::Eof) => {
+                self.poison_and_clear();
+                return Err(Error::Encoder(
+                    "AMF returned unexpected AMF_EOF while in_flight > 0".into(),
+                ));
+            }
+            Err(AmfErr::Busy(msg)) => {
+                return Err(Error::EncoderDroppedFrame { msg });
+            }
+            Err(err) => {
+                self.poison_and_clear();
+                return Err(err.into_rc_error());
+            }
+        };
+
+        let item = self.in_flight.pop_front().expect("front checked non-empty");
+        drop(item._guard);
+
+        let elapsed_us =
+            u32::try_from(item.submit_instant.elapsed().as_micros()).unwrap_or(u32::MAX);
+        let done_ts = Timestamp(item.frame_ts.0.wrapping_add(elapsed_us));
+
+        if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
+            self.apply_pending_reconfig()?;
+        }
+
+        let out = if data.is_empty() {
+            self.idr_pending = true;
+            Err(Error::EncoderDroppedFrame {
+                msg: "amf produced empty bitstream".into(),
+            })
+        } else {
+            let is_idr = is_key || item.force_idr;
+            Ok(EncodedFrame {
+                data,
+                kind: if is_idr { FrameKind::Idr } else { FrameKind::P },
+                is_keyframe: is_idr,
+                encode_done_ts: done_ts,
+            })
+        };
+        Ok(Some((item.token, out)))
     }
 
     /// 借用底层 ops（测试或诊断用）。
@@ -475,6 +622,10 @@ impl<O: AmfOps> Encoder for AmfEngine<O> {
         true
     }
 
+    fn max_in_flight(&self) -> Option<usize> {
+        Some(MAX_IN_FLIGHT)
+    }
+
     fn submit_encode(
         &mut self,
         token: u64,
@@ -482,113 +633,21 @@ impl<O: AmfOps> Encoder for AmfEngine<O> {
         force_idr: bool,
         deadline_ts: Timestamp,
     ) -> Result<()> {
-        if self.session_poisoned {
-            return Err(Error::Encoder("amf 会话已失效，需要重建".into()));
+        let res = self.submit_encode_inner(token, frame, force_idr, deadline_ts);
+        if let Err(ref err) = res {
+            self.log_encode_err_throttled("submit_encode", err);
         }
-        if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
-            self.apply_pending_reconfig()?;
-        }
-        if self.in_flight.len() >= MAX_IN_FLIGHT {
-            return Err(Error::EncoderDroppedFrame {
-                msg: "amf 2-deep in-flight queue full".into(),
-            });
-        }
-        if remaining_budget_us(deadline_ts, frame.timestamp) < 0 {
-            return Err(Error::Timeout(Duration::ZERO));
-        }
-
-        let (tex_key, guard) = self
-            .ops
-            .prepare_input(frame, self.cfg.resolution)
-            .map_err(AmfErr::into_rc_error)?;
-
-        if self.in_flight.iter().any(|s| s.tex_key == tex_key) {
-            drop(guard);
-            return Err(Error::EncoderDroppedFrame {
-                msg: "amf texture already in flight".into(),
-            });
-        }
-
-        let submit_instant = Instant::now();
-        let idr = force_idr || self.idr_pending;
-        let (driver_pts_us, unwrapped_us, next_raw) =
-            self.driver_pts.peek(frame.timestamp.0, submit_instant);
-        if let Err(err) = self.ops.submit_input(tex_key, driver_pts_us, idr) {
-            drop(guard);
-            if !matches!(err, AmfErr::Busy(_)) {
-                self.poison_and_clear();
-            }
-            return Err(err.into_rc_error());
-        }
-
-        self.driver_pts
-            .commit(driver_pts_us, unwrapped_us, next_raw, submit_instant);
-        if idr {
-            self.idr_pending = false;
-        }
-        self.in_flight.push_back(InFlightItem {
-            token,
-            tex_key,
-            submit_instant,
-            frame_ts: frame.timestamp,
-            force_idr: idr,
-            _guard: guard,
-        });
-        Ok(())
+        res
     }
 
     fn recv_encoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<EncodedFrame>)>> {
-        if self.session_poisoned {
-            return Err(Error::Encoder("amf 会话已失效，需要重建".into()));
+        let res = self.recv_encoded_inner(timeout);
+        match &res {
+            Err(err) => self.log_encode_err_throttled("recv_encoded", err),
+            Ok(Some((_, Err(err)))) => self.log_encode_err_throttled("recv_encoded_frame", err),
+            _ => {}
         }
-        if self.in_flight.is_empty() {
-            return Ok(None);
-        }
-
-        let (data, is_key) = match self.ops.query_output(timeout) {
-            Ok(AmfQueryOutcome::Frame(d, k)) => (d, k),
-            Ok(AmfQueryOutcome::Pending) => return Ok(None),
-            Ok(AmfQueryOutcome::Eof) => {
-                self.poison_and_clear();
-                return Err(Error::Encoder(
-                    "AMF returned unexpected AMF_EOF while in_flight > 0".into(),
-                ));
-            }
-            Err(AmfErr::Busy(msg)) => {
-                return Err(Error::EncoderDroppedFrame { msg });
-            }
-            Err(err) => {
-                self.poison_and_clear();
-                return Err(err.into_rc_error());
-            }
-        };
-
-        let item = self.in_flight.pop_front().expect("front checked non-empty");
-        drop(item._guard);
-
-        let elapsed_us =
-            u32::try_from(item.submit_instant.elapsed().as_micros()).unwrap_or(u32::MAX);
-        let done_ts = Timestamp(item.frame_ts.0.wrapping_add(elapsed_us));
-
-        if self.in_flight.is_empty() && self.pending_reconfig.is_some() {
-            self.apply_pending_reconfig()?;
-        }
-
-        let out = if data.is_empty() {
-            self.idr_pending = true;
-            Err(Error::EncoderDroppedFrame {
-                msg: "amf produced empty bitstream".into(),
-            })
-        } else {
-            let is_idr = is_key || item.force_idr;
-            Ok(EncodedFrame {
-                data,
-                kind: if is_idr { FrameKind::Idr } else { FrameKind::P },
-                is_keyframe: is_idr,
-                encode_done_ts: done_ts,
-            })
-        };
-        Ok(Some((item.token, out)))
+        res
     }
 
     fn in_flight_count(&self) -> usize {
@@ -876,6 +935,31 @@ mod tests {
         assert_eq!(remaining_budget_us(deadline, now), 1_500);
         let past = Timestamp(deadline.0.wrapping_add(10));
         assert!(remaining_budget_us(deadline, past) < 0);
+    }
+
+    #[test]
+    fn max_in_flight_declares_2_and_throttles_burst_error_logs() {
+        let guards = Arc::new(AtomicUsize::new(0));
+        let ops = MockAmfOps::new(Arc::clone(&guards));
+        let mut eng = AmfEngine::new(ops, EncoderConfig::default());
+        assert_eq!(eng.max_in_flight(), Some(MAX_IN_FLIGHT));
+        eng.submit_encode(1, &fake_frame(0x100, 100), true, Timestamp(50_000))
+            .unwrap();
+        eng.submit_encode(2, &fake_frame(0x200, 200), false, Timestamp(50_000))
+            .unwrap();
+        for tok in 3..=6 {
+            assert!(matches!(
+                eng.submit_encode(
+                    tok,
+                    &fake_frame(0x300 + tok as usize, 300),
+                    false,
+                    Timestamp(50_000)
+                ),
+                Err(Error::EncoderDroppedFrame { .. })
+            ));
+        }
+        assert!(eng.last_err_log_at.is_some());
+        assert_eq!(eng.suppressed_err_logs, 3);
     }
 }
 
