@@ -178,6 +178,16 @@ enum RunState {
     Active,
 }
 
+/// 将 `keep_awake_mode` 枚举值转换为持续时长，`never` 或未知值返回 `None`。
+fn keep_awake_duration(mode: &str) -> Option<Duration> {
+    match mode {
+        "10m" => Some(Duration::from_secs(10 * 60)),
+        "30m" => Some(Duration::from_secs(30 * 60)),
+        "1h" => Some(Duration::from_secs(60 * 60)),
+        _ => None,
+    }
+}
+
 /// 后台被控引擎（支持用户态常驻代理与登录前受限代理）。
 pub struct Engine {
     mode: EngineMode,
@@ -201,9 +211,13 @@ pub struct Engine {
     state: RunState,
     not_logged_in_announced: bool,
     activation_gen: Arc<AtomicU64>,
+    signal_gen: u64,
+    signal_revision: u64,
+    signal_status_seen: bool,
     signal_online: bool,
     signal_state: String,
     signal_error: Option<String>,
+    signal_ui_error: Option<rc_client_core::ui_error::UiError>,
     device_id: Option<String>,
     temp_code: Option<String>,
     connected_peer: Option<String>,
@@ -215,6 +229,9 @@ pub struct Engine {
     auth_relogin_reason: Option<String>,
     host_restart_at: Option<Instant>,
     host_retry_step: usize,
+    host_start_cancel: Arc<AtomicBool>,
+    keep_awake_guard: Option<rc_win32core::PowerRequest>,
+    keep_awake_until: Option<Instant>,
     event_ring: SignalEventRing,
     p2p_port_leases: P2pPortLeases,
     net_changed: Arc<AtomicBool>,
@@ -337,9 +354,13 @@ impl Engine {
             },
             not_logged_in_announced: false,
             activation_gen: Arc::new(AtomicU64::new(1)),
+            signal_gen: 0,
+            signal_revision: 0,
+            signal_status_seen: false,
             signal_online: false,
             signal_state: "disabled".to_string(),
             signal_error: None,
+            signal_ui_error: None,
             device_id: None,
             temp_code: None,
             connected_peer: None,
@@ -351,6 +372,9 @@ impl Engine {
             auth_relogin_reason: None,
             host_restart_at: None,
             host_retry_step: 0,
+            host_start_cancel: Arc::new(AtomicBool::new(false)),
+            keep_awake_guard: None,
+            keep_awake_until: None,
             event_ring: SignalEventRing::default(),
             p2p_port_leases: P2pPortLeases::default(),
             net_changed: Arc::new(AtomicBool::new(false)),
@@ -391,6 +415,16 @@ impl Engine {
     /// 克隆当前信令客户端句柄（供管道工作线程在**释放引擎锁后**无锁执行联网转发）。
     pub fn signal_client(&self) -> Option<Arc<SignalClientHandle>> {
         self.runtime.signal_client()
+    }
+
+    /// 获取可取消被控端启动的原子中断标志（停机/会话结束前可在不持引擎锁的情况下置位）。
+    pub fn host_start_cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.host_start_cancel)
+    }
+
+    /// 绑定外部停机原子标志用于中断被控端初始端口绑定重试（如登录前模式 `stop_flag`）。
+    pub fn set_host_start_cancel_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.host_start_cancel = flag;
     }
 
     /// 按 9 位设备码查询局域网直连候选地址（不绑第二个 UDP 端口）。
@@ -543,24 +577,32 @@ impl Engine {
         }
 
         let effective_signal_assist = self.effective_allow_remote_assist();
-        if let Err(err) = self.runtime.sync_with_options(
+        let effective_wol = !self.is_prelogin() && self.prefs.allow_wol;
+        if let Err(err) = self.runtime.sync_with_full_options(
             effective_signal_assist,
             self.host_enabled,
             self.prefs.upnp_enabled,
+            effective_wol,
         ) {
             return self.go_idle_transient(format!("信令启动失败：{err}"));
         }
 
-        if !self.is_prelogin() {
-            let _ = self.runtime.set_wol_enabled(self.prefs.allow_wol);
-        }
         self.host.set_signal_client(self.runtime.signal_client());
         self.runtime
             .set_lan_local_device_id(self.manager.server_config().cached_device_id);
         self.state = RunState::Active;
         self.not_logged_in_announced = false;
+        self.signal_gen = self.runtime.generation();
+        self.signal_revision = 0;
+        self.signal_status_seen = false;
         self.signal_state = "connecting".to_string();
         self.signal_error = None;
+        self.signal_ui_error = None;
+
+        if !self.is_prelogin() {
+            let mode = self.prefs.keep_awake_mode.clone();
+            self.apply_keep_awake_mode(&mode);
+        }
 
         // 登录前受限模式绝不触发 `rc-cli probe-caps` 或进程内写盘探测
         if !self.is_prelogin() && !self.hw_caps_probe_triggered {
@@ -789,16 +831,83 @@ impl Engine {
             }
         }
 
+        if !self.is_prelogin() {
+            self.tick_keep_awake();
+        }
+
         let rt = self.runtime.poll();
+        if let Some(reason) = rt.kicked_reason {
+            self.handle_kick(reason, events);
+            if !self.is_active() {
+                return;
+            }
+        }
+        if let Some(status) = rt.status {
+            let cur_gen = self.runtime.generation();
+            if cur_gen != self.signal_gen {
+                self.signal_gen = cur_gen;
+                self.signal_revision = 0;
+                self.signal_status_seen = false;
+                self.signal_ui_error = None;
+            }
+            if !self.signal_status_seen || status.revision >= self.signal_revision {
+                self.signal_status_seen = true;
+                self.signal_revision = status.revision;
+                let online = status.state == ServerConnectionState::Connected
+                    && status.error_message.is_none()
+                    && status.ui_error.is_none();
+                self.signal_state = match status.state {
+                    ServerConnectionState::Disabled => "disabled",
+                    ServerConnectionState::Connecting => "connecting",
+                    ServerConnectionState::Connected => "connected",
+                    ServerConnectionState::Error => "error",
+                }
+                .to_string();
+                self.signal_error = status.error_message.clone();
+                self.signal_ui_error = status.ui_error.clone();
+                if online && !self.signal_online {
+                    // 必须在消费同批首帧事件前重置旧代际，避免误清本批 device/wol 增量。
+                    self.event_ring.reset_for_new_signal_epoch();
+                    if !self.is_prelogin() {
+                        self.runtime.refresh_wol_address_async();
+                    }
+                }
+                self.signal_online = online;
+                if status.device_id.is_some() {
+                    self.device_id = status.device_id;
+                    self.runtime.set_lan_local_device_id(self.device_id.clone());
+                }
+                if status.state == ServerConnectionState::Error {
+                    self.last_error = status.error_message;
+                }
+            }
+        }
+
         for incoming in rt.host_incoming {
             bridge_relay_incoming(self.host.handle.as_ref(), incoming, &self.manager);
         }
+        let local_norm = self
+            .device_id
+            .as_deref()
+            .and_then(rc_client_core::server_config::parse_device_id_input);
         for dev_ev in rt.device_events {
-            self.event_ring
-                .push_device_event(dev_ev.device_id, dev_ev.online);
+            let ev_norm = rc_client_core::server_config::parse_device_id_input(&dev_ev.device_id);
+            if local_norm.is_some() && local_norm == ev_norm {
+                self.host
+                    .set_allow_owner_control(dev_ev.allow_remote_control);
+            }
+            self.event_ring.push_device_event(
+                dev_ev.device_id,
+                dev_ev.online,
+                Some(dev_ev.allow_remote_control),
+            );
         }
         for (dev_id, ctrls) in rt.control_states {
             self.event_ring.push_control_state(dev_id, ctrls);
+        }
+        for wol_ev in rt.wol_events {
+            self.event_ring
+                .push_wol_event(wol_ev.device_id, wol_ev.wol_capable);
         }
         let lan_codes: Vec<String> = self
             .runtime
@@ -807,39 +916,6 @@ impl Engine {
             .filter_map(|p| p.device_id)
             .collect();
         self.event_ring.set_lan_codes(lan_codes);
-
-        if let Some(reason) = rt.kicked_reason {
-            self.handle_kick(reason, events);
-            if !self.is_active() {
-                return;
-            }
-        }
-        if let Some(status) = rt.status {
-            let online = status.state == ServerConnectionState::Connected;
-            self.signal_state = match status.state {
-                ServerConnectionState::Disabled => "disabled",
-                ServerConnectionState::Connecting => "connecting",
-                ServerConnectionState::Connected => "connected",
-                ServerConnectionState::Error => "error",
-            }
-            .to_string();
-            self.signal_error = status.error_message.clone();
-            if online && !self.signal_online {
-                // 新信令连接代际：清空旧离线增量并按需刷新 WoL 地址
-                self.event_ring.reset_for_new_signal_epoch();
-                if !self.is_prelogin() {
-                    let _ = self.runtime.refresh_wol_address();
-                }
-            }
-            self.signal_online = online;
-            if status.device_id.is_some() {
-                self.device_id = status.device_id;
-                self.runtime.set_lan_local_device_id(self.device_id.clone());
-            }
-            if status.state == ServerConnectionState::Error {
-                self.last_error = status.error_message;
-            }
-        }
 
         let mut host_stopped = false;
         for update in self.host.poll() {
@@ -963,6 +1039,7 @@ impl Engine {
         let mut events = vec![EngineEvent::StateChanged];
         if self.is_active() {
             let _ = self.runtime.set_allow_remote_control(on);
+            self.host.set_allow_owner_control(on);
             if on {
                 let _ = self.start_host();
             } else {
@@ -1035,6 +1112,7 @@ impl Engine {
             next.allow_assist_file_transfer != self.prefs.allow_assist_file_transfer;
         let transfer_dir_changed = next.file_transfer_dir != self.prefs.file_transfer_dir;
         let password_changed = next.custom_host_password != self.prefs.custom_host_password;
+        let keep_awake_changed = next.keep_awake_mode != self.prefs.keep_awake_mode;
         self.prefs = next;
 
         rc_client_core::debug_log::set_debug_log_enabled(self.prefs.debug_log_enabled);
@@ -1061,6 +1139,10 @@ impl Engine {
                 self.sync_lan_advertising();
             } else if password_changed {
                 self.sync_lan_advertising();
+            }
+            if !self.is_prelogin() && keep_awake_changed {
+                let mode = self.prefs.keep_awake_mode.clone();
+                self.apply_keep_awake_mode(&mode);
             }
             if !self.is_prelogin() && wol_changed {
                 let _ = self.runtime.set_wol_enabled(self.prefs.allow_wol);
@@ -1151,9 +1233,13 @@ impl Engine {
         if let Some(signal) = self.runtime.signal_client() {
             signal.request_stop();
         }
+        self.clear_keep_awake();
         self.p2p_port_leases.clear();
         self.signal_online = false;
         self.signal_state = "disabled".to_string();
+        self.signal_revision = 0;
+        self.signal_status_seen = false;
+        self.signal_ui_error = None;
     }
 
     /// 签发一条跨进程 P2P UDP 端口租约。
@@ -1208,7 +1294,10 @@ impl Engine {
             logged_in: !in_not_logged_in && self.manager.current_session().is_some(),
             signal_online: self.signal_online,
             signal_state: self.signal_state.clone(),
+            signal_revision: self.signal_revision,
             signal_error: self.signal_error.clone(),
+            signal_ui_error: self.signal_ui_error.clone(),
+            upnp_status: self.runtime.upnp_status(),
             device_id: self.device_id.clone(),
             host_enabled: self.host_enabled,
             allow_remote_assist: self.host.allow_remote_assist(),
@@ -1248,7 +1337,7 @@ impl Engine {
             EngineMode::PreLogin { downloads_dir } => Some(downloads_dir.clone()),
             EngineMode::User => sanitize_transfer_dir(self.prefs.file_transfer_dir.as_deref()),
         };
-        match HostRuntime::start(
+        match HostRuntime::start_cancelable(
             &self.manager,
             HostOptions {
                 password: self.prefs.custom_host_password.clone(),
@@ -1258,6 +1347,7 @@ impl Engine {
                 signal_client: self.runtime.signal_client(),
                 prelogin_mode,
             },
+            Some(Arc::clone(&self.host_start_cancel)),
         ) {
             Ok(started) => {
                 self.temp_code = (!prelogin_mode && !started.password.is_empty())
@@ -1294,7 +1384,59 @@ impl Engine {
         }
     }
 
+    fn apply_keep_awake_mode(&mut self, mode: &str) {
+        let Some(duration) = keep_awake_duration(mode) else {
+            self.clear_keep_awake();
+            return;
+        };
+        match rc_win32core::PowerRequest::begin("RabbitControl 后台定时保持系统唤醒", false)
+        {
+            Ok(guard) => {
+                self.keep_awake_guard = Some(guard);
+                self.keep_awake_until = Some(Instant::now() + duration);
+                diag_log!("后台代理已启用定时保持唤醒：{mode}");
+            }
+            Err(err) => {
+                self.clear_keep_awake();
+                diag_log!("后台代理申请系统保持唤醒失败：{err}");
+            }
+        }
+    }
+
+    fn clear_keep_awake(&mut self) {
+        self.keep_awake_guard = None;
+        self.keep_awake_until = None;
+    }
+
+    fn tick_keep_awake(&mut self) {
+        let expired = self
+            .keep_awake_until
+            .is_some_and(|due| Instant::now() >= due);
+        if !expired {
+            return;
+        }
+        let expired_mode = self.prefs.keep_awake_mode.clone();
+        self.clear_keep_awake();
+        let _ = self.prefs.apply_keep_awake_mode("never");
+        if expired_mode != "never" {
+            // 跨进程文件锁串行化 prefs.json RMW，且仅当磁盘仍停留在刚到期的模式时才回写 `"never"`，
+            // 防止竞态覆写用户刚切好的新时长（如从 10m 切到 1h）。
+            let _lock = rc_client_core::config_paths::acquire_file_lock(
+                &self.prefs_path,
+                Duration::from_millis(500),
+            );
+            let mut disk = app_prefs::load_from_path(&self.prefs_path);
+            if disk.keep_awake_mode == expired_mode {
+                let _ = disk.apply_keep_awake_mode("never");
+                let _ = app_prefs::save_to_path(&self.prefs_path, &disk);
+            }
+        }
+        diag_log!("后台代理定时保持唤醒已到期，已恢复默认电源策略");
+    }
+
     fn stop_services(&mut self) {
+        self.clear_keep_awake();
+        self.host.clear_allow_owner_control_override();
         self.host.stop();
         self.sync_lan_advertising();
         self.runtime.stop();
@@ -1305,7 +1447,10 @@ impl Engine {
         self.event_ring.reset_for_new_signal_epoch();
         self.signal_online = false;
         self.signal_state = "disabled".to_string();
+        self.signal_revision = 0;
+        self.signal_status_seen = false;
         self.signal_error = None;
+        self.signal_ui_error = None;
         self.device_id = None;
         self.temp_code = None;
         self.connected_peer = None;

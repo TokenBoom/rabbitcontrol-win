@@ -73,6 +73,17 @@ pub(crate) fn is_alt_f4_local_by_policy() -> bool {
     !send_sys || (mask & EXC_ALT_F4) != 0
 }
 
+/// 判断按下事件是否为常见粘贴快捷键（`Ctrl+V` / `Cmd+V` / `Shift+Insert`），用于按下前即时唤醒剪贴板同步。
+pub(crate) const fn is_paste_key_chord(scancode: u16, modifiers: u8) -> bool {
+    let has_ctrl = (modifiers & (MOD_BIT_LCTRL | MOD_BIT_RCTRL)) != 0;
+    let has_gui = (modifiers & (MOD_BIT_LGUI | MOD_BIT_RGUI)) != 0;
+    let has_shift = (modifiers & (MOD_BIT_LSHIFT | MOD_BIT_RSHIFT)) != 0;
+    let has_alt = (modifiers & (MOD_BIT_LALT | MOD_BIT_RALT)) != 0;
+    // PS/2 Set 1: V = 0x002F, Extended Insert = 0xE052
+    (scancode == 0x002F && (has_ctrl || has_gui) && !has_alt)
+        || (scancode == 0xE052 && has_shift && !has_ctrl && !has_alt && !has_gui)
+}
+
 /// 将 `prefs.shortcut_exceptions` 列表编码为 8-bit 目录掩码（兼容 `id` 与 `normalized_match` 两种写法）。
 pub(crate) fn shortcut_exceptions_to_mask(exceptions: &[String]) -> u16 {
     let mut mask = 0u16;

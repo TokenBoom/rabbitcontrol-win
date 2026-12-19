@@ -162,7 +162,7 @@ impl App {
                     if name == "AppPickerModalOverlay" {
                         self.window_mode.set_picker_open(false);
                     } else if name == "PromptOverlay" {
-                        self.prompt_pending = 0;
+                        self.file_browser.prompt_mode = super::tools_files::FilePromptMode::None;
                     } else if name == "PrivacyModalOverlay" {
                         self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
                     }
@@ -274,6 +274,13 @@ impl App {
             self.held_keys.record_up(scancode);
         }
         let modifiers = self.held_keys.modifier_bits_8();
+        if event.pressed
+            && !event.was_key_down
+            && crate::app::held_input::is_paste_key_chord(scancode, modifiers)
+        {
+            // 粘贴按键落地前立即唤醒剪贴板同步（复用统一安全锁定/剪贴板开关/协商态门控，win#46）。
+            self.sync_clipboard_now_to_session();
+        }
         if let Some(active) = self.session.as_ref() {
             active.handle.send_input(InputEvent::Key {
                 scancode,
@@ -282,6 +289,23 @@ impl App {
             });
         }
         Ok(())
+    }
+
+    /// 立即唤醒剪贴板同步线程把本机最新剪贴板推送至被控端（无锁快路径，零 UI 阻塞，win#46）。
+    pub(crate) fn sync_clipboard_now_to_session(&self) {
+        let Some(active) = self.session.as_ref() else {
+            return;
+        };
+        if active.watch_only
+            || active.tools_only
+            || !self.session_clipboard_enabled
+            || self.client_lock.locked
+            || self.os_screen_locked
+            || !matches!(self.session_view, SessionView::Negotiated { .. })
+        {
+            return;
+        }
+        active.handle.sync_clipboard_now();
     }
 
     /// 把本机键盘锁定键状态对齐给被控端（core v0.2.76 的 `SetLockState`
@@ -334,18 +358,26 @@ impl App {
     }
 
     /// 系统网络接口 / 路由变化（对齐 macOS v0.2.26）：信令快重连、活跃会话复探、
-    /// 等待中的自动重连提前到下一拍。断网不触发；恢复联网立即触发；抖动按 3 秒
-    /// 冷却窗合并（`rc_appcore::net_debounce`）。走到下面的一定是「现在有路由」。
+    /// 等待中的自动重连提前到下一拍。断网边沿发 `ProbeNow` 加速死链感知但不触发无效 P2P 复探；
+    /// 恢复联网立即触发；抖动按 3 秒冷却窗合并（`rc_appcore::net_debounce`）。
     pub(crate) fn on_network_changed(&mut self) -> Result<()> {
         let fingerprint = rc_appcore::net_debounce::capture_network_fingerprint();
         let has_connectivity = fingerprint.has_connectivity();
+        let was_offline = self.net_debounce.is_offline();
         let triggered = self
             .net_debounce
             .should_trigger_fingerprint(fingerprint, std::time::Instant::now());
         if !has_connectivity {
-            // 断网时立即清空局域网缓存，避免下次恢复前误连旧网段地址（代理模式由后台代理独立监听）
-            if !self.proxy_mode {
-                self.runtime.clear_and_refresh_lan();
+            if !was_offline {
+                // 断网边沿立即清空局域网缓存并发送 ProbeNow 加速死链感知（避免持续断网重复抖动风暴）
+                if !self.proxy_mode {
+                    self.runtime.clear_and_refresh_lan();
+                }
+                if let Some(active) = self.session.as_ref() {
+                    active
+                        .handle
+                        .send(rc_client_core::session_bridge::SessionCommand::ProbeNow);
+                }
             }
             return Ok(());
         }
@@ -360,8 +392,11 @@ impl App {
             }
         }
         if let Some(active) = self.session.as_ref() {
-            // 复位路径监控的退避并预约快速直连复探（core 的 RuntimePathMonitor）
+            // 复位路径监控的退避并预约快速直连复探（core 的 RuntimePathMonitor），同时立即发快检探针
             active.handle.notify_network_changed();
+            active
+                .handle
+                .send(rc_client_core::session_bridge::SessionCommand::ProbeNow);
         }
         // 自动重连在等待的话，把下一次尝试提前到下一拍
         if self.pending_reconnect_tick.is_some() {
@@ -699,6 +734,7 @@ impl App {
             ImmersiveEvent::FocusGained => {
                 self.self_heal_os_screen_lock();
                 self.sync_lock_state_to_session();
+                self.sync_clipboard_now_to_session();
             }
             ImmersiveEvent::FocusLost => {
                 // 因果取消排在前面的 ToggleRelativeMouse(true)，并保序释放按压态。
@@ -1020,15 +1056,19 @@ impl App {
             self.runtime.stop();
         }
         self.cancel_in_flight_connect();
+        self.cancel_host_start_if_any();
         self.cancel_vdd_download_if_any();
         self.session_switch_reconnect = None;
         self.pending_reconnect_tick = None;
         self.release_pressed_input();
+        if let Some(active) = self.session.as_ref() {
+            let _ = self.window_mode.cancel_active_drops(&active.handle);
+        }
         self.window_mode.reset();
         // 先分离并关闭独立远程终端窗口（发 Detach 保留远端后台 PTY，且必须在 WindowsXamlManager 析构前完成）
         self.close_terminal_window(true);
         if let Some(active) = self.session.take() {
-            sess::disconnect(&active.handle);
+            sess::disconnect_and_detach(active.handle);
         }
         self.stage_sync.clear_session();
         self.sync_pointer_context();
@@ -1364,11 +1404,21 @@ impl App {
                 .unwrap_or(false)
         });
         self.peer_watch_only = watch_only;
-        let (bitrate_preset, still_refinement_enabled, codec_selection_pref, connection_mode) = {
+        let (
+            bitrate_preset,
+            fps,
+            initial_mouse_mode,
+            still_refinement_enabled,
+            codec_selection_pref,
+            connection_mode,
+        ) = {
             let prefs = self.prefs.lock().unwrap();
             let still_refine = Self::resolve_initial_still_refinement(&prefs);
+            let (fps, initial_mouse_mode) = sess::resolve_connect_stream_prefs(&prefs, watch_only);
             (
                 prefs.bitrate_preset.clone(),
+                fps,
+                initial_mouse_mode,
                 still_refine,
                 prefs.codec_selection_pref,
                 prefs.connection_mode,
@@ -1389,7 +1439,8 @@ impl App {
             password,
             watch_only,
             bitrate_bps: sess::bitrate_preset_to_bps(&bitrate_preset),
-            fps: 60,
+            fps,
+            initial_mouse_mode,
             lan_direct,
             lan_direct_addrs,
             signal_client: if self.proxy_mode {
@@ -1397,6 +1448,12 @@ impl App {
             } else {
                 self.runtime.signal_client()
             },
+            signaling_proxy: self.proxy_mode.then(|| {
+                std::sync::Arc::new(
+                    rc_appcore::signaling_proxy::WinAgentIpcSignalingProxy::default_agent(),
+                )
+                    as std::sync::Arc<dyn rc_client_core::session_bridge::SessionSignalingProxy>
+            }),
             // core v0.2.8：告诉被控端是谁在控制（设备码 + 计算机名）
             self_device_id: self.effective_signal_device_id(),
             self_device_name: sess::local_device_name(),
@@ -1420,7 +1477,7 @@ impl App {
             self.leave_immersive_fullscreen();
         }
         if let Some(prev) = self.session.take() {
-            sess::disconnect(&prev.handle);
+            sess::disconnect_and_detach(prev.handle);
         }
         // 新建底层连接前无条件释放旧会话持有的 panel surface（含 session_host 复用场景），防止新会话热升级桌面误复用旧交换链黑屏
         if let Some(ui_handle) = self.ui_panel_surface.take() {
@@ -1435,11 +1492,22 @@ impl App {
         }
         self.session_panel_raw = None;
         self.stage_sync.begin_new_session();
+        self.remote_update.reset_session();
+        let _ = self.sync_remote_update_ui();
         self.sync_pointer_context();
-        // 换目标重连：上一个会话的冲突队列与占位记录一并作废（#38）
-        self.reset_transfer_conflict_state();
-        self.window_mode.reset();
+        // 换目标重连：上一个会话的工具面板（远端目录/待确认浮层/端口映射/冲突队列）一并作废；
+        // 同目标自动重连保留窗口模式 `desired_open_apps` 以便重连后自动恢复
+        self.reset_tool_panels_for_session_change();
+        self.window_mode.on_begin_connect(&target_id);
         self.pending_reconnect_tick = None;
+        // 仅在本次拨号属于同目标在途常规自动重连时保留尝试计数，人工发起新连接一律重置 8 阶预算
+        if !self.auto_reconnect_in_flight
+            || self.reconnect_target.as_deref() != Some(target_id.as_str())
+        {
+            self.auto_reconnect_in_flight = false;
+            self.reconnect_attempts = 0;
+            self.reconnect_target = None;
+        }
         // 仅在本次拨号属于同一目标与同模式的 SessionSwitching 在途重试时保留上下文，否则由新一轮人工连接清空
         if self.session_switch_reconnect.as_ref().is_some_and(|sw| {
             sw.target_id != target_id
@@ -1464,11 +1532,15 @@ impl App {
         self.session_adaptive_notice_key.clear();
         self.session_codec_feedback_key.clear();
         self.quality.codec_choice = None;
+        self.quality.advisory = Default::default();
+        self.quality.peer_supports_still_refinement = None;
+        self.quality.peer_true_rgb_capture = None;
+        self.quality.mouse_mode = None;
         self.session_started_tick = 0;
         self.session_clipboard_enabled = true;
         {
             let p = self.prefs.lock().unwrap();
-            // 会话生效防窥态以被控端确认为准：连接前绝不预填持久化偏好，避免出现未生效的伪态（对齐 macOS）。
+            // 会话生效防窥与静音态以被控端确认为准：连接前绝不预填持久化偏好，避免出现未生效的伪态（对齐 macOS）。
             self.session_privacy_mode = "off".to_string();
             self.session_privacy_preset =
                 sess::normalize_privacy_preset(&p.privacy_preset).to_string();
@@ -1476,7 +1548,7 @@ impl App {
             self.initial_session_prefs_applied = false;
             self.unlock_privacy_default_init = false;
             self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
-            self.session_host_muted = p.host_mute_on_connect;
+            self.session_host_muted = false;
             self.session_host_restore_audio = p.host_restore_audio_on_exit;
         }
         (self.connect_attempt_id, cancel)
@@ -1626,11 +1698,18 @@ impl App {
     pub(crate) fn cancel_pending_connect(&mut self) -> Result<()> {
         self.cancel_in_flight_connect();
         self.session_switch_reconnect = None;
+        self.auto_reconnect_in_flight = false;
+        self.reconnect_attempts = 0;
+        self.reconnect_target = None;
         self.pending_reconnect_tick = None;
         self.manual_disconnect = true;
         self.release_pressed_input();
+        if let Some(active) = self.session.as_ref() {
+            let _ = self.window_mode.cancel_active_drops(&active.handle);
+        }
+        self.window_mode.reset();
         if let Some(active) = self.session.take() {
-            sess::disconnect(&active.handle);
+            sess::disconnect_and_detach(active.handle);
         }
         self.stage_sync.clear_session();
         self.sync_pointer_context();
@@ -1638,8 +1717,10 @@ impl App {
         self.host_screen_hint.reset();
         self.host_unlock_caps = None;
         self.desktop_unlock_in_flight = false;
+        self.remote_update.reset_session();
+        let _ = self.sync_remote_update_ui();
         self.on_auto_unlock_session_ended();
-        self.reset_transfer_conflict_state();
+        self.reset_tool_panels_for_session_change();
         self.session_ended_busy_controlled = false;
         self.pending_launch_target = None;
         self.session_view = SessionView::Ended("已取消连接".to_string());
@@ -1726,6 +1807,9 @@ impl App {
     pub(crate) fn stage_close_action(&mut self, apply_lock_on_exit: bool) -> Result<()> {
         self.pending_launch_target = None;
         self.release_pressed_input();
+        if let Some(active) = self.session.as_ref() {
+            let _ = self.window_mode.cancel_active_drops(&active.handle);
+        }
         self.window_mode.reset();
         self.manual_disconnect = true;
         self.session_switch_reconnect = None;
@@ -1739,9 +1823,11 @@ impl App {
             if lock_on_exit && !active.watch_only {
                 active.handle.request_lock_on_disconnect();
             }
-            sess::disconnect(&active.handle);
+            sess::disconnect_and_detach(active.handle);
         }
         self.stage_sync.clear_session();
+        self.remote_update.reset_session();
+        let _ = self.sync_remote_update_ui();
         self.sync_pointer_context();
         self.reset_tools_state();
         self.close_session_windows();
@@ -1771,6 +1857,13 @@ impl App {
         self.session_toast_until = None;
         self.session_privacy_mode = "off".to_string();
         self.session_privacy_supported = true;
+        self.session_host_muted = false;
+        self.quality.advisory = Default::default();
+        self.quality.peer_supports_still_refinement = None;
+        self.quality.peer_true_rgb_capture = None;
+        self.auto_reconnect_in_flight = false;
+        self.reconnect_attempts = 0;
+        self.reconnect_target = None;
         self.initial_session_prefs_applied = false;
         self.unlock_privacy_default_init = false;
         self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
@@ -1845,6 +1938,22 @@ impl App {
         self.apply_session_view();
         self.sync_stage_cursor()?;
         self.sync_quality_menu()?;
+        let _ = self.sync_remote_update_ui();
+        if next {
+            self.file_browser.clear_transient_interactions();
+            if self.session_host.is_some() {
+                let _ = self.set_visible("PromptOverlay", false);
+                let _ = self.set_visible("FileDeleteConfirmBar", false);
+            }
+        }
+        let _ = self.sync_tool_actions();
+        if !next {
+            self.apply_saved_session_prefs_if_ready()?;
+            self.try_restore_saved_portmaps();
+            if self.tool_panel_visible && self.tool_tab == 1 {
+                self.maybe_fetch_initial_remote_dir();
+            }
+        }
         self.sync_terminal_allowed();
         let _ = self.sync_terminal_window_ui();
         self.show_session_toast(if next {
@@ -2083,6 +2192,10 @@ impl App {
         let mut auto_bps = 0;
         // 固定档位下发的码率
         let mut fixed_bps = 0;
+        // 用户在流菜单中实际下发的分辨率 / 帧率 / 鼠标模式（用于会话外持久化到 AppPrefs）
+        let mut persisted_res: Option<(u32, u32)> = None;
+        let mut persisted_fps: Option<u32> = None;
+        let mut persisted_mouse: Option<&'static str> = None;
         if let Some(active) = self.session.as_mut().filter(|_| !demo) {
             let handle = &active.handle;
             match setting {
@@ -2119,9 +2232,22 @@ impl App {
                         self.quality.display_width = 0;
                         self.quality.display_height = 0;
                         self.quality.display_hidpi = false;
+                        if setting == StreamSetting::Resolution
+                            && width >= rc_client_core::app_prefs::MIN_RESOLUTION_WIDTH
+                            && height >= rc_client_core::app_prefs::MIN_RESOLUTION_HEIGHT
+                        {
+                            persisted_res = Some((width, height));
+                        }
                     }
                     if fps > 0 {
                         self.quality.fps = fps;
+                        if setting == StreamSetting::Fps
+                            && (rc_client_core::app_prefs::MIN_FPS
+                                ..=rc_client_core::app_prefs::MAX_FPS)
+                                .contains(&fps)
+                        {
+                            persisted_fps = Some(fps);
+                        }
                     }
                     toast_msg = Some(if setting == StreamSetting::Resolution {
                         format!("已请求切换分辨率：{width}×{height}")
@@ -2187,8 +2313,11 @@ impl App {
                         }
                     }
                 }
-                // 鼠标模式：与当前生效一致时跳过，下发后乐观更新本地状态并同步舞台光标
+                // 鼠标模式：仅非观看态允许切换；与当前生效一致时跳过，下发后乐观更新本地状态并同步舞台光标
                 StreamSetting::Mouse => {
+                    if active.watch_only {
+                        return Ok(());
+                    }
                     if let Some((mode, label)) = sess::MOUSE_MODES.get(index) {
                         if self.quality.mouse_mode.as_deref() != Some(*mode) {
                             handle.send_display_ctrl(
@@ -2197,6 +2326,7 @@ impl App {
                                 },
                             );
                             self.quality.mouse_mode = Some((*mode).to_string());
+                            persisted_mouse = Some(*mode);
                             cursor_dirty = true;
                             toast_msg = Some(format!("已切换鼠标模式：{label}"));
                         }
@@ -2213,6 +2343,35 @@ impl App {
                         }
                     }
                 }
+            }
+        }
+        if !demo {
+            if let Some((w, h)) = persisted_res {
+                let _ = self.save_prefs_patch_checked(|prefs| {
+                    prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
+                        resolution_width: Some(w),
+                        resolution_height: Some(h),
+                        ..Default::default()
+                    })
+                });
+            }
+            if let Some(fps) = persisted_fps {
+                let _ = self.save_prefs_patch_checked(|prefs| {
+                    prefs.apply_stream_patch(rc_client_core::app_prefs::StreamPrefsPatch {
+                        fps: Some(fps),
+                        ..Default::default()
+                    })
+                });
+            }
+            if let Some(mode) = persisted_mouse {
+                let _ = self.save_prefs_patch_checked(|prefs| {
+                    prefs.apply_peripherals_patch(
+                        rc_client_core::app_prefs::PeripheralsPrefsPatch {
+                            mouse_mode: Some(mode.to_string()),
+                            ..Default::default()
+                        },
+                    )
+                });
             }
         }
         if setting == StreamSetting::Bitrate && !demo {

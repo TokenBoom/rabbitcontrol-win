@@ -15,19 +15,27 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::windows::io::FromRawHandle;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_SUCCESS, GENERIC_READ, HANDLE, HWND, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_SUCCESS, GENERIC_READ, HANDLE, HLOCAL, HWND,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT,
 };
 use windows::Win32::Security::WinTrust::{
     WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
     WINTRUST_DATA_PROVIDER_FLAGS, WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL,
     WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
     WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+};
+use windows::Win32::Security::{
+    GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION,
@@ -61,13 +69,195 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// 校验 PE 文件的有效 Windows Authenticode 数字签名（纯本地证书链 + 时间戳校验，零网络阻塞）。
+/// Windows PE Authenticode 验签细粒度结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthenticodeStatus {
+    /// 具备受本机信任根锚定的有效 Authenticode 数字签名。
+    Valid,
+    /// 文件未携带任何 Authenticode 签名（`TRUST_E_NOSIGNATURE`）。
+    Unsigned,
+    /// 文件存在损坏、篡改、不可信或已吊销签名，或其他 WinVerifyTrust 错误。
+    Invalid {
+        /// WinVerifyTrust 返回的 HRESULT 错误码。
+        status_code: u32,
+        /// 人类可读错误描述。
+        message: String,
+    },
+}
+
+/// `TRUST_E_NOSIGNATURE` (`0x800B0100`)：PE 文件未嵌入任何 Authenticode 签名。
+const TRUST_E_NOSIGNATURE_CODE: u32 = 0x800B_0100;
+
+/// 仅允许 `SYSTEM` 与 `BUILTIN\Administrators` 完全控制的保护性 SDDL。
+const PROTECTED_SYSTEM_ADMIN_SDDL: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// 将 `WinVerifyTrust` 返回值与其紧随的 `GetLastError()` 组合分类为 [`AuthenticodeStatus`]。
 ///
-/// 安全约束：
-/// - 使用 `WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL` 杜绝 Session 0 CRL 网络挂起；
-/// - 绝不开启 `WTD_LIFETIME_SIGNING_FLAG`，保证带权威时间戳的官方安装包长期通过校验；
-/// - 通过 RAII 守卫在任何退出路径均配对调用 `WTD_STATEACTION_CLOSE`。
-pub fn verify_authenticode_signature(path: &Path) -> Result<(), String> {
+/// 关键安全不变量（Microsoft WinVerifyTrust 规范）：
+/// `WinVerifyTrust` 返回 `TRUST_E_NOSIGNATURE` 时，既可能是真正无签名，也可能是文件无法打开
+/// （`ERROR_FILE_NOT_FOUND` / `ERROR_ACCESS_DENIED` / `CRYPT_E_FILE_ERROR`）或签名表损坏
+/// （`CRYPT_E_BAD_MSG` / `CRYPT_E_ASN1_*`）。**仅当 `GetLastError()` 同样精确等于 `TRUST_E_NOSIGNATURE`**
+/// 时才归类为 `Unsigned`，其余一律 fail-closed 归类为 `Invalid`。
+pub fn classify_wintrust_status(status: i32, last_err: u32) -> AuthenticodeStatus {
+    let code = status as u32;
+    if status == ERROR_SUCCESS.0 as i32 {
+        AuthenticodeStatus::Valid
+    } else if code == TRUST_E_NOSIGNATURE_CODE && last_err == TRUST_E_NOSIGNATURE_CODE {
+        AuthenticodeStatus::Unsigned
+    } else {
+        let effective_code = if code == TRUST_E_NOSIGNATURE_CODE && last_err != 0 {
+            last_err
+        } else {
+            code
+        };
+        AuthenticodeStatus::Invalid {
+            status_code: effective_code,
+            message: format!(
+                "文件 Authenticode 数字签名校验失败（WinVerifyTrust=0x{code:08X}, LastError=0x{last_err:08X}）"
+            ),
+        }
+    }
+}
+
+/// 校验路径为本机固定盘符绝对路径（拒绝 UNC `\\host\share`、`\\?\UNC\...`、设备命名空间 `\\.\...` 与 `..` 穿越）。
+pub fn validate_local_disk_path(path: &Path) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err("路径为空或包含非法控制字符".to_string());
+    }
+    let mut has_local_disk_prefix = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {
+                    has_local_disk_prefix = true;
+                }
+                _ => {
+                    return Err(format!(
+                        "拒绝非本机磁盘路径（不支持 UNC 或设备命名空间）：{}",
+                        path.display()
+                    ));
+                }
+            },
+            Component::ParentDir => {
+                return Err(format!("路径包含非法父目录穿越段：{}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    if !has_local_disk_prefix {
+        return Err(format!(
+            "路径必须为本机盘符绝对路径（如 C:\\...）：{}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// 为已存在的本机目录施加 `SYSTEM + Administrators` 保护性 DACL（消除非管理员写入/篡改）。
+fn apply_protected_system_admin_dacl(path: &Path) -> Result<(), String> {
+    let sddl_wide = encode_wide(PROTECTED_SYSTEM_ADMIN_SDDL);
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `sddl_wide` 为 NUL 结尾 UTF-16，成功后由下方 `SdGuard` 调用 `LocalFree` 释放。
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(|e| format!("解析保护性目录 SDDL 失败：{e}"))?;
+
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = LocalFree(HLOCAL(self.0 .0));
+                }
+                self.0 = PSECURITY_DESCRIPTOR::default();
+            }
+        }
+    }
+    let _sd_guard = SdGuard(sd);
+
+    let mut dacl_present = BOOL(0);
+    let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = BOOL(0);
+    unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl_ptr, &mut dacl_defaulted) }
+        .map_err(|e| format!("提取保护性目录 DACL 失败：{e}"))?;
+    if !dacl_present.as_bool() || dacl_ptr.is_null() {
+        return Err("保护性目录 SDDL 未包含有效 DACL".to_string());
+    }
+
+    let mut path_wide = encode_wide(&path.to_string_lossy());
+    // SAFETY: `path_wide` 为 NUL 结尾可写 UTF-16 缓冲，`dacl_ptr` 指向 `_sd_guard` 存活期内的有效 ACL。
+    let err = unsafe {
+        SetNamedSecurityInfoW(
+            PWSTR(path_wide.as_mut_ptr()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(dacl_ptr),
+            None,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(format!(
+            "为受保护目录 {} 施加 SYSTEM+BA DACL 失败（code={}）",
+            path.display(),
+            err.0
+        ));
+    }
+    Ok(())
+}
+
+/// 创建受 `SYSTEM + Administrators` 保护的本机暂存目录，并在创建与施加 DACL 前后逐级校验无重解析点（防 Junction LPE）。
+pub fn ensure_protected_system_admin_dir(root: &Path, dir: &Path) -> Result<PathBuf, String> {
+    validate_local_disk_path(root)?;
+    validate_local_disk_path(dir)?;
+    verify_no_reparse_points(root)?;
+    verify_no_reparse_points(dir)?;
+    fs::create_dir_all(root).map_err(|e| format!("创建产品根目录失败 {}: {e}", root.display()))?;
+    apply_protected_system_admin_dacl(root)?;
+    fs::create_dir_all(dir).map_err(|e| format!("创建受保护目录失败 {}: {e}", dir.display()))?;
+    apply_protected_system_admin_dacl(dir)?;
+    verify_no_reparse_points(dir)?;
+    Ok(dir.to_path_buf())
+}
+
+/// 纯逻辑评估更新安装包 Authenticode 策略（与当前运行二进制签名等级联动，fail-closed）：
+/// - 安装包有效签名（`Valid`）：放行；
+/// - 安装包签名损坏/被篡改/不可信（`Invalid`）：无论当前进程是否签名，一律拒绝；
+/// - 安装包无签名（`Unsigned`）：仅当当前运行进程自身同样未签名时，放行给上层 SHA-256 + PE 版本防降级复核；
+///   若当前运行进程已具备有效 Authenticode 签名或无法确认自身签名状态，一律拒绝（防止降级为未签名木马）。
+pub fn evaluate_installer_authenticode_policy(
+    installer: &AuthenticodeStatus,
+    reference: Result<&AuthenticodeStatus, &str>,
+) -> Result<(), String> {
+    match installer {
+        AuthenticodeStatus::Valid => Ok(()),
+        AuthenticodeStatus::Invalid { message, .. } => Err(message.clone()),
+        AuthenticodeStatus::Unsigned => match reference {
+            Ok(AuthenticodeStatus::Unsigned) => Ok(()),
+            Ok(AuthenticodeStatus::Valid) => Err(
+                "当前运行程序受官方 Authenticode 数字签名保护，拒绝执行未签名更新安装包"
+                    .to_string(),
+            ),
+            Ok(AuthenticodeStatus::Invalid { status_code, .. }) => Err(format!(
+                "当前运行程序签名状态异常（0x{status_code:08X}），拒绝执行未签名更新安装包"
+            )),
+            Err(err) => Err(format!(
+                "无法确认当前运行程序签名状态（{err}），拒绝执行未签名更新安装包"
+            )),
+        },
+    }
+}
+
+/// 检查 PE 文件的 Windows Authenticode 数字签名细粒度状态（纯本地证书链 + 时间戳校验，零网络阻塞）。
+pub fn inspect_authenticode_signature(path: &Path) -> Result<AuthenticodeStatus, String> {
     let raw = path.to_string_lossy();
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return Err("待验签文件路径包含非法控制字符".to_string());
@@ -114,26 +304,61 @@ pub fn verify_authenticode_signature(path: &Path) -> Result<(), String> {
     }
 
     // SAFETY: `file_info` 与 `wide` 生命周期严格覆盖整个 `VERIFY` 与 `WinTrustCloseGuard::drop` 中的 `CLOSE`。
-    let status = unsafe {
-        WinVerifyTrust(
+    // 必须在 `WinVerifyTrust` 返回后、任何其他 Win32 调用或 `_close_guard` 析构之前立刻捕获 `GetLastError()`。
+    let (status, last_err) = unsafe {
+        let s = WinVerifyTrust(
             HWND(INVALID_HANDLE_VALUE.0),
             &mut action_guid,
             std::ptr::from_mut(&mut data).cast(),
-        )
+        );
+        let le = GetLastError().0;
+        (s, le)
     };
     let _close_guard = WinTrustCloseGuard {
         guid: &mut action_guid,
         data: &mut data,
     };
 
-    if status == ERROR_SUCCESS.0 as i32 {
-        Ok(())
-    } else {
-        Err(format!(
-            "文件 Authenticode 数字签名校验失败（WinVerifyTrust=0x{:08X}）",
-            status as u32
-        ))
+    Ok(classify_wintrust_status(status, last_err))
+}
+
+/// 校验 PE 文件的有效 Windows Authenticode 数字签名（严格要求有效受信任签名，纯本地零网络阻塞）。
+///
+/// 安全约束：
+/// - 使用 `WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL` 杜绝 Session 0 CRL 网络挂起；
+/// - 绝不开启 `WTD_LIFETIME_SIGNING_FLAG`，保证带权威时间戳的官方安装包长期通过校验；
+/// - 通过 RAII 守卫在任何退出路径均配对调用 `WTD_STATEACTION_CLOSE`。
+pub fn verify_authenticode_signature(path: &Path) -> Result<(), String> {
+    match inspect_authenticode_signature(path)? {
+        AuthenticodeStatus::Valid => Ok(()),
+        AuthenticodeStatus::Unsigned => Err(format!(
+            "文件缺少有效的 Authenticode 数字签名（WinVerifyTrust=0x{TRUST_E_NOSIGNATURE_CODE:08X}）"
+        )),
+        AuthenticodeStatus::Invalid { message, .. } => Err(message),
     }
+}
+
+/// 对更新安装包执行与当前运行程序签名等级联动的 Authenticode 策略校验。
+pub fn verify_installer_authenticode_policy(
+    installer_path: &Path,
+    reference_exe: Option<&Path>,
+) -> Result<(), String> {
+    let installer_status = inspect_authenticode_signature(installer_path)?;
+    if matches!(installer_status, AuthenticodeStatus::Valid) {
+        return Ok(());
+    }
+    if let AuthenticodeStatus::Invalid { message, .. } = installer_status {
+        return Err(message);
+    }
+    let resolved_ref = match reference_exe {
+        Some(p) => Ok(p.to_path_buf()),
+        None => std::env::current_exe().map_err(|e| format!("无法定位当前可执行文件: {e}")),
+    };
+    let ref_status = resolved_ref.and_then(|p| inspect_authenticode_signature(&p));
+    evaluate_installer_authenticode_policy(
+        &installer_status,
+        ref_status.as_ref().map_err(String::as_str),
+    )
 }
 
 /// 句柄级防 TOCTOU 安全拷贝常规文件（用于 `LocalSystem` 从用户目录隔离复制安装包到受保护目录）。
@@ -151,6 +376,8 @@ pub fn safe_copy_regular_file_capped(
     if max_bytes == 0 {
         return Err("拷贝体积上限必须大于 0".to_string());
     }
+    validate_local_disk_path(src)?;
+    validate_local_disk_path(dst)?;
     verify_no_reparse_points(src)?;
     let src_str = src.to_string_lossy();
     if src_str.is_empty() || src_str.chars().any(char::is_control) {
@@ -199,9 +426,7 @@ pub fn safe_copy_regular_file_capped(
         ));
     }
 
-    if let Some(parent) = dst.parent() {
-        verify_no_reparse_points(parent)?;
-    }
+    verify_no_reparse_points(dst)?;
     let _ = fs::remove_file(dst);
     let dst_file = OpenOptions::new()
         .write(true)

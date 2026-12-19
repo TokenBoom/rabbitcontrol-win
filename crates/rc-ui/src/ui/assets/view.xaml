@@ -389,6 +389,30 @@
           </Grid>
         </Border>
 
+        <!-- 统一结构化错误常驻横幅（core 错误目录 ErrorPresentation::Banner，按严重级别着色且带动作按钮） -->
+        <Border x:Name="UiErrorBanner" CornerRadius="12" Margin="24,12,24,0" Padding="16,10" Background="#FFF5F5" BorderBrush="#F5C2C7" BorderThickness="1" Visibility="Collapsed">
+          <Grid ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Spacing="2" VerticalAlignment="Center">
+              <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <TextBlock x:Name="UiErrorBannerTitle" Text="" FontSize="13" FontWeight="SemiBold" Foreground="#C92A2A" VerticalAlignment="Center"/>
+                <TextBlock x:Name="UiErrorBannerCode" Text="" Style="{StaticResource CaptionText}" VerticalAlignment="Center" Visibility="Collapsed"/>
+              </StackPanel>
+              <TextBlock x:Name="UiErrorBannerBody" Text="" FontSize="12.5" Foreground="{ThemeResource TextPrimaryBrush}" TextWrapping="Wrap"/>
+              <TextBlock x:Name="UiErrorBannerDetail" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap" Visibility="Collapsed"/>
+            </StackPanel>
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+              <Button x:Name="UiErrorBannerActionBtn" Content="" Style="{StaticResource OutlineButton}" Height="28" Padding="12,0" FontSize="12" Visibility="Collapsed"/>
+              <Button x:Name="UiErrorBannerDismissBtn" Style="{StaticResource LightGhostIconButton}" Width="28" Height="28" AutomationProperties.Name="关闭提示">
+                <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.x}"/></Viewbox>
+              </Button>
+            </StackPanel>
+          </Grid>
+        </Border>
+
         <!-- 全局「本机被控中」状态横幅与可展开控制端详情抽屉 -->
         <Border x:Name="HostBanner" Margin="24,12,24,0" CornerRadius="12" Background="{ThemeResource BannerGradient}" Padding="16,12" Visibility="Collapsed">
           <Border.RenderTransform>
@@ -1385,6 +1409,7 @@
                 <StackPanel Spacing="2">
                   <TextBlock Text="UPnP / NAT-PMP 自动端口映射" Style="{StaticResource BodyText}"/>
                   <TextBlock Text="自动请求路由器映射本机端口，提升跨网 P2P 直连成功率" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                  <TextBlock x:Name="UpnpStatusCaption" Text="状态：未开启" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
                 </StackPanel>
                 <ToggleSwitch x:Name="UpnpToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
               </Grid>
@@ -1594,10 +1619,15 @@
             </StackPanel>
 
             <!-- 通用提示：core 错误目录里标为「弹窗」的错误（标题写在卡片顶上） -->
-            <StackPanel x:Name="ModalNotice" Spacing="12" Visibility="Collapsed">
+            <StackPanel x:Name="ModalNotice" Spacing="10" Visibility="Collapsed">
               <TextBlock x:Name="NoticeMessage" Text="" FontSize="14" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" MaxWidth="380"/>
               <TextBlock x:Name="NoticeSuggestion" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap" MaxWidth="380"/>
-              <Button x:Name="NoticeOk" Content="知道了" Style="{StaticResource PrimaryButton}" HorizontalAlignment="Right" MinWidth="88"/>
+              <TextBlock x:Name="NoticeDetail" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap" MaxWidth="380" Visibility="Collapsed"/>
+              <TextBlock x:Name="NoticeCode" Text="" Style="{StaticResource CaptionText}" MaxWidth="380" Visibility="Collapsed"/>
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,4,0,0">
+                <Button x:Name="NoticeActionBtn" Content="" Style="{StaticResource SecondaryButton}" Visibility="Collapsed" MinWidth="88"/>
+                <Button x:Name="NoticeOk" Content="知道了" Style="{StaticResource PrimaryButton}" MinWidth="88"/>
+              </StackPanel>
             </StackPanel>
 
             <!-- 接管确认：要连的设备正被别的设备控制着，接管会把对方断开 -->

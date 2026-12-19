@@ -105,6 +105,7 @@ pub fn run(expected_session_id: u32) -> Result<(), String> {
     rc_win32core::set_prelogin_mode();
     let _com = crate::app::init_com()?;
     rc_platform_win::register_all();
+    rc_platform_win::recover_host_audio_mute_on_startup();
     // 严格约束：登录前模式绝不注册远程更新钩子（register_win_update_hooks）
 
     diag_log!(
@@ -114,8 +115,12 @@ pub fn run(expected_session_id: u32) -> Result<(), String> {
         expected_session_id
     );
 
-    let engine = Arc::new(Mutex::new(Engine::new_prelogin(&service_config_dir)?));
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let engine = Arc::new(Mutex::new(Engine::new_prelogin(&service_config_dir)?));
+    let host_start_cancel = engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .host_start_cancel_flag();
     let stop_session_switching = Arc::new(AtomicBool::new(false));
     let graceful_stop_in_progress = Arc::new(AtomicBool::new(false));
     let stop_event = Arc::new(
@@ -129,6 +134,7 @@ pub fn run(expected_session_id: u32) -> Result<(), String> {
         .spawn({
             let engine = Arc::clone(&engine);
             let stop_flag = Arc::clone(&stop_flag);
+            let host_start_cancel = Arc::clone(&host_start_cancel);
             let stop_switching = Arc::clone(&stop_session_switching);
             let graceful_flag = Arc::clone(&graceful_stop_in_progress);
             let stop_event = Arc::clone(&stop_event);
@@ -138,6 +144,7 @@ pub fn run(expected_session_id: u32) -> Result<(), String> {
                     engine,
                     cmd_tx,
                     stop_flag,
+                    host_start_cancel,
                     stop_switching,
                     graceful_flag,
                     stop_event,
@@ -154,6 +161,7 @@ pub fn run(expected_session_id: u32) -> Result<(), String> {
         &graceful_stop_in_progress,
     );
 
+    host_start_cancel.store(true, Ordering::Release);
     stop_flag.store(true, Ordering::SeqCst);
     // 若由 GracefulStop 触发停机，留给管道线程写完 ACK 后再置位 stop_event，避免提前取消写帧
     if !graceful_stop_in_progress.load(Ordering::Acquire) {
@@ -296,11 +304,13 @@ fn run_lockfree_activation(
     let _ = guard.apply_activation_outcome(outcome);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_control_pipe(
     pipe_name: &str,
     engine: Arc<Mutex<Engine>>,
     cmd_tx: mpsc::Sender<PreloginCmd>,
     stop_flag: Arc<AtomicBool>,
+    host_start_cancel: Arc<AtomicBool>,
     stop_session_switching: Arc<AtomicBool>,
     graceful_stop_in_progress: Arc<AtomicBool>,
     stop_event: Arc<OwnedEvent>,
@@ -376,6 +386,8 @@ fn serve_control_pipe(
                     }
                 }
                 Ok(PreloginControlRequest::GracefulStop { session_switching }) => {
+                    // 立即中断可能在途的 9901 端口绑定重试（释放 Engine 锁），确保 done_rx 在 1.8s 窗口内完成交接
+                    host_start_cancel.store(true, Ordering::Release);
                     stop_session_switching.store(session_switching, Ordering::SeqCst);
                     graceful_stop_in_progress.store(true, Ordering::SeqCst);
                     let (done_tx, done_rx) = mpsc::sync_channel(1);
@@ -403,6 +415,7 @@ fn serve_control_pipe(
             // 停机回执不受 stop_event 取消，保证 rc-daemon 完整收到 ACK
             let _ = conn.write_frame(&wire, &[], 500);
             conn.finish_session(&[]);
+            host_start_cancel.store(true, Ordering::Release);
             stop_flag.store(true, Ordering::SeqCst);
             stop_event.set();
             break;

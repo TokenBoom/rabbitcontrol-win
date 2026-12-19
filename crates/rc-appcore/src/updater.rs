@@ -20,12 +20,124 @@ use sha2::{Digest, Sha256};
 
 /// 仓库标识（GitHub `owner/repo`）。
 pub const REPO: &str = "TokenBoom/rabbitcontrol-win";
-/// 查询最新 Release 的 API 地址。
+/// 查询 Windows 最新 Release 的 API 地址。
 pub const API_URL: &str = concat!(
     "https://api.github.com/repos/",
     "TokenBoom/rabbitcontrol-win",
     "/releases/latest"
 );
+/// 查询 macOS 最新 Release 的 API 地址（供 Windows 主控端检查/推送 macOS 被控端远程更新）。
+pub const MACOS_API_URL: &str =
+    "https://api.github.com/repos/TokenBoom/rabbitcontrol-macos/releases/latest";
+
+/// 支持通过 Windows 主控端检查更新与远程升级的目标桌面平台。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UpdateTargetPlatform {
+    /// Windows（`TokenBoom/rabbitcontrol-win`，`.exe` 安装程序）。
+    Windows,
+    /// macOS（`TokenBoom/rabbitcontrol-macos`，`.dmg` 安装包）。
+    Macos,
+}
+
+impl UpdateTargetPlatform {
+    /// 将远端上报的操作系统标识归一化为支持的桌面更新平台（未知/移动端返回 `None`）。
+    pub fn from_os(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "windows" | "win" | "win32" => Some(Self::Windows),
+            "macos" | "darwin" => Some(Self::Macos),
+            _ => None,
+        }
+    }
+
+    /// 返回该平台对应的 GitHub Releases `/releases/latest` API 地址。
+    pub const fn latest_release_api_url(self) -> &'static str {
+        match self {
+            Self::Windows => API_URL,
+            Self::Macos => MACOS_API_URL,
+        }
+    }
+
+    /// 返回缺失 `SHA256SUMS.txt` 条目时需要回退拉取 `.sha256` sidecar 的安装包扩展名。
+    pub const fn sidecar_asset_extension(self) -> &'static str {
+        match self {
+            Self::Windows => ".exe",
+            Self::Macos => ".dmg",
+        }
+    }
+
+    /// 面向界面文案与日志展示的平台名称。
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::Macos => "macOS",
+        }
+    }
+}
+
+fn is_arm64_asset_name(lower_name: &str) -> bool {
+    lower_name.contains("arm64") || lower_name.contains("aarch64")
+}
+
+/// 为指定目标平台与 CPU 架构挑选远程自动更新安装包（Windows 严格仅匹配 `.exe`，绝不回退 `.zip`）。
+pub fn select_asset_for_platform(
+    release: &rc_client_core::updater::ReleaseInfo,
+    platform: UpdateTargetPlatform,
+    arch: &str,
+) -> Option<rc_client_core::updater::ReleaseAsset> {
+    match platform {
+        UpdateTargetPlatform::Macos => {
+            rc_client_core::updater::select_asset_for_target(release, "macos", arch)
+        }
+        UpdateTargetPlatform::Windows => {
+            let norm_arch = rc_client_core::updater::normalize_arch(arch);
+            if norm_arch == "x86_64" {
+                let exact_v = format!("rabbitcontrol-win-v{}-setup.exe", release.version);
+                let exact_plain = format!("rabbitcontrol-win-{}-setup.exe", release.version);
+                if let Some(a) = release.assets.iter().find(|a| {
+                    a.name.eq_ignore_ascii_case(&exact_v)
+                        || a.name.eq_ignore_ascii_case(&exact_plain)
+                }) {
+                    return Some(a.clone());
+                }
+                if let Some(a) = release.assets.iter().find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.starts_with("rabbitcontrol-win")
+                        && lower.ends_with(".exe")
+                        && !is_arm64_asset_name(&lower)
+                }) {
+                    return Some(a.clone());
+                }
+                return release
+                    .assets
+                    .iter()
+                    .find(|a| {
+                        let lower = a.name.to_ascii_lowercase();
+                        lower.ends_with(".exe") && !is_arm64_asset_name(&lower)
+                    })
+                    .cloned();
+            }
+            if norm_arch == "arm64" {
+                if let Some(a) = release.assets.iter().find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.starts_with("rabbitcontrol-win")
+                        && lower.ends_with(".exe")
+                        && is_arm64_asset_name(&lower)
+                }) {
+                    return Some(a.clone());
+                }
+                return release
+                    .assets
+                    .iter()
+                    .find(|a| {
+                        let lower = a.name.to_ascii_lowercase();
+                        lower.ends_with(".exe") && is_arm64_asset_name(&lower)
+                    })
+                    .cloned();
+            }
+            None
+        }
+    }
+}
 /// 起子进程时不开控制台窗口（`CREATE_NO_WINDOW`）。
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 当前版本（Cargo 工作区版本）。
@@ -141,20 +253,45 @@ pub fn check_pe_version_upgrade(
 }
 
 /// 从 GitHub Releases 拉取 Windows 最新 Release 元数据并附带 SHA-256（404 返回 `Ok(None)`）。
+///
+/// 本机自更新同时支持 `.exe` 安装程序与便携 `.zip` 包，因此除 `.exe` 外亦保留 `pick_installer`
+/// 选中资产（含便携 `.zip`）的 `.sha256` sidecar 补齐语义。
 pub fn fetch_latest_release(
     mirror_url: &str,
 ) -> Result<Option<rc_client_core::updater::ReleaseInfo>, String> {
     let clean_mirror = rc_client_core::updater::sanitize_update_mirror_url(mirror_url)?;
-    let fetched = match fetch_release_outcome(API_URL) {
+    let Some(mut info) =
+        fetch_latest_release_for_platform(UpdateTargetPlatform::Windows, mirror_url)?
+    else {
+        return Ok(None);
+    };
+    if let Some(selected_name) = pick_installer(&info.assets)
+        .filter(|asset| asset.sha256.is_none())
+        .map(|asset| asset.name.clone())
+    {
+        attach_sidecar_sha256_for_asset(&mut info, &clean_mirror, &selected_name);
+    }
+    Ok(Some(info))
+}
+
+/// 从 GitHub Releases 拉取指定目标平台（Windows / macOS）最新 Release 元数据并附带 SHA-256（404 返回 `Ok(None)`）。
+pub fn fetch_latest_release_for_platform(
+    platform: UpdateTargetPlatform,
+    mirror_url: &str,
+) -> Result<Option<rc_client_core::updater::ReleaseInfo>, String> {
+    let api_url = platform.latest_release_api_url();
+    let clean_mirror = rc_client_core::updater::sanitize_update_mirror_url(mirror_url)?;
+    let fetched = match fetch_release_outcome(api_url) {
         Ok(res) => res,
         Err(direct_err) => {
             if clean_mirror.is_empty() {
                 return Err(direct_err);
             }
-            let mirrored = rc_client_core::updater::apply_mirror_prefix(&clean_mirror, API_URL)?;
+            let mirrored = rc_client_core::updater::apply_mirror_prefix(&clean_mirror, api_url)?;
             fetch_release_outcome(&mirrored).map_err(|mirror_err| {
                 format!(
-                    "直连与镜像均无法获取最新版本信息（直连: {direct_err}；镜像: {mirror_err}）"
+                    "直连与镜像均无法获取 {} 最新版本信息（直连: {direct_err}；镜像: {mirror_err}）",
+                    platform.display_name()
                 )
             })?
         }
@@ -171,25 +308,36 @@ pub fn fetch_latest_release(
             rc_client_core::updater::attach_sha256sums(&mut info, &sums_text);
         }
     }
-    if let Some(selected_name) = pick_installer(&info.assets)
-        .filter(|asset| asset.sha256.is_none())
+    let ext = platform.sidecar_asset_extension();
+    let missing_names: Vec<String> = info
+        .assets
+        .iter()
+        .filter(|asset| asset.sha256.is_none() && asset.name.to_ascii_lowercase().ends_with(ext))
         .map(|asset| asset.name.clone())
+        .collect();
+    for selected_name in missing_names {
+        attach_sidecar_sha256_for_asset(&mut info, &clean_mirror, &selected_name);
+    }
+
+    Ok(Some(info))
+}
+
+fn attach_sidecar_sha256_for_asset(
+    info: &mut rc_client_core::updater::ReleaseInfo,
+    clean_mirror: &str,
+    asset_name: &str,
+) {
+    if let Some(sidecar) =
+        rc_client_core::updater::find_sidecar_sha256_asset(info, asset_name).cloned()
     {
-        if let Some(sidecar) =
-            rc_client_core::updater::find_sidecar_sha256_asset(&info, &selected_name).cloned()
-        {
-            if let Ok(text) = fetch_text_with_optional_mirror(&clean_mirror, &sidecar.download_url)
-            {
-                if let Some(hash) = parse_single_sha256_sidecar(&text) {
-                    if let Some(target) = info.assets.iter_mut().find(|a| a.name == selected_name) {
-                        target.sha256 = Some(hash);
-                    }
+        if let Ok(text) = fetch_text_with_optional_mirror(clean_mirror, &sidecar.download_url) {
+            if let Some(hash) = parse_single_sha256_sidecar(&text) {
+                if let Some(target) = info.assets.iter_mut().find(|a| a.name == asset_name) {
+                    target.sha256 = Some(hash);
                 }
             }
         }
     }
-
-    Ok(Some(info))
 }
 
 fn fetch_release_outcome(
@@ -990,32 +1138,58 @@ fn install_verified_remote_exe(
     }
 
     if rc_win32core::token::is_current_process_elevated() {
-        let asset_name = package_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("rabbitcontrol-win-update.exe");
-        let staged_path = prepare_download_path(asset_name)?;
-        fs::copy(package_path, &staged_path)
-            .map_err(|e| format!("复制安装包至独立更新目录失败：{e}"))?;
-        if let Err(err) = verify_file_sha256(
+        // 严禁暂存至 `{app}\Update`（普通用户可写，900ms 延迟存在管理员 LPE TOCTOU），
+        // 统一隔离拷贝至 `SYSTEM + Administrators` 保护性 DACL 目录 `%ProgramData%\RabbitControl\UpdateStage`。
+        let programdata = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        let root_dir = programdata.join("RabbitControl");
+        let stage_dir = rc_win32core::wintrust::ensure_protected_system_admin_dir(
+            &root_dir,
+            &root_dir.join("UpdateStage"),
+        )?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let staged_path = stage_dir.join(format!("rc-elev-{}-{stamp}.exe", std::process::id()));
+        rc_win32core::wintrust::safe_copy_regular_file_capped(
+            package_path,
             &staged_path,
-            expected_sha256,
             rc_client_core::updater::MAX_UPDATE_PACKAGE_BYTES,
-        ) {
+        )?;
+        let verify_staged = (|| -> Result<(), String> {
+            let _ = verify_file_sha256(
+                &staged_path,
+                expected_sha256,
+                rc_client_core::updater::MAX_UPDATE_PACKAGE_BYTES,
+            )?;
+            let staged_pe = rc_win32core::pe_version::read_pe_file_version(&staged_path)?;
+            let _ = check_pe_version_upgrade(&staged_pe, CURRENT_VERSION, Some(&target_ver))?;
+            rc_win32core::wintrust::verify_installer_authenticode_policy(&staged_path, None)
+        })();
+        if let Err(err) = verify_staged {
             let _ = fs::remove_file(&staged_path);
             return Err(err);
         }
-        let _ = std::thread::Builder::new()
+        let staged_for_thread = staged_path.clone();
+        std::thread::Builder::new()
             .name("rc-win-elevated-upd".to_string())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(900));
                 if let Err(err) = rc_win32core::pe_version::spawn_detached_exe(
-                    &staged_path,
+                    &staged_for_thread,
                     "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RC_AUTOUPDATE",
                 ) {
                     tracing::error!("[updater] 提权模式启动安装程序失败：{err}");
+                    let _ = fs::remove_file(&staged_for_thread);
                 }
-            });
+            })
+            .map_err(|e| {
+                let _ = fs::remove_file(&staged_path);
+                format!("创建提权安装拉起线程失败：{e}")
+            })?;
         if restart_after {
             schedule_pre_restart_session_switch();
         }
@@ -1084,8 +1258,43 @@ impl rc_client_core::platform::ClientUpdateHooks for WinUpdateHooks {
     }
 }
 
-/// 在 `rc-ui` 与 `rc-host-agent` 启动阶段注册 Windows 更新钩子（幂等）。
+/// 注入到 `rc_client_core::updater` 的 Windows 安装前更新包验签器。
+///
+/// 在核心层进入安装流程前强制执行 `.exe` 后缀、非重解析点、SHA-256、PE 版本严格防降级与
+/// Authenticode 签名策略校验；失败时核心层会立即删除安装包并终止安装。
+pub struct WinUpdatePackageVerifier;
+
+impl rc_client_core::updater::UpdatePackageVerifier for WinUpdatePackageVerifier {
+    fn verify_package(
+        &self,
+        pkg_path: &Path,
+        expected_sha256: &str,
+        target_version: &str,
+    ) -> Result<(), String> {
+        let is_exe = pkg_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            return Err("Windows 远程自动更新仅支持 .exe 安装程序".to_string());
+        }
+        rc_win32core::session_probe::verify_no_reparse_points(pkg_path)?;
+        let _ = verify_file_sha256(
+            pkg_path,
+            expected_sha256,
+            rc_client_core::updater::MAX_UPDATE_PACKAGE_BYTES,
+        )?;
+        let pe_raw = rc_win32core::pe_version::read_pe_file_version(pkg_path)?;
+        let _ = check_pe_version_upgrade(&pe_raw, CURRENT_VERSION, Some(target_version))?;
+        rc_win32core::wintrust::verify_installer_authenticode_policy(pkg_path, None)
+    }
+}
+
+/// 在 `rc-ui` 与 `rc-host-agent` 启动阶段注册 Windows 更新钩子与安装前验签器（幂等）。
 pub fn register_win_update_hooks() -> bool {
+    let _ = rc_client_core::updater::register_update_package_verifier(Arc::new(
+        WinUpdatePackageVerifier,
+    ));
     rc_client_core::platform::register_update_hooks(Arc::new(WinUpdateHooks))
 }
 

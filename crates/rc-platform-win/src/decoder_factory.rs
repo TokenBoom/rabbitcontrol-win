@@ -15,9 +15,10 @@
 //! （`codec_swap`）重新调用 `create_decoder`，每次都必须重新取适配器信息并重新路由。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rc_d3d11::SharedDevice;
-use rc_decode::{DecodeOutput, Decoder};
+use rc_decode::{DecodeOutput, DecodeSubmitStatus, Decoder};
 use rc_pipeline::{CodecAccelerationEvidence, CodecAttemptPolicy, CreatedDecoder, PipelineConfig};
 use rc_types::{Error, FrameKind, Resolution, Result, Timestamp};
 
@@ -273,6 +274,9 @@ pub(crate) struct NativeWithMfFallbackDecoder {
     backend_name: &'static str,
     mf_fallback: Option<MfFallbackFactory>,
     switched_to_mf: bool,
+    /// 在途流水线原厂实例发生 `submit_decode` 回退后置位，待上层经 `recv_decoded()`/`flush()`
+    /// 完成旧在途 token 收割前暂停向新 MF 投喂，防止同轮排队 IDR 先恢复随后被收割逻辑误置 `waiting_keyframe`。
+    pending_orphan_drain: bool,
 }
 
 impl NativeWithMfFallbackDecoder {
@@ -286,6 +290,7 @@ impl NativeWithMfFallbackDecoder {
             backend_name,
             mf_fallback: Some(Box::new(mf_fallback)),
             switched_to_mf: false,
+            pending_orphan_drain: false,
         }
     }
 
@@ -339,6 +344,9 @@ impl Decoder for NativeWithMfFallbackDecoder {
         kind: FrameKind,
         deadline_ts: Timestamp,
     ) -> Result<DecodeOutput> {
+        if self.pending_orphan_drain {
+            return Ok(DecodeOutput::NeedKeyframe);
+        }
         let err = match self.inner.as_mut() {
             Some(dec) => match dec.decode(data, kind, deadline_ts) {
                 Ok(out) => return Ok(out),
@@ -353,7 +361,15 @@ impl Decoder for NativeWithMfFallbackDecoder {
                     let trigger_err = Error::Decoder("原厂解码器已在 flush 阶段失效".into());
                     let mf = self.switch_to_mf("decode_after_flush", &trigger_err)?;
                     return match mf.decode(data, kind, deadline_ts) {
-                        Ok(out) => Ok(out),
+                        Ok(out) => {
+                            // 同步原厂切至异步流水线 MF 时，若 `mf.decode()` 返回 `Nothing` 且滞留了占位 token 0，
+                            // 必须立即 `flush()` 清零并请求关键帧，避免切入 `submit_decode` 后出现幽灵 token 失步。
+                            if mf.supports_pipelined_decode() && mf.in_flight_count() > 0 {
+                                mf.flush().map_err(normalize_mf_runtime_error)?;
+                                return Ok(DecodeOutput::NeedKeyframe);
+                            }
+                            Ok(out)
+                        }
                         Err(e) => {
                             let _ = mf.flush();
                             Err(normalize_mf_runtime_error(e))
@@ -373,7 +389,13 @@ impl Decoder for NativeWithMfFallbackDecoder {
         let mf = self.switch_to_mf("decode", &err)?;
         if kind == FrameKind::Idr {
             match mf.decode(data, kind, deadline_ts) {
-                Ok(out) => Ok(out),
+                Ok(out) => {
+                    if mf.supports_pipelined_decode() && mf.in_flight_count() > 0 {
+                        mf.flush().map_err(normalize_mf_runtime_error)?;
+                        return Ok(DecodeOutput::NeedKeyframe);
+                    }
+                    Ok(out)
+                }
                 Err(e) => {
                     // `MfDecoder::feed` 在 ProcessInput 前会先清 `waiting_keyframe`，报错时显式 flush 复位。
                     let _ = mf.flush();
@@ -387,10 +409,11 @@ impl Decoder for NativeWithMfFallbackDecoder {
     }
 
     fn needs_keyframe(&self) -> bool {
-        self.inner.as_ref().is_none_or(|dec| dec.needs_keyframe())
+        self.pending_orphan_drain || self.inner.as_ref().is_none_or(|dec| dec.needs_keyframe())
     }
 
     fn flush(&mut self) -> Result<()> {
+        self.pending_orphan_drain = false;
         let err = match self.inner.as_mut() {
             Some(dec) => match dec.flush() {
                 Ok(()) => return Ok(()),
@@ -414,6 +437,125 @@ impl Decoder for NativeWithMfFallbackDecoder {
         );
         drop(self.inner.take());
         Ok(())
+    }
+
+    fn supports_pipelined_decode(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|dec| dec.supports_pipelined_decode())
+    }
+
+    fn submit_decode(
+        &mut self,
+        token: u64,
+        data: &[u8],
+        kind: FrameKind,
+        deadline_ts: Timestamp,
+    ) -> Result<DecodeSubmitStatus> {
+        if self.pending_orphan_drain {
+            return Ok(DecodeSubmitStatus::NeedKeyframe);
+        }
+        let (had_in_flight, err) = match self.inner.as_mut() {
+            Some(dec) => {
+                let in_flight_before = dec.in_flight_count();
+                match dec.submit_decode(token, data, kind, deadline_ts) {
+                    Ok(status) => return Ok(status),
+                    Err(e) => (in_flight_before > 0, e),
+                }
+            }
+            None => {
+                if self.mf_fallback.is_some() {
+                    if kind != FrameKind::Idr {
+                        return Ok(DecodeSubmitStatus::NeedKeyframe);
+                    }
+                    let trigger_err = Error::Decoder("原厂解码器已在 flush 阶段失效".into());
+                    let mf = self.switch_to_mf("submit_decode_after_flush", &trigger_err)?;
+                    if !mf.supports_pipelined_decode() {
+                        // 同步 MF MFT 不走异步在途队列：请求关键帧，下一帧由调用方按
+                        // `supports_pipelined_decode() == false` 自动切回同步 `decode()`。
+                        return Ok(DecodeSubmitStatus::NeedKeyframe);
+                    }
+                    return match mf.submit_decode(token, data, kind, deadline_ts) {
+                        Ok(status) => Ok(status),
+                        Err(e) => {
+                            let _ = mf.flush();
+                            Err(normalize_mf_runtime_error(e))
+                        }
+                    };
+                }
+                return Err(Error::Decoder("解码器已失效且运行期 MF 兜底不可用".into()));
+            }
+        };
+        if !should_fallback_on_error(&err) || self.mf_fallback.is_none() {
+            return Err(if self.switched_to_mf {
+                normalize_mf_runtime_error(err)
+            } else {
+                err
+            });
+        }
+        let mf = self.switch_to_mf("submit_decode", &err)?;
+        if had_in_flight {
+            // 阻止同轮后续排队 IDR 抢在 `recv_decoded()` 收割旧在途 token 之前投入新 MF，
+            // 避免旧 token 收割时反手把已恢复的 `waiting_keyframe` 重新置位引发 IDR 风暴。
+            self.pending_orphan_drain = true;
+            return Ok(DecodeSubmitStatus::NeedKeyframe);
+        }
+        // 本帧非 IDR 或新 MF 为同步 MFT：请求关键帧，下一帧自动切回同步或重新送 IDR。
+        if kind != FrameKind::Idr || !mf.supports_pipelined_decode() {
+            return Ok(DecodeSubmitStatus::NeedKeyframe);
+        }
+        match mf.submit_decode(token, data, kind, deadline_ts) {
+            Ok(status) => Ok(status),
+            Err(e) => {
+                let _ = mf.flush();
+                Err(normalize_mf_runtime_error(e))
+            }
+        }
+    }
+
+    fn recv_decoded(&mut self, timeout: Duration) -> Result<Option<(u64, Result<DecodeOutput>)>> {
+        if self.pending_orphan_drain {
+            self.pending_orphan_drain = false;
+            return Ok(None);
+        }
+        let Some(dec) = self.inner.as_mut() else {
+            return Ok(None);
+        };
+        match dec.recv_decoded(timeout) {
+            Ok(None) => Ok(None),
+            Ok(Some((token, Ok(out)))) => Ok(Some((token, Ok(out)))),
+            Ok(Some((token, Err(err)))) => {
+                if should_fallback_on_error(&err) && self.mf_fallback.is_some() {
+                    self.switch_to_mf("recv_decoded_frame", &err)?;
+                    return Ok(Some((token, Ok(DecodeOutput::NeedKeyframe))));
+                }
+                Ok(Some((
+                    token,
+                    Err(if self.switched_to_mf {
+                        normalize_mf_runtime_error(err)
+                    } else {
+                        err
+                    }),
+                )))
+            }
+            Err(err) => {
+                if should_fallback_on_error(&err) && self.mf_fallback.is_some() {
+                    self.switch_to_mf("recv_decoded", &err)?;
+                    // 切至新 MF 后 `in_flight_count() == 0`，返回 `Ok(None)` 触发上层
+                    // 排空收割旧在途项并请求关键帧，避免误触发整编解码降级。
+                    return Ok(None);
+                }
+                Err(if self.switched_to_mf {
+                    normalize_mf_runtime_error(err)
+                } else {
+                    err
+                })
+            }
+        }
+    }
+
+    fn in_flight_count(&self) -> usize {
+        self.inner.as_ref().map_or(0, |dec| dec.in_flight_count())
     }
 }
 

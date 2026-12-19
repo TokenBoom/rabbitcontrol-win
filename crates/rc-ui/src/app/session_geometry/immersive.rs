@@ -186,7 +186,7 @@ impl crate::app::App {
         self.release_pressed_input();
         self.start_retiring_active_immersive(false);
         if let Some(active) = self.session.take() {
-            crate::biz::session::disconnect(&active.handle);
+            crate::biz::session::disconnect_and_detach(active.handle);
         }
         self.stage_sync.clear_session();
         self.sync_pointer_context();

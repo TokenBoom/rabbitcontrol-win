@@ -7,6 +7,7 @@
 //! 递增代计数器；后台结果落地前必须校验代数一致，避免旧信令的事件
 //! 窜入新会话。GUI-free：不引用任何 windows 类型，可单测。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,8 +17,8 @@ use rc_client_core::auth_client::AuthSessionManager;
 use rc_client_core::lan_discovery::LanDiscoveryHandle;
 use rc_client_core::server_config::ServerStatusSnapshot;
 use rc_client_core::signal_client::{
-    ActiveControllerSummary, ConnectGrant, DeviceStatusEvent, RelayIncoming, SignalClientHandle,
-    SignalClientOptions, TokenProvider, TokenRefresher,
+    ActiveControllerSummary, ConnectGrant, DeviceStatusEvent, DeviceWolCapabilityEvent,
+    RelayIncoming, SignalClientHandle, SignalClientOptions, TokenProvider, TokenRefresher,
 };
 
 use crate::auth_text;
@@ -36,6 +37,8 @@ pub struct RuntimeEvents {
     pub host_incoming: Vec<RelayIncoming>,
     /// 同账号设备「正在被谁控制」的名单变化（设备码 → 活跃控制端；空名单 = 已无人控制）。
     pub control_states: Vec<(String, Vec<ActiveControllerSummary>)>,
+    /// 同账号设备远程唤醒（WoL）能力实时变化事件。
+    pub wol_events: Vec<DeviceWolCapabilityEvent>,
 }
 
 struct Inner {
@@ -51,6 +54,28 @@ pub struct SignalRuntime {
     manager: Arc<AuthSessionManager>,
     inner: Mutex<Inner>,
     generation: AtomicU64,
+    /// 单原子打包的 `(wol_seq << 1) | (wol_enabled as u64)`，彻底杜绝双原子读写撕裂。
+    wol_state: Arc<AtomicU64>,
+    /// 独立于 `inner` 的串行化锁：保护 `signal.set_mac_addr` / `signal.set_wol_enabled` 写序，
+    /// 绝不与 `inner` 嵌套，也不阻塞 `poll()`。
+    wol_apply_lock: Arc<Mutex<()>>,
+    wol_refresh_inflight: Arc<AtomicBool>,
+}
+
+fn decode_wol_state(packed: u64) -> (u64, bool) {
+    (packed >> 1, (packed & 1) != 0)
+}
+
+fn bump_wol_state(cell: &AtomicU64, enabled: bool) -> u64 {
+    let mut cur = cell.load(Ordering::Acquire);
+    loop {
+        let next_seq = (cur >> 1).wrapping_add(1);
+        let next = (next_seq << 1) | u64::from(enabled);
+        match cell.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
 }
 
 /// 停掉一个交出去过的信令句柄。
@@ -81,6 +106,9 @@ impl SignalRuntime {
                 token_hooks: None,
             }),
             generation: AtomicU64::new(0),
+            wol_state: Arc::new(AtomicU64::new(0)),
+            wol_apply_lock: Arc::new(Mutex::new(())),
+            wol_refresh_inflight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -143,14 +171,38 @@ impl SignalRuntime {
         self.sync_with_options(allow_remote_assist, true, true)
     }
 
-    /// 按完整的被控总开关与端口映射偏好重建信令客户端与局域网发现。
+    /// 按完整的被控总开关与端口映射偏好重建信令客户端与局域网发现（默认关闭 WoL 上报）。
     pub fn sync_with_options(
         &self,
         allow_remote_assist: bool,
         allow_remote_control: bool,
         upnp_enabled: bool,
     ) -> Result<u64, String> {
+        self.sync_with_full_options(
+            allow_remote_assist,
+            allow_remote_control,
+            upnp_enabled,
+            false,
+        )
+    }
+
+    /// 按完整被控总开关、端口映射与 WoL 隐私偏好重建信令客户端与局域网发现。
+    ///
+    /// 当 `allow_wol == false` 时，不在本侧探测网卡并在信令刚建立时立刻清空缓存 MAC，防止首次心跳/注册携带 MAC。
+    pub fn sync_with_full_options(
+        &self,
+        allow_remote_assist: bool,
+        allow_remote_control: bool,
+        upnp_enabled: bool,
+        allow_wol: bool,
+    ) -> Result<u64, String> {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let expected_packed = bump_wol_state(&self.wol_state, allow_wol);
+        let initial_mac = if allow_wol {
+            rc_client_core::platform::primary_mac_address()
+        } else {
+            None
+        };
         let cfg = self.manager.server_config();
         // 与 core 信令客户端判定「启用」的条件一致：不满足时信令本就不建连。
         let server_configured =
@@ -189,7 +241,7 @@ impl SignalRuntime {
         }
         retire_signal(prev_signal);
 
-        let signal = SignalClientHandle::spawn_with_options(
+        let signal = Arc::new(SignalClientHandle::spawn_with_options(
             cfg,
             auth_text::local_hostname(),
             lan_addrs,
@@ -203,16 +255,40 @@ impl SignalRuntime {
                 upnp_enabled,
             },
             |_| {},
-        );
+        ));
+        // 无论期间是否发生并发 `set_wol_enabled`，都先按单原子最新 `(seq, enabled)` 在 `wol_apply_lock`
+        // 下立即覆写初始 MAC 与开关，杜绝 `SharedState::new` 默认探测的 MAC 在 `allow_wol == false` 时泄漏。
+        let apply_initial_wol = |sig: &SignalClientHandle, init_mac: &Option<String>| {
+            let _apply = self
+                .wol_apply_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur_packed = self.wol_state.load(Ordering::Acquire);
+            let (_cur_seq, cur_enabled) = decode_wol_state(cur_packed);
+            if cur_packed == expected_packed {
+                let _ = sig.set_mac_addr(init_mac.clone());
+                let _ = sig.set_wol_enabled(allow_wol);
+            } else if !cur_enabled {
+                let _ = sig.set_mac_addr(None);
+                let _ = sig.set_wol_enabled(false);
+            } else {
+                let mac = init_mac
+                    .clone()
+                    .or_else(rc_client_core::platform::primary_mac_address);
+                let _ = sig.set_mac_addr(mac);
+                let _ = sig.set_wol_enabled(true);
+            }
+        };
+        apply_initial_wol(&signal, &initial_mac);
         let mut inner = self.inner.lock().expect("信令运行时锁");
         // 期间有人调过 `stop()`（登出）：刚建好的信令不能装回去，否则登出后信令仍然在线。
         // 代数已变就把它退掉，交给 `stop()` 之后的那次 sync 重建。
         if self.generation.load(Ordering::SeqCst) != generation {
             drop(inner);
-            retire_signal(Some(Arc::new(signal)));
+            retire_signal(Some(signal));
             return Ok(generation);
         }
-        inner.signal = Some(Arc::new(signal));
+        inner.signal = Some(Arc::clone(&signal));
         // 局域网发现只在服务器已配置时启动。发现线程一起来就绑定 UDP 发现端口，
         // 避免无服务端配置时无谓触发防火墙告警弹窗。
         if server_configured {
@@ -236,12 +312,18 @@ impl SignalRuntime {
             }
             inner.lan = Some(lan);
         }
+        drop(inner);
+        // 释放 `inner` 后再次对齐最新 WoL 状态，封死 `apply_initial_wol` 到 `inner.signal = Some(...)` 窗口内并发切换。
+        if self.wol_state.load(Ordering::Acquire) != expected_packed {
+            apply_initial_wol(&signal, &initial_mac);
+        }
         Ok(generation)
     }
 
     /// 登出：递增代数并停止信令与 LAN 发现。
     pub fn stop(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        let _ = bump_wol_state(&self.wol_state, false);
         let (prev_signal, prev_lan) = {
             let mut inner = self.inner.lock().expect("信令运行时锁");
             inner.lan_advertising = None;
@@ -298,8 +380,24 @@ impl SignalRuntime {
             }
             // 同账号设备的被控名单变化（设备列表据此显示「正在被谁控制」）
             events.control_states = signal.drain_control_state_events();
+            // 同账号设备的 WoL 远程唤醒能力实时变化
+            while let Some(wol_ev) = signal.try_recv_device_wol_status() {
+                events.wol_events.push(wol_ev);
+            }
         }
         events
+    }
+
+    /// 返回当前信令连接缓存的同账号设备 WoL 能力快照；锁忙返回 `None`（绝不以空表冒充），未启动信令返回 `Some(empty)`。
+    pub fn device_wol_capable_snapshot(&self) -> Option<HashMap<String, bool>> {
+        let inner = self.inner.try_lock().ok()?;
+        Some(
+            inner
+                .signal
+                .as_ref()
+                .map(|signal| signal.device_wol_capable_snapshot())
+                .unwrap_or_default(),
+        )
     }
 
     /// 实时切换「允许他人远程协助」门控。
@@ -317,35 +415,103 @@ impl SignalRuntime {
 
     /// 实时开关「远程唤醒本机」的上报（Wake-on-LAN）。
     ///
-    /// 网卡地址始终留在信令客户端里（core 建客户端时已经读过一次，这里再读一遍是为了
-    /// 跟上网络环境的变化，比如换了主网卡）；能不能被唤醒只看这个开关——服务端按
-    /// 「开关打开**且**有网卡地址」判定，所以关着的时候地址虽然还在服务端，也不会被唤醒。
-    /// 打开时 core 发出的那一帧同时带着地址和开关，不用再等地址报上去。
-    ///
-    /// 信令还没连上时发送会失败，但两个值都已经记进客户端，重连后的注册帧会带上——
-    /// 调用方在离线时可以忽略这个错误。
+    /// 并发与隐私不变量：
+    /// - 以单调 `wol_seq` 防止并发切换乱序回写；
+    /// - `enabled == false` 时不探测网卡且清空 MAC（`set_mac_addr(None)`）；
+    /// - 仅短锁克隆 `Arc<SignalClientHandle>`，在锁外执行网卡枚举与 TLS 写帧，绝不阻塞 `poll()`。
     pub fn set_wol_enabled(&self, enabled: bool) -> Result<(), String> {
-        let inner = self.inner.lock().expect("信令运行时锁");
-        let Some(signal) = inner.signal.as_ref() else {
+        let expected_packed = bump_wol_state(&self.wol_state, enabled);
+        let probed_mac = if enabled {
+            rc_client_core::platform::primary_mac_address()
+        } else {
+            None
+        };
+        if self.wol_state.load(Ordering::Acquire) != expected_packed {
+            return Ok(());
+        }
+        let signal = self.inner.lock().expect("信令运行时锁").signal.clone();
+        let Some(signal) = signal else {
             return Ok(());
         };
-        // 先刷新地址、再报关：两帧都会带着地址，顺序反了的话前一帧是「旧地址 + 新开关」。
-        // 地址取不到或格式不合法时 core 会报错并保留原来的值，不影响后面的开关。
-        let _ = signal.set_mac_addr(rc_client_core::platform::primary_mac_address());
+        let _apply = self
+            .wol_apply_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.wol_state.load(Ordering::Acquire) != expected_packed {
+            return Ok(());
+        }
+        let _ = signal.set_mac_addr(probed_mac);
         signal.set_wol_enabled(enabled)
     }
 
-    /// 信令重新连上后刷新「远程开机」用的网卡地址（开关不动）。
-    ///
-    /// 网络环境可能变了（笔记本从有线切到 Wi-Fi、换了网卡），而 core 只在建信令客户端时
-    /// 读一次地址，之后信令重连也不重读——不刷新的话服务端会拿着旧地址去唤醒。
-    /// 发出去的那一帧同时带着当前的开关，所以不会改变「能不能被唤醒」。
+    /// 信令重新连上后刷新「远程开机」用的网卡地址（开关不动；全程在 `inner` 锁外执行探测与网络写帧）。
     pub fn refresh_wol_address(&self) -> Result<(), String> {
-        let inner = self.inner.lock().expect("信令运行时锁");
-        let Some(signal) = inner.signal.as_ref() else {
+        let expected_packed = self.wol_state.load(Ordering::Acquire);
+        let (_seq, enabled) = decode_wol_state(expected_packed);
+        let probed_mac = if enabled {
+            rc_client_core::platform::primary_mac_address()
+        } else {
+            None
+        };
+        if self.wol_state.load(Ordering::Acquire) != expected_packed {
+            return Ok(());
+        }
+        let signal = self.inner.lock().expect("信令运行时锁").signal.clone();
+        let Some(signal) = signal else {
             return Ok(());
         };
-        signal.set_mac_addr(rc_client_core::platform::primary_mac_address())
+        let _apply = self
+            .wol_apply_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.wol_state.load(Ordering::Acquire) != expected_packed {
+            return Ok(());
+        }
+        signal.set_mac_addr(probed_mac)
+    }
+
+    /// 异步单飞刷新 WoL 网卡地址（供 `Engine::tick_active` 与 UI 线程在重连时调用，绝不阻塞锁或 UI）。
+    pub fn refresh_wol_address_async(&self) {
+        let expected_packed = self.wol_state.load(Ordering::Acquire);
+        let (_seq, enabled) = decode_wol_state(expected_packed);
+        if !enabled {
+            // 关闭状态下 MAC 已被清为 None，无需派生后台线程。
+            return;
+        }
+        let signal = self.inner.lock().expect("信令运行时锁").signal.clone();
+        let Some(signal) = signal else {
+            return;
+        };
+        if self
+            .wol_refresh_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let inflight = Arc::clone(&self.wol_refresh_inflight);
+        let wol_state = Arc::clone(&self.wol_state);
+        let wol_apply_lock = Arc::clone(&self.wol_apply_lock);
+        let spawn_res = std::thread::Builder::new()
+            .name("rc-wol-refresh".to_string())
+            .spawn(move || {
+                struct ClearFlag(Arc<AtomicBool>);
+                impl Drop for ClearFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ClearFlag(inflight);
+                let probed_mac = rc_client_core::platform::primary_mac_address();
+                let _apply = wol_apply_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if wol_state.load(Ordering::Acquire) != expected_packed {
+                    return;
+                }
+                let _ = signal.set_mac_addr(probed_mac);
+            });
+        if spawn_res.is_err() {
+            self.wol_refresh_inflight.store(false, Ordering::Release);
+        }
     }
 
     /// 发起 9 位码连接请求（阻塞，调用方须在工作线程执行）。
@@ -438,10 +604,10 @@ impl SignalRuntime {
         }
     }
 
-    /// 查询当前 UPnP / NAT-PMP / PCP 自动端口映射状态快照。
+    /// 查询当前 UPnP / NAT-PMP / PCP 自动端口映射状态快照（短锁克隆句柄后于锁外查询，零嵌套持锁）。
     pub fn upnp_status(&self) -> Option<rc_client_core::upnp::UpnpStatus> {
-        let inner = self.inner.lock().expect("信令运行时锁");
-        inner.signal.as_ref().map(|signal| signal.upnp_status())
+        let signal = self.inner.lock().expect("信令运行时锁").signal.clone();
+        signal.map(|s| s.upnp_status())
     }
 
     /// 请求同账号的一台设备断开远程控制（`controller` / `session` 都为 `None` = 断开全部）。

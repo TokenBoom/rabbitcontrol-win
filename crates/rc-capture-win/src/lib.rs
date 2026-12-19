@@ -31,9 +31,12 @@ pub mod wgc;
 mod cross_gpu;
 mod csc;
 mod dirty;
+mod display_mode;
 mod dxgi_recovery;
 mod helper_client;
 mod nv12_ring;
+
+pub use display_mode::DisplayModeGuard;
 
 pub use displays::{
     display_info_for, display_max_refresh_hz, display_native_resolution, list_main_display_modes,
@@ -45,9 +48,28 @@ pub use dxgi::{
     DxgiBackend,
 };
 
+use std::fmt;
+use std::sync::Arc;
+
 use rc_capture::CaptureBackend;
 pub use rc_capture::DisplayInfo;
 use rc_types::{Resolution, Result};
+
+/// 窗口透明阴影裁剪后的逻辑内容子矩形（单位：逻辑点 pt，`width == 0 || height == 0` 表示清除裁剪）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WindowContentInsetRect {
+    /// 内容区左上角相对窗口外框的 X 偏移（逻辑点）。
+    pub x: f32,
+    /// 内容区左上角相对窗口外框的 Y 偏移（逻辑点）。
+    pub y: f32,
+    /// 内容区逻辑宽度。
+    pub width: f32,
+    /// 内容区逻辑高度。
+    pub height: f32,
+}
+
+/// 窗口内容区裁剪回调：`(window_id, content_rect)`。
+pub type WindowContentInsetCallback = Arc<dyn Fn(u32, WindowContentInsetRect) + Send + Sync>;
 
 /// DXGI 采集配置。
 #[derive(Debug, Clone, Copy)]
@@ -66,7 +88,7 @@ pub struct DxgiConfig {
 }
 
 /// WGC 单窗口采集配置。
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct WindowCaptureConfigWin {
     /// 目标窗口 `HWND`（低 32 位 / usize 转换值）。
     pub window_id: u32,
@@ -76,6 +98,26 @@ pub struct WindowCaptureConfigWin {
     pub max_long_edge: u32,
     /// 主机单调时钟原点（微秒）。
     pub clock_origin_us: Option<u64>,
+    /// 是否为浮动弹窗/菜单（`true` 时降低帧池深度以压低延迟与显存占用）。
+    pub is_floating_popover: bool,
+    /// 窗口层级（普通窗口为 `0`，弹窗/菜单为正值层级）。
+    pub window_layer: i32,
+    /// 可选 DWM 透明阴影裁剪内容区回调。
+    pub on_content_inset: Option<WindowContentInsetCallback>,
+}
+
+impl fmt::Debug for WindowCaptureConfigWin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowCaptureConfigWin")
+            .field("window_id", &self.window_id)
+            .field("target_fps", &self.target_fps)
+            .field("max_long_edge", &self.max_long_edge)
+            .field("clock_origin_us", &self.clock_origin_us)
+            .field("is_floating_popover", &self.is_floating_popover)
+            .field("window_layer", &self.window_layer)
+            .field("has_on_content_inset", &self.on_content_inset.is_some())
+            .finish()
+    }
 }
 
 /// 构造 WGC 单窗口采集后端。
@@ -97,41 +139,6 @@ pub fn new_backend(cfg: DxgiConfig) -> Result<DxgiBackend> {
 pub fn new_backend_trait(cfg: DxgiConfig) -> Result<(Box<dyn CaptureBackend>, &'static str)> {
     let backend = new_backend(cfg)?;
     Ok((Box::new(backend), "dxgi"))
-}
-
-/// 显示模式会话守卫：被控期间把主显示器切到目标分辨率，[`DisplayModeGuard::restore`]
-/// 恢复原分辨率。
-///
-/// **尚未实装**：[`DisplayModeGuard::capture_current`] 返回 `None`，core 因此不会在远控期间
-/// 改本机显示器的物理模式。控制端选分辨率档位时，变的是画面尺寸（采集后缩放到目标
-/// 尺寸再编码），本机显示器不变。实装要点：`EnumDisplaySettingsW` 取当前模式，
-/// `ChangeDisplaySettingsExW` 切换（`CDS_FULLSCREEN`，不写注册表），Drop 时恢复。
-pub struct DisplayModeGuard {
-    original: Resolution,
-}
-
-impl DisplayModeGuard {
-    /// 捕获当前主屏显示模式（未实装，恒为 `None`）。
-    pub fn capture_current() -> Option<Self> {
-        None
-    }
-
-    /// 原始分辨率。
-    pub fn original_resolution(&self) -> Resolution {
-        self.original
-    }
-
-    /// 切换到目标分辨率，返回实际生效的分辨率。
-    pub fn switch_to(
-        &mut self,
-        _target_w: u32,
-        _target_h: u32,
-    ) -> std::result::Result<Resolution, String> {
-        Err("display mode switch not yet implemented".into())
-    }
-
-    /// 恢复原分辨率。
-    pub fn restore(&mut self) {}
 }
 
 /// 立即锁定屏幕（控制端「锁定远端屏幕」）。

@@ -46,6 +46,15 @@ impl WindowHeldTracker {
         }
     }
 
+    /// 查询指定窗口当前是否已登记该按键处于按住状态（用于区分首次按下与自动连发）。
+    pub(crate) fn contains_key(&self, window_id: u32, scancode: u16) -> bool {
+        scancode != 0
+            && self
+                .windows
+                .get(&window_id)
+                .is_some_and(|entry| entry.keys.contains(scancode))
+    }
+
     /// 记录窗口内按键按下，返回应发送的 `InputEvent::Key`（携带实时 8-bit 左右修饰位）；
     /// 修饰键重复按下或无效扫描码返回 `None`。
     pub(crate) fn record_key_down(&mut self, window_id: u32, scancode: u16) -> Option<InputEvent> {

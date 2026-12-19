@@ -585,4 +585,309 @@ mod runtime_fallback_tests {
         ));
         assert_eq!(mf_calls.load(Ordering::SeqCst), 1);
     }
+
+    struct PipelinedStubDecoder {
+        in_flight: VecDeque<(u64, Result<DecodeOutput>)>,
+        submit_error: Option<Error>,
+        recv_decoder_error: Option<Error>,
+        needs_kf: bool,
+    }
+
+    impl PipelinedStubDecoder {
+        fn new() -> Self {
+            Self {
+                in_flight: VecDeque::new(),
+                submit_error: None,
+                recv_decoder_error: None,
+                needs_kf: true,
+            }
+        }
+    }
+
+    impl Decoder for PipelinedStubDecoder {
+        fn decode(
+            &mut self,
+            _data: &[u8],
+            kind: FrameKind,
+            _deadline_ts: Timestamp,
+        ) -> Result<DecodeOutput> {
+            if kind == FrameKind::Idr {
+                self.needs_kf = false;
+                Ok(fake_frame(1920, 1080))
+            } else if self.needs_kf {
+                Ok(DecodeOutput::NeedKeyframe)
+            } else {
+                Ok(fake_frame(1920, 1080))
+            }
+        }
+
+        fn needs_keyframe(&self) -> bool {
+            self.needs_kf
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            self.in_flight.clear();
+            self.needs_kf = true;
+            Ok(())
+        }
+
+        fn supports_pipelined_decode(&self) -> bool {
+            true
+        }
+
+        fn submit_decode(
+            &mut self,
+            token: u64,
+            _data: &[u8],
+            kind: FrameKind,
+            _deadline_ts: Timestamp,
+        ) -> Result<rc_decode::DecodeSubmitStatus> {
+            if let Some(err) = self.submit_error.take() {
+                return Err(err);
+            }
+            if kind != FrameKind::Idr && self.needs_kf {
+                return Ok(rc_decode::DecodeSubmitStatus::NeedKeyframe);
+            }
+            self.needs_kf = false;
+            self.in_flight
+                .push_back((token, Ok(fake_frame(1920, 1080))));
+            Ok(rc_decode::DecodeSubmitStatus::Submitted)
+        }
+
+        fn recv_decoded(
+            &mut self,
+            _timeout: std::time::Duration,
+        ) -> Result<Option<(u64, Result<DecodeOutput>)>> {
+            if let Some(err) = self.recv_decoder_error.take() {
+                return Err(err);
+            }
+            Ok(self.in_flight.pop_front())
+        }
+
+        fn in_flight_count(&self) -> usize {
+            self.in_flight.len()
+        }
+    }
+
+    #[test]
+    fn fallback_to_pipelined_mf_forwards_all_pipelined_decode_methods() {
+        let native = StubDecoder::new(vec![Err(dec_err("nvdec init failed"))], true);
+        let mut dec = NativeWithMfFallbackDecoder::new(Box::new(native), "nvdec", || {
+            Ok(Box::new(PipelinedStubDecoder::new()))
+        });
+        assert!(!dec.supports_pipelined_decode());
+        assert_eq!(dec.in_flight_count(), 0);
+
+        // 原厂首帧 IDR 失败后切至支持异步流水线的 MF
+        assert!(matches!(
+            dec.decode(&[1], FrameKind::Idr, Timestamp(10)).unwrap(),
+            DecodeOutput::Frame(_)
+        ));
+        assert!(dec.supports_pipelined_decode());
+
+        // 切至 MF 后完整透传 submit_decode / in_flight_count / recv_decoded
+        assert_eq!(
+            dec.submit_decode(101, &[2], FrameKind::P, Timestamp(20))
+                .unwrap(),
+            rc_decode::DecodeSubmitStatus::Submitted
+        );
+        assert_eq!(
+            dec.submit_decode(102, &[3], FrameKind::P, Timestamp(30))
+                .unwrap(),
+            rc_decode::DecodeSubmitStatus::Submitted
+        );
+        assert_eq!(dec.in_flight_count(), 2);
+
+        let (t1, out1) = dec
+            .recv_decoded(std::time::Duration::from_millis(1))
+            .unwrap()
+            .expect("first pipelined frame");
+        assert_eq!(t1, 101);
+        assert!(matches!(out1.unwrap(), DecodeOutput::Frame(_)));
+        assert_eq!(dec.in_flight_count(), 1);
+
+        let (t2, out2) = dec
+            .recv_decoded(std::time::Duration::from_millis(1))
+            .unwrap()
+            .expect("second pipelined frame");
+        assert_eq!(t2, 102);
+        assert!(matches!(out2.unwrap(), DecodeOutput::Frame(_)));
+        assert_eq!(dec.in_flight_count(), 0);
+    }
+
+    #[test]
+    fn pipelined_native_recv_error_falls_back_to_mf_without_orphan_tokens() {
+        let mut native = PipelinedStubDecoder::new();
+        native
+            .in_flight
+            .push_back((7, Err(dec_err("native pipelined decode failed"))));
+        native.needs_kf = false;
+        let mut dec = NativeWithMfFallbackDecoder::new(Box::new(native), "nvdec", || {
+            Ok(Box::new(PipelinedStubDecoder::new()))
+        });
+        assert_eq!(dec.in_flight_count(), 1);
+
+        let (tok, res) = dec
+            .recv_decoded(std::time::Duration::from_millis(1))
+            .unwrap()
+            .expect("per-frame fallback yields NeedKeyframe");
+        assert_eq!(tok, 7);
+        assert!(matches!(res.unwrap(), DecodeOutput::NeedKeyframe));
+        assert_eq!(dec.in_flight_count(), 0);
+        assert!(dec.needs_keyframe());
+        assert!(dec.supports_pipelined_decode());
+    }
+
+    #[test]
+    fn sync_native_to_pipelined_mf_flushes_phantom_token_when_idr_decode_returns_nothing() {
+        struct DelayedIdrPipelinedMf {
+            in_flight: VecDeque<(u64, Result<DecodeOutput>)>,
+            needs_kf: bool,
+            delay_first_sync_decode: bool,
+        }
+
+        impl Decoder for DelayedIdrPipelinedMf {
+            fn decode(
+                &mut self,
+                _data: &[u8],
+                kind: FrameKind,
+                _deadline_ts: Timestamp,
+            ) -> Result<DecodeOutput> {
+                if kind == FrameKind::Idr && self.delay_first_sync_decode {
+                    self.delay_first_sync_decode = false;
+                    self.needs_kf = false;
+                    // 模拟 MfDecoder::decode 塞入占位 token 0 但首帧未立即可取而返回 Nothing
+                    self.in_flight.push_back((0, Ok(fake_frame(1920, 1080))));
+                    return Ok(DecodeOutput::Nothing);
+                }
+                Ok(fake_frame(1920, 1080))
+            }
+
+            fn needs_keyframe(&self) -> bool {
+                self.needs_kf
+            }
+
+            fn flush(&mut self) -> Result<()> {
+                self.in_flight.clear();
+                self.needs_kf = true;
+                Ok(())
+            }
+
+            fn supports_pipelined_decode(&self) -> bool {
+                true
+            }
+
+            fn submit_decode(
+                &mut self,
+                token: u64,
+                _data: &[u8],
+                kind: FrameKind,
+                _deadline_ts: Timestamp,
+            ) -> Result<rc_decode::DecodeSubmitStatus> {
+                if kind != FrameKind::Idr && self.needs_kf {
+                    return Ok(rc_decode::DecodeSubmitStatus::NeedKeyframe);
+                }
+                self.needs_kf = false;
+                self.in_flight
+                    .push_back((token, Ok(fake_frame(1920, 1080))));
+                Ok(rc_decode::DecodeSubmitStatus::Submitted)
+            }
+
+            fn recv_decoded(
+                &mut self,
+                _timeout: std::time::Duration,
+            ) -> Result<Option<(u64, Result<DecodeOutput>)>> {
+                Ok(self.in_flight.pop_front())
+            }
+
+            fn in_flight_count(&self) -> usize {
+                self.in_flight.len()
+            }
+        }
+
+        let native = StubDecoder::new(vec![Err(dec_err("nvdec idr failed"))], true);
+        let mut dec = NativeWithMfFallbackDecoder::new(Box::new(native), "nvdec", || {
+            Ok(Box::new(DelayedIdrPipelinedMf {
+                in_flight: VecDeque::new(),
+                needs_kf: true,
+                delay_first_sync_decode: true,
+            }))
+        });
+
+        // 回退至流水线 MF 且首帧滞留占位 token 0：必须立即 flush 清零并返回 NeedKeyframe
+        assert!(matches!(
+            dec.decode(&[1], FrameKind::Idr, Timestamp(10)).unwrap(),
+            DecodeOutput::NeedKeyframe
+        ));
+        assert_eq!(dec.in_flight_count(), 0);
+        assert!(dec.needs_keyframe());
+        assert!(dec.supports_pipelined_decode());
+
+        // 随后切入流水线提交 token 2 时，recv_decoded 精确返回 token 2（无幽灵 token 0 串位）
+        assert_eq!(
+            dec.submit_decode(2, &[1], FrameKind::Idr, Timestamp(20))
+                .unwrap(),
+            rc_decode::DecodeSubmitStatus::Submitted
+        );
+        let (tok, res) = dec
+            .recv_decoded(std::time::Duration::from_millis(1))
+            .unwrap()
+            .expect("exact token 2");
+        assert_eq!(tok, 2);
+        assert!(matches!(res.unwrap(), DecodeOutput::Frame(_)));
+    }
+
+    #[test]
+    fn pipelined_submit_fallback_with_in_flight_blocks_idr_until_orphan_drain() {
+        let mut native = PipelinedStubDecoder::new();
+        assert_eq!(
+            native
+                .submit_decode(1, &[1], FrameKind::Idr, Timestamp(10))
+                .unwrap(),
+            rc_decode::DecodeSubmitStatus::Submitted
+        );
+        native.submit_error = Some(dec_err("native submit failed mid-stream"));
+
+        let mut dec = NativeWithMfFallbackDecoder::new(Box::new(native), "nvdec", || {
+            Ok(Box::new(PipelinedStubDecoder::new()))
+        });
+        assert_eq!(dec.in_flight_count(), 1);
+
+        // 1) Frame 2 触发回退：旧在途 token 1 被销毁，进入 pending_orphan_drain
+        assert_eq!(
+            dec.submit_decode(2, &[2], FrameKind::P, Timestamp(20))
+                .unwrap(),
+            rc_decode::DecodeSubmitStatus::NeedKeyframe
+        );
+        assert_eq!(dec.in_flight_count(), 0);
+
+        // 2) 在 recv_decoded 收割旧 token 1 前，同轮排队的 IDR（Frame 3）不得抢先写入新 MF
+        assert_eq!(
+            dec.submit_decode(3, &[3], FrameKind::Idr, Timestamp(30))
+                .unwrap(),
+            rc_decode::DecodeSubmitStatus::NeedKeyframe
+        );
+        assert_eq!(dec.in_flight_count(), 0);
+        assert!(dec.needs_keyframe());
+
+        // 3) 下次 recv_decoded 返回 Ok(None) 且清除 pending_orphan_drain，上层据此收割旧 token 1
+        assert!(dec
+            .recv_decoded(std::time::Duration::from_millis(1))
+            .unwrap()
+            .is_none());
+
+        // 4) 收割完成后新 IDR 正常提交并出帧
+        assert_eq!(
+            dec.submit_decode(4, &[4], FrameKind::Idr, Timestamp(40))
+                .unwrap(),
+            rc_decode::DecodeSubmitStatus::Submitted
+        );
+        assert_eq!(dec.in_flight_count(), 1);
+        let (tok, res) = dec
+            .recv_decoded(std::time::Duration::from_millis(1))
+            .unwrap()
+            .expect("fresh IDR on MF");
+        assert_eq!(tok, 4);
+        assert!(matches!(res.unwrap(), DecodeOutput::Frame(_)));
+    }
 }

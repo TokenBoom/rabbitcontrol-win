@@ -49,12 +49,18 @@ pub struct AgentProxyView {
     pub prev_session_active: bool,
     /// 当前信令连接代际（断连/重连递增，触发清空增量缓存）。
     pub signal_epoch: u64,
+    /// 同信令代际内已应用的最大 `signal_revision`（防止滞留旧快照倒退信令状态）。
+    pub last_signal_revision: Option<u64>,
     /// 已消费的最新增量事件序号。
     pub events_seq: u64,
     /// 近期设备在线态增量（用于 REST 返回后只叠加 `seq > base_events_seq`）。
     pub recent_device_deltas: VecDeque<DeviceStatusDelta>,
     /// 近期同账号设备被控名单增量。
     pub recent_control_deltas: VecDeque<ControlStateDelta>,
+    /// 近期同账号设备 WoL 能力增量。
+    pub recent_wol_deltas: VecDeque<agent_ipc::WolStatusDelta>,
+    /// 后台信令最新全量 WoL 能力快照。
+    pub wol_capable_snapshot: std::collections::HashMap<String, bool>,
     /// 连续 `AgentIpcError::NotFound` 拍数（`ProxyQuitWatchdog` 用）。
     pub consecutive_not_found: u32,
     /// 当前在途的代理出站建连请求 ID（供 `CancelConnect` 定向打断）。
@@ -78,6 +84,8 @@ impl AgentProxyView {
             self.signal_epoch = drain.signal_epoch;
             self.recent_device_deltas.clear();
             self.recent_control_deltas.clear();
+            self.recent_wol_deltas.clear();
+            self.wol_capable_snapshot.clear();
         }
         self.events_seq = drain.latest_seq;
         for item in &drain.device_deltas {
@@ -91,6 +99,20 @@ impl AgentProxyView {
                 self.recent_control_deltas.pop_front();
             }
             self.recent_control_deltas.push_back(item.clone());
+        }
+        for item in &drain.wol_deltas {
+            if self.recent_wol_deltas.len() >= MAX_CACHED_DELTAS {
+                self.recent_wol_deltas.pop_front();
+            }
+            self.recent_wol_deltas.push_back(item.clone());
+        }
+        if !drain.wol_capable_snapshot.is_empty() {
+            self.wol_capable_snapshot = drain.wol_capable_snapshot.clone();
+        } else {
+            for item in &drain.wol_deltas {
+                self.wol_capable_snapshot
+                    .insert(item.device_id.clone(), item.wol_capable);
+            }
         }
     }
 
@@ -114,14 +136,26 @@ impl AgentProxyView {
         (dev, ctrl)
     }
 
+    /// 取出 `seq > base_events_seq` 的设备 WoL 能力增量。
+    pub fn wol_deltas_after(&self, base_events_seq: u64) -> Vec<agent_ipc::WolStatusDelta> {
+        self.recent_wol_deltas
+            .iter()
+            .filter(|w| w.seq > base_events_seq)
+            .cloned()
+            .collect()
+    }
+
     /// 登录页重置代理状态镜像（保留单调 ID 分配器）。
     pub fn reset_for_logout(&mut self) {
         self.initial_synced = false;
         self.prev_session_active = false;
+        self.last_signal_revision = None;
         self.consecutive_not_found = 0;
         self.active_connect_request_id = None;
         self.recent_device_deltas.clear();
         self.recent_control_deltas.clear();
+        self.recent_wol_deltas.clear();
+        self.wol_capable_snapshot.clear();
     }
 }
 

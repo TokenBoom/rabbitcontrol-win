@@ -8,6 +8,19 @@
 /// 主界面定时器周期（与 `ui::shell::TIMER_PERIOD_MS` 一致：50ms/tick）。
 pub const UI_TICK_MS: u64 = 50;
 
+/// 常规断线 8 阶自动重连退避表（单位秒，总计 49 秒，与 macOS `AUTO_RECONNECT_BACKOFFS_SECS` 对齐）。
+pub const AUTO_RECONNECT_BACKOFFS_SECS: [u64; 8] = [1, 2, 3, 5, 8, 10, 10, 10];
+
+/// 根据已完成重连尝试次数计算下一次常规自动重连步进：
+/// 返回 `(第 N 次 (1-based), 总次数 8, 等待秒数, 对应 UI tick 数)`；耗尽 8 次返回 `None`。
+pub fn next_auto_reconnect_step(attempts_done: u32) -> Option<(u32, u32, u64, u64)> {
+    let idx = attempts_done as usize;
+    let delay_secs = *AUTO_RECONNECT_BACKOFFS_SECS.get(idx)?;
+    let total = AUTO_RECONNECT_BACKOFFS_SECS.len() as u32;
+    let delay_ticks = ((delay_secs * 1_000) / UI_TICK_MS).max(1);
+    Some((attempts_done + 1, total, delay_secs, delay_ticks))
+}
+
 /// 远端桌面/会话切换（`SessionSwitching`）8 次 25 秒退避表（单位毫秒，总计 `25_000 ms`）。
 pub const SESSION_SWITCHING_DELAYS_MS: [u64; 8] =
     [1_500, 2_000, 2_500, 3_000, 3_000, 4_000, 4_000, 5_000];

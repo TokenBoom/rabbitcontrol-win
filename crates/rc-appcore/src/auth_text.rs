@@ -179,18 +179,27 @@ pub fn uac_required_text() -> String {
 
 /// 被控服务报的错 → 结构化错误。
 ///
-/// core 已经归好类的直接用；没归类的按 Windows 的特殊情况补一刀：DXGI 桌面复制中断
-/// 对应错误目录里 Windows 专属的「显示输出重置」（文案里带着「系统正在自动重建」）。
+/// core 已给出明确归类的直接沿用；若为 `None` 或仅落入通用兜底（`SESSION_HOST_NOT_READY` / `COMMON_UNKNOWN`），
+/// 优先识别 Windows 专属 DXGI 桌面复制中断，其余委托 `rc_client_core::ui_error::classify_host_error`。
 pub fn host_error(message: &str, ui_error: Option<UiError>, platform: ErrorPlatform) -> UiError {
+    let is_dxgi = message.to_ascii_lowercase().contains("dxgi");
     if let Some(ui) = ui_error {
-        return ui;
+        let is_generic_fallback =
+            ui.code == codes::SESSION_HOST_NOT_READY || ui.code == codes::COMMON_UNKNOWN;
+        if !(is_dxgi && is_generic_fallback) {
+            return ui;
+        }
     }
-    let code = if message.to_ascii_lowercase().contains("dxgi") {
-        codes::PLATFORM_WINDOWS_DXGI_LOST
-    } else {
-        codes::COMMON_UNKNOWN
-    };
-    ui_error::resolve_ui_error(code, platform, &[], None, Some(message.to_string()))
+    if is_dxgi {
+        return ui_error::resolve_ui_error(
+            codes::PLATFORM_WINDOWS_DXGI_LOST,
+            platform,
+            &[],
+            None,
+            Some(message.to_string()),
+        );
+    }
+    ui_error::classify_host_error(message, platform)
 }
 
 fn render(ui: UiError, server_message: Option<&str>) -> String {
@@ -321,15 +330,30 @@ mod tests {
     }
 
     #[test]
-    fn host_errors_map_dxgi_to_the_windows_specific_entry() {
+    fn host_errors_map_dxgi_and_delegate_to_core_classifier() {
         let platform = ErrorPlatform::Windows;
         let dxgi = host_error("DXGI AcquireNextFrame 失败：访问丢失", None, platform);
         assert_eq!(dxgi.code, "platform.windows.dxgi_lost");
+        // 即使 core `HostUpdate::error` 预先包装了通用的 SESSION_HOST_NOT_READY，仍应细化为 Windows 专属 DXGI 目录项
+        let core_generic_dxgi =
+            ui_error::classify_host_error("DXGI AcquireNextFrame 失败：访问丢失", platform);
+        assert_eq!(core_generic_dxgi.code, codes::SESSION_HOST_NOT_READY);
+        let refined_dxgi = host_error(
+            "DXGI AcquireNextFrame 失败：访问丢失",
+            Some(core_generic_dxgi),
+            platform,
+        );
+        assert_eq!(refined_dxgi.code, codes::PLATFORM_WINDOWS_DXGI_LOST);
         // Windows 平台的恢复建议：没自动恢复就点重连
         assert!(dxgi.suggestion.contains("重连"), "{}", dxgi.suggestion);
-        // 认不出的原因：通用的「未知错误」，原始原因留在 detail 里
+        // 其余被控错误统一走 core `classify_host_error` 目录归类
+        let enc = host_error("编码器初始化失败：MFCreateTransform", None, platform);
+        assert_eq!(enc.code, codes::CODEC_ENCODER_INIT_FAILED);
+        let timeout = host_error("连接超时（timeout）", None, platform);
+        assert_eq!(timeout.code, codes::NETWORK_TIMEOUT);
+        // 认不出的被控报错由 core 归入 SESSION_HOST_NOT_READY，原始原因留在 detail 里
         let other = host_error("奇怪的失败", None, platform);
-        assert_eq!(other.code, "common.unknown");
+        assert_eq!(other.code, codes::SESSION_HOST_NOT_READY);
         assert_eq!(other.detail.as_deref(), Some("奇怪的失败"));
         // core 已经归好类的原样返回
         let given = ui_error::resolve_ui_error(codes::NETWORK_TIMEOUT, platform, &[], None, None);

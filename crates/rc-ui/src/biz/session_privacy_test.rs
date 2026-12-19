@@ -42,6 +42,26 @@ fn privacy_helpers_align_with_macos_rules() {
         false, true, false, false, "off"
     ));
 
+    // 自动应用被控端静音运行门控
+    assert!(should_auto_apply_saved_host_mute(
+        false, true, false, false, true
+    ));
+    assert!(!should_auto_apply_saved_host_mute(
+        true, true, false, false, true
+    ));
+    assert!(!should_auto_apply_saved_host_mute(
+        false, false, false, false, true
+    ));
+    assert!(!should_auto_apply_saved_host_mute(
+        false, true, true, false, true
+    ));
+    assert!(!should_auto_apply_saved_host_mute(
+        false, true, false, true, true
+    ));
+    assert!(!should_auto_apply_saved_host_mute(
+        false, true, false, false, false
+    ));
+
     // 解锁后防窥配置构造
     assert!(build_privacy_after_unlock_config(false, "privacy", "preset-2", None).is_none());
     let black_cfg = build_privacy_after_unlock_config(true, "black", "custom", Some(&[1, 2, 3]))

@@ -28,12 +28,25 @@ pub fn retain_windows_decoded_frame(
     }
 }
 
-/// 将紧密排列的 NV12（Y 平面 `w*h` + 交错 UV 平面 `(w/2)*(h/2)*2`，BT.709 video range）转为紧密 `BGRA8`。
-pub fn nv12_bt709_to_bgra8(
+/// NV12 像素值范围（对应 macOS `'420v'` video range 与 `'420f'` full range）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Nv12ColorRange {
+    /// BT.709 有限范围（`Y ∈ [16, 235]`、`Cb/Cr ∈ [16, 240]`，与 `rc-render-win` 码流约定及 macOS `'420v'` 一致）。
+    #[default]
+    Video,
+    /// BT.709 全范围（`Y/Cb/Cr ∈ [0, 255]`，与 macOS `'420f'` 一致）。
+    Full,
+}
+
+/// 将紧密排列的 NV12（Y 平面 `w*h` + 交错 UV 平面 `(w/2)*(h/2)*2`）按指定 BT.709 色彩范围转为紧密 `BGRA8`。
+///
+/// 采用与 macOS `rc-capture-macos` 完全一致的 Q10 定点系数（`[0, 255]^3` 输入在 `i32` 中严格无溢出，精度 `<= 1 LSB`）。
+pub fn nv12_bt709_to_bgra8_with_range(
     y_plane: &[u8],
     uv_plane: &[u8],
     width: u32,
     height: u32,
+    range: Nv12ColorRange,
 ) -> Result<BgraImage, String> {
     let w = width as usize;
     let h = height as usize;
@@ -63,6 +76,12 @@ pub fn nv12_bt709_to_bgra8(
         .ok_or_else(|| "BGRA 输出尺寸溢出".to_string())?;
     let mut out = vec![0u8; total];
 
+    // Q10 BT.709 矩阵系数（与 macOS `rc-capture-macos` bit-exact 对齐）
+    let (y_bias, cy, cr_r, cb_g, cr_g, cb_b) = match range {
+        Nv12ColorRange::Video => (16i32, 1192i32, 1836i32, -218i32, -546i32, 2163i32),
+        Nv12ColorRange::Full => (0i32, 1024i32, 1613i32, -192i32, -479i32, 1900i32),
+    };
+
     for row in 0..h {
         let y_row_off = row * w;
         let uv_row_off = (row / 2).min(uv_h - 1) * uv_row;
@@ -73,11 +92,10 @@ pub fn nv12_bt709_to_bgra8(
             let cb = i32::from(uv_plane[uv_idx]) - 128;
             let cr = i32::from(uv_plane[uv_idx + 1]) - 128;
 
-            // BT.709 video range 整数近似（精度 ±1 LSB，零浮点分支开销）。
-            let c = (y_val - 16).max(0) * 298;
-            let r = ((c + 459 * cr + 128) >> 8).clamp(0, 255) as u8;
-            let g = ((c - 55 * cb - 136 * cr + 128) >> 8).clamp(0, 255) as u8;
-            let b = ((c + 541 * cb + 128) >> 8).clamp(0, 255) as u8;
+            let yy = (y_val - y_bias) * cy;
+            let r = ((yy + cr * cr_r + 512) >> 10).clamp(0, 255) as u8;
+            let g = ((yy + cb * cb_g + cr * cr_g + 512) >> 10).clamp(0, 255) as u8;
+            let b = ((yy + cb * cb_b + 512) >> 10).clamp(0, 255) as u8;
 
             let dst = dst_row_off + col * 4;
             out[dst] = b;
@@ -92,6 +110,16 @@ pub fn nv12_bt709_to_bgra8(
         height,
         data: out,
     })
+}
+
+/// 将紧密排列的 NV12（Y 平面 `w*h` + 交错 UV 平面 `(w/2)*(h/2)*2`，BT.709 video range）转为紧密 `BGRA8`。
+pub fn nv12_bt709_to_bgra8(
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<BgraImage, String> {
+    nv12_bt709_to_bgra8_with_range(y_plane, uv_plane, width, height, Nv12ColorRange::Video)
 }
 
 #[cfg(windows)]
@@ -113,13 +141,14 @@ mod win_d3d11 {
         DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
     };
 
-    use super::nv12_bt709_to_bgra8;
+    use super::{nv12_bt709_to_bgra8_with_range, Nv12ColorRange};
 
     struct RetainedD3D11Frame {
         device: ID3D11Device,
         primary: ID3D11Texture2D,
         planar_uv: Option<ID3D11Texture2D>,
         format: DXGI_FORMAT,
+        color_range: Nv12ColorRange,
         width: u32,
         height: u32,
     }
@@ -149,13 +178,25 @@ mod win_d3d11 {
                 let y = read_single_plane(&self.device, &ctx, &self.primary, w, h, 1)?;
                 let uv =
                     read_single_plane(&self.device, &ctx, uv_tex, w.div_ceil(2), h.div_ceil(2), 2)?;
-                return nv12_bt709_to_bgra8(&y, &uv, self.width, self.height);
+                return nv12_bt709_to_bgra8_with_range(
+                    &y,
+                    &uv,
+                    self.width,
+                    self.height,
+                    self.color_range,
+                );
             }
 
             match self.format {
                 DXGI_FORMAT_NV12 => {
                     let (y, uv) = read_nv12_planes(&self.device, &ctx, &self.primary, w, h)?;
-                    nv12_bt709_to_bgra8(&y, &uv, self.width, self.height)
+                    nv12_bt709_to_bgra8_with_range(
+                        &y,
+                        &uv,
+                        self.width,
+                        self.height,
+                        self.color_range,
+                    )
                 }
                 DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8X8_UNORM => {
                     let mut data = read_single_plane(&self.device, &ctx, &self.primary, w, h, 4)?;
@@ -284,6 +325,7 @@ mod win_d3d11 {
             primary,
             planar_uv,
             format: desc.Format,
+            color_range: Nv12ColorRange::Video,
             width,
             height,
         }))

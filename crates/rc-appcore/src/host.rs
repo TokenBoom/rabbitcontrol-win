@@ -5,6 +5,7 @@
 //! 信令侧主动推送连接预告的桥接（`SignalRuntime` 扩展）为下一批。
 
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use rc_client_core::auth_client::AuthSessionManager;
@@ -64,6 +65,8 @@ pub struct HostRuntime {
     prelogin_mode: bool,
     /// 登录前受限模式钉死的受保护下载目录。
     prelogin_file_transfer_dir: Option<std::path::PathBuf>,
+    /// 本机「允许远程控制」远端策略覆盖（`None` 视为默认允许 `true`）。
+    allow_owner_control_override: Option<bool>,
 }
 
 /// 启动被控服务的可调项（都来自用户设置；主界面与后台进程共用同一份偏好）。
@@ -159,6 +162,15 @@ impl HostRuntime {
         manager: &AuthSessionManager,
         options: HostOptions,
     ) -> Result<StartedHost, String> {
+        Self::start_cancelable(manager, options, None)
+    }
+
+    /// 可取消版被控服务启动入口：`startup_cancel` 置位时立即中断初始端口绑定重试并返回错误。
+    pub fn start_cancelable(
+        manager: &AuthSessionManager,
+        options: HostOptions,
+        startup_cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<StartedHost, String> {
         let HostOptions {
             password,
             allow_file_transfer,
@@ -188,28 +200,31 @@ impl HostRuntime {
             };
         let requires_password = core_password.is_some();
         let prelogin_dir = prelogin_mode.then(|| file_transfer_dir.clone()).flatten();
-        let handle = HostHandle::spawn(UiHostConfig {
-            listen_addr: default_host_listen_addr(),
-            password: core_password,
-            approval_timeout_us: DEFAULT_AUTH_TIMEOUT_US,
-            prefer_hardware: true,
-            require_approval: !prelogin_mode,
-            auto_accept_with_password: true,
-            // 仅非登录前临时验证码模式在每次远控结束后自动轮换
-            auto_rotate_password,
-            clipboard_enabled: !prelogin_mode,
-            audio_enabled: !prelogin_mode,
-            allow_owner_control: true,
-            allow_remote_assist: effective_allow_assist,
-            allow_assist_file_transfer: allow_file_transfer,
-            owner_verifier,
-            mtls_config: Some(mtls_config),
-            // 全路径强制 mTLS 1.3
-            accept_mtls_lan: true,
-            forbid_passwordless_auto_approve: prelogin_mode,
-            file_transfer_dir,
-            signal_client,
-        })?;
+        let handle = HostHandle::spawn_cancelable(
+            UiHostConfig {
+                listen_addr: default_host_listen_addr(),
+                password: core_password,
+                approval_timeout_us: DEFAULT_AUTH_TIMEOUT_US,
+                prefer_hardware: true,
+                require_approval: !prelogin_mode,
+                auto_accept_with_password: true,
+                // 仅非登录前临时验证码模式在每次远控结束后自动轮换
+                auto_rotate_password,
+                clipboard_enabled: !prelogin_mode,
+                audio_enabled: !prelogin_mode,
+                allow_owner_control: true,
+                allow_remote_assist: effective_allow_assist,
+                allow_assist_file_transfer: allow_file_transfer,
+                owner_verifier,
+                mtls_config: Some(mtls_config),
+                // 全路径强制 mTLS 1.3
+                accept_mtls_lan: true,
+                forbid_passwordless_auto_approve: prelogin_mode,
+                file_transfer_dir,
+                signal_client,
+            },
+            startup_cancel,
+        )?;
         Ok(StartedHost {
             handle,
             password: temp_code,
@@ -306,21 +321,43 @@ impl HostRuntime {
         }
     }
 
-    /// 实时切换是否允许本机被远程控制（含本人自控与协助）。
+    /// 实时切换是否允许本机被远程控制（含本人自控与协助），并在后续启动/接管被控句柄时保持生效。
     pub fn set_allow_owner_control(&mut self, allow: bool) {
+        self.allow_owner_control_override = Some(allow);
         if let Some(handle) = self.handle.as_ref() {
             handle.set_allow_owner_control(allow);
         }
     }
 
-    /// 设备证书续签后把新的 mTLS 束交给被控服务（会话中途换证书，不必重启被控服务）。
+    /// 返回当前生效的本地「允许远程控制」门控值（默认 `true`）。
+    pub fn allow_owner_control(&self) -> bool {
+        self.allow_owner_control_override.unwrap_or(true)
+    }
+
+    /// 设备证书续签后把新的 mTLS 束与最新 `OwnerTicket` 验签器交给被控服务（会话中途热刷，不必重启）。
     pub fn refresh_mtls(&mut self, manager: &AuthSessionManager) -> Result<(), String> {
         let Some(handle) = self.handle.as_ref() else {
             return Ok(());
         };
+        let next_verifier = build_owner_verifier(manager);
+        if self.prelogin_mode && next_verifier.is_none() {
+            return Err(
+                "登录前模式热刷证书失败：缺少有效的 OwnerTicket 验签器，已保留现有配置".to_string(),
+            );
+        }
         let mtls_config = build_mtls(manager)?;
         handle.set_mtls_config(Some(mtls_config), true);
+        if let Some(verifier) = next_verifier {
+            handle.set_owner_verifier(Some(verifier));
+        }
         Ok(())
+    }
+
+    /// 运行期热更新 `OwnerTicket` 验签器（服务器认证公钥或设备绑定刷新时生效，无需重启被控）。
+    pub fn refresh_owner_verifier(&mut self, manager: &AuthSessionManager) {
+        if let Some(handle) = self.handle.as_ref() {
+            handle.set_owner_verifier(build_owner_verifier(manager));
+        }
     }
 
     /// 安放刚启动的被控服务（句柄 + 当前访问密码）。
@@ -342,6 +379,9 @@ impl HostRuntime {
         let actual = started.handle.listen_addr();
         self.listen_port = (actual.port() != 0).then_some(actual.port());
         self.display_addr = Some(format_display_addr(actual));
+        if let Some(allow) = self.allow_owner_control_override {
+            started.handle.set_allow_owner_control(allow);
+        }
         self.handle = Some(started.handle);
     }
 
@@ -433,9 +473,15 @@ impl HostRuntime {
         self.reset();
     }
 
+    /// 清除远端「允许远程控制」覆盖标记（登出、切换账号或更换设备 ID 时调用）。
+    pub fn clear_allow_owner_control_override(&mut self) {
+        self.allow_owner_control_override = None;
+    }
+
     /// 退出登录时停掉被控服务：没有账号就没有 mTLS 身份，不该再对外服务；
     /// 在途控制端收到「正常结束」的告别。
     pub fn stop_for_logout(&mut self) {
+        self.allow_owner_control_override = None;
         self.stop_with_reason(rc_session::proto::ByeReason::Normal);
     }
 

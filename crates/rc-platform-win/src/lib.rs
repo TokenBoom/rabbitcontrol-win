@@ -599,11 +599,31 @@ impl PlatformMediaProvider for WinMediaProvider {
         window_id: u32,
         cfg: &WindowCaptureConfig,
     ) -> Result<Box<dyn CaptureBackend>> {
+        let on_content_inset: Option<rc_capture_win::WindowContentInsetCallback> =
+            cfg.on_content_inset.as_ref().map(|cb| {
+                let cb = Arc::clone(cb);
+                Arc::new(
+                    move |wid: u32, rect: rc_capture_win::WindowContentInsetRect| {
+                        cb(
+                            wid,
+                            rc_pipeline::RectF {
+                                x: rect.x,
+                                y: rect.y,
+                                width: rect.width,
+                                height: rect.height,
+                            },
+                        );
+                    },
+                ) as rc_capture_win::WindowContentInsetCallback
+            });
         rc_capture_win::new_window_backend(rc_capture_win::WindowCaptureConfigWin {
             window_id,
             target_fps: cfg.target_fps,
             max_long_edge: cfg.max_long_edge,
             clock_origin_us: cfg.clock_origin_us,
+            is_floating_popover: cfg.is_floating_popover,
+            window_layer: cfg.window_layer,
+            on_content_inset,
         })
     }
 
@@ -914,10 +934,12 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
             }
             None => rc_render_win::D3d11Renderer::new(cfg).map_err(|e| e.to_string())?,
         };
-        let layer_addr = renderer.surface_ptr();
+        // Windows 桌面会话使用 `PreallocatedRenderSurface` + `PanelSurfaceState` 管理交换链生命周期，
+        // 不走 macOS 的 `SessionHandle::layer_lease` 离屏层托管；保持 `layer_addr = 0` 确保会话退出时
+        // 渲染线程立即释放 `RendererWin`（避免拖住受管面板持有权或沉浸式 HWND 退役）。
         Ok(HardwareRendererOutput {
             renderer: Box::new(renderer),
-            layer_addr,
+            layer_addr: 0,
             label: "d3d11",
         })
     }
@@ -1097,6 +1119,11 @@ pub fn recover_window_mode_on_startup() -> usize {
 /// 应急一键救回全部位于托管虚拟屏上的共享窗口至主物理显示器（供托盘应急入口与会话退场复用）。
 pub fn rescue_all_windows_to_main() -> std::result::Result<usize, String> {
     window_mode::window_ops::rescue_all_windows_to_main()
+}
+
+/// 启动期检查上次异常退出是否遗留被控端系统静音恢复日志，若原宿主已退出则自动恢复默认输出静音状态。
+pub fn recover_host_audio_mute_on_startup() {
+    rc_audio_win::recover_host_audio_mute_on_startup();
 }
 
 /// 幂等注册全部 Windows 硬件提供者与原生钩子（应在主程序/Agent/CLI 入口最早阶段调用）。

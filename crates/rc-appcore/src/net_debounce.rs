@@ -173,6 +173,11 @@ impl NetworkDebounce {
         Self::default()
     }
 
+    /// 当前是否已经处于「已记录断网」状态（用于区分首次断网边沿与持续断网重复抖动）。
+    pub fn is_offline(&self) -> bool {
+        self.last_online == Some(false)
+    }
+
     /// 基于实时双栈网络指纹判定是否触发切网重连与 LAN 刷新。
     pub fn should_trigger_fingerprint(&mut self, next: NetworkFingerprint, now: Instant) -> bool {
         let online = next.has_connectivity();
@@ -364,5 +369,26 @@ mod tests {
     #[test]
     fn cooldown_window_matches_macos() {
         assert_eq!(NETWORK_RECONNECT_COOLDOWN, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn is_offline_tracks_offline_edge_without_storm() {
+        let now = Instant::now();
+        let mut debounce = NetworkDebounce::new();
+        assert!(!debounce.is_offline());
+        assert!(!debounce.should_trigger_fingerprint(NetworkFingerprint::default(), now));
+        assert!(debounce.is_offline());
+        // 再次离线保持 true（调用方可据此抑制 ProbeNow 风暴）
+        assert!(!debounce.should_trigger_fingerprint(
+            NetworkFingerprint::default(),
+            now + Duration::from_millis(50)
+        ));
+        assert!(debounce.is_offline());
+        // 恢复联网后清零
+        assert!(debounce.should_trigger_fingerprint(
+            NetworkFingerprint::from_addrs(["192.168.1.10"]),
+            now + Duration::from_millis(100)
+        ));
+        assert!(!debounce.is_offline());
     }
 }

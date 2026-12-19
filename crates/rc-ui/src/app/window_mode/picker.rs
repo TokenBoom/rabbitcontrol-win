@@ -15,9 +15,10 @@ const APP_ROW_XAML: &str = r##"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Background="#1A2029" BorderBrush="#26303F" BorderThickness="1"
         CornerRadius="8" Padding="12,10">
-  <Grid ColumnSpacing="10">
+  <Grid ColumnSpacing="8">
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
       <ColumnDefinition Width="Auto"/>
       <ColumnDefinition Width="Auto"/>
     </Grid.ColumnDefinitions>
@@ -25,10 +26,12 @@ const APP_ROW_XAML: &str = r##"
       <TextBlock x:Name="AppRowName" FontSize="13" FontWeight="SemiBold" Foreground="#E7ECF4" TextTrimming="CharacterEllipsis"/>
       <TextBlock x:Name="AppRowSub" FontSize="11.5" Foreground="#8C99AD" TextTrimming="CharacterEllipsis"/>
     </StackPanel>
-    <Button x:Name="AppRowOpenBtn" Grid.Column="1" Content="打开" Height="30" Padding="12,0"
+    <Button x:Name="AppRowOpenBtn" Grid.Column="1" Content="打开" Height="30" Padding="10,0"
             Background="#2B59FF" Foreground="#FFFFFF" CornerRadius="6"/>
-    <Button x:Name="AppRowCloseBtn" Grid.Column="2" Content="关闭" Height="30" Padding="12,0"
+    <Button x:Name="AppRowCloseBtn" Grid.Column="2" Content="停止共享" Height="30" Padding="10,0"
             Background="#26303F" Foreground="#D6DFEC" CornerRadius="6"/>
+    <Button x:Name="AppRowQuitBtn" Grid.Column="3" Content="退出应用" Height="30" Padding="10,0"
+            Background="#3B1D24" Foreground="#FCA5A5" CornerRadius="6"/>
   </Grid>
 </Border>
 "##;
@@ -97,6 +100,23 @@ impl App {
                 selector.SetSelectedIndex(idx)?;
             }
         }
+        // 一键救回主屏、单应用音频开关与在途拖放取消按钮同步
+        let _ = self.set_visible("AppPickerRescueBtn", !watch_only && supports_vd);
+        if let Some(toggle) =
+            self.find_opt::<windows::UI::Xaml::Controls::ToggleSwitch>("AppPickerAudioToggle")
+        {
+            let audio_ok = !watch_only && self.window_mode.state.capabilities.supports_app_audio;
+            if let Ok(ctrl) = toggle.cast::<Control>() {
+                let _ = ctrl.SetIsEnabled(audio_ok);
+            }
+            if toggle.IsOn().ok() != Some(self.window_mode.state.app_audio_enabled) {
+                let _ = toggle.SetIsOn(self.window_mode.state.app_audio_enabled);
+            }
+        }
+        let _ = self.set_visible(
+            "AppPickerCancelDropBtn",
+            !watch_only && self.window_mode.has_active_drops(),
+        );
 
         let Some(panel) = self.find_opt::<StackPanel>("AppPickerList") else {
             return Ok(());
@@ -172,7 +192,37 @@ impl App {
                     let app_id = app.app_id.clone();
                     let tx = sender.clone();
                     let _ = base.Click(RoutedEventHandler::new(move |_, _| {
-                        tx.send(Event::Click(Action::AppPickerCloseApp(app_id.clone())));
+                        tx.send(Event::Click(Action::AppPickerCloseApp(
+                            app_id.clone(),
+                            false,
+                        )));
+                        Ok(())
+                    }));
+                }
+            }
+            if let Ok(quit_btn) = row
+                .FindName("AppRowQuitBtn")
+                .and_then(|o| o.cast::<Button>())
+            {
+                let vis = if app.is_running {
+                    Visibility::Visible
+                } else {
+                    Visibility::Collapsed
+                };
+                if let Ok(el) = quit_btn.cast::<UIElement>() {
+                    let _ = el.SetVisibility(vis);
+                }
+                if let Ok(ctrl) = quit_btn.cast::<Control>() {
+                    let _ = ctrl.SetIsEnabled(!watch_only);
+                }
+                if let Ok(base) = quit_btn.cast::<ButtonBase>() {
+                    let app_id = app.app_id.clone();
+                    let tx = sender.clone();
+                    let _ = base.Click(RoutedEventHandler::new(move |_, _| {
+                        tx.send(Event::Click(Action::AppPickerCloseApp(
+                            app_id.clone(),
+                            true,
+                        )));
                         Ok(())
                     }));
                 }
@@ -194,11 +244,20 @@ impl App {
             1 => WindowDisplaySchemeMode::VirtualDisplay,
             _ => WindowDisplaySchemeMode::PhysicalScreen,
         };
+        let effective_current = if self.window_mode.supports_virtual_display() {
+            self.window_mode.state.display_scheme
+        } else {
+            WindowDisplaySchemeMode::PhysicalScreen
+        };
+        if scheme == effective_current {
+            // 程序化回填触发的事件（含不支持虚拟屏时强制回填 PhysicalScreen）：数值没变就不落盘也不误弹提示
+            return Ok(());
+        }
+        if self.session.as_ref().is_some_and(|s| s.watch_only) {
+            let _ = self.render_app_picker();
+            return self.show_session_toast("观看模式下不可切换远端窗口显示方案");
+        }
         if !self.window_mode.supports_virtual_display() {
-            if scheme == WindowDisplaySchemeMode::PhysicalScreen {
-                // `render_app_picker` 对不支持虚拟屏的宿主程序化回填 index=0：严禁覆写磁盘上已保存的按设备偏好或弹误导提示
-                return Ok(());
-            }
             if let Some(combo) = self.find_opt::<ComboBox>("AppPickerSchemeCombo") {
                 if let Ok(selector) = combo.cast::<Selector>() {
                     let _ = selector.SetSelectedIndex(0);
@@ -206,11 +265,13 @@ impl App {
             }
             return self.show_session_toast("对端未安装虚拟显示器驱动，已使用物理屏直采");
         }
-        if scheme == self.window_mode.state.display_scheme {
-            // 程序化回填触发的事件：数值没变就不落盘
-            return Ok(());
+        if let Some(active) = self.session.as_ref() {
+            self.window_mode
+                .send_display_scheme(&active.handle, scheme, false);
+        } else {
+            self.window_mode.set_display_scheme(scheme);
         }
-        self.window_mode.set_display_scheme(scheme);
+        self.window_mode.state.has_explicit_device_scheme = true;
         let Some(device_key) = self.session.as_ref().map(|s| s.target_id.clone()) else {
             return Ok(());
         };

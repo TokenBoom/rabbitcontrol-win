@@ -93,9 +93,11 @@ pub(crate) enum RemoteWindowAction {
         width: u32,
         height: u32,
     },
-    /// 本地关闭镜像窗口：仅脱离镜像（解除本地绑定），不关远端窗口——显式关闭远端走
-    /// 选择器的「关闭应用」（对齐 macOS v0.2.52 的语义分离）。
+    /// 本地关闭镜像窗口：仅脱离镜像（解除本地绑定），不关远端窗口；
+    /// 按住 Shift 关闭则触发 [`Self::CloseRemote`] 请求安全关闭远端单窗。
     Detach(u32),
+    /// 按住 Shift 关闭镜像窗口：发送 `WindowCloseReq` 安全关闭远端单窗并脱离本地镜像。
+    CloseRemote(u32),
     FileDrop {
         window_id: u32,
         x: i32,
@@ -834,9 +836,15 @@ unsafe extern "system" fn remote_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            // 本地关闭只脱离镜像：远端应用继续运行，需要时从选择器重新打开/聚焦（显式
-            // 关闭远端窗口走选择器的「关闭应用」）——对齐 macOS v0.2.52 的语义分离
-            emit_for_hwnd(hwnd, |data| RemoteWindowAction::Detach(data.window_id));
+            // 普通关闭只脱离镜像；按住 Shift 关闭时请求安全关闭远端单窗（WindowCloseReq）
+            let shift_held = (GetKeyState(i32::from(VK_SHIFT.0)) as u16 & 0x8000) != 0;
+            emit_for_hwnd(hwnd, |data| {
+                if shift_held {
+                    RemoteWindowAction::CloseRemote(data.window_id)
+                } else {
+                    RemoteWindowAction::Detach(data.window_id)
+                }
+            });
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

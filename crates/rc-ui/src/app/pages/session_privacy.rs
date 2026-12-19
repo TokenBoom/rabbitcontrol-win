@@ -12,7 +12,20 @@ use crate::biz::session::{self as sess, SessionView};
 use crate::ui::widgets;
 
 impl App {
-    /// 在非观看、非纯工具的桌面会话首次协商就绪后，按已持久化偏好自动补发防窥模式（对齐 macOS `applySavedSessionPrefsIfReady`）。
+    /// 当前会话是否处于只读观看态（在 `Connecting` 尚未挂载 `self.session` 时回退到 `self.peer_watch_only`）。
+    pub(crate) fn effective_session_watch_only(&self) -> bool {
+        self.session
+            .as_ref()
+            .map_or(self.peer_watch_only, |s| s.watch_only)
+    }
+
+    /// 当前会话是否已完成协商且处于可下发桌面显示控制消息的非纯工具桌面态。
+    pub(crate) fn is_desktop_session_negotiated(&self) -> bool {
+        matches!(self.session_view, SessionView::Negotiated { .. })
+            && self.session.as_ref().is_some_and(|s| !s.tools_only)
+    }
+
+    /// 在非观看、非纯工具的桌面会话首次协商就绪后，按已持久化偏好自动补发防窥模式与被控端静音（对齐 macOS `applySavedSessionPrefsIfReady`）。
     pub(crate) fn apply_saved_session_prefs_if_ready(&mut self) -> Result<()> {
         if self.initial_session_prefs_applied {
             return Ok(());
@@ -26,22 +39,51 @@ impl App {
         if !negotiated || watch_only || tools_only {
             return Ok(());
         }
-        let (saved_mode, saved_preset) = {
+        let (saved_mode, saved_preset, host_mute_on_connect, host_restore_audio_on_exit) = {
             let p = self.prefs.lock().unwrap();
-            (p.privacy_mode.clone(), p.privacy_preset.clone())
+            (
+                p.privacy_mode.clone(),
+                p.privacy_preset.clone(),
+                p.host_mute_on_connect,
+                p.host_restore_audio_on_exit,
+            )
         };
-        let should_apply = sess::should_auto_apply_saved_privacy(
+        let should_apply_privacy = sess::should_auto_apply_saved_privacy(
             self.initial_session_prefs_applied,
             negotiated,
             watch_only,
             tools_only,
             &saved_mode,
         );
+        let should_apply_host_mute = sess::should_auto_apply_saved_host_mute(
+            self.initial_session_prefs_applied,
+            negotiated,
+            watch_only,
+            tools_only,
+            host_mute_on_connect,
+        );
         self.initial_session_prefs_applied = true;
-        if !should_apply {
-            return Ok(());
+        // 捕获防窥分支 UI 同步结果，确保即便防窥 XAML 刷新异常也不短路漏发 SetHostMute
+        let privacy_res = if should_apply_privacy {
+            self.apply_privacy_mode_and_send_opts(&saved_mode, Some(saved_preset), false, false)
+        } else {
+            Ok(())
+        };
+        if should_apply_host_mute {
+            self.session_host_muted = true;
+            self.session_host_restore_audio = host_restore_audio_on_exit;
+            if let Some(active) = self.session.as_ref() {
+                active
+                    .handle
+                    .send_display_ctrl(DisplayControlMsg::SetHostMute {
+                        muted: true,
+                        restore_on_exit: host_restore_audio_on_exit,
+                    });
+            }
+            self.sync_security_popover_ui()?;
+            self.sync_quality_menu()?;
         }
-        self.apply_privacy_mode_and_send_opts(&saved_mode, Some(saved_preset), false, false)
+        privacy_res
     }
 
     pub(crate) fn apply_privacy_mode_and_send(
@@ -77,7 +119,7 @@ impl App {
         persist: bool,
         show_toast: bool,
     ) -> Result<()> {
-        if self.session.as_ref().is_some_and(|s| s.watch_only) {
+        if self.effective_session_watch_only() {
             self.sync_security_popover_ui()?;
             if show_toast {
                 return self.show_session_toast("观看模式下不可修改被控端防窥隐私设置");
@@ -105,7 +147,6 @@ impl App {
 
         let prev_mode = self.session_privacy_mode.clone();
         let prev_preset = self.session_privacy_preset.clone();
-        self.initial_session_prefs_applied = true;
 
         if persist {
             if let Err(err) = self.save_prefs_patch_checked(|prefs| {
@@ -123,24 +164,31 @@ impl App {
             }
         }
 
-        self.session_privacy_mode = norm_mode.to_string();
         self.session_privacy_preset = eff_preset.clone();
-        if let Some(active) = self.session.as_ref() {
-            active
-                .handle
-                .send_display_ctrl(DisplayControlMsg::SetPrivacyMode {
-                    mode: norm_mode.to_string(),
-                    preset: eff_preset,
-                    custom_image_base64: custom_b64,
-                });
+        let desktop_ready = self.is_desktop_session_negotiated();
+        if desktop_ready {
+            self.session_privacy_mode = norm_mode.to_string();
+            if let Some(active) = self.session.as_ref() {
+                active
+                    .handle
+                    .send_display_ctrl(DisplayControlMsg::SetPrivacyMode {
+                        mode: norm_mode.to_string(),
+                        preset: eff_preset,
+                        custom_image_base64: custom_b64,
+                    });
+            }
         }
         self.sync_security_popover_ui()?;
         self.sync_quality_menu()?;
         if show_toast {
-            let msg = match norm_mode {
-                "privacy" => "已开启被控端隐私屏保",
-                "black" => "已开启被控端黑屏防窥",
-                _ => "已关闭被控端防窥模式",
+            let msg = if !desktop_ready {
+                "已保存防窥模式偏好，将在桌面连接就绪后自动生效"
+            } else {
+                match norm_mode {
+                    "privacy" => "已开启被控端隐私屏保",
+                    "black" => "已开启被控端黑屏防窥",
+                    _ => "已关闭被控端防窥模式",
+                }
             };
             self.show_session_toast(msg)?;
         }
@@ -148,7 +196,7 @@ impl App {
     }
 
     pub(crate) fn open_privacy_modal(&mut self) -> Result<()> {
-        if self.session.as_ref().is_some_and(|s| s.watch_only) {
+        if self.effective_session_watch_only() {
             return self.show_session_toast("观看模式下不可配置被控端隐私屏保");
         }
         self.release_pressed_input();

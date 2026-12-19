@@ -155,22 +155,29 @@ fn kick_increments_kick_seq_and_blocks_without_yielding() {
 #[test]
 fn signal_event_ring_tracks_cursor_and_resets_on_new_epoch() {
     let mut ring = SignalEventRing::default();
-    ring.push_device_event("123456789".to_string(), true);
-    ring.push_device_event("987654321".to_string(), false);
+    ring.push_device_event("123456789".to_string(), true, Some(true));
+    ring.push_device_event("987654321".to_string(), false, Some(false));
+    ring.push_wol_event("123456789".to_string(), true);
     ring.set_lan_codes(vec!["123456789".to_string(), "123456789".to_string()]);
     let drain1 = ring.drain_since(0);
-    assert_eq!(drain1.latest_seq, 2);
+    assert_eq!(drain1.latest_seq, 3);
     assert_eq!(drain1.device_deltas.len(), 2);
+    assert_eq!(drain1.device_deltas[1].allow_remote_control, Some(false));
+    assert_eq!(drain1.wol_deltas.len(), 1);
+    assert_eq!(drain1.wol_capable_snapshot.get("123456789"), Some(&true));
     assert_eq!(drain1.lan_codes, vec!["123456789".to_string()]);
 
     let drain2 = ring.drain_since(1);
     assert_eq!(drain2.device_deltas.len(), 1);
     assert_eq!(drain2.device_deltas[0].device_id, "987654321");
+    assert_eq!(drain2.wol_deltas.len(), 1);
 
     ring.reset_for_new_signal_epoch();
     let drain3 = ring.drain_since(0);
     assert_eq!(drain3.signal_epoch, 1);
     assert!(drain3.device_deltas.is_empty());
+    assert!(drain3.wol_deltas.is_empty());
+    assert!(drain3.wol_capable_snapshot.is_empty());
     assert!(drain3.lan_codes.is_empty());
 }
 

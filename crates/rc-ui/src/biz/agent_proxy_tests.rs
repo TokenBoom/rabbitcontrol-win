@@ -11,11 +11,13 @@ fn proxy_view_records_deltas_and_filters_by_base_seq() {
                 seq: 1,
                 device_id: "111111111".to_string(),
                 online: false,
+                allow_remote_control: Some(false),
             },
             DeviceStatusDelta {
                 seq: 3,
                 device_id: "222222222".to_string(),
                 online: true,
+                allow_remote_control: Some(true),
             },
         ],
         control_state_deltas: vec![ControlStateDelta {
@@ -23,6 +25,12 @@ fn proxy_view_records_deltas_and_filters_by_base_seq() {
             device_id: "222222222".to_string(),
             controllers: Vec::new(),
         }],
+        wol_deltas: vec![agent_ipc::WolStatusDelta {
+            seq: 3,
+            device_id: "222222222".to_string(),
+            wol_capable: true,
+        }],
+        wol_capable_snapshot: std::collections::HashMap::from([("222222222".to_string(), true)]),
         lan_codes: vec!["222222222".to_string()],
     });
 
@@ -41,8 +49,11 @@ fn proxy_view_records_deltas_and_filters_by_base_seq() {
             seq: 1,
             device_id: "333333333".to_string(),
             online: true,
+            allow_remote_control: None,
         }],
         control_state_deltas: Vec::new(),
+        wol_deltas: Vec::new(),
+        wol_capable_snapshot: std::collections::HashMap::new(),
         lan_codes: Vec::new(),
     });
     assert_eq!(view.signal_epoch, 2);

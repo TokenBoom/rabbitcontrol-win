@@ -265,26 +265,66 @@ impl App {
                     .unwrap_or_else(|| "当前屏幕分辨率".to_string());
                 Self::push_ctrl_label(&children, &active_disp_name)?;
 
-                let presets = sess::menu_presets(&self.quality);
+                let (primary_presets, secondary_presets) =
+                    sess::partitioned_menu_presets(&self.quality, 5);
                 let selected_idx = groups
                     .iter()
                     .find(|g| g.setting == StreamSetting::Resolution)
                     .map_or(0, |g| g.selected);
-                for (idx, preset) in presets.iter().enumerate() {
+                for (one_based_idx, preset) in &primary_presets {
                     let label = sess::preset_option_label(preset, &self.quality);
                     self.push_ctrl_row(
                         &children,
                         &label,
                         None,
                         None,
-                        selected_idx == idx + 1,
+                        selected_idx == *one_based_idx,
                         true,
                         true,
                         Some(Action::StreamSettingPicked(
                             StreamSetting::Resolution,
-                            idx + 1,
+                            *one_based_idx,
                         )),
                     )?;
+                }
+                if !secondary_presets.is_empty() {
+                    Self::push_ctrl_label(&children, "其他分辨率")?;
+                    for (one_based_idx, preset) in &secondary_presets {
+                        let label = sess::preset_option_label(preset, &self.quality);
+                        self.push_ctrl_row(
+                            &children,
+                            &label,
+                            None,
+                            None,
+                            selected_idx == *one_based_idx,
+                            true,
+                            true,
+                            Some(Action::StreamSettingPicked(
+                                StreamSetting::Resolution,
+                                *one_based_idx,
+                            )),
+                        )?;
+                    }
+                }
+                if sess::can_one_click_enable_hevc(&self.quality, watch_only) {
+                    self.push_ctrl_row(
+                        &children,
+                        "一键切换 HEVC（跑满高刷）",
+                        Some("当前 H.264 超出高刷甜点"),
+                        None,
+                        false,
+                        false,
+                        true,
+                        Some(Action::SessionCodecChoicePicked(
+                            rc_client_core::display_ctrl::StreamCodec::Hevc,
+                        )),
+                    )?;
+                } else if self.quality.advisory.level
+                    == rc_client_core::display_ctrl::HighRefreshLevel::AboveSweetSpot
+                {
+                    if let Some(hint) = sess::adaptive_advisory_notice(&self.quality) {
+                        Self::push_ctrl_hint(&children, &hint)?;
+                    }
                 }
 
                 Self::push_ctrl_label(&children, "屏幕与窗口操作")?;
@@ -361,16 +401,23 @@ impl App {
                 Self::push_ctrl_hint(&children, sess::codec_pref_hint(codec_pref))?;
 
                 let refine_paused = codec_pref == CodecSelectionPref::UltraLowLatency;
+                let peer_unsupported = self.quality.peer_supports_still_refinement == Some(false);
+                let refine_enabled = !refine_paused && !peer_unsupported;
+                let refine_subtitle = if peer_unsupported {
+                    "当前被控端不支持静止画面无损文字锐化"
+                } else if refine_paused {
+                    "游戏模式下已自动暂停"
+                } else if self.quality.peer_true_rgb_capture == Some(true) {
+                    "画面静止约 0.5 秒后无损补全文字细节（支持真 RGB 采集）"
+                } else {
+                    "画面静止约 0.5 秒后无损补全文字细节"
+                };
                 self.push_ctrl_toggle(
                     &children,
                     "静止画面无损文字锐化",
-                    Some(if refine_paused {
-                        "游戏模式下已自动暂停"
-                    } else {
-                        "画面静止约 0.5 秒后无损补全文字细节"
-                    }),
-                    still_refine && !refine_paused,
-                    !refine_paused,
+                    Some(refine_subtitle),
+                    still_refine && refine_enabled,
+                    refine_enabled,
                     Action::SessionStillRefinementToggle,
                 )?;
 
@@ -422,6 +469,20 @@ impl App {
                         entry
                             .enabled
                             .then_some(Action::SessionCodecChoicePicked(entry.choice)),
+                    )?;
+                }
+                if sess::can_one_click_enable_hevc(&self.quality, watch_only) {
+                    self.push_ctrl_row(
+                        &children,
+                        "一键切换 HEVC（跑满高刷）",
+                        Some("当前 H.264 超出高刷甜点"),
+                        None,
+                        false,
+                        false,
+                        true,
+                        Some(Action::SessionCodecChoicePicked(
+                            rc_client_core::display_ctrl::StreamCodec::Hevc,
+                        )),
                     )?;
                 }
                 let is_probing = self
@@ -959,7 +1020,7 @@ impl App {
             .map(|s| format!("对端证书指纹：{}", &s[..s.len().min(16)]))
             .unwrap_or_else(|| "对端证书指纹：--".to_string());
         let _ = self.label("SecPeerFingerprint", &fp_text);
-        let watch_only = self.session.as_ref().is_some_and(|s| s.watch_only);
+        let watch_only = self.effective_session_watch_only();
         for name in [
             "SecPrivacyCombo",
             "SecPrivacyCustomizeBtn",
@@ -969,6 +1030,7 @@ impl App {
                 let _ = ctrl.SetIsEnabled(!watch_only);
             }
         }
+        let _ = self.sync_remote_update_ui();
         Ok(())
     }
 
@@ -1141,27 +1203,43 @@ impl App {
         muted: bool,
         restore_on_exit: bool,
     ) -> Result<()> {
+        if self.effective_session_watch_only() {
+            self.sync_security_popover_ui()?;
+            return self.show_session_toast("观看模式下不可修改被控端静音设置");
+        }
         let prev_muted = self.session_host_muted;
-        self.session_host_muted = muted;
-        self.session_host_restore_audio = restore_on_exit;
-        self.save_prefs_patch(|prefs| {
+        let prev_restore = self.session_host_restore_audio;
+        if let Err(err) = self.save_prefs_patch_checked(|prefs| {
             prefs.apply_privacy_patch(PrivacyPrefsPatch {
                 host_mute_on_connect: Some(muted),
                 host_restore_audio_on_exit: Some(restore_on_exit),
                 ..Default::default()
             })
-        })?;
-        if let Some(active) = self.session.as_ref() {
-            active
-                .handle
-                .send_display_ctrl(DisplayControlMsg::SetHostMute {
-                    muted,
-                    restore_on_exit,
-                });
+        }) {
+            self.session_host_muted = prev_muted;
+            self.session_host_restore_audio = prev_restore;
+            self.sync_security_popover_ui()?;
+            self.sync_quality_menu()?;
+            return self.show_session_toast(&err);
+        }
+        self.session_host_restore_audio = restore_on_exit;
+        let desktop_ready = self.is_desktop_session_negotiated();
+        if desktop_ready {
+            self.session_host_muted = muted;
+            if let Some(active) = self.session.as_ref() {
+                active
+                    .handle
+                    .send_display_ctrl(DisplayControlMsg::SetHostMute {
+                        muted,
+                        restore_on_exit,
+                    });
+            }
         }
         self.sync_security_popover_ui()?;
         self.sync_quality_menu()?;
-        if muted != prev_muted {
+        if !desktop_ready {
+            self.show_session_toast("已保存静音偏好，将在桌面连接就绪后自动生效")?;
+        } else if muted != prev_muted {
             self.show_session_toast(if muted {
                 "已开启被控端静音运行"
             } else {
@@ -1169,6 +1247,37 @@ impl App {
             })?;
         }
         Ok(())
+    }
+
+    pub(crate) fn apply_host_restore_audio_on_exit(&mut self, restore_on_exit: bool) -> Result<()> {
+        let prev_restore = self.session_host_restore_audio;
+        if let Err(err) = self.save_prefs_patch_checked(|prefs| {
+            prefs.apply_privacy_patch(PrivacyPrefsPatch {
+                host_restore_audio_on_exit: Some(restore_on_exit),
+                ..Default::default()
+            })
+        }) {
+            self.session_host_restore_audio = prev_restore;
+            self.sync_quality_menu()?;
+            return self.show_session_toast(&err);
+        }
+        self.session_host_restore_audio = restore_on_exit;
+        if self.session_host_muted {
+            if let Some(active) = self.session.as_ref().filter(|s| !s.watch_only) {
+                active
+                    .handle
+                    .send_display_ctrl(DisplayControlMsg::SetHostMute {
+                        muted: true,
+                        restore_on_exit,
+                    });
+            }
+        }
+        self.sync_quality_menu()?;
+        self.show_session_toast(if restore_on_exit {
+            "已开启退出时恢复被控端声音"
+        } else {
+            "已关闭退出时恢复被控端声音"
+        })
     }
 
     pub(crate) fn open_shortcuts_modal(&mut self) -> Result<()> {

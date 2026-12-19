@@ -224,6 +224,8 @@ impl App {
     }
 
     pub(crate) fn do_logout(&mut self) -> Result<()> {
+        self.invalidate_in_flight_devices_refresh();
+        self.devices_refreshing = false;
         self.stop_agent_sync();
         self.auth.stop_maintainer();
         if !self.proxy_mode {
@@ -293,18 +295,19 @@ impl App {
             )?;
         } else {
             self.sync_standalone_signal_token_hooks();
-            if let Err(err) =
-                self.runtime
-                    .sync_with_options(allow_remote_assist, host_enabled, upnp_enabled)
-            {
+            let allow_wol = self.prefs.lock().unwrap().allow_wol;
+            if let Err(err) = self.runtime.sync_with_full_options(
+                allow_remote_assist,
+                host_enabled,
+                upnp_enabled,
+                allow_wol,
+            ) {
                 ctx(
                     "信令启动失败提示",
                     self.label("AssistError", &format!("信令启动失败：{err}")),
                 )?;
             }
-            // 「允许远程唤醒本机」按保存的偏好上报：值先记进信令客户端，连上后的注册帧会带上
-            let allow_wol = self.prefs.lock().unwrap().allow_wol;
-            let _ = self.runtime.set_wol_enabled(allow_wol);
+            self.reset_standalone_signal_deltas();
             // 信令换了句柄：被控服务手里的那份跟着换，同时补齐本机设备码至 LAN 发现
             self.sync_host_signal_client();
             self.runtime.set_lan_local_device_id(
@@ -363,8 +366,16 @@ impl App {
         self.password_change_grace_until_tick = None;
         self.daemon_managed_cached = false;
         self.auto_lock_on_start_unlocked_this_session = false;
+        self.network_last_probe = None;
+        self.standalone_signal_gen = 0;
+        self.standalone_signal_revision = 0;
+        self.standalone_signal_status_seen = false;
         self.devices.clear();
         self.online_override.clear();
+        self.controlled.clear();
+        self.assist_refresh_restore_host = false;
+        self.reset_standalone_signal_deltas();
+        self.invalidate_in_flight_devices_refresh();
         self.signal_online = false;
         self.signal_device_id = None;
         self.devices_refreshing = false;
@@ -380,13 +391,18 @@ impl App {
         self.pending_auto_p1_route = false;
         self.host_banner_disconnect_seq = 0;
         self.session_switch_reconnect = None;
+        self.auto_reconnect_in_flight = false;
+        self.reconnect_attempts = 0;
+        self.reconnect_target = None;
         self.pending_reconnect_tick = None;
+        let _ = self.dismiss_ui_error_banner();
         self.close_terminal_window(false);
         self.reset_tools_state();
         if self.session.is_some() || self.session_host.is_some() {
             let _ = self.stage_close_action(false);
         }
         self.cancel_in_flight_connect();
+        self.remote_update.reset_session();
         self.last_connect_target = None;
         self.last_connect_tools_only = false;
         self.keep_awake_guard = None;
@@ -562,9 +578,61 @@ impl App {
         }
     }
 
+    /// 使设置页「网络」面板先前的新服务器指纹预检失效（输入变更或切页时调用）。
+    pub(crate) fn invalidate_network_probe(&mut self) -> Result<()> {
+        if self.network_last_probe.take().is_some() {
+            let _ = self.label("NetworkError", "");
+        }
+        Ok(())
+    }
+
+    /// 展示设置页「网络」面板首次探测新服务器的 Root CA 指纹，等待用户二次确认保存。
+    pub(crate) fn apply_network_server_probe_result(
+        &mut self,
+        result: std::result::Result<settings::ProbePreview, String>,
+    ) -> Result<()> {
+        self.set_busy(false)?;
+        match result {
+            Ok(mut preview) => {
+                match settings::normalize_ca_fingerprint(preview.ca_fingerprint_sha256.as_deref()) {
+                    Some(fp) => {
+                        let meta = if preview.version.is_empty() {
+                            format!("{} ms", preview.latency_ms)
+                        } else {
+                            format!("v{} · {} ms", preview.version, preview.latency_ms)
+                        };
+                        preview.ca_fingerprint_sha256 = Some(fp.clone());
+                        self.network_last_probe = Some(preview);
+                        self.label(
+                        "NetworkError",
+                        &format!(
+                            "已探测到新服务器（{meta}），Root CA 指纹：{fp}。核对无误后请再次点击「探测并保存」确认保存。"
+                        ),
+                    )
+                    }
+                    None => {
+                        self.network_last_probe = None;
+                        self.label(
+                            "NetworkError",
+                            "服务器未返回有效的 Root CA 证书指纹，无法信任并保存该服务器。",
+                        )
+                    }
+                }
+            }
+            Err(err) => {
+                self.network_last_probe = None;
+                self.label("NetworkError", &err)
+            }
+        }
+    }
+
     pub(crate) fn save_server_settings(&mut self, from_network_panel: bool) -> Result<()> {
         if from_network_panel {
             let origin_input = self.find::<TextBox>("NetworkOrigin")?.Text()?.to_string();
+            let parsed_origin = match settings::parse_origin_with_options(&origin_input, None) {
+                Ok(v) => v,
+                Err(err) => return self.label("NetworkError", &err),
+            };
             let signal_input = self.text_of("NetworkSignalPort");
             let relay_input = self.text_of("NetworkRelayPort");
             let signal_port = match settings::parse_port(
@@ -583,6 +651,32 @@ impl App {
                 Ok(port) => port,
                 Err(err) => return self.label("NetworkError", &err),
             };
+            let current = self.auth.server_config();
+            let expected_ca = if current.enabled
+                && current.server_host == parsed_origin.host
+                && current.api_port == parsed_origin.api_port
+                && current.ca_fingerprint_sha256.is_some()
+            {
+                current.ca_fingerprint_sha256.clone()
+            } else {
+                self.network_last_probe
+                    .as_ref()
+                    .filter(|p| p.origin == parsed_origin)
+                    .and_then(|p| p.ca_fingerprint_sha256.clone())
+            };
+            let Some(expected_ca) = expected_ca else {
+                // 新服务器或未锚定 CA：先仅探测并展示 Root CA 指纹，由用户核对后二次点击保存（fail-closed）
+                self.network_last_probe = None;
+                self.set_busy(true)?;
+                self.label("NetworkError", "正在探测新服务器并获取 CA 证书指纹…")?;
+                let events = self.sender();
+                thread::spawn(move || {
+                    events.send(Event::NetworkServerProbeFinished(
+                        settings::probe_server_only(&origin_input, None),
+                    ));
+                });
+                return Ok(());
+            };
             self.set_busy(true)?;
             self.label("NetworkError", "正在连接并校验服务器…")?;
             let manager = self.auth.manager();
@@ -597,7 +691,7 @@ impl App {
                     None,
                     Some(signal_port),
                     Some(relay_port),
-                    None,
+                    Some(&expected_ca),
                     proxy_mode,
                 )
                 .map(|(_, allow_reg)| allow_reg);
@@ -614,10 +708,23 @@ impl App {
         if origin_input.trim().is_empty() {
             return self.label("SettingsError", "请输入服务器域名或 IP 地址。");
         }
+        let parsed_origin = match settings::parse_origin_with_options(&origin_input, api_port) {
+            Ok(v) => v,
+            Err(err) => return self.label("SettingsError", &err),
+        };
+        let current = self.auth.server_config();
         let expected_ca = self
             .gate_last_probe
             .as_ref()
-            .and_then(|p| p.ca_fingerprint_sha256.clone());
+            .filter(|p| p.origin == parsed_origin)
+            .and_then(|p| p.ca_fingerprint_sha256.clone())
+            .or_else(|| {
+                (current.enabled
+                    && current.server_host == parsed_origin.host
+                    && current.api_port == parsed_origin.api_port)
+                    .then_some(current.ca_fingerprint_sha256)
+                    .flatten()
+            });
 
         self.set_busy(true)?;
         self.label("SettingsError", "正在检测并保存服务器…")?;
@@ -655,10 +762,29 @@ impl App {
         if generation != self.runtime.generation() || !self.logged_in {
             return Ok(());
         }
-        let online = snapshot.error_message.is_none() && snapshot.device_id.is_some();
+        if generation != self.standalone_signal_gen {
+            self.standalone_signal_gen = generation;
+            self.standalone_signal_revision = 0;
+            self.standalone_signal_status_seen = false;
+        }
+        if self.standalone_signal_status_seen && snapshot.revision < self.standalone_signal_revision
+        {
+            return Ok(());
+        }
+        self.standalone_signal_status_seen = true;
+        self.standalone_signal_revision = snapshot.revision;
+
+        let display_error = snapshot
+            .ui_error
+            .as_ref()
+            .map(rc_appcore::auth_text::ui_error_text)
+            .or_else(|| snapshot.error_message.clone());
+        let online = snapshot.state == server_config::ServerConnectionState::Connected
+            && display_error.is_none()
+            && snapshot.device_id.is_some();
         // 要在 `refresh_devices_on_signal` 更新 `signal_online` 之前算：它记的是「上一次」的状态
         let reconnected = online && !self.signal_online;
-        let (dot_hex, state_text) = signal_status_line(snapshot.error_message.as_deref(), online);
+        let (dot_hex, state_text) = signal_status_line(display_error.as_deref(), online);
         self.label("StatusText", &state_text)?;
         // 错误信息可能很长，状态行只放得下省略后的那截：完整的挂提示里
         self.tooltip("StatusText", &state_text)?;
@@ -669,9 +795,9 @@ impl App {
                 .ctx(|| "设置状态圆点颜色".to_string())?;
         }
         self.refresh_devices_on_signal(online, snapshot.device_id.as_deref())?;
-        // 信令重新连上：断线期间网络环境可能变了（换了主网卡），把远程开机用的地址刷新一下
+        // 信令重新连上：断线期间网络环境可能变了（换了主网卡），异步刷新远程开机地址（绝不阻塞 UI 线程）
         if reconnected {
-            let _ = self.runtime.refresh_wol_address();
+            self.runtime.refresh_wol_address_async();
         }
         if let Some(id) = snapshot.device_id.as_deref() {
             self.label("LocalIdText", &server_config::format_device_id(id))?;

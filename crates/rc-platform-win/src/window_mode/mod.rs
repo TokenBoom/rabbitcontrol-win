@@ -6,6 +6,7 @@ mod catalog;
 mod cursor_restore;
 mod focus_guard;
 mod input_router;
+mod notifications;
 mod topology;
 pub(crate) mod window_ops;
 
@@ -17,7 +18,8 @@ use rc_client_core::display_ctrl::{
     RemoteAppIcon, RemoteAppInfo, WindowDisplaySchemeMode, WindowKind, WindowTopologyItem,
 };
 use rc_client_core::window_platform::{
-    WindowPlatformHooks, WindowSilentInputRouter, WindowTopologyMonitor,
+    LiveWindowIcon, WindowNotificationBadgeMonitor, WindowPlatformHooks, WindowSilentInputRouter,
+    WindowTopologyMonitor,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, POINT, WPARAM};
@@ -28,6 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use input_router::{hwnd_from_id, WinWindowInputRouter};
+use notifications::WinNotificationBadgeMonitor;
 use topology::{collect_app_windows, WinTopologyMonitor};
 
 /// 按「次级窗口轻量抬升、最靠前主窗最后完整抬升」次序聚焦一批应用窗口（仅在物理屏模式调用）。
@@ -75,7 +78,7 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
     }
 
     fn supports_window_notifications(&self) -> bool {
-        false
+        true
     }
 
     fn supports_window_file_drop(&self) -> bool {
@@ -104,6 +107,14 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
 
     fn get_app_icons(&self, app_ids: &[String]) -> Result<Vec<RemoteAppIcon>, String> {
         catalog::get_app_icons(app_ids)
+    }
+
+    fn capture_live_window_icon(
+        &self,
+        window_id: u32,
+        app_id: &str,
+    ) -> Result<Option<LiveWindowIcon>, String> {
+        catalog::capture_live_window_icon(window_id, app_id)
     }
 
     fn open_or_launch_app(
@@ -147,12 +158,21 @@ impl WindowPlatformHooks for WinWindowPlatformHooks {
         Ok(Vec::new())
     }
 
-    fn close_app(&self, app_id: &str, _quit_app: bool) -> Result<(), String> {
+    fn close_app(&self, app_id: &str, quit_app: bool) -> Result<(), String> {
+        // 无论仅停止共享还是退出应用，均先将虚拟屏上的窗口安全救回主物理屏，杜绝遗留孤儿窗。
+        let _ = self.rescue_app_windows_to_main(app_id);
+        if !quit_app {
+            return Ok(());
+        }
         let key = app_id.to_lowercase();
         for item in collect_app_windows(&[key]) {
             let _ = self.close_window_safely(item.window_id);
         }
         Ok(())
+    }
+
+    fn create_notification_badge_monitor(&self) -> Option<Box<dyn WindowNotificationBadgeMonitor>> {
+        Some(Box::new(WinNotificationBadgeMonitor::new()))
     }
 
     fn create_topology_monitor(&self) -> Option<Box<dyn WindowTopologyMonitor>> {
@@ -349,7 +369,7 @@ mod tests {
         assert_eq!(caps.max_window_streams, 4);
         assert!(caps.supports_unicode_text_input);
         assert!(caps.supports_app_audio);
-        assert!(!caps.supports_window_notifications);
+        assert!(caps.supports_window_notifications);
         assert!(caps.supports_window_file_drop);
     }
 

@@ -40,6 +40,8 @@ use crate::engine::{Engine, EngineEvent, TrayView};
 const PIPE_WORKER_COUNT: usize = 8;
 /// `RequestConnect` 最大并发数（至少预留 6 个管道槽给 `Snapshot` / `Ping` / `AcquireP2pUdpPort`）。
 const MAX_CONCURRENT_CONNECTS: usize = 2;
+/// `ProbeTcpExternalAddr` / `ExchangeTcpPunchCoord` 共享最大并发数（防止占满 8 管道池）。
+const MAX_CONCURRENT_TCP_P2P: usize = 2;
 /// `RequestConnect` 单次最大超时（毫秒）。
 const MAX_CONNECT_TIMEOUT_MS: u64 = 10_000;
 /// 服务端单帧读写超时（毫秒）。
@@ -83,16 +85,16 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// RAII 建连并发配额守卫（封顶 `MAX_CONCURRENT_CONNECTS = 2`）。
-struct ConnectSlotGuard {
+/// RAII 建连/TCP-P2P 并发配额守卫。
+struct BoundedSlotGuard {
     counter: Arc<AtomicUsize>,
 }
 
-impl ConnectSlotGuard {
-    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+impl BoundedSlotGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
         let mut cur = counter.load(Ordering::Acquire);
         loop {
-            if cur >= MAX_CONCURRENT_CONNECTS {
+            if cur >= max {
                 return None;
             }
             match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
@@ -107,9 +109,42 @@ impl ConnectSlotGuard {
     }
 }
 
-impl Drop for ConnectSlotGuard {
+impl Drop for BoundedSlotGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 单个在途 `ExchangeTcpPunchCoord` 的 RAII 取消句柄（独立叶锁，绝不与 `engine` 锁嵌套）。
+struct TcpPunchCancelGuard<'a> {
+    ctx: &'a WorkerCtx,
+    session_id: String,
+    flag: Arc<AtomicBool>,
+    registered: bool,
+}
+
+impl TcpPunchCancelGuard<'_> {
+    fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+}
+
+impl Drop for TcpPunchCancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        let mut map = self
+            .ctx
+            .tcp_punch_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = map.get_mut(&self.session_id) {
+            list.retain(|f| !Arc::ptr_eq(f, &self.flag));
+            if list.is_empty() {
+                map.remove(&self.session_id);
+            }
+        }
     }
 }
 
@@ -251,10 +286,68 @@ struct WorkerCtx {
     hooks: Arc<Hooks>,
     sink: Arc<dyn EventSink>,
     stop_event: Arc<OwnedEvent>,
+    stop_flag: AtomicBool,
     own_sid: Option<Vec<u8>>,
     enforce_same_dir: bool,
     connect_slots: Arc<AtomicUsize>,
+    tcp_p2p_slots: Arc<AtomicUsize>,
     cancels: Arc<CancelTable>,
+    tcp_punch_cancels: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>,
+}
+
+impl WorkerCtx {
+    fn register_tcp_punch_cancel(&self, session_id: &str) -> TcpPunchCancelGuard<'_> {
+        let sid = session_id.trim().to_string();
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut map = self
+            .tcp_punch_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.stop_flag.load(Ordering::Acquire) || self.stop_event.is_signaled() {
+            flag.store(true, Ordering::Release);
+            return TcpPunchCancelGuard {
+                ctx: self,
+                session_id: sid,
+                flag,
+                registered: false,
+            };
+        }
+        map.entry(sid.clone()).or_default().push(Arc::clone(&flag));
+        TcpPunchCancelGuard {
+            ctx: self,
+            session_id: sid,
+            flag,
+            registered: true,
+        }
+    }
+
+    fn cancel_tcp_punch_session(&self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let map = self
+            .tcp_punch_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = map.get(sid) {
+            for f in list {
+                f.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn cancel_all_tcp_punches(&self) {
+        let map = self
+            .tcp_punch_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for list in map.values() {
+            for f in list {
+                f.store(true, Ordering::Release);
+            }
+        }
+    }
 }
 
 /// 在当前线程运行 8 并发用户态代理管道服务，直到 `stop_event` 置位。
@@ -320,10 +413,13 @@ fn serve_named_inner(
         hooks,
         sink,
         stop_event: Arc::clone(&stop_event),
+        stop_flag: AtomicBool::new(false),
         own_sid: current_user_sid_bytes(),
         enforce_same_dir,
         connect_slots: Arc::new(AtomicUsize::new(0)),
+        tcp_p2p_slots: Arc::new(AtomicUsize::new(0)),
         cancels: Arc::new(CancelTable::default()),
+        tcp_punch_cancels: Mutex::new(HashMap::new()),
     });
 
     let mut workers = Vec::with_capacity(PIPE_WORKER_COUNT);
@@ -361,6 +457,8 @@ fn serve_named_inner(
         }
     }
 
+    ctx.stop_flag.store(true, Ordering::Release);
+    ctx.cancel_all_tcp_punches();
     queue.close();
     for worker in workers {
         let _ = worker.join();
@@ -399,6 +497,9 @@ fn handle_connection(conn: MessagePipeConnection, ctx: &WorkerCtx) {
                             | Request::RequestConnect { .. }
                             | Request::CancelConnect { .. }
                             | Request::SendConnectCancel { .. }
+                            | Request::GetSignalProxyActive
+                            | Request::ProbeTcpExternalAddr { .. }
+                            | Request::ExchangeTcpPunchCoord { .. }
                             | Request::LookupLanAddrs { .. }
                             | Request::AcquireP2pUdpPort { .. }
                             | Request::RenewP2pUdpPort { .. }
@@ -504,6 +605,8 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
             return Response::ok(serde_json::Value::Null);
         }
         Request::Shutdown { session_switching } => {
+            ctx.stop_flag.store(true, Ordering::Release);
+            ctx.cancel_all_tcp_punches();
             (ctx.hooks.shutdown)(session_switching);
             return Response::ok(serde_json::Value::Null);
         }
@@ -569,6 +672,7 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
             session_id,
             target_id,
         } => {
+            ctx.cancel_tcp_punch_session(&session_id);
             let signal = ctx
                 .engine
                 .lock()
@@ -579,6 +683,75 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
                 signal.send_connect_cancel(&session_id, target);
             }
             return Response::ok(serde_json::Value::Null);
+        }
+        Request::GetSignalProxyActive => {
+            let signal = ctx
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .signal_client();
+            let active = signal.as_ref().is_some_and(|s| s.is_proxy_active());
+            return Response::ok(json!({ "active": active }));
+        }
+        Request::ProbeTcpExternalAddr {
+            outbound_iface,
+            timeout_ms,
+        } => {
+            let Some(_slot) =
+                BoundedSlotGuard::try_acquire(&ctx.tcp_p2p_slots, MAX_CONCURRENT_TCP_P2P)
+            else {
+                return Response::err("当前 TCP P2P 探测请求已达并发上限，请稍候重试");
+            };
+            let signal = ctx
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .signal_client();
+            let Some(signal) = signal else {
+                return Response::err("信令未运行，请先登录");
+            };
+            let iface = outbound_iface.map(rc_client_core::net_iface::LocalInterface::from);
+            let timeout = Duration::from_millis(timeout_ms.clamp(200, 4_000));
+            return match signal.probe_tcp_external_addr(iface.as_ref(), timeout, &ctx.stop_flag) {
+                Ok(outcome) => Response::ok(json!({ "outcome": outcome })),
+                Err(probe_error) => Response::ok(json!({ "probe_error": probe_error })),
+            };
+        }
+        Request::ExchangeTcpPunchCoord {
+            target_id,
+            session_id,
+            public_tcp_addrs,
+            lan_tcp_addrs,
+            nonce,
+            timeout_ms,
+        } => {
+            let Some(_slot) =
+                BoundedSlotGuard::try_acquire(&ctx.tcp_p2p_slots, MAX_CONCURRENT_TCP_P2P)
+            else {
+                return Response::err("当前 TCP P2P 协调请求已达并发上限，请稍候重试");
+            };
+            let signal = ctx
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .signal_client();
+            let Some(signal) = signal else {
+                return Response::err("信令未运行，请先登录");
+            };
+            let timeout = Duration::from_millis(timeout_ms.clamp(200, 5_000));
+            let cancel_guard = ctx.register_tcp_punch_cancel(&session_id);
+            return match signal.exchange_tcp_punch_coord(
+                &target_id,
+                &session_id,
+                public_tcp_addrs,
+                lan_tcp_addrs,
+                nonce.as_deref(),
+                timeout,
+                cancel_guard.flag(),
+            ) {
+                Ok(coord) => Response::ok(json!({ "coord": coord })),
+                Err(err) => Response::err(err),
+            };
         }
         Request::RequestWol {
             target_id,
@@ -716,6 +889,8 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
                 return Response::err("客户端处于安全锁定状态，请先解锁后再退出");
             }
             drop(engine);
+            ctx.stop_flag.store(true, Ordering::Release);
+            ctx.cancel_all_tcp_punches();
             (ctx.hooks.quit)(privileged);
             Response::ok(serde_json::Value::Null)
         }
@@ -746,6 +921,9 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
         | Request::ReloadLogConfig
         | Request::RequestConnect { .. }
         | Request::SendConnectCancel { .. }
+        | Request::GetSignalProxyActive
+        | Request::ProbeTcpExternalAddr { .. }
+        | Request::ExchangeTcpPunchCoord { .. }
         | Request::RequestWol { .. }
         | Request::ForceDisconnectRemote { .. } => unreachable!("handled before locking engine"),
     }
@@ -759,7 +937,8 @@ fn handle_request_connect(
     takeover: bool,
     connection_mode: &str,
 ) -> Response {
-    let Some(_slot) = ConnectSlotGuard::try_acquire(&ctx.connect_slots) else {
+    let Some(_slot) = BoundedSlotGuard::try_acquire(&ctx.connect_slots, MAX_CONCURRENT_CONNECTS)
+    else {
         return Response::err("当前建连请求已达并发上限，请稍候重试");
     };
     let (cancel, pre_cancelled) = ctx.cancels.register(request_id);

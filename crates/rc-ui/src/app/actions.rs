@@ -131,6 +131,16 @@ pub(crate) enum Action {
     TermWinFontDismissFallback,
     FileUploadPick,
     FileDownloadPick,
+    FileDirUp,
+    FileDirRefresh,
+    FileDirOpen(String),
+    FileEntryDownload(String),
+    FileMkdirOpen,
+    FileRenameOpen(String, String),
+    FileDeleteAsk(String, String),
+    FileDeleteConfirm,
+    FileDeleteCancel,
+    FileClearFinished,
     TransferCancel(u64),
     PortmapAdd,
     PortmapRule(u64, u8),
@@ -216,6 +226,8 @@ pub(crate) enum Action {
     GateAdvToggle,
     /// 门禁 1：服务器输入变更后使旧探测结果失效。
     GateInputChanged,
+    /// 设置页「网络」面板服务器地址被编辑：使先前的新服务器指纹预检失效。
+    NetworkOriginEdited,
     /// 门禁 2：切换登录 / 注册选项卡（`true` = 注册）。
     GateAuthTab(bool),
     /// 门禁 2：提交自助注册。
@@ -236,6 +248,12 @@ pub(crate) enum Action {
     UpdateRestartNow,
     /// 后台更新就绪横幅：暂不提醒。
     UpdateRestartDismiss,
+    /// 关闭统一结构化错误常驻横幅。
+    UiErrorBannerDismiss,
+    /// 点击统一结构化错误常驻横幅的建议动作按钮。
+    UiErrorBannerTrigger,
+    /// 点击通用错误弹窗（`Modal::Notice`）的建议动作按钮。
+    NoticeErrorTrigger,
     /// P1 被控端横幅：折叠/展开详情列表。
     P1BannerToggle,
     /// P1 被控端横幅：断开目标设备全部远控会话。
@@ -268,6 +286,10 @@ pub(crate) enum Action {
     P2SessionTool(u8),
     /// 会话 S2：展开或收起安全状态浮层。
     SessionShieldToggle,
+    /// 会话 S2：检查或发起被控端远程更新（Windows / macOS）。
+    SessionRemoteUpdateTrigger,
+    /// 会话 S2：取消正在进行的被控端远程更新。
+    SessionRemoteUpdateCancel,
     /// 会话 S1：展开或收起网络与媒体 4 段式详情浮层。
     SessionNetToggle,
     /// 会话 S1/S2：点击外部空白关闭浮层。
@@ -388,10 +410,16 @@ pub(crate) enum Action {
     AppPickerSearch(String),
     /// 单应用选择器：窗口采集显示方案下拉变更（按设备持久化，core v0.2.66）。
     AppPickerSchemeChanged,
+    /// 单应用选择器：将虚拟屏上的所有共享窗口一键撤回主物理屏。
+    AppPickerRescueToMain,
+    /// 单应用选择器：开关单应用远程音频推送（`WindowAudioControl`）。
+    AppPickerAudioToggled(bool),
+    /// 单应用选择器：取消全部在途窗口文件拖放传输。
+    AppPickerCancelDrops,
     /// 单应用选择器：打开指定远端应用窗口。
     AppPickerOpenApp(String),
-    /// 单应用选择器：关闭指定远端应用窗口。
-    AppPickerCloseApp(String),
+    /// 单应用选择器：停止共享（`quit_app=false`）或退出（`quit_app=true`）指定远端应用。
+    AppPickerCloseApp(String, bool),
     /// 设置页：默认画质偏好变更。
     DefaultCodecPrefChanged,
     /// 设置页：编码显卡选择变更。
@@ -461,10 +489,22 @@ pub(crate) enum Event {
     LogoutFinished(std::result::Result<(), String>),
     SaveServerFinished(std::result::Result<bool, String>),
     GateProbeFinished(std::result::Result<crate::biz::settings::ProbePreview, String>),
+    /// 设置页网络面板首次输入新服务器时的 CA 指纹预检结果（需用户核对后二次确认保存）。
+    NetworkServerProbeFinished(std::result::Result<crate::biz::settings::ProbePreview, String>),
     AuthConfigFetched(std::result::Result<bool, String>),
-    DevicesFinished(std::result::Result<Vec<MyDeviceInfo>, String>, u64, u64),
+    DevicesFinished(
+        std::result::Result<Vec<MyDeviceInfo>, String>,
+        u64,
+        u64,
+        u64,
+    ),
     /// 静默刷新设备列表的结果（信令重新连上 / 回到前台时触发；不置忙碌，失败不打扰）。
-    DevicesRefreshed(std::result::Result<Vec<MyDeviceInfo>, String>, u64, u64),
+    DevicesRefreshed(
+        std::result::Result<Vec<MyDeviceInfo>, String>,
+        u64,
+        u64,
+        u64,
+    ),
     DeviceActionFinished(std::result::Result<(), String>),
     /// 移除设备完成（附目标设备 ID，便于成功后级联清理该设备的自动解锁偏好与 DPAPI 凭据）。
     DeviceRemoved(String, std::result::Result<(), String>),
@@ -494,7 +534,10 @@ pub(crate) enum Event {
         event: crate::ui::immersive_window::ImmersiveEvent,
     },
     Terminal(TerminalEvent),
-    HostStarted(std::result::Result<rc_appcore::host::StartedHost, String>),
+    HostStarted(
+        u64,
+        std::result::Result<rc_appcore::host::StartedHost, String>,
+    ),
     /// 启动期/登录态切换后探测到的守护服务状态（携带单调代次防乱序覆盖，不干扰 `busy` / `handoff_in_flight`）。
     AutoStartProbed(u64, crate::biz::autostart::AutoStartResult),
     /// 后台线程探测到的虚拟显示器驱动状态（携带单调代次防乱序覆写，零阻塞 UI 线程）。
@@ -504,8 +547,8 @@ pub(crate) enum Event {
     /// 虚拟显示器驱动安装或卸载执行完毕结果。
     VddOpFinished(u64, VddOpKind, std::result::Result<VddOpOutcome, String>),
     AutoStartFinished(std::result::Result<crate::biz::autostart::AutoStartResult, (String, bool)>),
-    /// 代理模式后台 500ms 同步线程投递的精简快照或离线事件。
-    AgentSync(crate::biz::agent_proxy::AgentSyncUpdate),
+    /// 代理模式后台 500ms 同步线程投递的精简快照或离线事件（附带单调 `sync_gen` 过滤已停旧线程滞留消息）。
+    AgentSync(u64, crate::biz::agent_proxy::AgentSyncUpdate),
     /// 守护观察者或本地维护线程同步/续签了最新设备证书（附可选最新守护 `auth_epoch`）。
     DaemonCertSynced(Option<u64>),
     /// 代理模式下刷新 8 位临时验证码结果。
@@ -524,6 +567,16 @@ pub(crate) enum Event {
         seq: u64,
         result: std::result::Result<Vec<u8>, String>,
     },
+    /// 后台工作线程消费并落盘 `WindowDropUpdateEvent::InboundCompleted` 临时文件的结果。
+    WindowDropSaved(String, std::result::Result<std::path::PathBuf, String>),
+    /// 后台检查被控端平台最新 Release 结果（附 `(check_gen, attempt_id)` 防 ABA）。
+    RemoteHostReleaseChecked {
+        check_gen: u64,
+        attempt_id: u64,
+        platform: rc_appcore::updater::UpdateTargetPlatform,
+        user_initiated: bool,
+        result: std::result::Result<Option<rc_client_core::updater::ReleaseInfo>, String>,
+    },
     /// 远程更新即将重启前通知 UI 线程向控制端发送 `ByeReason::SessionSwitching`。
     PrepareRemoteUpdateRestart,
     /// 修改密码的结果（后台线程；纳管态附带最新 `auth_epoch`）。
@@ -536,7 +589,12 @@ pub(crate) enum Event {
     /// 设备证书续签结果（后台线程）。
     CertRenewFinished(std::result::Result<String, String>),
     /// P2 更换本机设备 ID 结果（后台线程，返回新设备码与刷新后的设备列表）。
-    AssistRefreshIdFinished(std::result::Result<(String, Vec<MyDeviceInfo>), String>),
+    AssistRefreshIdFinished(
+        std::result::Result<(String, Vec<MyDeviceInfo>), String>,
+        u64,
+        u64,
+        u64,
+    ),
     /// 剪贴板文本读回来了（终端粘贴用；携带会话代次与目标 `term_id` 防跨会话/切标签串贴）。
     ClipboardRead {
         attempt_id: u64,
@@ -778,6 +836,7 @@ impl Action {
             Action::SessionSecAutoLockToggled(_) => Some(Action::SessionSecAutoLockToggled(on)),
             Action::UpnpToggled(_) => Some(Action::UpnpToggled(on)),
             Action::DeviceAutoUnlockToggled(_) => Some(Action::DeviceAutoUnlockToggled(on)),
+            Action::AppPickerAudioToggled(_) => Some(Action::AppPickerAudioToggled(on)),
             _ => None,
         }
     }
@@ -802,6 +861,7 @@ impl Action {
                 | Action::SessionSecAutoLockToggled(_)
                 | Action::UpnpToggled(_)
                 | Action::DeviceAutoUnlockToggled(_)
+                | Action::AppPickerAudioToggled(_)
         )
     }
 
@@ -842,6 +902,8 @@ impl Action {
                 | Action::VddOpenManualDownload
                 | Action::UpdateDownload
                 | Action::UpdateCancel
+                | Action::SessionRemoteUpdateTrigger
+                | Action::SessionRemoteUpdateCancel
                 | Action::QuitApp
                 | Action::ProxyApply
                 | Action::ProbeServer

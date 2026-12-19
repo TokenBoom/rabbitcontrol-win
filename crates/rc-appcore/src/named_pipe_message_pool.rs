@@ -7,6 +7,7 @@
 //!   并在读帧时支持 `ERROR_MORE_DATA (234)` 循环续读至上限（默认 `512 KiB`）；
 //! - 停机时触发 `stop_event` 可毫秒级中断 `accept` 与 `finish_session` 等待，绝不卡死 SCM 停服。
 
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
@@ -26,8 +27,8 @@ use windows::Win32::System::IO::OVERLAPPED;
 
 use super::{
     any_event_signaled, classify_io_error, encode_wide, is_broken_pipe_error, run_overlapped_io,
-    wait_pending_overlapped, OverlappedWait, OwnedEvent, OwnedHandle, PipeError, PipeSecurity,
-    CLIENT_CLOSE_WAIT_MS,
+    run_overlapped_io_with_flag, wait_pending_overlapped, OverlappedWait, OwnedEvent, OwnedHandle,
+    PipeError, PipeSecurity, CLIENT_CLOSE_WAIT_MS,
 };
 
 /// MESSAGE 模式并发管道默认最大实例数。
@@ -50,6 +51,24 @@ pub(crate) fn read_message_frame(
     max_frame_bytes: usize,
     timeout_ms: u32,
 ) -> Result<String, PipeError> {
+    read_message_frame_with_flag(
+        handle,
+        io_event,
+        cancel_events,
+        None,
+        max_frame_bytes,
+        timeout_ms,
+    )
+}
+
+pub(crate) fn read_message_frame_with_flag(
+    handle: HANDLE,
+    io_event: HANDLE,
+    cancel_events: &[HANDLE],
+    cancel_flag: Option<&AtomicBool>,
+    max_frame_bytes: usize,
+    timeout_ms: u32,
+) -> Result<String, PipeError> {
     let cap = max_frame_bytes.clamp(1024, MAX_MESSAGE_FRAME_BYTES);
     let chunk_size = cap.min(READ_CHUNK_BYTES);
     let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
@@ -65,10 +84,11 @@ pub(crate) fn read_message_frame(
             return Err(PipeError::TimedOut("读取消息帧"));
         }
         let step_timeout = remaining_ms.max(1);
-        match run_overlapped_io(
+        match run_overlapped_io_with_flag(
             handle,
             io_event,
             cancel_events,
+            cancel_flag,
             step_timeout,
             |overlapped| unsafe { ReadFile(handle, Some(&mut chunk), None, Some(overlapped)) },
         ) {

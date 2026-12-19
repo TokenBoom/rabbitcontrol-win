@@ -18,7 +18,10 @@ use std::time::Duration;
 use rc_client_core::app_prefs::{self, ConnectionMode};
 use rc_client_core::auth_client::AuthSessionManager;
 use rc_client_core::codec_selector::CodecSelectionPref;
-use rc_client_core::display_ctrl::{base64_decode, DisplayDescriptor, DisplayPreset};
+use rc_client_core::display_ctrl::{
+    base64_decode, partition_presets_for_menu, DisplayDescriptor, DisplayPreset,
+    HighRefreshAdvisory, HighRefreshLevel, StreamCodec,
+};
 use rc_client_core::hud::HudSnapshot;
 use rc_client_core::input_bridge::{self, UiInputEvent};
 use rc_client_core::relay_transport::SessionMtlsBundle;
@@ -29,7 +32,7 @@ use rc_client_core::signal_client::{ActiveControllerSummary, ConnectGrant, Signa
 use rc_session::auth::OwnerTicketSigner;
 
 /// 连接参数（UI → 后台线程的纯值包）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ConnectParams {
     /// 可选会话密码。
     pub password: Option<String>,
@@ -39,12 +42,17 @@ pub struct ConnectParams {
     pub bitrate_bps: u32,
     /// 请求帧率。
     pub fps: u32,
+    /// 首连鼠标模式覆盖（仅 `"remote"` / `"local"`；默认 `"smart"` 或观看模式传 `None`，避免首连额外重建管线）。
+    pub initial_mouse_mode: Option<String>,
     /// LAN 直连候选地址（可选单地址兼容入口）。
     pub lan_direct: Option<String>,
     /// 局域网直连多地址候选（按优先级排序，用于双栈并发竞速）。
     pub lan_direct_addrs: Vec<std::net::SocketAddr>,
     /// 信令客户端句柄（core v0.2.6+：P2P → 中继降级时用它重新申请中继）。
     pub signal_client: Option<std::sync::Arc<SignalClientHandle>>,
+    /// 代理模式下的跨进程信令代理（Tier 2b TCP P2P 与运行期 Relay 令牌续签）。
+    pub signaling_proxy:
+        Option<std::sync::Arc<dyn rc_client_core::session_bridge::SessionSignalingProxy>>,
     /// 本端作为控制端的身份（core v0.2.8：被控端展示「谁在控制」）：设备码与设备名。
     /// 没拿到设备码（信令还没连上）时为 `None`，不上报。
     pub self_device_id: Option<String>,
@@ -58,6 +66,28 @@ pub struct ConnectParams {
     pub connection_mode: ConnectionMode,
     /// 纯工具后台会话模式（不启动音视频画面流，可随时原地热升级桌面）。
     pub tools_only: bool,
+}
+
+impl std::fmt::Debug for ConnectParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectParams")
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("watch_only", &self.watch_only)
+            .field("bitrate_bps", &self.bitrate_bps)
+            .field("fps", &self.fps)
+            .field("initial_mouse_mode", &self.initial_mouse_mode)
+            .field("lan_direct", &self.lan_direct)
+            .field("lan_direct_addrs", &self.lan_direct_addrs)
+            .field("has_signal_client", &self.signal_client.is_some())
+            .field("has_signaling_proxy", &self.signaling_proxy.is_some())
+            .field("self_device_id", &self.self_device_id)
+            .field("self_device_name", &self.self_device_name)
+            .field("still_refinement_enabled", &self.still_refinement_enabled)
+            .field("codec_selection_pref", &self.codec_selection_pref)
+            .field("connection_mode", &self.connection_mode)
+            .field("tools_only", &self.tools_only)
+            .finish()
+    }
 }
 
 /// `request_connect` 阻塞上限。
@@ -104,6 +134,30 @@ fn collect_lan_direct_candidates(params: &ConnectParams) -> Vec<std::net::Socket
     addrs
 }
 
+/// 从 `AppPrefs` 解析首次建连时的帧率与初始鼠标模式（纯函数，便于单测）。
+///
+/// - 分辨率故意保持 `0×0`（与 macOS `stream_menus_ui` 一致：首次连接保持被控端原始/Retina 2× 物理直出，
+///   不将历史全局分辨率跨设备覆盖到另一台被控端；用户手动切换的分辨率仍持久化在 `AppPrefs` 中）。
+/// - `fps` 校验落在 `MIN_FPS..=MAX_FPS`，越界时回落 `DEFAULT_FPS`（60）。
+/// - `initial_mouse_mode` 仅在非观看模式且为 `"remote"` / `"local"` 时携带，避免首连多一次采集/编码重建。
+pub fn resolve_connect_stream_prefs(
+    prefs: &app_prefs::AppPrefs,
+    watch_only: bool,
+) -> (u32, Option<String>) {
+    let fps = if (app_prefs::MIN_FPS..=app_prefs::MAX_FPS).contains(&prefs.fps) {
+        prefs.fps
+    } else {
+        app_prefs::DEFAULT_FPS
+    };
+    let initial_mouse_mode = if watch_only {
+        None
+    } else {
+        rc_client_core::display_ctrl::sanitize_initial_mouse_mode(&prefs.mouse_mode)
+            .map(str::to_string)
+    };
+    (fps, initial_mouse_mode)
+}
+
 /// 根据信令授予构建控制端会话配置。
 pub fn build_session_config(
     manager: &AuthSessionManager,
@@ -122,6 +176,7 @@ pub fn build_session_config(
     let lan_direct_addr = lan_direct_addrs.first().copied();
     Ok(UiSessionConfig {
         signal_client: params.signal_client.clone(),
+        signaling_proxy: params.signaling_proxy.clone(),
         target_device_id: Some(target_device_id),
         connect_addr: grant
             .peer_public_addr
@@ -134,6 +189,7 @@ pub fn build_session_config(
         // 单会话架构：不出站剪贴板焦点门控（None = core 沿用原单会话行为；
         // 1-to-N 多设备并发远控落地时再按焦点注入 ClipboardOutboundGate，见 win#29）
         clipboard_outbound_gate: None,
+        // 首次连接保持 0×0（与 macOS 一致：保留被控端原生分辨率与 Retina 2× 自动物理直出）
         width: 0,
         height: 0,
         fps: params.fps,
@@ -157,7 +213,7 @@ pub fn build_session_config(
         self_os: None,
         still_refinement_enabled: params.still_refinement_enabled,
         codec_selection_pref: params.codec_selection_pref,
-        initial_mouse_mode: None,
+        initial_mouse_mode: params.initial_mouse_mode.clone(),
     })
 }
 
@@ -174,15 +230,13 @@ pub fn parse_data_url_image(data_url: &str) -> Option<Vec<u8>> {
     (!decoded.is_empty()).then_some(decoded)
 }
 
-/// 解析并写入设备壁纸缩略图，返回落盘文件名（调用方负责保存 `AppPrefs`）。
-pub fn save_device_wallpaper_snapshot(
+/// 将已落盘的壁纸文件名与设备名记录到 `AppPrefs.device_snapshots`（纯内存变更，适合放入跨进程 RMW 闭包的无 I/O 路径）。
+pub fn record_device_wallpaper_snapshot(
     prefs: &mut app_prefs::AppPrefs,
     device_key: &str,
-    data_url: &str,
-    wallpapers_dir: &std::path::Path,
-) -> Option<String> {
-    let bytes = parse_data_url_image(data_url)?;
-    let file = app_prefs::save_device_wallpaper(wallpapers_dir, device_key, &bytes).ok()?;
+    device_name: Option<&str>,
+    file: &str,
+) {
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -191,10 +245,27 @@ pub fn save_device_wallpaper_snapshot(
         .device_snapshots
         .entry(device_key.to_string())
         .or_default();
-    entry.wallpaper_file = Some(file.clone());
+    if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+        entry.name = name.to_string();
+    }
+    entry.wallpaper_file = Some(file.to_string());
     if now_ts > 0 {
         entry.last_connected_ts = now_ts;
     }
+}
+
+/// 解析并写入设备壁纸缩略图，返回落盘文件名（调用方负责保存 `AppPrefs`；供测试端到端校验）。
+#[cfg(test)]
+pub fn save_device_wallpaper_snapshot(
+    prefs: &mut app_prefs::AppPrefs,
+    device_key: &str,
+    device_name: Option<&str>,
+    data_url: &str,
+    wallpapers_dir: &std::path::Path,
+) -> Option<String> {
+    let bytes = parse_data_url_image(data_url)?;
+    let file = app_prefs::save_device_wallpaper(wallpapers_dir, device_key, &bytes).ok()?;
+    record_device_wallpaper_snapshot(prefs, device_key, device_name, &file);
     Some(file)
 }
 
@@ -452,8 +523,12 @@ pub struct QualityState {
     pub client_supports_hevc: bool,
     /// 控制端硬件解码路径是否支持 AV1。
     pub client_supports_av1: bool,
+    /// Core 评估的高刷建议（含 `can_enable_hevc` 一键升级能力与推荐分辨率）。
+    pub advisory: HighRefreshAdvisory,
     /// 对端是否支持静止画面无损文字锐化。
     pub peer_supports_still_refinement: Option<bool>,
+    /// 对端是否具备真 RGB 采集能力（`RefinementCapability.true_rgb_capture`）。
+    pub peer_true_rgb_capture: Option<bool>,
     /// 当前生效鼠标模式（`"smart"` / `"remote"` / `"local"`；未上报时 `None`）。
     pub mouse_mode: Option<String>,
     /// 可用显示器列表 `(display_id, 展示名)`（M3.8）。
@@ -1490,7 +1565,98 @@ pub fn preset_option_label(preset: &DisplayPreset, quality: &QualityState) -> St
     text
 }
 
-/// 结合 Compute-BWE 算力降档原因与 H.264 高刷甜点阈值生成提示语。
+/// 携带原始 1-based 菜单下标的分辨率预设条目（与 `resolution_request` 对齐）。
+pub type IndexedDisplayPreset = (usize, DisplayPreset);
+
+/// 按 core `partition_presets_for_menu` 将分辨率菜单拆分为「常用一级分组」与「其他分辨率二级分组」，
+/// 并保留每个条目在 `menu_presets(quality)` 中的 1-based 稳定下标（保证点击 `Action::StreamSettingPicked`
+/// 与 `resolution_request` 100% 对齐，绝不发生下标偏移）。
+pub fn partitioned_menu_presets(
+    quality: &QualityState,
+    primary_limit: usize,
+) -> (Vec<IndexedDisplayPreset>, Vec<IndexedDisplayPreset>) {
+    let all = menu_presets(quality);
+    if all.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let (cur_w, cur_h) = if quality.display_width > 0 && quality.display_height > 0 {
+        (quality.display_width, quality.display_height)
+    } else {
+        (quality.width, quality.height)
+    };
+    let fps = if quality.fps > 0 { quality.fps } else { 60 };
+    let codec = quality
+        .codec
+        .as_deref()
+        .and_then(StreamCodec::parse_lossy)
+        .unwrap_or(StreamCodec::H264);
+    let (primary, secondary) =
+        partition_presets_for_menu(&all, cur_w, cur_h, fps, codec, primary_limit);
+
+    let mut used = vec![false; all.len()];
+    let mut map_group = |group: Vec<DisplayPreset>| -> Vec<(usize, DisplayPreset)> {
+        let mut out = Vec::with_capacity(group.len());
+        for p in group {
+            let idx = all
+                .iter()
+                .enumerate()
+                .position(|(i, cand)| {
+                    !used[i]
+                        && cand.width == p.width
+                        && cand.height == p.height
+                        && cand.is_hidpi == p.is_hidpi
+                        && cand.is_native == p.is_native
+                })
+                .or_else(|| {
+                    all.iter().enumerate().position(|(i, cand)| {
+                        !used[i] && cand.width == p.width && cand.height == p.height
+                    })
+                });
+            if let Some(i) = idx {
+                used[i] = true;
+                out.push((i + 1, p));
+            }
+        }
+        out
+    };
+    let primary_indexed = map_group(primary);
+    let secondary_indexed = map_group(secondary);
+    (primary_indexed, secondary_indexed)
+}
+
+/// 判定当前画质状态是否适合展示「一键切换 HEVC（跑满高刷）」升级入口。
+pub fn can_one_click_enable_hevc(quality: &QualityState, watch_only: bool) -> bool {
+    if watch_only || !quality.advisory.can_enable_hevc {
+        return false;
+    }
+    let active_codec = quality.codec.as_deref().and_then(StreamCodec::parse_lossy);
+    if matches!(active_codec, Some(StreamCodec::Hevc | StreamCodec::Av1)) {
+        return false;
+    }
+    if let Some(snap) = quality.codec_choice.as_ref() {
+        if matches!(
+            snap.switch_state,
+            rc_client_core::session_bridge::CodecChoiceUiState::PendingHost
+                | rc_client_core::session_bridge::CodecChoiceUiState::PendingFrame
+                | rc_client_core::session_bridge::CodecChoiceUiState::Unavailable
+        ) {
+            return false;
+        }
+        let hevc_selectable = snap
+            .options
+            .iter()
+            .find(|o| o.codec == StreamCodec::Hevc)
+            .is_some_and(|o| o.selectable);
+        return hevc_selectable;
+    }
+    quality.client_supports_hevc
+        && quality
+            .supported_codecs
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("hevc"))
+}
+
+/// 结合 Compute-BWE 算力降档原因与 core 权威 `HighRefreshAdvisory` 生成提示语。
 pub fn adaptive_advisory_notice(quality: &QualityState) -> Option<String> {
     if let Some(reason) = quality.adaptive_reason.as_deref().filter(|s| !s.is_empty()) {
         if reason == "encode_overload_fps" {
@@ -1515,34 +1681,30 @@ pub fn adaptive_advisory_notice(quality: &QualityState) -> Option<String> {
             });
         }
     }
-    if quality.width > 0
-        && quality.height > 0
-        && !is_within_high_refresh_sweet_spot(
-            quality.width,
-            quality.height,
-            quality.fps,
-            quality.codec.as_deref(),
-        )
-    {
-        let can_hevc = quality
-            .supported_codecs
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case("hevc"))
-            && quality.client_supports_hevc;
-        return Some(if can_hevc {
-            "当前 H.264 超出高刷甜点，切换 HEVC 可跑满高刷帧率".to_string()
-        } else {
-            "当前 H.264 在此分辨率高刷下受硬编限制，追求满帧建议降低分辨率".to_string()
-        });
+    match quality.advisory.level {
+        HighRefreshLevel::SuggestHevc => {
+            Some("当前 H.264 超出高刷甜点，切换 HEVC 可跑满高刷帧率".to_string())
+        }
+        HighRefreshLevel::AboveSweetSpot => Some(
+            match (
+                quality.advisory.recommended_width,
+                quality.advisory.recommended_height,
+            ) {
+                (Some(rw), Some(rh)) => format!(
+                    "当前 H.264 在此分辨率高刷下受硬编限制，建议切换至 {rw}×{rh} 以跑满帧率"
+                ),
+                _ => "当前 H.264 在此分辨率高刷下受硬编限制，追求满帧建议降低分辨率".to_string(),
+            },
+        ),
+        HighRefreshLevel::Optimal => None,
     }
-    None
 }
 
 pub use super::session_privacy::{
     build_privacy_after_unlock_config, normalize_privacy_mode, normalize_privacy_preset,
-    privacy_preset_index, privacy_shield_indicator, should_auto_apply_saved_privacy,
-    PRIVACY_CUSTOM_IMAGE_MAX_BYTES, PRIVACY_PRESETS, PRIVACY_PRESET_CAPTIONS,
-    PRIVACY_PRESET_GRADIENTS,
+    privacy_preset_index, privacy_shield_indicator, should_auto_apply_saved_host_mute,
+    should_auto_apply_saved_privacy, PRIVACY_CUSTOM_IMAGE_MAX_BYTES, PRIVACY_PRESETS,
+    PRIVACY_PRESET_CAPTIONS, PRIVACY_PRESET_GRADIENTS,
 };
 
 /// 系统快捷键例外项定义：开启全局转发时，勾选的键组仍保留在本地响应。
@@ -2024,6 +2186,12 @@ pub fn app_version_text(app_version: &str, arch: &str) -> String {
 /// 会话句柄装饰：统一断开 / 重连语义（App 直接持有 [`SessionHandle`]）。
 pub fn disconnect(handle: &SessionHandle) {
     handle.send(rc_client_core::session_bridge::SessionCommand::Disconnect);
+}
+
+/// 非阻塞/有界等待中止会话：消费 [`SessionHandle`]，给会话线程至多 80ms 优雅发出
+/// `LockScreen` / `Bye(Normal)`，超时后强制中断套接字并交由后台回收线程收尾，绝不卡死 UI 线程。
+pub fn disconnect_and_detach(handle: SessionHandle) {
+    handle.detach_and_abort(std::time::Duration::from_millis(80));
 }
 
 /// 等待会话线程退出（阻塞；调用方在 UI 线程应使用短超时轮询替代）。
@@ -2868,17 +3036,53 @@ mod tests {
             std::env::temp_dir().join(format!("rc-win-wallpaper-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
         let mut prefs = app_prefs::AppPrefs::default();
-        let saved = save_device_wallpaper_snapshot(&mut prefs, "419450905", &url, &temp)
-            .expect("壁纸快照应写入成功");
+        let saved = save_device_wallpaper_snapshot(
+            &mut prefs,
+            "419450905",
+            Some("办公台式机"),
+            &url,
+            &temp,
+        )
+        .expect("壁纸快照应写入成功");
         assert!(temp.join(&saved).is_file());
+        let snap = prefs
+            .device_snapshots
+            .get("419450905")
+            .expect("device snapshot entry");
+        assert_eq!(snap.wallpaper_file.as_deref(), Some(saved.as_str()));
+        assert_eq!(snap.name, "办公台式机");
+        // 后续名称为空时不得清空既有设备名
+        let _ = save_device_wallpaper_snapshot(&mut prefs, "419450905", Some("   "), &url, &temp);
         assert_eq!(
-            prefs
-                .device_snapshots
-                .get("419450905")
-                .and_then(|s| s.wallpaper_file.as_deref()),
-            Some(saved.as_str())
+            prefs.device_snapshots.get("419450905").unwrap().name,
+            "办公台式机"
         );
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn resolve_connect_stream_prefs_reads_fps_and_initial_mouse_mode() {
+        let mut prefs = app_prefs::AppPrefs {
+            fps: 120,
+            mouse_mode: "remote".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_connect_stream_prefs(&prefs, false),
+            (120, Some("remote".to_string()))
+        );
+        // 观看模式下不下发 initial_mouse_mode
+        assert_eq!(resolve_connect_stream_prefs(&prefs, true), (120, None));
+        // smart 模式省略 initial_mouse_mode（与 core 线缆契约一致）
+        prefs.mouse_mode = "smart".to_string();
+        assert_eq!(resolve_connect_stream_prefs(&prefs, false), (120, None));
+        // 越界 fps 回落默认值 60
+        prefs.fps = 0;
+        prefs.mouse_mode = "local".to_string();
+        assert_eq!(
+            resolve_connect_stream_prefs(&prefs, false),
+            (app_prefs::DEFAULT_FPS, Some("local".to_string()))
+        );
     }
 
     #[test]
@@ -3001,6 +3205,159 @@ mod tests {
             .find(|g| g.setting == StreamSetting::Resolution)
             .expect("分辨率组");
         assert_eq!(res.selected, 1);
+    }
+
+    #[test]
+    fn partitioned_menu_presets_preserves_original_indices_and_splits_secondary() {
+        let presets = vec![
+            DisplayPreset {
+                width: 3840,
+                height: 2160,
+                label: "3840 × 2160".into(),
+                is_native: false,
+                is_hidpi: false,
+            },
+            DisplayPreset {
+                width: 3024,
+                height: 1964,
+                label: "3024 × 1964".into(),
+                is_native: false,
+                is_hidpi: false,
+            },
+            DisplayPreset {
+                width: 2560,
+                height: 1600,
+                label: "2560 × 1600".into(),
+                is_native: false,
+                is_hidpi: false,
+            },
+            DisplayPreset {
+                width: 1920,
+                height: 1200,
+                label: "1920 × 1200".into(),
+                is_native: false,
+                is_hidpi: false,
+            },
+            DisplayPreset {
+                width: 1512,
+                height: 982,
+                label: "1512 × 982 (HiDPI)".into(),
+                is_native: true,
+                is_hidpi: true,
+            },
+            DisplayPreset {
+                width: 1440,
+                height: 900,
+                label: "1440 × 900".into(),
+                is_native: false,
+                is_hidpi: false,
+            },
+            DisplayPreset {
+                width: 1280,
+                height: 800,
+                label: "1280 × 800".into(),
+                is_native: false,
+                is_hidpi: false,
+            },
+        ];
+        let q = QualityState {
+            presets,
+            width: 3024,
+            height: 1964,
+            display_width: 1512,
+            display_height: 982,
+            display_hidpi: true,
+            fps: 120,
+            codec: Some("hevc".into()),
+            ..Default::default()
+        };
+        let (primary, secondary) = partitioned_menu_presets(&q, 5);
+        assert_eq!(primary.len(), 5);
+        assert_eq!(secondary.len(), 2);
+        // 每个分组条目的 1-based 下标必须精确命中 resolution_request
+        for (idx, p) in primary.iter().chain(secondary.iter()) {
+            let req = resolution_request(*idx, &q).expect("indexed resolution request");
+            assert_eq!((req.0, req.1), (p.width, p.height));
+        }
+    }
+
+    #[test]
+    fn advisory_notice_and_one_click_hevc_use_core_advisory() {
+        let mut q = QualityState {
+            codec: Some("h264".into()),
+            supported_codecs: vec!["hevc".into(), "h264".into()],
+            client_supports_hevc: true,
+            advisory: HighRefreshAdvisory {
+                level: HighRefreshLevel::SuggestHevc,
+                reason: rc_client_core::display_ctrl::HighRefreshReason::H264SuggestHevc,
+                can_enable_hevc: true,
+                recommended_width: Some(2560),
+                recommended_height: Some(1440),
+            },
+            ..Default::default()
+        };
+        assert!(can_one_click_enable_hevc(&q, false));
+        // 观看模式下禁止展示一键切换 HEVC
+        assert!(!can_one_click_enable_hevc(&q, true));
+        let msg = adaptive_advisory_notice(&q).expect("suggest hevc notice");
+        assert!(msg.contains("HEVC"), "{msg}");
+
+        // codec_choice == None 且本机不支持 HEVC 硬解时不得误展示
+        q.client_supports_hevc = false;
+        assert!(!can_one_click_enable_hevc(&q, false));
+        q.client_supports_hevc = true;
+
+        // codec_choice 处于 PendingFrame（含 Auto 模式）或 Unavailable 时不得展示
+        q.codec_choice = Some(rc_client_core::session_bridge::CodecChoiceSnapshot {
+            v1_active: true,
+            desired_mode: rc_client_core::display_ctrl::CodecChoiceMode::Auto,
+            desired_codec: None,
+            host_actual_codec: StreamCodec::Hevc,
+            client_rendered_codec: Some(StreamCodec::H264),
+            host_backend: Some("mf".into()),
+            client_backend: Some("mf".into()),
+            host_acceleration: rc_pipeline::CodecAccelerationEvidence::VerifiedHardware,
+            client_acceleration: rc_pipeline::CodecAccelerationEvidence::VerifiedHardware,
+            switch_state: rc_client_core::session_bridge::CodecChoiceUiState::PendingFrame,
+            last_reason: rc_pipeline::CodecRestrictionReason::None,
+            probing: false,
+            options: vec![rc_client_core::session_bridge::CodecOptionStatus {
+                codec: StreamCodec::Hevc,
+                selectable: true,
+                recommended: true,
+                can_retry: false,
+                host_support: rc_pipeline::CodecSupportState::Supported,
+                client_support: rc_pipeline::CodecSupportState::Supported,
+                host_acceleration: rc_pipeline::CodecAccelerationEvidence::VerifiedHardware,
+                client_acceleration: rc_pipeline::CodecAccelerationEvidence::VerifiedHardware,
+                reason: rc_pipeline::CodecRestrictionReason::None,
+            }],
+        });
+        assert!(!can_one_click_enable_hevc(&q, false));
+        q.codec_choice.as_mut().unwrap().switch_state =
+            rc_client_core::session_bridge::CodecChoiceUiState::Unavailable;
+        assert!(!can_one_click_enable_hevc(&q, false));
+        q.codec_choice.as_mut().unwrap().switch_state =
+            rc_client_core::session_bridge::CodecChoiceUiState::Idle;
+        assert!(can_one_click_enable_hevc(&q, false));
+        q.codec_choice = None;
+
+        // 已经切到 HEVC 后不再展示一键切换入口
+        q.codec = Some("hevc".into());
+        assert!(!can_one_click_enable_hevc(&q, false));
+
+        // AboveSweetSpot 带推荐分辨率时直接展示目标宽高
+        q.codec = Some("h264".into());
+        q.advisory = HighRefreshAdvisory {
+            level: HighRefreshLevel::AboveSweetSpot,
+            reason: rc_client_core::display_ctrl::HighRefreshReason::H264NoHevc,
+            can_enable_hevc: false,
+            recommended_width: Some(1920),
+            recommended_height: Some(1080),
+        };
+        assert!(!can_one_click_enable_hevc(&q, false));
+        let msg = adaptive_advisory_notice(&q).expect("above sweet spot notice");
+        assert!(msg.contains("1920×1080"), "{msg}");
     }
 
     #[test]
@@ -3164,9 +3521,11 @@ mod tests {
             watch_only: false,
             bitrate_bps: 4_000_000,
             fps: 60,
+            initial_mouse_mode: None,
             lan_direct: Some(v4.to_string()),
             lan_direct_addrs: vec![v4, v6],
             signal_client: None,
+            signaling_proxy: None,
             self_device_id: None,
             self_device_name: None,
             still_refinement_enabled: false,
@@ -3272,6 +3631,7 @@ mod tests {
                 requested_fps: None,
                 capture_backend: Some("SCK".into()),
                 encoder_hardware: Some(true),
+                refinement_caps: None,
             };
 
         let negotiated = SessionView::Negotiated {
@@ -3358,9 +3718,11 @@ mod tests {
             watch_only: false,
             bitrate_bps: 4_000_000,
             fps: 60,
+            initial_mouse_mode: None,
             lan_direct: None,
             lan_direct_addrs: Vec::new(),
             signal_client: None,
+            signaling_proxy: None,
             self_device_id: None,
             self_device_name: None,
             still_refinement_enabled: false,

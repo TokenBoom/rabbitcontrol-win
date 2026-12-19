@@ -107,13 +107,14 @@ impl App {
             return Ok(());
         }
         self.devices_refreshing = true;
-        let base_signal_epoch = self.proxy_view.signal_epoch;
-        let base_events_seq = self.proxy_view.events_seq;
+        let req_gen = self.next_devices_refresh_gen();
+        let (base_signal_epoch, base_events_seq) = self.current_signal_cursor();
         let manager = self.auth.manager();
         let events = self.sender();
         thread::spawn(move || {
             events.send(Event::DevicesRefreshed(
                 auth::list_my_devices(&manager),
+                req_gen,
                 base_signal_epoch,
                 base_events_seq,
             ));

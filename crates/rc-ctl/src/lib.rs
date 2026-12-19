@@ -17,6 +17,7 @@ pub mod desktop_ipc;
 pub mod pipe_ipc;
 pub mod readback;
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
@@ -32,7 +33,111 @@ pub use pipe_ipc::WinNamedPipeIpc;
 
 /// Windows 平台控制反转钩子实现（IPC/凭据零 `unsafe`，仅 `readback`/`browser`/`desktop_ipc` 含最小 Win32 FFI）。
 #[derive(Debug, Default)]
-pub struct WinCtlHooks;
+pub struct WinCtlHooks {
+    config_dir: Option<PathBuf>,
+}
+
+impl WinCtlHooks {
+    /// 以显式 `--config-dir` 构造钩子，使 DPAPI 凭据目录严格隔离在 `<config_dir>/creds`（空路径回落默认目录）。
+    #[must_use]
+    pub fn with_config_dir(config_dir: PathBuf) -> Self {
+        Self {
+            config_dir: (!config_dir.as_os_str().is_empty()).then_some(config_dir),
+        }
+    }
+
+    /// 按当前进程命令行 `--config-dir` > `RCCTL_CONFIG_DIR` > 默认目录解析配置根目录。
+    #[must_use]
+    pub fn from_process_env() -> Self {
+        let env_dir = std::env::var_os("RCCTL_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::with_config_dir(resolve_cli_config_dir_from_args(
+            std::env::args_os(),
+            env_dir,
+        ))
+    }
+
+    /// 返回当前钩子对应的 DPAPI 凭据目录（`<effective_config_dir>/creds`）。
+    #[must_use]
+    pub fn creds_dir(&self) -> PathBuf {
+        match &self.config_dir {
+            Some(dir) => credman::cred_dir_for_config(dir),
+            None => credman::default_cred_base_dir(),
+        }
+    }
+}
+
+/// 在不丢失非 UTF-8（含 Windows WTF-8 孤立代理项）路径字节/码元的前提下剥离 `--config-dir=` 前缀。
+fn strip_config_dir_eq_prefix(arg: &OsStr) -> Option<OsString> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        const PREFIX: &[u16] = &[
+            b'-' as u16,
+            b'-' as u16,
+            b'c' as u16,
+            b'o' as u16,
+            b'n' as u16,
+            b'f' as u16,
+            b'i' as u16,
+            b'g' as u16,
+            b'-' as u16,
+            b'd' as u16,
+            b'i' as u16,
+            b'r' as u16,
+            b'=' as u16,
+        ];
+        let wide: Vec<u16> = arg.encode_wide().collect();
+        let rest = wide.strip_prefix(PREFIX)?;
+        (!rest.is_empty()).then(|| OsString::from_wide(rest))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let rest = arg.as_bytes().strip_prefix(b"--config-dir=")?;
+        (!rest.is_empty()).then(|| OsString::from_vec(rest.to_vec()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        arg.to_str()
+            .and_then(|s| s.strip_prefix("--config-dir="))
+            .filter(|v| !v.is_empty())
+            .map(OsString::from)
+    }
+}
+
+/// 按 `rc-ctl-core` 相同优先级（`--config-dir` 参数 > `RCCTL_CONFIG_DIR` > 默认目录）解析 CLI 配置根目录。
+#[must_use]
+pub fn resolve_cli_config_dir_from_args<I, S>(args: I, env_override: Option<PathBuf>) -> PathBuf
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut iter = args.into_iter().map(Into::into);
+    // 跳过 argv[0]（程序名）
+    let _ = iter.next();
+    let mut from_flag: Option<PathBuf> = None;
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--config-dir" {
+            if let Some(val) = iter.next() {
+                if !val.is_empty() {
+                    from_flag = Some(PathBuf::from(val));
+                }
+            }
+            continue;
+        }
+        if let Some(val) = strip_config_dir_eq_prefix(&arg) {
+            from_flag = Some(PathBuf::from(val));
+        }
+    }
+    from_flag
+        .or_else(|| env_override.filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or_else(default_windows_cli_dir)
+}
 
 impl CtlPlatformHooks for WinCtlHooks {
     fn retain_decoded_frame(&self, frame: &DecodedFrame) -> Result<Arc<dyn RetainedFrame>, String> {
@@ -44,7 +149,7 @@ impl CtlPlatformHooks for WinCtlHooks {
         device_key: &str,
         slot: CredentialSlot,
     ) -> Result<Option<String>, CtlError> {
-        credman::get_secret(device_key, slot)
+        credman::get_secret_in(&self.creds_dir(), device_key, slot)
     }
 
     fn credential_set(
@@ -53,11 +158,11 @@ impl CtlPlatformHooks for WinCtlHooks {
         slot: CredentialSlot,
         secret: &str,
     ) -> Result<(), CtlError> {
-        credman::set_secret(device_key, slot, secret)
+        credman::set_secret_in(&self.creds_dir(), device_key, slot, secret)
     }
 
     fn credential_delete(&self, device_key: &str, slot: CredentialSlot) -> Result<(), CtlError> {
-        credman::delete_secret(device_key, slot)
+        credman::delete_secret_in(&self.creds_dir(), device_key, slot)
     }
 
     fn has_local_gui(&self) -> bool {
@@ -112,8 +217,9 @@ fn spawn_detached_windows_daemon(config_dir: &Path) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("无法定位当前 rcctl.exe 可执行文件路径: {e}"))?;
     let mut cmd = Command::new(exe);
-    cmd.arg("--config-dir")
-        .arg(config_dir)
+    let mut config_flag = OsString::from("--config-dir=");
+    config_flag.push(config_dir);
+    cmd.arg(config_flag)
         .arg("daemon")
         .arg("run")
         .stdin(Stdio::null())
@@ -135,7 +241,7 @@ fn spawn_detached_windows_daemon(config_dir: &Path) -> Result<(), String> {
 pub fn run_windows_cli() -> ExitCode {
     rc_platform_win::register_all();
     rc_appcore::p2p_port_lease::register_hook();
-    let hooks: Arc<dyn CtlPlatformHooks> = Arc::new(WinCtlHooks);
+    let hooks: Arc<dyn CtlPlatformHooks> = Arc::new(WinCtlHooks::from_process_env());
     let transport: Arc<dyn rc_ctl_core::LocalIpcTransport> = Arc::new(WinNamedPipeIpc);
     rc_ctl_core::run_cli(hooks, transport)
 }

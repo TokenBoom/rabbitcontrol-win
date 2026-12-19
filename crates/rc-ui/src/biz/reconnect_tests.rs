@@ -93,3 +93,25 @@ fn non_retryable_end_blocks_preempted_and_busy() {
         "对端正在切换桌面"
     ));
 }
+
+#[test]
+fn auto_reconnect_backoff_covers_8_attempts_totaling_49_seconds() {
+    let total_secs: u64 = AUTO_RECONNECT_BACKOFFS_SECS.iter().sum();
+    assert_eq!(AUTO_RECONNECT_BACKOFFS_SECS.len(), 8);
+    assert_eq!(total_secs, 49);
+
+    let mut sum_secs = 0u64;
+    let mut sum_ticks = 0u64;
+    for done in 0..8u32 {
+        let (attempt, total, secs, ticks) =
+            next_auto_reconnect_step(done).expect("attempt within 8");
+        assert_eq!(attempt, done + 1);
+        assert_eq!(total, 8);
+        assert_eq!(ticks * UI_TICK_MS, secs * 1_000);
+        sum_secs += secs;
+        sum_ticks += ticks;
+    }
+    assert_eq!(sum_secs, 49);
+    assert_eq!(sum_ticks * UI_TICK_MS, 49_000);
+    assert!(next_auto_reconnect_step(8).is_none());
+}

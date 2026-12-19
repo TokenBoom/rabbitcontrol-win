@@ -11,7 +11,6 @@ use super::super::App;
 use rc_client_core::session_bridge::ToolClientError;
 use rc_tools::file_transfer::TransferStatus;
 use rc_tools::file_transfer::{ConflictPolicy, TransferDirection};
-use rc_tools::portmap::PortMapStatus;
 use windows::core::{Interface, Result, HSTRING};
 use windows::UI::Core::{CoreCursor, CoreCursorType, CoreWindow};
 use windows::UI::Xaml::Controls::StackPanel;
@@ -57,6 +56,8 @@ impl App {
             self.sync_tool_actions()?;
             self.play_storyboard("PanelIn")?;
             if self.tool_tab == 1 {
+                self.maybe_fetch_initial_remote_dir();
+                self.render_remote_dir()?;
                 self.render_transfers()?;
             } else {
                 self.render_portmaps()?;
@@ -85,14 +86,18 @@ impl App {
             self.play_storyboard("PaneIn")?;
         }
         match tab {
-            1 => self.render_transfers()?,
+            1 => {
+                self.maybe_fetch_initial_remote_dir();
+                self.render_remote_dir()?;
+                self.render_transfers()?;
+            }
             _ => self.render_portmaps()?,
         }
         Ok(())
     }
 
-    /// 面板头部右侧的操作只留当前 tab 用得上的那几个（文件：↑ ↓）。
-    fn sync_tool_actions(&self) -> Result<()> {
+    /// 面板头部右侧的操作只留当前 tab 用得上的那几个（文件：新建/↑/↓）。
+    pub(crate) fn sync_tool_actions(&mut self) -> Result<()> {
         if self.session_host.is_none() {
             return Ok(());
         }
@@ -106,9 +111,20 @@ impl App {
             tool_denied_reason(&self.tool_perms, watch_only, ToolChannel::File),
             tool_denied_reason(&self.tool_perms, watch_only, ToolChannel::Portmap),
         );
-        for name in ["FileUploadPick", "FileDownloadPick"] {
-            self.set_enabled(name, file.is_none())?;
+        let can_files = self.can_operate_remote_files();
+        let can_portmaps = self.can_operate_portmaps();
+        for name in [
+            "FileUploadPick",
+            "FileDownloadPick",
+            "FileMkdirBtn",
+            "FileDirRefreshBtn",
+        ] {
+            self.set_enabled(name, can_files)?;
         }
+        self.set_enabled("FileClearFinishedBtn", file.is_none())?;
+        let has_parent =
+            super::tools_files::parent_remote_path(&self.file_browser.current_path).is_some();
+        self.set_enabled("FileDirUpBtn", can_files && has_parent)?;
         for name in [
             "PortmapAdd",
             "PortmapName",
@@ -116,7 +132,11 @@ impl App {
             "PortmapTargetAddr",
             "PortmapTargetPort",
         ] {
-            self.set_enabled(name, portmap.is_none())?;
+            self.set_enabled(name, can_portmaps)?;
+        }
+        self.file_browser.dirty = true;
+        if self.tool_tab == 2 {
+            let _ = self.render_portmaps();
         }
         self.show_denied_hint("FilesDeniedHint", 0, file)?;
         self.show_denied_hint("PortmapDeniedHint", 1, portmap)
@@ -138,10 +158,17 @@ impl App {
         let slot = match channel {
             rc_session::proto::TOOL_CHANNEL_FILE => {
                 self.tool_perms.allow_file_transfer = false;
+                self.file_browser.clear_transient_interactions();
+                if self.session_host.is_some() {
+                    let _ = self.set_visible("PromptOverlay", false);
+                    let _ = self.set_visible("FileDeleteConfirmBar", false);
+                }
                 0
             }
             rc_session::proto::TOOL_CHANNEL_PORTMAP => {
                 self.tool_perms.allow_port_map = false;
+                self.portmaps.clear();
+                self.portmaps_restored_session_gen = None;
                 1
             }
             _ => return Ok(()),
@@ -159,9 +186,22 @@ impl App {
         self.tool_perms = perms;
         if perms.allow_file_transfer {
             self.tool_denied_notes[0] = None;
+            if self.tool_panel_visible && self.tool_tab == 1 {
+                self.maybe_fetch_initial_remote_dir();
+            }
+        } else {
+            self.file_browser.clear_transient_interactions();
+            if self.session_host.is_some() {
+                let _ = self.set_visible("PromptOverlay", false);
+                let _ = self.set_visible("FileDeleteConfirmBar", false);
+            }
         }
         if perms.allow_port_map {
             self.tool_denied_notes[1] = None;
+            self.try_restore_saved_portmaps();
+        } else {
+            self.portmaps.clear();
+            self.portmaps_restored_session_gen = None;
         }
         self.sync_tool_actions()?;
         self.sync_quality_menu()
@@ -323,9 +363,13 @@ impl App {
             }
         }
         if !events.is_empty() {
+            let mut need_dir_refresh = false;
             for ev in crate::biz::file_transfer::coalesce_file_events(events) {
                 use rc_tools::file_transfer::FileEvent;
                 let FileEvent::TransferUpdated(item) = ev else {
+                    if self.handle_remote_file_browser_event(ev)? {
+                        need_dir_refresh = true;
+                    }
                     continue;
                 };
                 // 失败终态：冲突入队（乱序时寄存，等启动调用返回补齐）
@@ -343,6 +387,9 @@ impl App {
                     self.transfers.push(item);
                 }
                 self.transfers_dirty = true;
+            }
+            if need_dir_refresh {
+                let _ = self.refresh_remote_dir_silent();
             }
         }
         self.show_next_file_conflict()
@@ -505,17 +552,22 @@ impl App {
         self.transfer_row_cache.clear();
     }
 
-    /// 上传：文件选择对话框 → 远端 home。
+    /// 上传：文件选择对话框 → 当前浏览远端目录（未浏览时回落 `"~"`）。
     ///
     /// 默认冲突策略 `Fail`（严禁静默覆盖）：同名冲突弹确认框（同步拒收或
     /// 传输中的异步终态都会走到，见 `drain_file_events` 的乱序对账）。
     pub(crate) fn on_file_upload_pick(&mut self) -> Result<()> {
+        if !self.can_operate_remote_files() {
+            return Ok(());
+        }
         let Some(path) = crate::ui::dialogs::pick_file() else {
             return Ok(());
         };
         let Some(active) = self.session.as_ref() else {
             return Ok(());
         };
+        let remote_dir =
+            super::tools_files::effective_upload_remote_dir(&self.file_browser.current_path);
         let file_name = path
             .rsplit(['\\', '/'])
             .next()
@@ -524,13 +576,13 @@ impl App {
         let args = crate::biz::file_transfer::FileRequestArgs {
             upload: true,
             src: path.clone(),
-            dst_dir: "~".to_string(),
+            dst_dir: remote_dir.clone(),
         };
-        match active
-            .handle
-            .tools()
-            .file_upload_with_policy_typed(&path, "~", ConflictPolicy::Fail)
-        {
+        match active.handle.tools().file_upload_with_policy_typed(
+            &path,
+            &remote_dir,
+            ConflictPolicy::Fail,
+        ) {
             Ok(id) => self.on_file_start_ok(id, args, &file_name, "已开始上传"),
             Err(err) => self.on_file_start_err(err, args, &file_name, "上传"),
         }
@@ -590,37 +642,18 @@ impl App {
         }
     }
 
-    /// 下载第一步：弹出输入浮层（远端路径）。
-    pub(crate) fn on_file_download_pick(&mut self) -> Result<()> {
-        self.release_pressed_input();
-        self.prompt_pending = 1;
-        self.label("PromptTitle", "输入远端文件完整路径")?;
-        if let Some(box_) = self.find_opt::<TextBox>("PromptInput") {
-            let _ = box_.SetText(HSTRING::new());
-        }
-        self.set_visible("PromptOverlay", true)
-    }
-
-    /// 提示浮层确认（prompt_pending 决定后续动作）。
-    pub(crate) fn on_prompt_ok(&mut self) -> Result<()> {
-        let value = self
-            .find_opt::<TextBox>("PromptInput")
-            .and_then(|b| b.Text().ok())
-            .map(|t| t.to_string())
-            .unwrap_or_default();
-        self.set_visible("PromptOverlay", false)?;
-        let pending = std::mem::replace(&mut self.prompt_pending, 0);
-        if pending != 1 || value.trim().is_empty() {
+    /// 按远端路径发起下载（供目录点击下载与手动输入路径下载共用）。
+    pub(crate) fn start_remote_file_download(&mut self, remote_path: String) -> Result<()> {
+        if !self.can_operate_remote_files() || remote_path.trim().is_empty() {
             return Ok(());
         }
-        let remote = value.trim().to_string();
         let Some(active) = self.session.as_ref() else {
             return Ok(());
         };
         let configured_dir = self
             .prefs
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .resolved_file_transfer_dir()
             .to_string_lossy()
             .trim()
@@ -634,7 +667,7 @@ impl App {
         };
         let args = crate::biz::file_transfer::FileRequestArgs {
             upload: false,
-            src: remote,
+            src: remote_path.trim().to_string(),
             dst_dir: local_dir.clone(),
         };
         let file_name = args
@@ -654,8 +687,77 @@ impl App {
         Ok(())
     }
 
+    /// 手动按路径下载：弹出输入浮层（作为目录点击下载之外的兼容兜底）。
+    pub(crate) fn on_file_download_pick(&mut self) -> Result<()> {
+        if !self.can_operate_remote_files() {
+            return Ok(());
+        }
+        self.release_pressed_input();
+        self.file_browser.prompt_mode = super::tools_files::FilePromptMode::DownloadPath;
+        self.label("PromptTitle", "输入远端文件完整路径")?;
+        if let Some(box_) = self.find_opt::<TextBox>("PromptInput") {
+            let _ = box_.SetText(HSTRING::new());
+        }
+        self.set_visible("PromptOverlay", true)
+    }
+
+    /// 提示浮层确认（按 `FilePromptMode` 分派下载 / 新建目录 / 重命名）。
+    pub(crate) fn on_prompt_ok(&mut self) -> Result<()> {
+        let value = self
+            .find_opt::<TextBox>("PromptInput")
+            .and_then(|b| b.Text().ok())
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        self.set_visible("PromptOverlay", false)?;
+        let mode = std::mem::take(&mut self.file_browser.prompt_mode);
+        if !self.can_operate_remote_files() {
+            return Ok(());
+        }
+        match mode {
+            super::tools_files::FilePromptMode::None => Ok(()),
+            super::tools_files::FilePromptMode::DownloadPath => {
+                if value.trim().is_empty() {
+                    return Ok(());
+                }
+                self.start_remote_file_download(value.trim().to_string())
+            }
+            super::tools_files::FilePromptMode::Mkdir { parent_dir } => {
+                let name = match super::tools_files::validate_remote_entry_name(&value) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        self.label("FileHint", &format!("新建目录失败：{msg}"))?;
+                        return Ok(());
+                    }
+                };
+                let Some(active) = self.session.as_ref() else {
+                    return Ok(());
+                };
+                match active.handle.tools().file_mkdir_remote(parent_dir, name) {
+                    Ok(()) => self.label("FileHint", "正在创建远端目录…"),
+                    Err(err) => self.label("FileHint", &format!("新建目录失败：{err}")),
+                }
+            }
+            super::tools_files::FilePromptMode::Rename { path } => {
+                let new_name = match super::tools_files::validate_remote_entry_name(&value) {
+                    Ok(n) => n,
+                    Err(msg) => {
+                        self.label("FileHint", &format!("重命名失败：{msg}"))?;
+                        return Ok(());
+                    }
+                };
+                let Some(active) = self.session.as_ref() else {
+                    return Ok(());
+                };
+                match active.handle.tools().file_rename_remote(path, new_name) {
+                    Ok(()) => self.label("FileHint", "正在重命名…"),
+                    Err(err) => self.label("FileHint", &format!("重命名失败：{err}")),
+                }
+            }
+        }
+    }
+
     pub(crate) fn on_prompt_cancel(&mut self) -> Result<()> {
-        self.prompt_pending = 0;
+        self.file_browser.prompt_mode = super::tools_files::FilePromptMode::None;
         self.set_visible("PromptOverlay", false)
     }
 
@@ -666,90 +768,13 @@ impl App {
         Ok(())
     }
 
-    /// 端口映射添加（表单校验走 core）。
-    pub(crate) fn on_portmap_add(&mut self) -> Result<()> {
-        let text = |name: &str| -> String {
-            self.find_opt::<TextBox>(name)
-                .and_then(|b| b.Text().ok())
-                .map(|t| t.to_string())
-                .unwrap_or_default()
-        };
-        let name = text("PortmapName");
-        let local = text("PortmapLocalPort");
-        let addr = text("PortmapTargetAddr");
-        let target = text("PortmapTargetPort");
-        let parsed = (|| -> std::result::Result<(u16, String, u16), String> {
-            let local: u16 = local
-                .trim()
-                .parse()
-                .map_err(|_| "本地端口非法".to_string())?;
-            let target: u16 = target
-                .trim()
-                .parse()
-                .map_err(|_| "目标端口非法".to_string())?;
-            let addr = if addr.trim().is_empty() {
-                "127.0.0.1".to_string()
-            } else {
-                addr.trim().to_string()
-            };
-            Ok((local, addr, target))
-        })();
-        let Some(active) = self.session.as_ref() else {
-            return Ok(());
-        };
-        match parsed.and_then(|(local, addr, target)| {
-            let name = if name.trim().is_empty() {
-                format!("rule-{local}")
-            } else {
-                name
-            };
-            active
-                .handle
-                .tools()
-                .portmap_add_with_enabled(name, local, addr, target, true)
-                .map(|(_, all)| all)
-        }) {
-            Ok(all) => {
-                self.portmaps = all;
-                self.label("PortmapError", "")?;
-                self.render_portmaps()?;
-            }
-            Err(err) => {
-                self.label("PortmapError", &err)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn on_portmap_rule(&mut self, id: u64, op: u8) -> Result<()> {
-        let Some(active) = self.session.as_ref() else {
-            return Ok(());
-        };
-        let tools = active.handle.tools();
-        let outcome = match op {
-            0 => tools.portmap_delete(id),
-            1 => tools.portmap_toggle(id, true).map(|(_, all)| all),
-            2 => tools.portmap_toggle(id, false).map(|(_, all)| all),
-            _ => Ok(Vec::new()),
-        };
-        match outcome {
-            Ok(all) => {
-                self.portmaps = all;
-                self.render_portmaps()?;
-            }
-            Err(err) => {
-                self.label("PortmapError", &err)?;
-            }
-        }
-        Ok(())
-    }
-
     /// 传输队列：每条一张卡片（方向 / 文件名 / 进度 / 状态），传输中的可以取消。
     ///
     /// 行元素按任务 ID 缓存：id 序列没变时只原地更新进度 / 状态 / 终态文件名
     /// （`AutoRename` 完成后 core 会把 `name` 回写成实际落盘名），不整表重建
     /// ——高频进度下重建会让取消按钮的点击丢失。
     pub(crate) fn render_transfers(&mut self) -> Result<()> {
+        self.transfers_dirty = false;
         let Some(panel) = self.find_opt::<StackPanel>("TransferList") else {
             return Ok(());
         };
@@ -764,7 +789,8 @@ impl App {
         items.reverse();
         items.truncate(30);
 
-        let same_rows = items.len() == self.transfer_row_cache.len()
+        let same_rows = !items.is_empty()
+            && items.len() == self.transfer_row_cache.len()
             && items
                 .iter()
                 .zip(&self.transfer_row_cache)
@@ -814,77 +840,14 @@ impl App {
         widgets::transfer_row(upload, &item.name, &status, percent, state)
     }
 
-    /// 端口映射列表：每条一张卡片（名称 / 目标 / 收发量 / 状态），可暂停 / 启用、删除。
-    pub(crate) fn render_portmaps(&mut self) -> Result<()> {
-        let Some(panel) = self.find_opt::<StackPanel>("PortmapList") else {
-            return Ok(());
-        };
-        let children = panel_children(&panel)?;
-        children.Clear()?;
-        let rules = if let Some(active) = self.session.as_ref() {
-            active.handle.tools().portmap_list()
-        } else {
-            Vec::new()
-        };
-        if rules.is_empty() {
-            children.Append(&as_ui_element(&widgets::empty_hint(
-                "还没有映射规则",
-                "填好上面的表单，点「添加映射」",
-            )?)?)?;
-            return Ok(());
-        }
-        for rule in &rules {
-            let name = if rule.name.trim().is_empty() {
-                format!("本地端口 {}", rule.local_port)
-            } else {
-                rule.name.clone()
-            };
-            let endpoint = rc_client_core::server_config::format_host_port(
-                &rule.target_addr,
-                rule.target_port,
-            );
-            let detail = format!(
-                "{} · 收 {} · 发 {}",
-                endpoint,
-                fmt_bytes(rule.bytes_rx),
-                fmt_bytes(rule.bytes_tx)
-            );
-            let state = if !rule.enabled {
-                widgets::PortRowState::Paused
-            } else {
-                match rule.status {
-                    PortMapStatus::Fail => widgets::PortRowState::Failed,
-                    PortMapStatus::Ok | PortMapStatus::Pending => widgets::PortRowState::Running,
-                }
-            };
-            let (row, toggle, delete) = widgets::portmap_row(&name, &detail, state)?;
-            {
-                // 没启用就是「启用」，否则是「暂停」
-                let sender = self.sender();
-                let (id, enable) = (rule.id, !rule.enabled);
-                toggle.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::PortmapRule(
-                        id,
-                        if enable { 1 } else { 2 },
-                    )));
-                    Ok(())
-                }))?;
-            }
-            {
-                let sender = self.sender();
-                let id = rule.id;
-                delete.Click(RoutedEventHandler::new(move |_, _| {
-                    sender.send(Event::Click(Action::PortmapRule(id, 0)));
-                    Ok(())
-                }))?;
-            }
-            children.Append(&as_ui_element(&row)?)?;
-        }
-        Ok(())
-    }
-
-    /// 本 tick 末统一渲染工具面板（文件传输；独立终端由 `terminal_tick` 单独驱动）。
+    /// 本 tick 末统一渲染工具面板（远端目录 + 文件传输；独立终端由 `terminal_tick` 单独驱动）。
     pub(crate) fn finish_tools_render(&mut self) -> Result<()> {
+        if self.file_browser.dirty {
+            self.file_browser.dirty = false;
+            if self.session_host.is_some() && self.tool_tab == 1 {
+                self.render_remote_dir()?;
+            }
+        }
         if self.transfers_dirty {
             self.transfers_dirty = false;
             if self.session_host.is_some() && self.tool_tab == 1 {
@@ -894,11 +857,45 @@ impl App {
         Ok(())
     }
 
-    /// 会话结束清理（清空传输状态与权限；若独立终端窗口仍开着则保留其输出与断线提示）。
-    pub(crate) fn reset_tools_state(&mut self) {
-        self.terminal_allowed = true;
+    /// 切换目标 / 新建拨号 / 取消连接时清理工具面板（文件浏览、提示浮层、删除确认、传输队列、端口映射与权限），
+    /// 严防上一会话的待确认路径或权限串入下一会话（独立终端由 `reset_terminal_for_new_connect` 单独管理）。
+    pub(crate) fn reset_tool_panels_for_session_change(&mut self) {
         self.tool_perms = rc_session::proto::ToolPermissions::default();
         self.tool_denied_notes = [None, None];
+        self.transfers.clear();
+        self.transfers_dirty = true;
+        self.file_browser.reset();
+        self.portmaps.clear();
+        self.portmaps_restored_session_gen = None;
+        self.reset_transfer_conflict_state();
+        if self.session_host.is_some() {
+            let _ = self.set_visible("PromptOverlay", false);
+            let _ = self.set_visible("FileDeleteConfirmBar", false);
+            let _ = self.label("FileHint", "");
+            let _ = self.label("PortmapError", "");
+            let _ = self.sync_tool_actions();
+            let _ = self.render_remote_dir();
+            let _ = self.render_transfers();
+            if self.tool_tab != 2 {
+                let _ = self.render_portmaps();
+            }
+        }
+    }
+
+    /// 内部断线自动重连开始时清理在途目录请求与待确认浮层（防 `loading` 卡死与断线期误确认），
+    /// 并允许重连协商完成后重新校验端口映射恢复。
+    pub(crate) fn on_tools_reconnecting(&mut self) {
+        self.file_browser.clear_transient_interactions();
+        self.portmaps_restored_session_gen = None;
+        if self.session_host.is_some() {
+            let _ = self.set_visible("PromptOverlay", false);
+            let _ = self.set_visible("FileDeleteConfirmBar", false);
+        }
+    }
+
+    /// 会话结束清理（清空传输、远端目录与端口映射状态；若独立终端窗口仍开着则保留其输出与断线提示）。
+    pub(crate) fn reset_tools_state(&mut self) {
+        self.terminal_allowed = true;
         self.term.input_queue.clear(None);
         if self.term.host.is_none() {
             self.terminal.reset();
@@ -908,9 +905,7 @@ impl App {
             self.term.fonts.reset_remote_for_session();
             self.terminal_dirty = true;
         }
-        self.transfers.clear();
-        self.transfers_dirty = true;
-        self.reset_transfer_conflict_state();
+        self.reset_tool_panels_for_session_change();
     }
 }
 
@@ -959,7 +954,7 @@ fn transfer_row_visual(
     (state, status, percent)
 }
 
-fn fmt_bytes(bytes: u64) -> String {
+pub(crate) fn fmt_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut v = bytes as f64;
     let mut unit = 0;

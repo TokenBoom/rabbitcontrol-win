@@ -14,6 +14,7 @@ pub mod log_settings;
 pub mod login;
 pub mod proxy_sync;
 pub mod reconnect_events;
+pub mod remote_update;
 pub mod session_chrome;
 pub mod session_privacy;
 pub mod session_view;
@@ -21,6 +22,8 @@ pub mod settings_page;
 pub mod terminal;
 pub mod terminal_view;
 pub mod tools;
+pub mod tools_files;
+pub mod tools_portmap;
 
 use windows::UI::Xaml::Controls::Primitives::ToggleButton;
 

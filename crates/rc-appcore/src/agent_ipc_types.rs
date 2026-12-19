@@ -1,5 +1,6 @@
 //! `rc-host-agent` 代理模式扩展 IPC 类型与错误分类（脱敏 `Debug`，零 `unsafe`）。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -99,6 +100,20 @@ pub struct DeviceStatusDelta {
     pub device_id: String,
     /// 在线状态。
     pub online: bool,
+    /// 目标设备「允许远程控制」开关（旧版本代理缺省为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_remote_control: Option<bool>,
+}
+
+/// 一条带单调序号的同账号设备 WoL 远程唤醒能力增量事件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WolStatusDelta {
+    /// 单调递增事件序号。
+    pub seq: u64,
+    /// 目标设备 9 位码。
+    pub device_id: String,
+    /// 当前是否具备有效 WoL 唤醒能力。
+    pub wol_capable: bool,
 }
 
 /// 一条带单调序号的同账号设备被控名单增量事件。
@@ -124,6 +139,12 @@ pub struct SignalEventsDrain {
     pub device_deltas: Vec<DeviceStatusDelta>,
     /// `since_seq` 之后的被控名单增量。
     pub control_state_deltas: Vec<ControlStateDelta>,
+    /// `since_seq` 之后的设备 WoL 能力增量。
+    #[serde(default)]
+    pub wol_deltas: Vec<WolStatusDelta>,
+    /// 后台信令当前缓存的全量设备 WoL 能力快照（用于 REST 刷新或代际切换时补齐）。
+    #[serde(default)]
+    pub wol_capable_snapshot: HashMap<String, bool>,
     /// 当前局域网已发现的设备码列表（供 UI 展示 LAN 徽标）。
     pub lan_codes: Vec<String>,
 }

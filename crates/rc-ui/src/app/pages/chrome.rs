@@ -23,7 +23,7 @@ use windows::UI::Xaml::Media::Animation::Storyboard;
 use windows::UI::Xaml::RoutedEventHandler;
 use windows::UI::Xaml::{Application, FrameworkElement, Markup::XamlReader};
 
-use rc_client_core::ui_error::{ErrorPresentation, UiError};
+use rc_client_core::ui_error::{ErrorAction, ErrorPresentation, ErrorSeverity, UiError};
 use rc_client_core::updater::{UpdateProgress, UpdateStage};
 
 use crate::biz::update_check::{self, InstallOutcome, UpdateCheck};
@@ -293,6 +293,14 @@ pub(crate) struct Chrome {
     pub gpu_caps_last_probing: bool,
     /// 快速连续切卡时若前一次硬件探测仍在途，记录一次合并待重探标记，待在途探测落盘后自动补发。
     pub gpu_reprobe_pending: bool,
+    /// 统一结构化错误常驻横幅当前挂接的推荐动作（与弹窗独立，避免互相覆写）。
+    pub banner_error_action: Option<ErrorAction>,
+    /// 统一结构化错误常驻横幅可复制诊断文本（错误码 + 详情）。
+    pub banner_error_copy_text: String,
+    /// `Modal::Notice` 当前挂接的推荐动作。
+    pub notice_error_action: Option<ErrorAction>,
+    /// `Modal::Notice` 可复制诊断文本（错误码 + 详情）。
+    pub notice_error_copy_text: String,
 }
 
 impl Chrome {
@@ -335,6 +343,8 @@ impl App {
         self.menu_item("MenuQuitApp", Action::QuitApp)?;
         self.click("UpdateRestartNowBtn", Action::UpdateRestartNow)?;
         self.click("UpdateRestartDismissBtn", Action::UpdateRestartDismiss)?;
+        self.click("UiErrorBannerActionBtn", Action::UiErrorBannerTrigger)?;
+        self.click("UiErrorBannerDismissBtn", Action::UiErrorBannerDismiss)?;
         // 账号弹窗（退出登录按钮也在这里，沿用原来的接线和名字）
         self.click("AccountChangePassword", Action::OpenChangePassword)?;
         self.click("PasswordChangeCancel", Action::ChangePasswordCancel)?;
@@ -348,6 +358,7 @@ impl App {
         // 关于弹窗
         self.click("AboutRepo", Action::OpenRepo)?;
         self.click("AboutIssues", Action::OpenIssues)?;
+        self.click("NoticeActionBtn", Action::NoticeErrorTrigger)?;
         self.click("NoticeOk", Action::ModalClose)?;
         // 接管确认（流程在 session_view.rs）
         self.click("TakeoverCancel", Action::TakeoverCancel)?;
@@ -474,6 +485,10 @@ impl App {
         if modal != Modal::VddDriverConfirm {
             self.vdd_confirm_mode = None;
         }
+        if modal != Modal::Notice {
+            self.chrome.notice_error_action = None;
+            self.chrome.notice_error_copy_text.clear();
+        }
         if modal != Modal::DeviceInfo && self.chrome.modal == Some(Modal::DeviceInfo) {
             self.device_info_target = None;
             self.on_device_info_modal_closed();
@@ -509,6 +524,8 @@ impl App {
         self.remove_target = None;
         self.more_tools_target = None;
         self.vdd_confirm_mode = None;
+        self.chrome.notice_error_action = None;
+        self.chrome.notice_error_copy_text.clear();
         for name in MODAL_SECRETS {
             if let Some(box_) = self.find_opt::<PasswordBox>(name) {
                 box_.SetPassword("")?;
@@ -833,28 +850,200 @@ impl App {
         self.chrome.toolbar.sync(&root, &order, ctx);
     }
 
-    /// 按 core 错误目录建议的形式显示一个结构化错误（#3 统一错误回显）。
+    /// 按 core 错误目录完整展示结构化错误（对齐 `presentation` / `severity` / `code` / `detail` / `action`）。
     ///
-    /// 目录给每个错误标了展示级别：`inline` 写进调用方指定的文字位（`inline` 是元素名）；
-    /// `toast` 弹轻提示；`modal` 弹提示框。`banner`（常驻横幅）主窗口没有通用的横幅位，
-    /// 按轻提示显示——都是「不挡操作、说清楚就行」的错误。
+    /// - `Inline`：写进调用方指定的文字位（附带错误码便于排查）；
+    /// - `Banner`：在主窗口顶部常驻展示可关闭横幅（按 `severity` 着色，含 `code` / `detail` 与可点击 `action` 按钮）；
+    /// - `Modal`：弹出 `Modal::Notice` 提示框（含 `message` / `suggestion` / `detail` / `code` 与 `action` 按钮）；
+    /// - `Toast`：底部 3 秒轻提示。
     pub(crate) fn show_ui_error(&mut self, ui: &UiError, inline: &str) -> Result<()> {
+        let copy_text = format_ui_error_copy_text(ui);
+        let action = (ui.action != ErrorAction::None).then_some(ui.action);
+        let action_label = ui_error_action_label(ui.action);
         match ui.presentation {
-            ErrorPresentation::Inline => self.label(inline, &ui_error_text(ui)),
+            ErrorPresentation::Inline => {
+                let mut text = ui_error_text(ui);
+                if !ui.code.trim().is_empty() {
+                    text.push_str(&format!(" [{}]", ui.code.trim()));
+                }
+                self.label(inline, &text)
+            }
             ErrorPresentation::Modal => {
                 self.label("NoticeMessage", &ui.message)?;
-                let suggestion = if ui.suggestion.is_empty() {
+                let suggestion = if ui.suggestion.trim().is_empty() {
                     String::new()
                 } else {
-                    format!("建议：{}", ui.suggestion)
+                    format!("建议：{}", ui.suggestion.trim())
                 };
                 self.label("NoticeSuggestion", &suggestion)?;
+                self.set_visible("NoticeSuggestion", !suggestion.is_empty())?;
+                let detail = ui
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("详细信息：{s}"))
+                    .unwrap_or_default();
+                self.label("NoticeDetail", &detail)?;
+                self.set_visible("NoticeDetail", !detail.is_empty())?;
+                let code_text = if ui.code.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("错误码：{}", ui.code.trim())
+                };
+                self.label("NoticeCode", &code_text)?;
+                self.set_visible("NoticeCode", !code_text.is_empty())?;
+                self.chrome.notice_error_action = action;
+                self.chrome.notice_error_copy_text = copy_text;
+                if let Some(btn_label) = action_label {
+                    self.set_button_label("NoticeActionBtn", btn_label);
+                    self.set_visible("NoticeActionBtn", true)?;
+                } else {
+                    self.set_visible("NoticeActionBtn", false)?;
+                }
                 self.open_modal(Modal::Notice, &ui.title)
             }
-            ErrorPresentation::Toast | ErrorPresentation::Banner => {
+            ErrorPresentation::Banner => {
+                self.label("UiErrorBannerTitle", &ui.title)?;
+                let code_text = if ui.code.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}]", ui.code.trim())
+                };
+                self.label("UiErrorBannerCode", &code_text)?;
+                self.set_visible("UiErrorBannerCode", !code_text.is_empty())?;
+                let body = if ui.suggestion.trim().is_empty() {
+                    ui.message.clone()
+                } else if ui.message.trim().is_empty() {
+                    ui.suggestion.clone()
+                } else {
+                    format!("{} {}", ui.message.trim(), ui.suggestion.trim())
+                };
+                self.label("UiErrorBannerBody", &body)?;
+                let detail = ui
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("详细信息：{s}"))
+                    .unwrap_or_default();
+                self.label("UiErrorBannerDetail", &detail)?;
+                self.set_visible("UiErrorBannerDetail", !detail.is_empty())?;
+                self.apply_ui_error_banner_severity(ui.severity);
+                self.chrome.banner_error_action = action;
+                self.chrome.banner_error_copy_text = copy_text;
+                if let Some(btn_label) = action_label {
+                    self.set_button_label("UiErrorBannerActionBtn", btn_label);
+                    self.set_visible("UiErrorBannerActionBtn", true)?;
+                } else {
+                    self.set_visible("UiErrorBannerActionBtn", false)?;
+                }
+                self.set_visible("UiErrorBanner", true)
+            }
+            ErrorPresentation::Toast => {
                 let text = ui_error_text(ui);
                 self.show_toast(&text)
             }
+        }
+    }
+
+    fn set_button_label(&self, name: &str, label: &str) {
+        if let Some(btn) = self.find_opt::<ContentControl>(name) {
+            if let Ok(val) = windows::Foundation::PropertyValue::CreateString(HSTRING::from(label))
+            {
+                let _ = btn.SetContent(&val);
+            }
+        }
+    }
+
+    fn apply_ui_error_banner_severity(&self, severity: ErrorSeverity) {
+        let (bg, border, title) = ui_error_banner_palette(severity);
+        if let Some(el) = self.find_opt::<Border>("UiErrorBanner") {
+            if let Ok(b) = widgets::solid_brush(bg) {
+                let _ = el.SetBackground(&b);
+            }
+            if let Ok(b) = widgets::solid_brush(border) {
+                let _ = el.SetBorderBrush(&b);
+            }
+        }
+        if let Some(el) = self.find_opt::<TextBlock>("UiErrorBannerTitle") {
+            if let Ok(b) = widgets::solid_brush(title) {
+                let _ = el.SetForeground(&b);
+            }
+        }
+    }
+
+    pub(crate) fn dismiss_ui_error_banner(&mut self) -> Result<()> {
+        self.chrome.banner_error_action = None;
+        self.chrome.banner_error_copy_text.clear();
+        self.set_visible("UiErrorBanner", false)
+    }
+
+    pub(crate) fn on_ui_error_action(&mut self, from_banner: bool) -> Result<()> {
+        let peeked = if from_banner {
+            self.chrome.banner_error_action
+        } else {
+            self.chrome.notice_error_action
+        };
+        let Some(action) = peeked else {
+            return Ok(());
+        };
+        // 安全锁定期间禁止通过错误横幅/弹窗的 Relogin / ChangePassword 绕过客户端安全锁定
+        if self.client_lock.locked
+            && matches!(action, ErrorAction::Relogin | ErrorAction::ChangePassword)
+        {
+            return self.explain_lock();
+        }
+        let copy_text = if from_banner {
+            self.chrome.banner_error_action = None;
+            let copy = std::mem::take(&mut self.chrome.banner_error_copy_text);
+            let _ = self.set_visible("UiErrorBanner", false);
+            copy
+        } else {
+            self.chrome.notice_error_action = None;
+            let copy = std::mem::take(&mut self.chrome.notice_error_copy_text);
+            let _ = self.close_modal();
+            copy
+        };
+        match action {
+            ErrorAction::Retry => {
+                if !self.proxy_mode && self.host_rt.handle.is_some() {
+                    let _ = self.host_rt.refresh_mtls(&self.auth.manager());
+                }
+                if self.logged_in {
+                    self.refresh_devices_silently()?;
+                }
+                self.show_toast("已发起重试")
+            }
+            ErrorAction::Relogin => {
+                if self.logged_in {
+                    self.do_logout()
+                } else {
+                    self.show_login_form("")
+                }
+            }
+            ErrorAction::ChangePassword => {
+                if self.logged_in {
+                    self.on_open_change_password()
+                } else {
+                    self.show_login_form("")
+                }
+            }
+            ErrorAction::OpenSettings | ErrorAction::OpenPermissions => {
+                if self.logged_in {
+                    self.page = Page::Settings;
+                    self.show_page(Page::Settings)
+                } else {
+                    self.open_gate_server_view(self.auth.server_config().is_configured())
+                }
+            }
+            ErrorAction::ContactAdmin => {
+                if !copy_text.is_empty() {
+                    super::super::copy_to_clipboard(&copy_text);
+                }
+                self.show_toast("已复制错误码与详情，请联系管理员排查")
+            }
+            ErrorAction::None => Ok(()),
         }
     }
 
@@ -1964,13 +2153,110 @@ impl Toolbar {
     }
 }
 
+/// 映射 `ErrorAction` 为按钮展示文案（`None` 表示不展示动作按钮）。
+pub(crate) fn ui_error_action_label(action: ErrorAction) -> Option<&'static str> {
+    match action {
+        ErrorAction::Retry => Some("重试"),
+        ErrorAction::Relogin => Some("重新登录"),
+        ErrorAction::ChangePassword => Some("修改密码"),
+        ErrorAction::OpenSettings => Some("打开设置"),
+        ErrorAction::OpenPermissions => Some("检查权限"),
+        ErrorAction::ContactAdmin => Some("复制错误码"),
+        ErrorAction::None => None,
+    }
+}
+
+/// 按 `ErrorSeverity` 返回常驻横幅 `(背景, 边框, 标题色)`。
+pub(crate) fn ui_error_banner_palette(
+    severity: ErrorSeverity,
+) -> (&'static str, &'static str, &'static str) {
+    match severity {
+        ErrorSeverity::Info => ("#EEF7FF", "#BFD9FF", "#1D5CD6"),
+        ErrorSeverity::Warning => ("#FFF8E6", "#F2D28B", "#9A6700"),
+        ErrorSeverity::Error | ErrorSeverity::Critical => ("#FFF5F5", "#F5C2C7", "#C92A2A"),
+    }
+}
+
+/// 组装供「复制错误码 / 联系管理员」复制的诊断摘要。
+pub(crate) fn format_ui_error_copy_text(ui: &UiError) -> String {
+    let mut parts = Vec::new();
+    if !ui.code.trim().is_empty() {
+        parts.push(format!("code={}", ui.code.trim()));
+    }
+    if !ui.title.trim().is_empty() {
+        parts.push(ui.title.trim().to_string());
+    }
+    if let Some(detail) = ui
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("detail={detail}"));
+    }
+    parts.join(" | ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        account_meta, should_run_silent_update_check, validate_new_password,
-        SILENT_UPDATE_RETRY_BACKOFF, SILENT_UPDATE_TTL,
+        account_meta, format_ui_error_copy_text, should_run_silent_update_check,
+        ui_error_action_label, ui_error_banner_palette, validate_new_password, ErrorAction,
+        ErrorSeverity, UiError, SILENT_UPDATE_RETRY_BACKOFF, SILENT_UPDATE_TTL,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn ui_error_helpers_cover_actions_severities_and_copy_text() {
+        assert_eq!(ui_error_action_label(ErrorAction::Retry), Some("重试"));
+        assert_eq!(
+            ui_error_action_label(ErrorAction::Relogin),
+            Some("重新登录")
+        );
+        assert_eq!(
+            ui_error_action_label(ErrorAction::ChangePassword),
+            Some("修改密码")
+        );
+        assert_eq!(
+            ui_error_action_label(ErrorAction::OpenSettings),
+            Some("打开设置")
+        );
+        assert_eq!(
+            ui_error_action_label(ErrorAction::OpenPermissions),
+            Some("检查权限")
+        );
+        assert_eq!(
+            ui_error_action_label(ErrorAction::ContactAdmin),
+            Some("复制错误码")
+        );
+        assert_eq!(ui_error_action_label(ErrorAction::None), None);
+
+        assert_ne!(
+            ui_error_banner_palette(ErrorSeverity::Info),
+            ui_error_banner_palette(ErrorSeverity::Warning)
+        );
+        assert_ne!(
+            ui_error_banner_palette(ErrorSeverity::Warning),
+            ui_error_banner_palette(ErrorSeverity::Critical)
+        );
+
+        let ui = UiError {
+            code: "codec.encoder_init_failed".into(),
+            title: "编码器初始化失败".into(),
+            message: "无法初始化硬件编码器".into(),
+            suggestion: "请更新显卡驱动".into(),
+            severity: ErrorSeverity::Error,
+            presentation: rc_client_core::ui_error::ErrorPresentation::Banner,
+            action: ErrorAction::Retry,
+            retryable: true,
+            status: None,
+            detail: Some("MFCreateTransform E_FAIL".into()),
+        };
+        let copy = format_ui_error_copy_text(&ui);
+        assert!(copy.contains("code=codec.encoder_init_failed"), "{copy}");
+        assert!(copy.contains("编码器初始化失败"), "{copy}");
+        assert!(copy.contains("detail=MFCreateTransform E_FAIL"), "{copy}");
+    }
 
     #[test]
     fn more_tools_table_covers_every_persisted_tool_key() {

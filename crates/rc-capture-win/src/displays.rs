@@ -49,7 +49,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, DEVMODEW, ENUM_CURRENT_SETTINGS,
-    ENUM_DISPLAY_SETTINGS_MODE, MONITORINFO, MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+    ENUM_DISPLAY_SETTINGS_MODE, ENUM_REGISTRY_SETTINGS, MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 
 use rc_types::{Error, Resolution, Result};
@@ -628,7 +629,7 @@ pub fn display_info_for(display: u32) -> Result<rc_capture::DisplayInfo> {
 /// 注意：不因 `display_is_asleep()` 短路——有物理屏正常熄屏且保留 HPD 时 `enumerate_attached()`
 /// 非空，依然返回 `false`；而无头主机熄屏超时或物理屏断电掉 HPD 时 `enumerate_attached()` 为空，
 /// 必须返回 `true` 阻断 `WinDisc` 伪模式污染。
-fn is_headless_no_dxgi_output() -> bool {
+pub(crate) fn is_headless_no_dxgi_output() -> bool {
     if rc_win32core::is_prelogin_mode() || rc_win32core::is_secure_desktop_or_locked() {
         return false;
     }
@@ -661,6 +662,29 @@ pub struct DisplayModePreset {
     pub is_hidpi: bool,
 }
 
+/// 显示器 `device_name` 的注册表持久显示模式（不受 `CDS_FULLSCREEN` 临时切分影响，用于防止切低分后丢失高分档位）。
+fn registry_mode(device_name: &str) -> Option<(u32, u32)> {
+    let device_name: Vec<u16> = device_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let queried = unsafe {
+        EnumDisplaySettingsW(
+            windows::core::PCWSTR(device_name.as_ptr()),
+            ENUM_REGISTRY_SETTINGS,
+            &mut mode,
+        )
+    };
+    if !queried.as_bool() || mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0 {
+        return None;
+    }
+    Some((mode.dmPelsWidth, mode.dmPelsHeight))
+}
+
 /// 枚举主显示器可用的显示模式，作为控制端的分辨率档位（见模块文档）。
 ///
 /// 从大到小排列；查不到主显示器时返回空表（core 此时只给控制端原生分辨率一档）。
@@ -673,6 +697,18 @@ pub fn list_main_display_modes() -> Vec<DisplayModePreset> {
     };
     let Some(current) = current_mode(&device_name) else {
         return Vec::new();
+    };
+    // `DisplayModeGuard` 以 `CDS_FULLSCREEN` 临时切低分辨率时，不写注册表；
+    // 在同朝向的真实模式中取像素面积更大者作上界，绝不按分量取 max 拼出不存在的宽高比。
+    let ceiling = match registry_mode(&device_name) {
+        Some((rw, rh))
+            if (rw >= rh) == (current.width >= current.height)
+                && u64::from(rw) * u64::from(rh)
+                    >= u64::from(current.width) * u64::from(current.height) =>
+        {
+            (rw, rh)
+        }
+        _ => (current.width, current.height),
     };
     let mut modes = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -698,7 +734,7 @@ pub fn list_main_display_modes() -> Vec<DisplayModePreset> {
         }
         index += 1;
         let (width, height) = (mode.dmPelsWidth, mode.dmPelsHeight);
-        if mode.dmBitsPerPel != 32 || !mode_usable(width, height, (current.width, current.height)) {
+        if mode.dmBitsPerPel != 32 || !mode_usable(width, height, ceiling) {
             continue;
         }
         if seen.insert((width, height)) {

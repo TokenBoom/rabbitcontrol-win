@@ -171,10 +171,13 @@
           </Border>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Spacing="2">
             <StackPanel x:Name="FileActions" Orientation="Horizontal" Spacing="2">
-              <Button x:Name="FileUploadPick" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="上传到远端" ToolTipService.ToolTip="上传文件到远端">
+              <Button x:Name="FileMkdirBtn" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="新建远端目录" ToolTipService.ToolTip="新建远端目录">
+                <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.folder-plus}"/></Viewbox>
+              </Button>
+              <Button x:Name="FileUploadPick" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="上传到远端" ToolTipService.ToolTip="上传文件到当前远端目录">
                 <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.arrow-up}"/></Viewbox>
               </Button>
-              <Button x:Name="FileDownloadPick" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="下载远端文件" ToolTipService.ToolTip="下载远端文件">
+              <Button x:Name="FileDownloadPick" Style="{StaticResource GhostSmallButton}" AutomationProperties.Name="按路径下载" ToolTipService.ToolTip="手动输入远端路径下载">
                 <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.arrow-down}"/></Viewbox>
               </Button>
             </StackPanel>
@@ -185,11 +188,49 @@
           <Grid x:Name="FilesPane" Margin="10,4,4,4">
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="*"/>
+              <RowDefinition Height="Auto"/>
               <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
-            <TextBlock x:Name="FileHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap" Margin="0,0,10,0"/>
-            <TextBlock x:Name="FilesDeniedHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" Margin="0,6,10,0" Visibility="Collapsed"/>
-            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Margin="0,10,0,0">
+            <StackPanel Spacing="4" Margin="0,0,10,4">
+              <TextBlock x:Name="FileHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
+              <TextBlock x:Name="FilesDeniedHint" Text="" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+            </StackPanel>
+            <Border Grid.Row="1" Background="{ThemeResource DarkInsetBrush}" CornerRadius="7" Padding="4,3" Margin="0,0,6,6">
+              <Grid ColumnSpacing="4">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="Auto"/>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Button x:Name="FileDirUpBtn" Style="{StaticResource GhostSmallButton}" Width="26" Height="26" AutomationProperties.Name="返回上级目录" ToolTipService.ToolTip="返回上级目录">
+                  <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.arrow-left}"/></Viewbox>
+                </Button>
+                <TextBlock x:Name="FileDirPath" Grid.Column="1" Text="~" FontFamily="Consolas" FontSize="11.5" Foreground="{ThemeResource DarkText2Brush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                <Button x:Name="FileDirRefreshBtn" Grid.Column="2" Style="{StaticResource GhostSmallButton}" Width="26" Height="26" AutomationProperties.Name="刷新远端目录" ToolTipService.ToolTip="刷新远端目录">
+                  <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.refresh-cw}"/></Viewbox>
+                </Button>
+              </Grid>
+            </Border>
+            <Border x:Name="FileDeleteConfirmBar" Grid.Row="2" Visibility="Collapsed" Background="#2EFF5D5D" BorderBrush="#66FF6B6B" BorderThickness="1" CornerRadius="7" Padding="8,6" Margin="0,0,6,6">
+              <StackPanel Spacing="6">
+                <TextBlock x:Name="FileDeleteConfirmText" Text="确认删除？" FontSize="12" Foreground="#FFD8D8" TextWrapping="Wrap"/>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="6">
+                  <Button x:Name="FileDeleteConfirmCancel" Content="取消" Style="{StaticResource DarkSoftButton}" Height="24" Padding="8,0" FontSize="11.5"/>
+                  <Button x:Name="FileDeleteConfirmOk" Content="删除" Style="{StaticResource DarkPrimaryButton}" Height="24" Padding="10,0" FontSize="11.5"/>
+                </StackPanel>
+              </StackPanel>
+            </Border>
+            <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto" Margin="0,0,0,6">
+              <StackPanel x:Name="RemoteDirList" Spacing="4"/>
+            </ScrollViewer>
+            <Grid Grid.Row="4" Margin="2,4,8,4">
+              <TextBlock Text="传输队列" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource DarkText2Brush}" VerticalAlignment="Center"/>
+              <Button x:Name="FileClearFinishedBtn" Content="清空已结束" Style="{StaticResource DarkTextGhostButton}" HorizontalAlignment="Right" Height="24" Padding="6,0" FontSize="11.5"/>
+            </Grid>
+            <ScrollViewer Grid.Row="5" VerticalScrollBarVisibility="Auto">
               <StackPanel x:Name="TransferList" Spacing="6"/>
             </ScrollViewer>
           </Grid>
@@ -321,6 +362,7 @@
   <Grid x:Name="SecurityPopoverOverlay" Grid.RowSpan="2" Visibility="Collapsed">
     <Button x:Name="SecBackdropCloseBtn" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Background="Transparent" BorderThickness="0" Padding="0"/>
     <Border Width="312" Style="{StaticResource DarkCardBorder}" Padding="16" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="240,46,0,0">
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="560">
       <StackPanel Spacing="10">
         <Grid>
           <TextBlock Text="安全状态" FontSize="14" FontWeight="SemiBold" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
@@ -411,7 +453,26 @@
             <Button x:Name="SecUnlockSubmit" Content="解锁桌面" Style="{StaticResource DarkPrimaryButton}" Height="28"/>
           </StackPanel>
         </StackPanel>
+        <!-- 被控端远程更新（仅同账号本人自控且非观看模式展示；支持 Windows .exe 与 macOS .dmg） -->
+        <Rectangle x:Name="SecRemoteUpdateDivider" Height="1" Fill="{ThemeResource DarkStrokeBrush}" Visibility="Collapsed"/>
+        <StackPanel x:Name="SecRemoteUpdatePanel" Spacing="6" Visibility="Collapsed">
+          <Grid ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <TextBlock Text="被控端远程更新" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+            <TextBlock x:Name="SecRemoteUpdateVer" Grid.Column="1" Text="" FontSize="11" FontFamily="Consolas" Foreground="{ThemeResource DarkText3Brush}" VerticalAlignment="Center"/>
+          </Grid>
+          <TextBlock x:Name="SecRemoteUpdateStatus" Text="" FontSize="11.5" Foreground="{ThemeResource DarkText2Brush}" TextWrapping="Wrap"/>
+          <ProgressBar x:Name="SecRemoteUpdateBar" Minimum="0" Maximum="100" Value="0" Height="4" Visibility="Collapsed"/>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+            <Button x:Name="SecRemoteUpdateCancelBtn" Content="取消更新" Style="{StaticResource DarkSoftButton}" Height="28" Visibility="Collapsed"/>
+            <Button x:Name="SecRemoteUpdateBtn" Content="检查更新" Style="{StaticResource DarkPrimaryButton}" Height="28"/>
+          </StackPanel>
+        </StackPanel>
       </StackPanel>
+      </ScrollViewer>
     </Border>
   </Grid>
 
@@ -677,12 +738,24 @@
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
           </Grid.ColumnDefinitions>
           <TextBlock Text="显示方案" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
           <ComboBox x:Name="AppPickerSchemeCombo" Grid.Column="1" Width="170" SelectedIndex="0" Style="{StaticResource DarkComboBox}">
             <ComboBoxItem Content="物理屏幕"/>
             <ComboBoxItem Content="虚拟屏（2× 高清）"/>
           </ComboBox>
+          <Button x:Name="AppPickerRescueBtn" Grid.Column="2" Content="撤回主屏" Style="{StaticResource DarkSoftButton}" Height="30" Padding="10,0" Visibility="Collapsed"/>
+        </Grid>
+        <Grid ColumnSpacing="8">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Text="单应用远程音频" FontSize="13" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+          <Button x:Name="AppPickerCancelDropBtn" Grid.Column="1" Content="取消文件拖放" Style="{StaticResource DarkSoftButton}" Height="28" Padding="10,0" Visibility="Collapsed"/>
+          <ToggleSwitch x:Name="AppPickerAudioToggle" Grid.Column="2" OnContent="" OffContent="" MinWidth="0"/>
         </Grid>
         <TextBox x:Name="AppPickerSearchBox" Style="{StaticResource SoftTextBox}" PlaceholderText="搜索远端应用名称或路径…"/>
         <ScrollViewer MaxHeight="320" VerticalScrollBarVisibility="Auto">

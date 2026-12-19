@@ -1,9 +1,13 @@
+use rc_client_core::window_platform::WindowSilentInputRouter;
 use rc_input::{InputEvent, MouseButton};
 
 use super::super::cursor_restore::{
     clamp_window_bounds_to_virtual_display, cursor_distance_exceeds, is_point_in_any_rect,
 };
-use super::{WindowHeldRouterState, WindowReleasePlan, WindowTargetTracker};
+use super::{
+    resolve_window_bounds_with_inset_and_vd, WinWindowInputRouter, WindowHeldRouterState,
+    WindowReleasePlan, WindowTargetTracker,
+};
 
 #[test]
 fn target_tracker_resets_only_on_real_window_switch_and_tracks_close() {
@@ -170,4 +174,25 @@ fn held_router_state_reports_global_button_and_key_presence_for_suppression_guar
     );
     assert!(!st.is_button_held_anywhere(MouseButton::Left));
     assert!(!st.is_key_held_anywhere(0x001E));
+}
+
+#[test]
+fn virtual_display_maximized_window_with_dwm_inset_is_not_double_clipped() {
+    // 虚拟屏位于 (1920, 0) 尺寸 1920x1080；最大化窗口因 DWM 8px 隐形边框外扩为 (1912, -8, 1936, 1096)
+    let raw_win = (1912, -8, 1936, 1096);
+    let dwm_inset = Some((8.0, 8.0, 8.0, 8.0));
+    let vd = Some((1920, 0, 1920, 1080));
+    let resolved = resolve_window_bounds_with_inset_and_vd(raw_win, dwm_inset, 1.0, vd);
+    // 先剥离 8px 隐形边框得到 (1920, 0, 1920, 1080)，再经虚拟屏 2px 内缩钳制，仅缩一次不会偏移 10+px
+    assert_eq!(resolved, (1922.0, 2.0, 1916, 1076));
+}
+
+#[test]
+fn sync_lock_state_cache_only_updates_without_hardware_io() {
+    if let Ok(mut router) = WinWindowInputRouter::new() {
+        router
+            .sync_lock_state(Some(true), Some(false), None, false)
+            .expect("apply_hardware=false must only update local cache");
+        assert_eq!(router.cached_lock_state(), (Some(true), Some(false), None));
+    }
 }

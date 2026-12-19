@@ -448,7 +448,7 @@ impl App {
         Ok(())
     }
 
-    pub(crate) fn apply_settings_tab(&self, index: u8) -> Result<()> {
+    pub(crate) fn apply_settings_tab(&mut self, index: u8) -> Result<()> {
         for (name, on) in [
             ("TabGeneral", index == 0),
             ("TabSecurity", index == 1),
@@ -478,13 +478,19 @@ impl App {
             self.refresh_cert_status()?;
             self.sync_saved_passwords_summary()?;
         }
+        if index != 2 {
+            self.invalidate_network_probe()?;
+        }
         if index == 2 {
             self.settings_tab_current()?;
         }
         Ok(())
     }
 
-    pub(crate) fn settings_tab_current(&self) -> Result<()> {
+    pub(crate) fn settings_tab_current(&mut self) -> Result<()> {
+        if self.network_last_probe.take().is_some() {
+            let _ = self.label("NetworkError", "");
+        }
         let cfg = self.auth.server_config();
         let (signal_port, relay_port) = biz_settings::effective_ports(&cfg);
         self.find::<TextBox>("NetworkOrigin")?
@@ -553,6 +559,7 @@ impl App {
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("UpnpToggle") {
             toggle.SetIsOn(prefs.upnp_enabled)?;
         }
+        self.render_upnp_status()?;
         if let Some(box_) = self.find_opt::<TextBox>("UpdateMirrorUrlBox") {
             let _ = box_.SetText(HSTRING::from(prefs.update_mirror_url.as_str()));
         }
@@ -630,7 +637,7 @@ impl App {
             let _ = self.label("SecurityStatus", &format!("保存安全设置失败：{err}"));
             return Err(err);
         }
-        if let Err(err) = app_prefs::save_to_path(&app_prefs::default_prefs_path(), &prefs) {
+        if let Err(err) = save_default_prefs_locked(&prefs) {
             drop(prefs);
             let _ = self.label("SecurityStatus", &format!("写入安全设置失败：{err}"));
             return Err(err);
@@ -659,7 +666,7 @@ impl App {
         let saved = {
             let mut prefs = self.prefs.lock().unwrap();
             apply(&mut prefs)
-                .and_then(|_| app_prefs::save_to_path(&app_prefs::default_prefs_path(), &prefs))
+                .and_then(|_| save_default_prefs_locked(&prefs))
                 .map(|_| prefs.clone())
         };
         match saved {
@@ -961,24 +968,16 @@ impl App {
         Ok(())
     }
 
-    /// 校验并原子落盘 `AppPrefs`，失败时自动回滚内存快照并返回错误文案（供会话窗等需回滚/弹会话内提示的场景调用）。
+    /// 校验并原子落盘 `AppPrefs`（释放内存互斥锁后再拿跨进程文件锁执行「读磁盘→局部变更→原子写」RMW，
+    /// 避免持锁阻塞或覆盖 `rc-host-agent` 并发写入的字段），失败时保持内存快照不变并返回错误文案。
     pub(crate) fn save_prefs_patch_checked(
         &mut self,
         apply: impl FnOnce(&mut AppPrefs) -> std::result::Result<(), String>,
     ) -> std::result::Result<(), String> {
-        let mut prefs = self.prefs.lock().unwrap();
-        let prev = prefs.clone();
-        if let Err(err) = apply(&mut prefs) {
-            return Err(format!("保存设置失败：{err}"));
-        }
-        let path = app_prefs::default_prefs_path();
-        let snapshot = prefs.clone();
-        if let Err(err) = app_prefs::save_to_path(&path, &prefs) {
-            *prefs = prev;
-            return Err(format!("写入设置失败：{err}"));
-        }
-        drop(prefs);
-        notify_agent_and_daemon_prefs(snapshot);
+        let fallback = self.prefs.lock().unwrap().clone();
+        let merged = update_default_prefs_locked_checked(&fallback, apply)?;
+        *self.prefs.lock().unwrap() = merged.clone();
+        notify_agent_and_daemon_prefs(merged);
         Ok(())
     }
 
@@ -1128,7 +1127,7 @@ impl App {
                     return self.show_toast(&format!("设置文件目录失败：{err}"));
                 }
             };
-            if let Err(err) = app_prefs::save_to_path(&app_prefs::default_prefs_path(), &prefs) {
+            if let Err(err) = save_default_prefs_locked(&prefs) {
                 drop(prefs);
                 return self.show_toast(&format!("保存设置失败：{err}"));
             }
@@ -1176,11 +1175,25 @@ impl App {
         if !self.proxy_mode {
             self.runtime.set_upnp_enabled(on);
         }
+        self.render_upnp_status()?;
         self.show_toast(if on {
             "已启用 UPnP / NAT-PMP 自动端口映射"
         } else {
             "已关闭 UPnP / NAT-PMP 自动端口映射"
         })
+    }
+
+    /// 刷新网络设置页的 UPnP / PCP v2 / NAT-PMP 实时映射状态文案（代理与独立模式统一口径）。
+    pub(crate) fn render_upnp_status(&self) -> Result<()> {
+        let enabled = self.prefs.lock().unwrap().upnp_enabled;
+        let status = if self.proxy_mode {
+            self.proxy_view.snapshot.upnp_status.clone()
+        } else {
+            self.runtime.upnp_status()
+        };
+        let caption = format_upnp_status_caption(enabled, status.as_ref());
+        let _ = self.label("UpnpStatusCaption", &caption);
+        Ok(())
     }
 
     pub(crate) fn on_update_mirror_save(&mut self) -> Result<()> {
@@ -1192,8 +1205,9 @@ impl App {
         let saved = {
             let mut prefs = self.prefs.lock().unwrap();
             match prefs.apply_update_mirror_url(&raw) {
-                Ok(()) => app_prefs::save_to_path(&app_prefs::default_prefs_path(), &prefs)
-                    .map(|_| prefs.update_mirror_url.clone()),
+                Ok(()) => {
+                    save_default_prefs_locked(&prefs).map(|_| prefs.update_mirror_url.clone())
+                }
                 Err(err) => Err(err),
             }
         };
@@ -1214,6 +1228,83 @@ impl App {
             Err(err) => {
                 self.label("UpdateMirrorStatus", &err)?;
                 self.show_toast(&err)
+            }
+        }
+    }
+}
+
+/// 在跨进程文件锁保护下原子落盘默认 `prefs.json`（与 `rc-host-agent` 串行化 RMW，防止丢更新）。
+pub(crate) fn save_default_prefs_locked(prefs: &AppPrefs) -> std::result::Result<(), String> {
+    let path = app_prefs::default_prefs_path();
+    let _file_lock =
+        rc_client_core::config_paths::acquire_file_lock(&path, Duration::from_millis(500));
+    app_prefs::save_to_path(&path, prefs)
+}
+
+/// 在跨进程文件锁保护下执行「读最新磁盘 → 校验/局部变更 → 原子落盘」RMW，避免覆盖 `rc-host-agent` 并发写入的字段；
+/// 仅在校验与落盘均成功后返回最新完整 `AppPrefs` 供调用方回写内存。
+pub(crate) fn update_default_prefs_locked_checked(
+    fallback: &AppPrefs,
+    apply: impl FnOnce(&mut AppPrefs) -> std::result::Result<(), String>,
+) -> std::result::Result<AppPrefs, String> {
+    let path = app_prefs::default_prefs_path();
+    let _file_lock =
+        rc_client_core::config_paths::acquire_file_lock(&path, Duration::from_millis(500))
+            .ok_or_else(|| "写入设置失败：获取 prefs.json 跨进程锁超时".to_string())?;
+    let mut merged = if path.exists() {
+        app_prefs::load_from_path(&path)
+    } else {
+        fallback.clone()
+    };
+    apply(&mut merged).map_err(|err| format!("保存设置失败：{err}"))?;
+    app_prefs::save_to_path(&path, &merged).map_err(|err| format!("写入设置失败：{err}"))?;
+    Ok(merged)
+}
+
+/// 在跨进程文件锁保护下执行无校验失败路径的「读最新磁盘 → 局部变更 → 原子落盘」RMW。
+pub(crate) fn update_default_prefs_locked(
+    fallback: &AppPrefs,
+    mutate: impl FnOnce(&mut AppPrefs),
+) -> std::result::Result<AppPrefs, String> {
+    update_default_prefs_locked_checked(fallback, |prefs| {
+        mutate(prefs);
+        Ok(())
+    })
+}
+
+/// 将 UPnP / PCP v2 / NAT-PMP 实时状态快照格式化为设置页展示文案（对齐 macOS `settings-upnp.js`）。
+pub(crate) fn format_upnp_status_caption(
+    enabled: bool,
+    status: Option<&rc_client_core::upnp::UpnpStatus>,
+) -> String {
+    use rc_client_core::upnp::UpnpStatus;
+    if !enabled {
+        return "状态：未开启".to_string();
+    }
+    match status {
+        None => "状态：等待信令连接…".to_string(),
+        Some(UpnpStatus::Disabled) => "状态：未开启".to_string(),
+        Some(UpnpStatus::Discovering) => "状态：正在探测路由器…".to_string(),
+        Some(UpnpStatus::Mapped {
+            external_addr,
+            protocol,
+        }) => {
+            let proto_label = match protocol.as_str() {
+                "upnp_igd_v2" => "UPnP v2",
+                "upnp_igd_v1" => "UPnP v1",
+                "pcp_v2" => "PCP v2",
+                "nat_pmp" => "NAT-PMP",
+                other if !other.is_empty() => other,
+                _ => "自动映射",
+            };
+            format!("状态：已映射 {external_addr}（{proto_label}）")
+        }
+        Some(UpnpStatus::Unavailable { reason }) => {
+            let trimmed = reason.trim();
+            if trimmed.is_empty() {
+                "状态：路由器不支持或处于多层 NAT".to_string()
+            } else {
+                format!("状态：路由器不支持或处于多层 NAT（{trimmed}）")
             }
         }
     }
@@ -1460,5 +1551,37 @@ mod tests {
             keep_awake_duration("1h"),
             Some(std::time::Duration::from_secs(3600))
         );
+    }
+
+    #[test]
+    fn format_upnp_status_caption_covers_all_states() {
+        use rc_client_core::upnp::UpnpStatus;
+
+        assert_eq!(format_upnp_status_caption(false, None), "状态：未开启");
+        assert_eq!(
+            format_upnp_status_caption(true, None),
+            "状态：等待信令连接…"
+        );
+        assert_eq!(
+            format_upnp_status_caption(true, Some(&UpnpStatus::Discovering)),
+            "状态：正在探测路由器…"
+        );
+        assert_eq!(
+            format_upnp_status_caption(
+                true,
+                Some(&UpnpStatus::Mapped {
+                    external_addr: "203.0.113.5:51820".to_string(),
+                    protocol: "upnp_igd_v2".to_string(),
+                })
+            ),
+            "状态：已映射 203.0.113.5:51820（UPnP v2）"
+        );
+        assert!(format_upnp_status_caption(
+            true,
+            Some(&UpnpStatus::Unavailable {
+                reason: "CGNAT".to_string(),
+            })
+        )
+        .contains("CGNAT"));
     }
 }

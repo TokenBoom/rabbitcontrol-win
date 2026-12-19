@@ -55,28 +55,34 @@ impl App {
             (0, 0)
         };
 
+        let sync_gen = self.agent_sync_gen;
         let events = self.sender();
         self.agent_sync = Some(AgentSyncHandle::spawn(
             init_seq,
             init_epoch,
             std::sync::Arc::clone(&self.handoff_paused),
             move |update| {
-                events.send(Event::AgentSync(update));
+                events.send(Event::AgentSync(sync_gen, update));
             },
         ));
         Ok(())
     }
 
-    /// 停止并回收后台 500ms 代理同步线程。
+    /// 停止并回收后台 500ms 代理同步线程（递增 `agent_sync_gen` 丢弃已入队滞留快照）。
     pub(crate) fn stop_agent_sync(&mut self) {
+        self.agent_sync_gen = self.agent_sync_gen.wrapping_add(1);
         if let Some(mut handle) = self.agent_sync.take() {
             handle.stop();
         }
     }
 
-    /// 消费后台 `rc-ui-agent-sync` 线程投递的快照或离线事件。
-    pub(crate) fn on_agent_sync_update(&mut self, update: AgentSyncUpdate) -> Result<()> {
-        if !self.proxy_mode {
+    /// 消费后台 `rc-ui-agent-sync` 线程投递的快照或离线事件（按 `sync_gen` 过滤已停旧线程滞留事件）。
+    pub(crate) fn on_agent_sync_update(
+        &mut self,
+        sync_gen: u64,
+        update: AgentSyncUpdate,
+    ) -> Result<()> {
+        if !self.proxy_mode || sync_gen != self.agent_sync_gen {
             return Ok(());
         }
         match update {
@@ -95,6 +101,8 @@ impl App {
                 self.apply_agent_snapshot(*snapshot, drain, false)
             }
             AgentSyncUpdate::AgentNotFound { daemon_standdown } => {
+                // 后台代理离线/重启期间立即复位信令修订号基线，避免新进程同 signal_epoch 低 revision 被误判倒退
+                self.proxy_view.last_signal_revision = None;
                 if self.handoff_in_flight || self.handoff_paused.load(Ordering::Acquire) {
                     return Ok(());
                 }
@@ -118,7 +126,7 @@ impl App {
 
     fn apply_agent_snapshot(
         &mut self,
-        snapshot: AgentSnapshot,
+        mut snapshot: AgentSnapshot,
         drain: Option<SignalEventsDrain>,
         is_initial: bool,
     ) -> Result<()> {
@@ -178,10 +186,39 @@ impl App {
         let prev_display_addr = self.proxy_view.snapshot.display_addr.clone();
         let prev_listen_port = self.proxy_view.snapshot.listen_port;
         let prev_controllers = self.proxy_view.snapshot.active_controllers.clone();
+        let prev_upnp_status = self.proxy_view.snapshot.upnp_status.clone();
         let prev_session_active = self.proxy_view.prev_session_active;
 
-        let online = snapshot.signal_online && snapshot.device_id.is_some();
-        let error_msg = snapshot.signal_error.clone();
+        // 校验同信令代际内的 `signal_revision` 单调性，防止滞留旧快照倒退信令状态；
+        // 代理重启（`signal_revision == 0` 或 `events_seq` 回绕）或新信令代际（`signal_epoch` 变更）允许复位。
+        let epoch_changed = drain
+            .as_ref()
+            .is_some_and(|d| d.signal_epoch != self.proxy_view.signal_epoch);
+        let seq_rewound = snapshot.events_seq < self.proxy_view.events_seq;
+        if is_initial || epoch_changed || seq_rewound || snapshot.signal_revision == 0 {
+            self.proxy_view.last_signal_revision =
+                (snapshot.signal_revision > 0).then_some(snapshot.signal_revision);
+        } else if self
+            .proxy_view
+            .last_signal_revision
+            .is_some_and(|prev| snapshot.signal_revision < prev)
+        {
+            snapshot.signal_online = self.proxy_view.snapshot.signal_online;
+            snapshot.signal_state = self.proxy_view.snapshot.signal_state.clone();
+            snapshot.signal_revision = self.proxy_view.snapshot.signal_revision;
+            snapshot.signal_error = self.proxy_view.snapshot.signal_error.clone();
+            snapshot.signal_ui_error = self.proxy_view.snapshot.signal_ui_error.clone();
+            snapshot.device_id = self.proxy_view.snapshot.device_id.clone();
+        } else {
+            self.proxy_view.last_signal_revision = Some(snapshot.signal_revision);
+        }
+
+        let error_msg = snapshot
+            .signal_ui_error
+            .as_ref()
+            .map(rc_appcore::auth_text::ui_error_text)
+            .or_else(|| snapshot.signal_error.clone());
+        let online = snapshot.signal_online && error_msg.is_none() && snapshot.device_id.is_some();
         let device_id = snapshot.device_id.clone();
         let session_active = snapshot.session_active;
         let controllers_changed = snapshot.active_controllers != prev_controllers
@@ -189,9 +226,16 @@ impl App {
         let temp_code_changed = snapshot.temp_code != prev_temp_code;
         let lan_addr_changed =
             snapshot.display_addr != prev_display_addr || snapshot.listen_port != prev_listen_port;
+        let upnp_status_changed = snapshot.upnp_status != prev_upnp_status;
 
         self.proxy_view.snapshot = snapshot;
         self.proxy_view.prev_session_active = session_active;
+
+        // 2.5 先消费本批增量事件流更新 `proxy_view.(signal_epoch, events_seq)`，再触发后续
+        // `refresh_devices_on_signal`，避免新发起的 REST 刷新捕获到旧游标导致重放过期增量。
+        if let Some(d) = drain {
+            self.apply_signal_events_drain(d)?;
+        }
 
         // 3. 更新侧栏信令状态圆点与文案 + 设备码缓存 + 重连触发静默刷列表
         let (dot_hex, state_text) = match error_msg.as_deref() {
@@ -240,10 +284,8 @@ impl App {
         if is_initial || lan_addr_changed {
             self.render_p2_lan_sub()?;
         }
-
-        // 5. 消费增量事件流（设备在线态 / 被控名单 / LAN 已发现设备码）
-        if let Some(d) = drain {
-            self.apply_signal_events_drain(d)?;
+        if is_initial || upnp_status_changed {
+            self.render_upnp_status()?;
         }
         Ok(())
     }
@@ -251,28 +293,81 @@ impl App {
     fn apply_signal_events_drain(&mut self, drain: SignalEventsDrain) -> Result<()> {
         self.proxy_view.record_drain(&drain);
         let mut list_dirty = false;
+        let mut control_changed = false;
 
-        if !drain.device_deltas.is_empty() {
-            for ev in &drain.device_deltas {
-                self.online_override.insert(ev.device_id.clone(), ev.online);
-                if !ev.online {
-                    self.controlled.remove(&ev.device_id);
+        enum LiveProxyDelta<'a> {
+            Device(&'a rc_appcore::agent_ipc::DeviceStatusDelta),
+            Control(&'a rc_appcore::agent_ipc::ControlStateDelta),
+            Wol(&'a rc_appcore::agent_ipc::WolStatusDelta),
+        }
+        let mut ordered: Vec<(u64, LiveProxyDelta<'_>)> = Vec::with_capacity(
+            drain.device_deltas.len() + drain.control_state_deltas.len() + drain.wol_deltas.len(),
+        );
+        for ev in &drain.device_deltas {
+            ordered.push((ev.seq, LiveProxyDelta::Device(ev)));
+        }
+        for cs in &drain.control_state_deltas {
+            ordered.push((cs.seq, LiveProxyDelta::Control(cs)));
+        }
+        for wol in &drain.wol_deltas {
+            ordered.push((wol.seq, LiveProxyDelta::Wol(wol)));
+        }
+        ordered.sort_by_key(|(seq, _)| *seq);
+
+        if !ordered.is_empty() {
+            for (_seq, item) in ordered {
+                match item {
+                    LiveProxyDelta::Device(ev) => {
+                        self.online_override.insert(ev.device_id.clone(), ev.online);
+                        if !ev.online {
+                            self.controlled.remove(&ev.device_id);
+                            control_changed = true;
+                        }
+                        if let Some(dev) = self
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.device_id == ev.device_id)
+                        {
+                            dev.online = ev.online;
+                            if !ev.online {
+                                dev.active_controllers.clear();
+                            }
+                            if let Some(allow) = ev.allow_remote_control {
+                                dev.allow_remote_control = allow;
+                            }
+                        }
+                    }
+                    LiveProxyDelta::Control(cs) => {
+                        if let Some(dev) = self
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.device_id == cs.device_id)
+                        {
+                            dev.active_controllers = cs.controllers.clone();
+                        }
+                        self.remember_controllers(&cs.device_id, cs.controllers.clone());
+                        control_changed = true;
+                    }
+                    LiveProxyDelta::Wol(wol) => {
+                        if let Some(dev) = self
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.device_id == wol.device_id)
+                        {
+                            dev.wol_capable = wol.wol_capable;
+                        }
+                    }
                 }
             }
             list_dirty = true;
         }
-        if !drain.control_state_deltas.is_empty() {
-            for cs in &drain.control_state_deltas {
-                self.remember_controllers(&cs.device_id, cs.controllers.clone());
-            }
-            if self
+        if control_changed
+            && self
                 .takeover_target
                 .as_ref()
                 .is_some_and(|target| !self.controlled.contains_key(target))
-            {
-                self.close_modal()?;
-            }
-            list_dirty = true;
+        {
+            self.close_modal()?;
         }
         if drain.lan_codes != self.lan_codes {
             self.lan_codes = drain.lan_codes;
@@ -292,16 +387,61 @@ impl App {
         Ok(())
     }
 
-    /// 装入 REST 返回的设备列表，并叠加在 REST 发起之后到达的代理增量事件（含代际/序号回绕保护）。
+    /// 装入 REST 返回的设备列表，并按严格递增 `seq` 统一叠加在 REST 发起之后到达的全部实时增量
+    ///（在线态、`allow_remote_control`、活跃控制端、WoL 能力）后再安装与校验路由，
+    /// 彻底消除 `dev_deltas` 与 `ctrl_deltas` 乱序覆盖及未叠加快照误踢 P1 详情页的问题。
     pub(crate) fn install_devices_with_base_seq(
         &mut self,
-        devices: Vec<MyDeviceInfo>,
+        mut devices: Vec<MyDeviceInfo>,
         base_signal_epoch: u64,
         base_events_seq: u64,
     ) -> Result<()> {
-        self.install_devices(devices)?;
         if !self.proxy_mode {
-            return Ok(());
+            let cur_epoch = self.runtime.generation();
+            let effective_base =
+                if base_signal_epoch != cur_epoch || self.standalone_events_seq < base_events_seq {
+                    0
+                } else {
+                    base_events_seq
+                };
+            for (seq, delta) in &self.standalone_deltas {
+                if *seq <= effective_base {
+                    continue;
+                }
+                match delta {
+                    crate::app::StandaloneSignalDelta::DeviceStatus {
+                        device_id,
+                        online,
+                        allow_remote_control,
+                    } => {
+                        self.online_override.insert(device_id.clone(), *online);
+                        if let Some(dev) = devices.iter_mut().find(|d| d.device_id == *device_id) {
+                            dev.online = *online;
+                            if !*online {
+                                dev.active_controllers.clear();
+                            }
+                            dev.allow_remote_control = *allow_remote_control;
+                        }
+                    }
+                    crate::app::StandaloneSignalDelta::ControlState {
+                        device_id,
+                        controllers,
+                    } => {
+                        if let Some(dev) = devices.iter_mut().find(|d| d.device_id == *device_id) {
+                            dev.active_controllers = controllers.clone();
+                        }
+                    }
+                    crate::app::StandaloneSignalDelta::WolCapability {
+                        device_id,
+                        wol_capable,
+                    } => {
+                        if let Some(dev) = devices.iter_mut().find(|d| d.device_id == *device_id) {
+                            dev.wol_capable = *wol_capable;
+                        }
+                    }
+                }
+            }
+            return self.install_devices(devices);
         }
         // 若 REST 期间发生信令重连或代理重启（signal_epoch 变化或 events_seq 回绕），叠加新代际全部增量
         let effective_base = if base_signal_epoch != self.proxy_view.signal_epoch
@@ -312,25 +452,51 @@ impl App {
             base_events_seq
         };
         let (dev_deltas, ctrl_deltas) = self.proxy_view.deltas_after(effective_base);
-        if dev_deltas.is_empty() && ctrl_deltas.is_empty() {
-            return Ok(());
+        let wol_deltas = self.proxy_view.wol_deltas_after(effective_base);
+        enum UnifiedProxyDelta {
+            Device(rc_appcore::agent_ipc::DeviceStatusDelta),
+            Control(rc_appcore::agent_ipc::ControlStateDelta),
+            Wol(rc_appcore::agent_ipc::WolStatusDelta),
         }
+        let mut ordered: Vec<(u64, UnifiedProxyDelta)> =
+            Vec::with_capacity(dev_deltas.len() + ctrl_deltas.len() + wol_deltas.len());
         for ev in dev_deltas {
-            self.online_override.insert(ev.device_id.clone(), ev.online);
-            if !ev.online {
-                self.controlled.remove(&ev.device_id);
-            }
+            ordered.push((ev.seq, UnifiedProxyDelta::Device(ev)));
         }
         for cs in ctrl_deltas {
-            self.remember_controllers(&cs.device_id, cs.controllers);
+            ordered.push((cs.seq, UnifiedProxyDelta::Control(cs)));
         }
-        self.render_sidebar_devices()?;
-        self.render_devices()?;
-        self.render_favorites()?;
-        if self.page == Page::DeviceDetail {
-            self.render_p1()?;
+        for wol in wol_deltas {
+            ordered.push((wol.seq, UnifiedProxyDelta::Wol(wol)));
         }
-        Ok(())
+        ordered.sort_by_key(|(seq, _)| *seq);
+        for (_seq, item) in ordered {
+            match item {
+                UnifiedProxyDelta::Device(ev) => {
+                    self.online_override.insert(ev.device_id.clone(), ev.online);
+                    if let Some(dev) = devices.iter_mut().find(|d| d.device_id == ev.device_id) {
+                        dev.online = ev.online;
+                        if !ev.online {
+                            dev.active_controllers.clear();
+                        }
+                        if let Some(allow) = ev.allow_remote_control {
+                            dev.allow_remote_control = allow;
+                        }
+                    }
+                }
+                UnifiedProxyDelta::Control(cs) => {
+                    if let Some(dev) = devices.iter_mut().find(|d| d.device_id == cs.device_id) {
+                        dev.active_controllers = cs.controllers;
+                    }
+                }
+                UnifiedProxyDelta::Wol(wol) => {
+                    if let Some(dev) = devices.iter_mut().find(|d| d.device_id == wol.device_id) {
+                        dev.wol_capable = wol.wol_capable;
+                    }
+                }
+            }
+        }
+        self.install_devices(devices)
     }
 
     /// 统一取消全部在途出站连接尝试（覆盖全仓库 5 处取消点，并向代理发送 `CancelConnect`）。

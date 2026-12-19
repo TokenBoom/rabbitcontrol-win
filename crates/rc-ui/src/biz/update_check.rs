@@ -124,9 +124,14 @@ fn build_update_check(info: rc_client_core::updater::ReleaseInfo) -> UpdateCheck
     }
 }
 
-/// 启动已完成 SHA-256 校验的安装包（`.exe` 走静默升级并重启，`.zip` 打开资源管理器定位）。
+/// 启动已完成 SHA-256 校验的安装包（`.exe` 经重解析点、PE 防降级与 Authenticode 策略复核后静默升级，`.zip` 打开资源管理器定位）。
 pub fn install_verified_package(path: &Path, is_setup_exe: bool) -> Result<InstallOutcome, String> {
     if is_setup_exe {
+        rc_win32core::wintrust::validate_local_disk_path(path)?;
+        rc_win32core::session_probe::verify_no_reparse_points(path)?;
+        let pe_raw = rc_win32core::pe_version::read_pe_file_version(path)?;
+        let _ = rc_appcore::updater::check_pe_version_upgrade(&pe_raw, CURRENT_VERSION, None)?;
+        rc_win32core::wintrust::verify_installer_authenticode_policy(path, None)?;
         crate::ui::shell::launch_installer(path, "/SP- /SILENT /NORESTART /RC_AUTOUPDATE")?;
         Ok(InstallOutcome::InstallerLaunched)
     } else {

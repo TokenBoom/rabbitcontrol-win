@@ -5,7 +5,7 @@ use windows::core::Result;
 use super::super::App;
 use super::proxy_sync;
 use crate::biz::autostart::AutoStartResult;
-use crate::biz::reconnect::SessionSwitchReconnect;
+use crate::biz::reconnect::{next_auto_reconnect_step, SessionSwitchReconnect};
 use crate::biz::session::{self as sess, SessionView};
 
 impl App {
@@ -29,6 +29,17 @@ impl App {
         match result {
             Ok(state) => {
                 self.autostart_running = state.running;
+                let fallback = self.prefs.lock().unwrap().clone();
+                match super::settings_page::update_default_prefs_locked(&fallback, |disk| {
+                    disk.autostart = state.running;
+                }) {
+                    Ok(merged) => {
+                        *self.prefs.lock().unwrap() = merged;
+                    }
+                    Err(err) => {
+                        tracing::warn!("[autostart] 同步 autostart 偏好失败：{err}");
+                    }
+                }
                 self.sync_daemon_managed_from_autostart(&state);
                 self.set_switch_on("AutoStartToggle", state.running)?;
                 let caption = proxy_sync::format_autostart_caption(&state);
@@ -111,6 +122,9 @@ impl App {
         target_id: &str,
         message: String,
     ) -> Result<()> {
+        let is_auto_retry =
+            self.auto_reconnect_in_flight && self.reconnect_target.as_deref() == Some(target_id);
+        self.auto_reconnect_in_flight = false;
         let is_switch_retry = self
             .session_switch_reconnect
             .as_ref()
@@ -127,6 +141,20 @@ impl App {
             return Ok(());
         }
         self.session_switch_reconnect = None;
+        if is_auto_retry
+            && !takeover
+            && !self.manual_disconnect
+            && !sess::is_target_in_session(&message)
+            && SessionSwitchReconnect::is_transient_launch_error(&message)
+            && self.schedule_next_auto_reconnect(target_id.to_string(), &message)
+        {
+            // 常规 8 阶自动重连遇瞬态建连失败（如 Wi-Fi 切换中短暂离线/超时）：继续按阶梯退避等待下一次重试
+            self.session_view = SessionView::Ended(message);
+            self.apply_session_view();
+            return Ok(());
+        }
+        self.reconnect_attempts = 0;
+        self.reconnect_target = None;
         // 目标正被别的设备控制、而我们手上的名单过期了没拦住：直接切常驻接管面板或问要不要接管
         if !takeover && sess::is_target_in_session(&message) {
             // 名单过期了：重新拉一遍，设备的「被控中」标记跟上
@@ -156,8 +184,8 @@ impl App {
         } else {
             self.pending_launch_target = None;
             self.label("AssistError", &format!("连接失败：{message}"))?;
-            if is_switch_retry {
-                // 桌面交接重试耗尽或遇终态错误：若存在桌面窗必须显式关闭防僵尸窗；终端窗保留并展示断线提示
+            if is_switch_retry || is_auto_retry {
+                // 桌面交接或常规 8 阶自动重连耗尽/遇终态错误：若存在桌面窗必须显式关闭防僵尸窗；终端窗保留并展示断线提示
                 if self.session_host.is_some() {
                     self.stage_close_action(false)?;
                 }
@@ -176,7 +204,27 @@ impl App {
         Ok(())
     }
 
+    /// 按 8 阶退避表（`[1, 2, 3, 5, 8, 10, 10, 10]`s，总计 ~49s）预约下一次常规自动重连；
+    /// 耗尽 8 次返回 `false`。
+    pub(crate) fn schedule_next_auto_reconnect(&mut self, target_id: String, reason: &str) -> bool {
+        let Some((attempt, total, delay_secs, delay_ticks)) =
+            next_auto_reconnect_step(self.reconnect_attempts)
+        else {
+            return false;
+        };
+        self.reconnect_target = Some(target_id);
+        self.pending_reconnect_tick = Some(self.tick + delay_ticks);
+        self.set_session_overlay(
+            &format!(
+                "连接已断开（{reason}），{delay_secs} 秒后自动重连（第 {attempt}/{total} 次）…"
+            ),
+            true,
+        );
+        true
+    }
+
     pub(crate) fn on_session_ended_reconnect(&mut self, reason: &str, recoverable: bool) {
+        self.auto_reconnect_in_flight = false;
         if self.pending_reconnect_tick.is_some() || self.manual_disconnect {
             return;
         }
@@ -196,19 +244,21 @@ impl App {
             } else {
                 self.session_switch_reconnect = None;
             }
-        } else if recoverable
-            && self.session_switch_reconnect.is_none()
-            && self.reconnect_attempts < 3
-        {
-            self.reconnect_target = self.session.as_ref().map(|s| s.target_id.clone());
-            self.pending_reconnect_tick = Some(self.tick + 60); // 3s
-            self.set_session_overlay(
-                &format!(
-                    "连接已断开（{reason}），3 秒后自动重连（第 {}/3 次）…",
-                    self.reconnect_attempts + 1
-                ),
-                true,
-            );
+        } else if recoverable && self.session_switch_reconnect.is_none() {
+            let target = self
+                .session
+                .as_ref()
+                .map(|s| s.target_id.clone())
+                .or_else(|| self.reconnect_target.clone());
+            if let Some(target_id) = target {
+                if !self.schedule_next_auto_reconnect(target_id, reason) {
+                    self.reconnect_attempts = 0;
+                    self.reconnect_target = None;
+                }
+            }
+        } else {
+            self.reconnect_attempts = 0;
+            self.reconnect_target = None;
         }
     }
 
@@ -241,6 +291,8 @@ impl App {
                     crate::app::actions::LaunchUiTarget::Desktop
                 };
             if self.prepare_controlled_launch(&sw_target, Some(watch_only), Some(launch_target))? {
+                // 抢在 begin_connect_attempt 之前标记重连态，杜绝与 on_tick 尾部 !session_running 竞态倒挂
+                self.window_mode.on_reconnecting();
                 self.launch_session_with_options(
                     &sw_target,
                     false,
@@ -281,6 +333,8 @@ impl App {
                     crate::app::actions::LaunchUiTarget::Desktop
                 };
             if self.prepare_controlled_launch(&target, watch_only, Some(launch_target))? {
+                self.auto_reconnect_in_flight = true;
+                self.window_mode.on_reconnecting();
                 self.launch_session_with_options(
                     &target,
                     false,
@@ -288,8 +342,26 @@ impl App {
                     tools_only,
                     launch_target,
                 )?;
-            } else if self.takeover_target.is_none() && self.term.host.is_some() {
-                let _ = self.on_terminal_session_disconnected("连接已断开", false);
+            } else if self.logged_in
+                && self.takeover_target.is_none()
+                && self.effective_signal_device_id().is_none()
+                && self.schedule_next_auto_reconnect(target, "信令重连中")
+            {
+                // 本端切网后信令短暂离线：保留窗口并继续 8 阶自动重连，待信令/网络恢复自动拉起
+                self.apply_session_view();
+            } else {
+                self.auto_reconnect_in_flight = false;
+                self.reconnect_attempts = 0;
+                self.reconnect_target = None;
+                if self.takeover_target.is_none() {
+                    if self.term.host.is_some() && self.session_host.is_none() {
+                        let _ = self.on_terminal_session_disconnected("自动重连失败", false);
+                    } else if self.session_host.is_some() {
+                        // 常规 8 阶重连耗尽或目标不可再连：显式关闭会话窗，避免留下永久转圈的僵尸窗
+                        self.stage_close_action(false)?;
+                    }
+                    self.show_toast("自动重连失败，请稍后重试")?;
+                }
             }
         }
         Ok(())

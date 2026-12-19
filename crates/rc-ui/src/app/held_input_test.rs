@@ -7,6 +7,7 @@ use super::{
     EXC_WIN_R, EXC_WIN_SPACE, EXC_WIN_TAB, MOD_BIT_LALT, MOD_BIT_LCTRL, MOD_BIT_LGUI,
     MOD_BIT_LSHIFT, MOD_BIT_RALT, MOD_BIT_RCTRL, MOD_BIT_RGUI, MOD_BIT_RSHIFT,
 };
+use crate::app::held_input::is_paste_key_chord;
 
 #[test]
 fn modifier_bits_match_rc_input_wire_protocol_exactly() {
@@ -143,4 +144,19 @@ fn shortcut_exceptions_mask_maps_all_eight_catalog_entries() {
         shortcut_exceptions_to_mask(&["meta+keyd".into(), "META+SPACE".into()]),
         EXC_WIN_D | EXC_WIN_SPACE
     );
+}
+
+#[test]
+fn paste_key_chord_matches_ctrl_v_cmd_v_and_shift_insert_only() {
+    assert!(is_paste_key_chord(0x002F, MOD_BIT_LCTRL));
+    assert!(is_paste_key_chord(0x002F, MOD_BIT_RCTRL));
+    assert!(is_paste_key_chord(0x002F, MOD_BIT_LGUI));
+    assert!(is_paste_key_chord(0x002F, MOD_BIT_LCTRL | MOD_BIT_LSHIFT));
+    assert!(is_paste_key_chord(0xE052, MOD_BIT_LSHIFT));
+    assert!(is_paste_key_chord(0xE052, MOD_BIT_RSHIFT));
+
+    assert!(!is_paste_key_chord(0x002F, 0));
+    assert!(!is_paste_key_chord(0x002F, MOD_BIT_LCTRL | MOD_BIT_LALT));
+    assert!(!is_paste_key_chord(0xE052, MOD_BIT_LCTRL | MOD_BIT_LSHIFT));
+    assert!(!is_paste_key_chord(0x002E, MOD_BIT_LCTRL)); // Ctrl+C
 }

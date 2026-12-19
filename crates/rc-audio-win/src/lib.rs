@@ -19,13 +19,12 @@
 #![deny(missing_docs)]
 #![allow(unsafe_code)] // 本 crate 整体为 WASAPI FFI 边界
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use rc_audio::{AppAudioFilter, AudioBackendProvider, AudioCapture, AudioPlayer, PcmFrame};
 mod capture;
+mod host_mute;
 mod process_loopback;
-use windows::Win32::Foundation::BOOL;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IAudioClient, IAudioClient3, IAudioRenderClient, IMMDeviceEnumerator,
     MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
@@ -33,6 +32,11 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+
+pub use host_mute::{
+    clear_host_audio_snapshot, recover_host_audio_mute_on_startup, restore_host_system_audio,
+    set_host_system_muted,
+};
 
 /// WASAPI 共享模式播放器（push 驱动泵送，无独立泵线程）。
 ///
@@ -336,79 +340,6 @@ impl AudioBackendProvider for WasapiProvider {
 /// 注册 WASAPI 音频提供者（幂等）。
 pub fn register() -> bool {
     rc_audio::register_audio_provider(Arc::new(WasapiProvider))
-}
-
-static HOST_MUTE_SNAPSHOT: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
-
-fn mute_snapshot_store() -> &'static Mutex<Option<bool>> {
-    HOST_MUTE_SNAPSHOT.get_or_init(|| Mutex::new(None))
-}
-
-/// 获取默认输出音频端点的系统音量控制接口。
-unsafe fn default_render_endpoint_volume() -> std::result::Result<IAudioEndpointVolume, String> {
-    let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        .map_err(|e| format!("创建音频设备枚举器失败：{e}"))?;
-    let device = enumerator
-        .GetDefaultAudioEndpoint(eRender, eConsole)
-        .map_err(|e| format!("未找到默认播放音频端点：{e}"))?;
-    device
-        .Activate(CLSCTX_ALL, None)
-        .map_err(|e| format!("激活系统音量控制失败：{e}"))
-}
-
-/// 设置被控端默认扬声器的系统静音状态，首次修改前自动留存原始静音快照。
-pub fn set_host_system_muted(muted: bool) -> std::result::Result<bool, String> {
-    let _com = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)?;
-    unsafe {
-        let volume = default_render_endpoint_volume()?;
-        let original = volume
-            .GetMute()
-            .map_err(|e| format!("读取当前系统静音状态失败：{e}"))?
-            .as_bool();
-        {
-            let mut slot = mute_snapshot_store()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                *slot = Some(original);
-            }
-        }
-        volume
-            .SetMute(BOOL(i32::from(muted)), std::ptr::null())
-            .map_err(|e| format!("设置系统静音失败：{e}"))?;
-        let current = volume.GetMute().map(|v| v.as_bool()).unwrap_or(muted);
-        Ok(current)
-    }
-}
-
-/// 恢复进入远控前记录的被控端系统扬声器静音状态（幂等）。
-pub fn restore_host_system_audio() {
-    let snapshot = {
-        mute_snapshot_store()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-    };
-    let Some(was_muted) = snapshot else {
-        return;
-    };
-    let Ok(_com) = rc_win32core::ComApartment::init(rc_win32core::ApartmentModel::MultiThreaded)
-    else {
-        return;
-    };
-    unsafe {
-        if let Ok(volume) = default_render_endpoint_volume() {
-            let _ = volume.SetMute(BOOL(i32::from(was_muted)), std::ptr::null());
-        }
-    }
-}
-
-/// 清空保留的系统静音快照而不更改当前硬件静音状态。
-pub fn clear_host_audio_snapshot() {
-    mute_snapshot_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
 }
 
 #[cfg(test)]

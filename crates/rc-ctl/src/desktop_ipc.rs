@@ -113,8 +113,11 @@ pub fn classify_connect_error(message: String) -> CtlError {
     {
         return CtlError::new(CtlErrorCode::ControlDenied, message);
     }
-    if message.contains("请先登录")
+    if message.contains("未登录")
+        || message.contains("请先登录")
         || message.contains("重新登录")
+        || message.contains("登录已失效")
+        || message.contains("登录态已失效")
         || lower.contains("unauthorized")
         || lower.contains("not logged in")
     {
@@ -310,6 +313,8 @@ pub fn request_connect_grant(
         }
     }
 
+    // `req.mode`（"control" / "watch_only"）在会话握手层通过 `UiSessionConfig.watch_only` 强制执行，
+    // 此处 `connection_mode` 传信令路由模式 `"auto"`（避免与控制/观看模式语义错位）。
     let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
     let timeout_ms = req.timeout_ms.clamp(2_000, 10_000);
     let ipc_timeout_ms = (timeout_ms as u32).saturating_add(4_000);

@@ -9,8 +9,11 @@ license.workspace = true
 [dependencies]
 # 分级日志（见 rc-appcore::app_log）
 tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 rc-audio.workspace = true
+rc-client-core.workspace = true
 rc-types.workspace = true
 rc-win32core = { path = "../rc-win32core" }
 rc-appcore = { path = "../rc-appcore" }
@@ -19,6 +22,8 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Media_Multimedia",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
 ] }

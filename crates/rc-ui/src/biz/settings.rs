@@ -182,8 +182,22 @@ pub fn probe_server_only(input: &str, api_port: Option<u16>) -> Result<ProbePrev
     })
 }
 
+/// 规范化 64 位十六进制 SHA-256 CA 证书指纹（忽略空白与冒号，统一小写）；格式非法返回 `None`。
+pub fn normalize_ca_fingerprint(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.len() == 64 && cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
 /// 探测目标服务器（支持显式端口与期望 CA 指纹校验）并写入配置；
-/// 返回 `(新配置, 端点是否变更, 是否允许注册)`。HTTPS 已强制，无需开关。
+/// 返回 `(新配置, 端点是否变更, 是否允许注册)`。HTTPS 与 CA 指纹核验已强制（fail-closed）。
 pub fn probe_and_save_server_with_options(
     current: &ServerConfig,
     input: &str,
@@ -203,11 +217,21 @@ pub fn probe_and_save_server_with_options(
         }
     }
 
+    let raw_expected = expected_ca_fingerprint_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "首次连接服务器前请先点击「检测连接」并核对服务器 CA 证书指纹。".to_string()
+        })?;
+    let expected_fp = normalize_ca_fingerprint(Some(raw_expected)).ok_or_else(|| {
+        "期望的服务器 CA 证书指纹格式无效（应为 64 位 SHA-256 十六进制串）。".to_string()
+    })?;
+
     let origin = parse_origin_with_options(input, api_port)?;
     let client = AuthHttpClient::new(origin.host.clone(), origin.api_port, origin.use_https, None)
         .map_err(auth::format_auth_error)?;
     let probe = client
-        .probe_server(expected_ca_fingerprint_sha256)
+        .probe_server(Some(&expected_fp))
         .map_err(auth::format_auth_error)?;
 
     let ca_fp = probe
@@ -215,12 +239,21 @@ pub fn probe_and_save_server_with_options(
         .as_ref()
         .map(|b| b.ca_fingerprint_sha256.clone())
         .or_else(|| probe.health.ca_fingerprint_sha256.clone());
+    let norm_server_fp = normalize_ca_fingerprint(ca_fp.as_deref()).ok_or_else(|| {
+        "服务器未返回有效的 Root CA 证书指纹，无法信任并保存该服务器。".to_string()
+    })?;
+    if norm_server_fp != expected_fp {
+        return Err(format!(
+            "服务器 CA 证书指纹不匹配（期望 {expected_fp}，实际 {norm_server_fp}）。"
+        ));
+    }
 
     let endpoint_changed = !current.enabled
         || current.server_host != origin.host
         || current.api_port != origin.api_port
         || current.use_https != origin.use_https
-        || current.ca_fingerprint_sha256 != ca_fp;
+        || normalize_ca_fingerprint(current.ca_fingerprint_sha256.as_deref()).as_deref()
+            != Some(norm_server_fp.as_str());
 
     let (cur_signal, cur_relay) = effective_ports(current);
     let effective_signal_port = signal_port.unwrap_or(if endpoint_changed {
@@ -241,7 +274,7 @@ pub fn probe_and_save_server_with_options(
         relay_port: effective_relay_port,
         api_port: origin.api_port,
         use_https: origin.use_https,
-        ca_fingerprint_sha256: ca_fp,
+        ca_fingerprint_sha256: Some(norm_server_fp),
         ca_cert_pem: probe.ca_bundle.as_ref().map(|b| b.ca_cert_pem.clone()),
         server_auth_pubkey_hex: probe.ca_bundle.as_ref().map(|b| b.auth_pubkey_hex.clone()),
         device_key: current.device_key.clone(),
@@ -403,5 +436,50 @@ test-ca
         );
         assert!(parse_origin_with_options("http://rc.example.com", Some(21118)).is_err());
         assert!(parse_origin_with_options("rc.example.com", Some(0)).is_err());
+    }
+
+    #[test]
+    fn normalize_ca_fingerprint_accepts_colon_upper_and_rejects_invalid() {
+        let raw = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:\
+                   AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+        let norm = normalize_ca_fingerprint(Some(raw)).expect("valid 64-hex fingerprint");
+        assert_eq!(norm.len(), 64);
+        assert_eq!(
+            norm,
+            "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+        );
+        assert_eq!(normalize_ca_fingerprint(None), None);
+        assert_eq!(normalize_ca_fingerprint(Some("")), None);
+        assert_eq!(normalize_ca_fingerprint(Some("deadbeef")), None);
+        assert_eq!(normalize_ca_fingerprint(Some(&"g".repeat(64))), None);
+    }
+
+    #[test]
+    fn probe_and_save_server_fails_closed_without_expected_ca_fingerprint() {
+        let cfg = ServerConfig::default();
+        let path = std::env::temp_dir().join("rc-win-tofu-fail-closed.json");
+        let err = probe_and_save_server_with_options(
+            &cfg,
+            "https://127.0.0.1:21118",
+            None,
+            None,
+            None,
+            None,
+            &path,
+        )
+        .expect_err("saving server without expected CA fingerprint must fail closed");
+        assert!(err.contains("CA 证书指纹"), "unexpected error: {err}");
+
+        let bad_fmt = probe_and_save_server_with_options(
+            &cfg,
+            "https://127.0.0.1:21118",
+            None,
+            None,
+            None,
+            Some("not-a-valid-sha256"),
+            &path,
+        )
+        .expect_err("malformed CA fingerprint must fail closed");
+        assert!(bad_fmt.contains("格式无效"), "unexpected error: {bad_fmt}");
     }
 }

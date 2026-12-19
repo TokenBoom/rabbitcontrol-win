@@ -61,13 +61,7 @@ pub fn update_stage_dir() -> PathBuf {
 
 /// 确保更新暂存目录存在、非重解析点且受 `SYSTEM + Administrators` 保护性 DACL 约束（fail-closed）。
 fn ensure_protected_stage_dir() -> Result<PathBuf, String> {
-    let dir = update_stage_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("创建更新暂存目录失败 {}: {e}", dir.display()))?;
-    if rc_win32core::pe_version::is_reparse_point(&dir)? {
-        return Err("更新暂存目录为重解析点，已拒绝使用".to_string());
-    }
-    registry::apply_protected_system_admin_dacl(&dir)?;
-    Ok(dir)
+    registry::ensure_protected_dir(&update_stage_dir())
 }
 
 /// 清理指定暂存目录中遗留的 `.exe` 安装包（服务启动时后台调用，不阻塞主路径）。
@@ -156,17 +150,6 @@ pub fn handle_install_update(
     };
 
     let src_path = validate_install_request_inputs(package_path, expected_sha256, target_version)?;
-    if rc_win32core::pe_version::is_reparse_point(&src_path)? {
-        return Err("拒绝使用符号链接或重解析点作为更新包路径".to_string());
-    }
-    let src_meta = fs::symlink_metadata(&src_path)
-        .map_err(|e| format!("读取安装包属性失败 {}: {e}", src_path.display()))?;
-    if !src_meta.file_type().is_file() {
-        return Err("更新包路径必须为普通文件".to_string());
-    }
-    if src_meta.len() == 0 || src_meta.len() > rc_appcore::updater::MAX_UPDATE_PACKAGE_BYTES {
-        return Err(format!("安装包体积异常（{} 字节）", src_meta.len()));
-    }
 
     let stage_dir = ensure_protected_stage_dir()?;
     let stamp = SystemTime::now()
@@ -185,9 +168,14 @@ pub fn handle_install_update(
     }
     let mut staged_guard = StagedFileGuard(Some(staged_path.clone()));
 
-    fs::copy(&src_path, &staged_path).map_err(|e| format!("复制更新包至守护隔离目录失败：{e}"))?;
+    // 句柄级防 TOCTOU 拷贝至 SYSTEM+BA 独占目录（全祖先非重解析点 + FILE_FLAG_OPEN_REPARSE_POINT + 上限裁剪）。
+    rc_win32core::wintrust::safe_copy_regular_file_capped(
+        &src_path,
+        &staged_path,
+        rc_appcore::updater::MAX_UPDATE_PACKAGE_BYTES,
+    )?;
 
-    // 针对已处于 SYSTEM+BA 独占目录内的隔离副本执行 SHA-256 复核与 PE 版本防降级校验（防 TOCTOU）。
+    // 针对已处于 SYSTEM+BA 独占目录内的隔离副本执行 SHA-256、PE 版本防降级与 Authenticode 签名策略复核。
     let _ = rc_appcore::updater::verify_file_sha256(
         &staged_path,
         expected_sha256,
@@ -199,6 +187,7 @@ pub fn handle_install_update(
         env!("CARGO_PKG_VERSION"),
         Some(target_version),
     )?;
+    rc_win32core::wintrust::verify_installer_authenticode_policy(&staged_path, None)?;
 
     let logs_dir = registry::ensure_programdata_logs_dir()?;
     let log_path = logs_dir.join("update-install.log");

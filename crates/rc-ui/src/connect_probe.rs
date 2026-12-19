@@ -83,7 +83,31 @@ fn sign_in(
     if !manager.server_config().is_configured() {
         let origin = flag_value(args, "--origin")
             .ok_or("这套配置目录还没保存服务器，请加 --origin https://主机:21118")?;
-        auth::probe_and_save_server(manager, server_path, origin, None, None, false)?;
+        let ca_fp = match flag_value(args, "--ca-fingerprint") {
+            Some(fp) => fp.to_string(),
+            None => {
+                let preview = crate::biz::settings::probe_server_only(origin, None)?;
+                let detected = preview
+                    .ca_fingerprint_sha256
+                    .as_deref()
+                    .unwrap_or("<服务器未返回 Root CA 指纹>");
+                return Err(format!(
+                    "首次配置服务器已强制 CA 指纹核验（fail-closed）；\
+                     当前探测到 CA SHA-256：{detected}。\
+                     请核对后追加 --ca-fingerprint {detected} 重试。"
+                ));
+            }
+        };
+        let _ = auth::probe_and_save_server_with_options(
+            manager,
+            server_path,
+            origin,
+            None,
+            None,
+            None,
+            Some(&ca_fp),
+            false,
+        )?;
     }
     if let Some(account) = auth::restore_session(manager, server_path, false)? {
         if account.must_change_password {
@@ -186,9 +210,11 @@ fn probe(code: &str, seconds: u64, args: &[String]) -> Result<String, String> {
         watch_only: false,
         bitrate_bps: init_bps,
         fps: start_fps,
+        initial_mouse_mode: None,
         lan_direct: None,
         lan_direct_addrs: Vec::new(),
         signal_client: runtime.signal_client(),
+        signaling_proxy: None,
         self_device_id: runtime.snapshot().and_then(|s| s.device_id),
         self_device_name: sess::local_device_name(),
         still_refinement_enabled,

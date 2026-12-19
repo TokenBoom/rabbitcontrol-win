@@ -183,6 +183,8 @@ pub struct SignalEventRing {
     latest_seq: u64,
     device_deltas: VecDeque<DeviceStatusDelta>,
     control_state_deltas: VecDeque<ControlStateDelta>,
+    wol_deltas: VecDeque<rc_appcore::agent_ipc::WolStatusDelta>,
+    wol_capable_snapshot: std::collections::HashMap<String, bool>,
     lan_codes: Vec<String>,
 }
 
@@ -202,11 +204,18 @@ impl SignalEventRing {
         self.signal_epoch = self.signal_epoch.saturating_add(1);
         self.device_deltas.clear();
         self.control_state_deltas.clear();
+        self.wol_deltas.clear();
+        self.wol_capable_snapshot.clear();
         self.lan_codes.clear();
     }
 
-    /// 记入一条设备在线态增量。
-    pub fn push_device_event(&mut self, device_id: String, online: bool) {
+    /// 记入一条设备在线态与允许远程控制增量。
+    pub fn push_device_event(
+        &mut self,
+        device_id: String,
+        online: bool,
+        allow_remote_control: Option<bool>,
+    ) {
         self.latest_seq = self.latest_seq.saturating_add(1);
         if self.device_deltas.len() >= MAX_EVENT_RING_ITEMS {
             self.device_deltas.pop_front();
@@ -215,7 +224,29 @@ impl SignalEventRing {
             seq: self.latest_seq,
             device_id,
             online,
+            allow_remote_control,
         });
+    }
+
+    /// 记入一条设备 WoL 远程唤醒能力增量并更新本地快照。
+    pub fn push_wol_event(&mut self, device_id: String, wol_capable: bool) {
+        self.latest_seq = self.latest_seq.saturating_add(1);
+        if self.wol_deltas.len() >= MAX_EVENT_RING_ITEMS {
+            self.wol_deltas.pop_front();
+        }
+        self.wol_capable_snapshot
+            .insert(device_id.clone(), wol_capable);
+        self.wol_deltas
+            .push_back(rc_appcore::agent_ipc::WolStatusDelta {
+                seq: self.latest_seq,
+                device_id,
+                wol_capable,
+            });
+    }
+
+    /// 同步全量设备 WoL 能力快照（覆盖更新）。
+    pub fn set_wol_capable_snapshot(&mut self, snapshot: std::collections::HashMap<String, bool>) {
+        self.wol_capable_snapshot = snapshot;
     }
 
     /// 记入一条同账号设备被控名单增量。
@@ -257,11 +288,19 @@ impl SignalEventRing {
             .filter(|item| item.seq > since_seq)
             .cloned()
             .collect();
+        let wol_deltas = self
+            .wol_deltas
+            .iter()
+            .filter(|item| item.seq > since_seq)
+            .cloned()
+            .collect();
         SignalEventsDrain {
             signal_epoch: self.signal_epoch,
             latest_seq: self.latest_seq,
             device_deltas,
             control_state_deltas,
+            wol_deltas,
+            wol_capable_snapshot: self.wol_capable_snapshot.clone(),
             lan_codes: self.lan_codes.clone(),
         }
     }

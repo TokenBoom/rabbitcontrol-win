@@ -127,6 +127,19 @@ pub fn should_auto_apply_saved_privacy(
         && normalize_privacy_mode(saved_mode) != "off"
 }
 
+/// 判定会话就绪后是否应自动下发已持久化的「被控端静音运行」偏好。
+///
+/// 门控：仅在尚未应用、会话已协商、非只读观看、非纯工具态且 `host_mute_on_connect == true` 时返回 `true`。
+pub fn should_auto_apply_saved_host_mute(
+    already_applied: bool,
+    negotiated: bool,
+    watch_only: bool,
+    tools_only: bool,
+    host_mute_on_connect: bool,
+) -> bool {
+    !already_applied && negotiated && !watch_only && !tools_only && host_mute_on_connect
+}
+
 /// 构造远程密码解锁成功后立即拉起物理防窥的配置（与 macOS `build_privacy_after_unlock_config` 对齐）。
 pub fn build_privacy_after_unlock_config(
     enable_privacy_after: bool,

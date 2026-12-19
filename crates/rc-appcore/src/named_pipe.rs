@@ -286,6 +286,24 @@ pub(crate) fn wait_pending_overlapped(
     cancel_events: &[HANDLE],
     timeout_ms: u32,
 ) -> OverlappedWait {
+    wait_pending_overlapped_with_flag(
+        handle,
+        io_event,
+        overlapped,
+        cancel_events,
+        None,
+        timeout_ms,
+    )
+}
+
+pub(crate) fn wait_pending_overlapped_with_flag(
+    handle: HANDLE,
+    io_event: HANDLE,
+    overlapped: &mut OVERLAPPED,
+    cancel_events: &[HANDLE],
+    cancel_flag: Option<&AtomicBool>,
+    timeout_ms: u32,
+) -> OverlappedWait {
     let mut handles = [HANDLE::default(); 1 + MAX_CANCEL_EVENTS];
     handles[0] = io_event;
     let mut count = 1usize;
@@ -295,7 +313,34 @@ pub(crate) fn wait_pending_overlapped(
             count += 1;
         }
     }
-    let wait = unsafe { WaitForMultipleObjects(&handles[..count], false, timeout_ms) };
+
+    let (wait, cancelled_by_flag) = if let Some(flag) = cancel_flag {
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            if flag.load(Ordering::Acquire) {
+                break (WAIT_TIMEOUT, true);
+            }
+            let rem_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(u128::from(u32::MAX - 1)) as u32;
+            if rem_ms == 0 {
+                break (WAIT_TIMEOUT, false);
+            }
+            let slice_ms = rem_ms.min(25);
+            let w = unsafe { WaitForMultipleObjects(&handles[..count], false, slice_ms) };
+            if w != WAIT_TIMEOUT {
+                break (w, false);
+            }
+        }
+    } else {
+        (
+            unsafe { WaitForMultipleObjects(&handles[..count], false, timeout_ms) },
+            false,
+        )
+    };
+
     if wait == WAIT_OBJECT_0 {
         let mut transferred = 0u32;
         return match unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, false) } {
@@ -327,6 +372,8 @@ pub(crate) fn wait_pending_overlapped(
                     transferred,
                     started_pending: true,
                 }
+            } else if cancelled_by_flag {
+                OverlappedWait::Cancelled { transferred }
             } else if wait == WAIT_TIMEOUT {
                 OverlappedWait::TimedOut { transferred }
             } else {
@@ -349,7 +396,18 @@ pub(crate) fn run_overlapped_io(
     timeout_ms: u32,
     io: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
 ) -> OverlappedWait {
-    if any_event_signaled(cancel_events) {
+    run_overlapped_io_with_flag(handle, io_event, cancel_events, None, timeout_ms, io)
+}
+
+pub(crate) fn run_overlapped_io_with_flag(
+    handle: HANDLE,
+    io_event: HANDLE,
+    cancel_events: &[HANDLE],
+    cancel_flag: Option<&AtomicBool>,
+    timeout_ms: u32,
+    io: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
+) -> OverlappedWait {
+    if any_event_signaled(cancel_events) || cancel_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
         return OverlappedWait::Cancelled { transferred: 0 };
     }
     unsafe {
@@ -372,7 +430,14 @@ pub(crate) fn run_overlapped_io(
             }
         }
         Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
-            wait_pending_overlapped(handle, io_event, &mut overlapped, cancel_events, timeout_ms)
+            wait_pending_overlapped_with_flag(
+                handle,
+                io_event,
+                &mut overlapped,
+                cancel_events,
+                cancel_flag,
+                timeout_ms,
+            )
         }
         Err(err) if err.code() == ERROR_MORE_DATA.to_hresult() => {
             let mut transferred = 0u32;
@@ -606,6 +671,26 @@ pub fn round_trip_with_options(
     )
 }
 
+/// 可按 [`AtomicBool`] 取消（25ms 切片、零额外线程、`CancelIoEx` 同步撤单）的客户端命名管道调用。
+pub fn round_trip_cancellable_flag(
+    pipe: &str,
+    frame: &str,
+    max_frame_bytes: usize,
+    timeout_ms: u32,
+    cancel: &AtomicBool,
+) -> Result<String, PipeError> {
+    round_trip_inner(
+        pipe,
+        frame,
+        max_frame_bytes,
+        timeout_ms,
+        false,
+        None,
+        &[],
+        Some(cancel),
+    )
+}
+
 /// 可取消、受单一总截止时间约束的客户端增强调用（防占槽 tarpit DoS 与停服阻塞）。
 ///
 /// 整段「连接（含 `ERROR_PIPE_BUSY` `<= 100ms` 切片重试）+ 写请求 + 读响应」共享同一个 `deadline`，
@@ -619,7 +704,33 @@ pub fn round_trip_with_options_cancellable(
     verify_server: Option<&dyn Fn(HANDLE) -> bool>,
     cancel_events: &[HANDLE],
 ) -> Result<String, PipeError> {
-    if any_event_signaled(cancel_events) {
+    round_trip_inner(
+        pipe,
+        frame,
+        max_frame_bytes,
+        timeout_ms,
+        sqos_identification,
+        verify_server,
+        cancel_events,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn round_trip_inner(
+    pipe: &str,
+    frame: &str,
+    max_frame_bytes: usize,
+    timeout_ms: u32,
+    sqos_identification: bool,
+    verify_server: Option<&dyn Fn(HANDLE) -> bool>,
+    cancel_events: &[HANDLE],
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<String, PipeError> {
+    let is_cancelled = || {
+        any_event_signaled(cancel_events) || cancel_flag.is_some_and(|f| f.load(Ordering::Acquire))
+    };
+    if is_cancelled() {
         return Err(PipeError::Cancelled);
     }
     let deadline =
@@ -635,7 +746,7 @@ pub fn round_trip_with_options_cancellable(
         flags |= SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     }
     let handle = loop {
-        if any_event_signaled(cancel_events) {
+        if is_cancelled() {
             return Err(PipeError::Cancelled);
         }
         let opened = unsafe {
@@ -656,7 +767,7 @@ pub fn round_trip_with_options_cancellable(
                 if rem == 0 {
                     return Err(PipeError::TimedOut("连接管道"));
                 }
-                let slice = rem.min(100);
+                let slice = rem.min(if cancel_flag.is_some() { 25 } else { 100 });
                 unsafe {
                     let _ = WaitNamedPipeW(PCWSTR(name.as_ptr()), slice);
                 }
@@ -668,7 +779,7 @@ pub fn round_trip_with_options_cancellable(
         }
     };
     let handle = OwnedHandle(handle);
-    if any_event_signaled(cancel_events) {
+    if is_cancelled() {
         return Err(PipeError::Cancelled);
     }
     if let Some(check) = verify_server {
@@ -693,10 +804,11 @@ pub fn round_trip_with_options_cancellable(
     }
     let mut data = frame.as_bytes().to_vec();
     data.push(b'\n');
-    match run_overlapped_io(
+    match run_overlapped_io_with_flag(
         handle.0,
         event.raw(),
         cancel_events,
+        cancel_flag,
         write_rem,
         |overlapped| unsafe { WriteFile(handle.0, Some(&data), None, Some(overlapped)) },
     ) {
@@ -710,10 +822,11 @@ pub fn round_trip_with_options_cancellable(
     if read_rem == 0 {
         return Err(PipeError::TimedOut("读取消息帧"));
     }
-    message_pool::read_message_frame(
+    message_pool::read_message_frame_with_flag(
         handle.0,
         event.raw(),
         cancel_events,
+        cancel_flag,
         max_frame_bytes,
         read_rem,
     )

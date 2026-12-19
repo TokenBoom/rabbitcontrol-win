@@ -491,6 +491,78 @@ pub fn empty_hint(title: &str, caption: &str) -> Result<FrameworkElement> {
     Ok(root)
 }
 
+/// 远端目录浏览单行模板（左：进入/下载点击区；右：重命名、删除按钮）。
+pub const REMOTE_FILE_ROW_XAML: &str = r##"<Border
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Background="#181F29" BorderBrush="#263040" BorderThickness="1" CornerRadius="7" Padding="4,3">
+  <Grid ColumnSpacing="2">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="*"/>
+      <ColumnDefinition Width="Auto"/>
+      <ColumnDefinition Width="Auto"/>
+    </Grid.ColumnDefinitions>
+    <Button x:Name="RowOpenBtn" Style="{StaticResource DarkTextGhostButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="6,4" Background="Transparent">
+      <Grid ColumnSpacing="8">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+        <Viewbox x:Name="RowEntryIcon" Width="14" Height="14" VerticalAlignment="Center"><PathIcon Data="{StaticResource Geo.file}" Foreground="#9FB0C8"/></Viewbox>
+        <StackPanel Grid.Column="1" Spacing="1">
+          <TextBlock x:Name="RowEntryName" Text="" FontSize="12.5" Foreground="#E7ECF4" TextTrimming="CharacterEllipsis"/>
+          <TextBlock x:Name="RowEntrySub" Text="" FontSize="10.5" Foreground="#8D9AB0" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+      </Grid>
+    </Button>
+    <Button x:Name="RowRenameBtn" Grid.Column="1" Style="{StaticResource GhostSmallButton}" Width="26" Height="26" ToolTipService.ToolTip="重命名">
+      <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.pencil}" Foreground="#A3AFC2"/></Viewbox>
+    </Button>
+    <Button x:Name="RowDeleteBtn" Grid.Column="2" Style="{StaticResource GhostSmallButton}" Width="26" Height="26" ToolTipService.ToolTip="删除">
+      <Viewbox HorizontalAlignment="Center" VerticalAlignment="Center" Width="12" Height="12"><PathIcon Data="{StaticResource Geo.trash}" Foreground="#E87A7A"/></Viewbox>
+    </Button>
+  </Grid>
+</Border>"##;
+
+/// 构建一条远端目录浏览行，返回 `(根元素, 进入/下载按钮, 重命名按钮, 删除按钮)`。
+pub fn remote_file_row(
+    is_dir: bool,
+    name: &str,
+    subtitle: &str,
+    can_operate: bool,
+) -> Result<(FrameworkElement, ButtonBase, ButtonBase, ButtonBase)> {
+    let root: FrameworkElement = XamlReader::Load(REMOTE_FILE_ROW_XAML)?.cast()?;
+    crate::ui::icon::set_icon(
+        &root,
+        "RowEntryIcon",
+        if is_dir { "folder" } else { "file" },
+    )?;
+    paint_foreground(
+        &root,
+        "RowEntryIcon",
+        if is_dir { "#5EA0FF" } else { "#9FB0C8" },
+    )?;
+    named::<TextBlock>(&root, "RowEntryName")?.SetText(HSTRING::from(name))?;
+    named::<TextBlock>(&root, "RowEntrySub")?.SetText(HSTRING::from(subtitle))?;
+    let open_btn: ButtonBase = named(&root, "RowOpenBtn")?;
+    ToolTipService::SetToolTip(
+        &open_btn.clone().cast::<UIElement>()?,
+        windows::Foundation::PropertyValue::CreateString(HSTRING::from(if is_dir {
+            "进入目录"
+        } else {
+            "点击下载此文件"
+        }))?,
+    )?;
+    let rename_btn: ButtonBase = named(&root, "RowRenameBtn")?;
+    let delete_btn: ButtonBase = named(&root, "RowDeleteBtn")?;
+    for btn in [&open_btn, &rename_btn, &delete_btn] {
+        btn.clone()
+            .cast::<windows::UI::Xaml::Controls::Control>()?
+            .SetIsEnabled(can_operate)?;
+    }
+    Ok((root, open_btn, rename_btn, delete_btn))
+}
+
 /// 侧栏我的设备行模板：状态圆点 + 24×24 图标方块 + 自适应设备名 + 被控数徽标（对齐 macOS）。
 pub const SIDEBAR_DEVICE_ROW_XAML: &str = r##"<ToggleButton
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"

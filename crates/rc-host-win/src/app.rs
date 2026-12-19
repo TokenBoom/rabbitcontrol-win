@@ -279,10 +279,16 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
 
     let stop_event =
         Arc::new(OwnedEvent::new_manual_reset().map_err(|e| format!("创建停机事件失败：{e}"))?);
+    let host_start_cancel = engine
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .host_start_cancel_flag();
     let fast_os_stop: Arc<dyn Fn(bool) + Send + Sync> = {
         let engine = Arc::clone(&engine);
         let stop_event = Arc::clone(&stop_event);
+        let host_start_cancel = Arc::clone(&host_start_cancel);
         Arc::new(move |is_logoff| {
+            host_start_cancel.store(true, Ordering::Release);
             stop_event.set();
             let mut guard = engine.lock().unwrap_or_else(|e| e.into_inner());
             guard.fast_stop_for_os_session_end(is_logoff);
@@ -303,6 +309,7 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
         sender.clone(),
         Arc::clone(&queue),
         Arc::clone(&stop_event),
+        Arc::clone(&host_start_cancel),
     );
     let engine_thread = spawn_engine(
         Arc::clone(&engine),
@@ -342,8 +349,9 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
     approval_window::hide();
     *TRAY.lock().unwrap_or_else(|e| e.into_inner()) = UiOnly(None);
     if !OS_SESSION_ENDING.load(Ordering::SeqCst) {
-        // 先通知引擎线程有序停机（发 ByeReason 并 stop_services，同步中断在途信令请求），
-        // 再置位 stop_event 回收管道线程池，彻底避免 WM_CLOSE 时被 10s-15s 联网转发阻塞 join。
+        // 先置位被控启动取消标志，再通知引擎线程有序停机（发 ByeReason 并 stop_services，同步中断在途信令请求），
+        // 再置位 stop_event 回收管道线程池，彻底避免 WM_CLOSE 时被 10s-15s 联网转发或端口重试阻塞 join。
+        host_start_cancel.store(true, Ordering::Release);
         let _ = sender.send(Command::Shutdown {
             session_switching: false,
         });
@@ -370,6 +378,7 @@ fn spawn_ipc(
     commands: Sender<Command>,
     queue: Arc<UiQueue>,
     stop_event: Arc<OwnedEvent>,
+    host_start_cancel: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
     let quit_tx = commands.clone();
     let shutdown_tx = commands.clone();
@@ -382,6 +391,7 @@ fn spawn_ipc(
             let _ = quit_tx.send(Command::Quit { privileged });
         }),
         shutdown: Box::new(move |session_switching| {
+            host_start_cancel.store(true, Ordering::Release);
             SUPPRESS_USER_QUIT.store(true, Ordering::SeqCst);
             let _ = shutdown_tx.send(Command::Shutdown { session_switching });
         }),

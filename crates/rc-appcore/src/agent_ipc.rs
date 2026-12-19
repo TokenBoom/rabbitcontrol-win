@@ -11,7 +11,7 @@ mod types;
 
 pub use types::{
     AgentIpcError, ConnectGrantReply, ControlStateDelta, DeviceStatusDelta, LocalInterfaceDto,
-    SignalEventsDrain,
+    SignalEventsDrain, WolStatusDelta,
 };
 
 use std::fmt;
@@ -19,8 +19,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::named_pipe::{
-    current_session_id, round_trip, round_trip_with_options_cancellable, PipeError,
-    MAX_MESSAGE_FRAME_BYTES,
+    current_session_id, round_trip, round_trip_cancellable_flag,
+    round_trip_with_options_cancellable, PipeError, MAX_MESSAGE_FRAME_BYTES,
 };
 
 /// 管道名前缀；完整名为此前缀加当前会话号。
@@ -125,7 +125,7 @@ pub enum Request {
         timeout_ms: u64,
         /// 是否强制接管（抢占他人会话）。
         takeover: bool,
-        /// 连接模式（`"control" | "watch_only" | "tools"`）。
+        /// 连接路由模式（`"auto" | "p2p_only" | "tcp_relay"`）。
         connection_mode: String,
     },
     /// 取消在途的 [`Self::RequestConnect`]（不持引擎锁）。
@@ -139,6 +139,32 @@ pub enum Request {
         session_id: String,
         /// 目标设备 9 位码。
         target_id: String,
+    },
+    /// 查询后台信令长连接当前是否经由显式代理建立（用于阻断物理网卡旁路）。
+    GetSignalProxyActive,
+    /// 通过后台信令凭证发起一次短连接 `TcpProbe` 外网地址探测（支持绑定物理出向网卡）。
+    ProbeTcpExternalAddr {
+        /// 可选物理出向网卡 DTO（`None` 表示跟随默认路由）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outbound_iface: Option<LocalInterfaceDto>,
+        /// 超时毫秒数（服务端夹紧至 `200..=4_000`）。
+        timeout_ms: u64,
+    },
+    /// 原子执行「发送 `tcp_punch_offer` + 等待匹配 `(session_id, nonce)` 的 `tcp_punch_coord`」。
+    ExchangeTcpPunchCoord {
+        /// 目标 9 位设备码。
+        target_id: String,
+        /// 会话标识。
+        session_id: String,
+        /// 本端外网 TCP 候选地址列表。
+        public_tcp_addrs: Vec<String>,
+        /// 本端局域网 TCP 候选地址列表。
+        lan_tcp_addrs: Vec<String>,
+        /// 本轮打洞尝试唯一标识。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
+        /// 超时毫秒数（服务端夹紧至 `200..=5_000`）。
+        timeout_ms: u64,
     },
     /// 代理 `rc-ui` 发送 WoL 远程唤醒请求。
     RequestWol {
@@ -191,8 +217,17 @@ pub struct AgentSnapshot {
     pub signal_online: bool,
     /// 信令详细状态（`"disabled" | "connecting" | "connected" | "error"`）。
     pub signal_state: String,
+    /// 信令状态快照单调修订号（供控制端防旧快照倒退覆盖）。
+    #[serde(default)]
+    pub signal_revision: u64,
     /// 信令错误说明（如有）。
     pub signal_error: Option<String>,
+    /// 信令结构化错误模型（保留 `ServerStatusSnapshot.ui_error`）。
+    #[serde(default)]
+    pub signal_ui_error: Option<rc_client_core::ui_error::UiError>,
+    /// UPnP / PCP v2 / NAT-PMP 自动端口映射实时状态（未启信令时为 `None`）。
+    #[serde(default)]
+    pub upnp_status: Option<rc_client_core::upnp::UpnpStatus>,
     /// 本机 9 位设备码（未分配时为 `None`）。
     pub device_id: Option<String>,
     /// 「允许被控」开关。
@@ -309,6 +344,26 @@ impl Response {
 /// 发送一次请求并等待响应（≤ `timeout_ms` 毫秒），保留强类型错误分类（供同步线程仅以 `NotFound` 判离线）。
 pub fn call_typed(request: &Request, timeout_ms: u32) -> Result<Response, AgentIpcError> {
     call_pipe_typed(&pipe_name(), request, timeout_ms)
+}
+
+/// 向指定管道发送一次可按 [`std::sync::atomic::AtomicBool`] 中断的请求（零额外线程，25ms 切片 + `CancelIoEx`）。
+pub fn call_pipe_typed_cancellable(
+    pipe: &str,
+    request: &Request,
+    timeout_ms: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Response, AgentIpcError> {
+    let frame = serde_json::to_string(request)
+        .map_err(|e| AgentIpcError::Protocol(format!("请求编码失败：{e}")))?;
+    let reply = round_trip_cancellable_flag(pipe, &frame, MAX_FRAME_BYTES, timeout_ms, cancel)
+        .map_err(|err| match err {
+            PipeError::NotFound => AgentIpcError::NotFound,
+            PipeError::TimedOut(what) => AgentIpcError::TimedOut(format!("{what}超时")),
+            PipeError::Cancelled => AgentIpcError::Io("操作已取消".to_string()),
+            other => AgentIpcError::Io(other.to_string()),
+        })?;
+    serde_json::from_str(&reply)
+        .map_err(|e| AgentIpcError::Protocol(format!("后台响应无法解析：{e}")))
 }
 
 /// 向指定管道发送一次请求并保留强类型错误分类。

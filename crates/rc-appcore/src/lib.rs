@@ -39,5 +39,6 @@ pub mod p2p_port_lease;
 pub mod perf_flags;
 pub mod share_code;
 pub mod signal_runtime;
+pub mod signaling_proxy;
 pub mod trace_log;
 pub mod updater;

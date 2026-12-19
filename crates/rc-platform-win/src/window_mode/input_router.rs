@@ -2,13 +2,14 @@
 
 #![allow(unsafe_code)] // IsWindow / GetWindowRect / SetForegroundWindow FFI 边界
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rc_client_core::window_platform::WindowSilentInputRouter;
+use rc_client_core::window_platform::{WindowDragOutEvent, WindowSilentInputRouter};
 use rc_input::{InputEvent, InputInjector, MouseButton};
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, ShowWindowAsync, SW_RESTORE,
 };
@@ -319,6 +320,14 @@ pub(crate) struct WinWindowInputRouter {
     lift_tracker: FocusLiftTracker,
     virtual_display_id: Option<u32>,
     cursor_restore: CursorRestoreWorker,
+    /// 按窗口缓存的透明阴影四边逻辑内边距 `(left, top, right, bottom)`（单位：逻辑点 pt）。
+    content_insets: HashMap<u32, (f64, f64, f64, f64)>,
+    /// 当前允许接收静默输入与拖出监控的共享窗口 ID 集合。
+    watched_windows: HashSet<u32>,
+    /// 键盘锁定态本地缓存 `(caps_lock, num_lock, scroll_lock)`。
+    lock_state_cache: (Option<bool>, Option<bool>, Option<bool>),
+    /// 待上层拉取的远端文件拖出事件队列（按 `watched_windows` 过滤并有界裁剪）。
+    pending_drag_out: VecDeque<WindowDragOutEvent>,
 }
 
 /// 点击前遮挡检测与抬窗放行后解析出的落点信息。
@@ -341,6 +350,10 @@ impl WinWindowInputRouter {
             lift_tracker: FocusLiftTracker::default(),
             virtual_display_id: None,
             cursor_restore: CursorRestoreWorker::new(),
+            content_insets: HashMap::new(),
+            watched_windows: HashSet::new(),
+            lock_state_cache: (None, None, None),
+            pending_drag_out: VecDeque::new(),
         })
     }
 
@@ -376,6 +389,12 @@ impl WinWindowInputRouter {
         }
     }
 
+    /// 读取路由器当前缓存的键盘锁定态（供测试及上层状态检查）。
+    #[cfg(test)]
+    pub(crate) fn cached_lock_state(&self) -> (Option<bool>, Option<bool>, Option<bool>) {
+        self.lock_state_cache
+    }
+
     fn compute_window_bounds(&self, hwnd: HWND) -> Option<(f64, f64, u32, u32)> {
         let mut rect = RECT::default();
         if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
@@ -383,24 +402,34 @@ impl WinWindowInputRouter {
         }
         let w = (rect.right - rect.left).max(1) as u32;
         let h = (rect.bottom - rect.top).max(1) as u32;
-        let bounds = if let Some(vd_id) = self.virtual_display_id {
-            if let Some(rec) = rc_vdd_win::registry::get_by_display_id(vd_id) {
-                clamp_window_bounds_to_virtual_display(
-                    (rect.left, rect.top, w, h),
-                    (
-                        rec.origin_x.round() as i32,
-                        rec.origin_y.round() as i32,
-                        rec.physical_width,
-                        rec.physical_height,
-                    ),
-                )
+        let wid = hwnd.0 as usize as u32;
+        let inset = self.content_insets.get(&wid).copied();
+        let dpi_scale = if inset.is_some() {
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            if dpi == 0 {
+                1.0
             } else {
-                (rect.left as f64, rect.top as f64, w, h)
+                f64::from(dpi) / 96.0
             }
         } else {
-            (rect.left as f64, rect.top as f64, w, h)
+            1.0
         };
-        Some(bounds)
+        let vd_rect = self.virtual_display_id.and_then(|vd_id| {
+            rc_vdd_win::registry::get_by_display_id(vd_id).map(|rec| {
+                (
+                    rec.origin_x.round() as i32,
+                    rec.origin_y.round() as i32,
+                    rec.physical_width,
+                    rec.physical_height,
+                )
+            })
+        });
+        Some(resolve_window_bounds_with_inset_and_vd(
+            (rect.left, rect.top, w, h),
+            inset,
+            dpi_scale,
+            vd_rect,
+        ))
     }
 
     fn resolve_target_point(
@@ -1076,6 +1105,35 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
         }
     }
 
+    fn poll_drag_out_events(&mut self) -> Vec<WindowDragOutEvent> {
+        if self.pending_drag_out.is_empty() || self.watched_windows.is_empty() {
+            self.pending_drag_out.clear();
+            return Vec::new();
+        }
+        self.pending_drag_out
+            .drain(..)
+            .filter(|ev| self.watched_windows.contains(&ev.window_id))
+            .collect()
+    }
+
+    fn set_content_inset(&mut self, window_id: u32, left: f64, top: f64, right: f64, bottom: f64) {
+        if window_id == 0 {
+            return;
+        }
+        let sanitize = |v: f64| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let inset = (
+            sanitize(left),
+            sanitize(top),
+            sanitize(right),
+            sanitize(bottom),
+        );
+        if inset == (0.0, 0.0, 0.0, 0.0) {
+            self.content_insets.remove(&window_id);
+        } else {
+            self.content_insets.insert(window_id, inset);
+        }
+    }
+
     fn set_virtual_display_id(&mut self, display_id: Option<u32>) {
         let was_some = self.virtual_display_id.is_some();
         self.virtual_display_id = display_id;
@@ -1087,10 +1145,101 @@ impl WindowSilentInputRouter for WinWindowInputRouter {
     fn remove_window_state(&mut self, window_id: u32) {
         self.release_all_held_inputs(Some(window_id));
         self.occlusion.remove_window(window_id);
+        self.content_insets.remove(&window_id);
+        self.watched_windows.remove(&window_id);
+        self.pending_drag_out.retain(|ev| ev.window_id != window_id);
         if self.target_tracker.clear_if_matches(window_id) {
             self.bridge.reset_wheel_axis();
         }
     }
+
+    fn set_watched_windows(&mut self, window_ids: &[u32]) {
+        self.watched_windows = window_ids.iter().copied().filter(|&id| id != 0).collect();
+        // 注意：绝不在此清理 `content_insets`（对齐 macOS 与 core `last_router_content_insets` 去重契约；
+        // `content_insets` 仅由 `set_content_inset(0,0,0,0)` 与 `remove_window_state` 生命周期管理）。
+        self.pending_drag_out
+            .retain(|ev| self.watched_windows.contains(&ev.window_id));
+    }
+
+    fn sync_lock_state(
+        &mut self,
+        caps_lock: Option<bool>,
+        num_lock: Option<bool>,
+        scroll_lock: Option<bool>,
+        apply_hardware: bool,
+    ) -> Result<(), String> {
+        if let Some(v) = caps_lock {
+            self.lock_state_cache.0 = Some(v);
+        }
+        if let Some(v) = num_lock {
+            self.lock_state_cache.1 = Some(v);
+        }
+        if let Some(v) = scroll_lock {
+            self.lock_state_cache.2 = Some(v);
+        }
+        if apply_hardware {
+            self.bridge
+                .sync_lock_state(caps_lock, num_lock, scroll_lock)
+                .map(|_| ())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// 按正确顺序合成最终窗口输入矩形：先在原始窗口外框上剥离 DWM 逻辑内边距还原真实可见内容区，
+/// 再按需交由虚拟屏边界钳制，杜绝虚拟屏最大化/贴边窗口被双重裁剪导致四角点击偏移。
+pub(crate) fn resolve_window_bounds_with_inset_and_vd(
+    raw_rect: (i32, i32, u32, u32),
+    content_inset: Option<(f64, f64, f64, f64)>,
+    dpi_scale: f64,
+    vd_rect: Option<(i32, i32, u32, u32)>,
+) -> (f64, f64, u32, u32) {
+    let base = (raw_rect.0 as f64, raw_rect.1 as f64, raw_rect.2, raw_rect.3);
+    let content = match content_inset {
+        Some(inset) => apply_logical_content_inset(base, inset, dpi_scale),
+        None => base,
+    };
+    if let Some(vd) = vd_rect {
+        clamp_window_bounds_to_virtual_display(
+            (
+                content.0.round() as i32,
+                content.1.round() as i32,
+                content.2,
+                content.3,
+            ),
+            vd,
+        )
+    } else {
+        content
+    }
+}
+
+/// 将四边逻辑点内边距 `(left, top, right, bottom)` 按 DPI 缩放裁剪到物理窗口矩形内，
+/// 保持剩余宽高至少 2px 以防除零或坐标反转。
+pub(crate) fn apply_logical_content_inset(
+    bounds: (f64, f64, u32, u32),
+    inset: (f64, f64, f64, f64),
+    dpi_scale: f64,
+) -> (f64, f64, u32, u32) {
+    let scale = if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let (x, y, w, h) = bounds;
+    let l = (inset.0 * scale).max(0.0);
+    let t = (inset.1 * scale).max(0.0);
+    let r = (inset.2 * scale).max(0.0);
+    let b = (inset.3 * scale).max(0.0);
+    let wf = f64::from(w);
+    let hf = f64::from(h);
+    if l + r + 2.0 > wf || t + b + 2.0 > hf {
+        return bounds;
+    }
+    let nw = (wf - l - r).round().max(2.0) as u32;
+    let nh = (hf - t - b).round().max(2.0) as u32;
+    (x + l, y + t, nw, nh)
 }
 
 #[cfg(test)]

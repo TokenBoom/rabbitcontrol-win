@@ -11,8 +11,11 @@ use rc_client_core::display_ctrl::{
     base64_encode, RemoteAppIcon, RemoteAppInfo, MAX_APP_ICONS_PER_REQUEST,
     MAX_APP_ICONS_RESPONSE_BYTES,
 };
+use rc_client_core::window_platform::LiveWindowIcon;
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, MAX_PATH};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_TIMEOUT, HWND, LPARAM, MAX_PATH, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP,
@@ -24,14 +27,21 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GetIconInfo, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, HICON, ICONINFO, WS_EX_TOOLWINDOW,
+    DestroyIcon, EnumWindows, GetClassLongPtrW, GetIconInfo, GetWindowLongW, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, SendMessageTimeoutW,
+    GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, HICON, ICONINFO, ICON_BIG, ICON_SMALL, ICON_SMALL2,
+    SMTO_ABORTIFHUNG, WM_GETICON, WS_EX_TOOLWINDOW,
 };
 
 /// 计算规范化路径的稳定 FNV-1a 64 位哈希串（用作 `icon_hash`）。
 pub(crate) fn stable_hash_hex(text: &str) -> String {
+    stable_hash_bytes(text.as_bytes())
+}
+
+/// 计算字节切片的稳定 FNV-1a 64 位十六进制哈希（用于动态图标内容去重）。
+pub(crate) fn stable_hash_bytes(bytes: &[u8]) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in text.as_bytes() {
+    for b in bytes {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x100000001b3);
     }
@@ -187,6 +197,76 @@ pub(crate) fn get_app_icons(app_ids: &[String]) -> Result<Vec<RemoteAppIcon>, St
     Ok(icons)
 }
 
+/// 抓取指定窗口当前实时图标（优先非阻塞 `WM_GETICON` 80ms 超时，其次窗口类图标，最后回退可执行文件图标）。
+///
+/// 注意：`WM_GETICON` 与 `GetClassLongPtrW` 返回的是窗口/类借用句柄，绝不可调用 `DestroyIcon`。
+pub(crate) fn capture_live_window_icon(
+    window_id: u32,
+    app_id: &str,
+) -> Result<Option<LiveWindowIcon>, String> {
+    if window_id == 0 {
+        return Ok(None);
+    }
+    let hwnd = HWND(window_id as usize as *mut c_void);
+    if !unsafe { IsWindow(hwnd) }.as_bool() {
+        return Ok(None);
+    }
+
+    let png_bytes = query_live_hwnd_icon_png(hwnd).or_else(|| extract_exe_icon_png(app_id));
+    let Some(png_bytes) = png_bytes else {
+        return Ok(None);
+    };
+    let live_icon_hash = stable_hash_bytes(&png_bytes);
+    Ok(Some(LiveWindowIcon {
+        window_id,
+        app_id: app_id.to_string(),
+        live_icon_hash,
+        mime: "image/png".to_string(),
+        png_bytes,
+    }))
+}
+
+fn query_live_hwnd_icon_png(hwnd: HWND) -> Option<Vec<u8>> {
+    // 1) 非阻塞查询窗口动态图标（80ms 超时 + SMTO_ABORTIFHUNG；遇超时立刻早停防 3×80ms 串行等待）
+    for icon_kind in [ICON_BIG as usize, ICON_SMALL2 as usize, ICON_SMALL as usize] {
+        let mut raw: usize = 0;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(icon_kind),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                80,
+                Some(&raw mut raw),
+            )
+        };
+        if sent.0 == 0 {
+            if unsafe { GetLastError() } == ERROR_TIMEOUT {
+                break;
+            }
+            continue;
+        }
+        if raw != 0 {
+            let hicon = HICON(raw as *mut c_void);
+            if let Some((w, h, rgba)) = hicon_to_rgba(hicon) {
+                return Some(encode_rgba_png(w, h, &rgba));
+            }
+        }
+    }
+    // 2) 回退窗口类图标（不发送跨线程消息，零阻塞）
+    for idx in [GCLP_HICON, GCLP_HICONSM] {
+        let raw = unsafe { GetClassLongPtrW(hwnd, idx) };
+        if raw != 0 {
+            let hicon = HICON(raw as *mut c_void);
+            if let Some((w, h, rgba)) = hicon_to_rgba(hicon) {
+                return Some(encode_rgba_png(w, h, &rgba));
+            }
+        }
+    }
+    None
+}
+
 fn extract_exe_icon_png(exe_path: &str) -> Option<Vec<u8>> {
     let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sfi = SHFILEINFOW::default();
@@ -226,11 +306,17 @@ fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
                 Some((&raw mut bmp).cast()),
             )
         };
+        // 上限 256×256：防止超大图标导致未压缩 stored-deflate PNG Base64 超过 256 KiB 控制帧上限
+        const MAX_ICON_EDGE: u32 = 256;
         if got == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
             return None;
         }
         let w = bmp.bmWidth as u32;
         let h = bmp.bmHeight as u32;
+        if w > MAX_ICON_EDGE || h > MAX_ICON_EDGE {
+            return None;
+        }
+        let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -244,9 +330,16 @@ fn hicon_to_rgba(hicon: HICON) -> Option<(u32, u32, Vec<u8>)> {
             },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let mut bgra = vec![0u8; byte_len];
         let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            return None;
+        }
         let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+        if mem_dc.is_invalid() {
+            let _ = unsafe { ReleaseDC(None, screen_dc) };
+            return None;
+        }
         let lines = unsafe {
             GetDIBits(
                 mem_dc,

@@ -27,7 +27,9 @@
 #![deny(missing_docs)]
 #![allow(unsafe_code)] // FFI 边界
 
+mod cursor_overlay;
 pub mod hud;
+mod pacing;
 pub mod panel;
 mod panel_resize;
 mod planar_srv;
@@ -35,13 +37,14 @@ pub mod stage_timing;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use hud::{HudOverlay, HudState};
 use rc_appcore::perf_flags::{PerfFlags, PresentModePref};
 use rc_capture::FrameTexture;
 use rc_d3d11::SharedDevice;
 use rc_decode::DecodedFrame;
-use rc_render::{RenderDiagCounters, Renderer, StillTilePatch};
+use rc_render::{CursorShape, CursorState, RenderDiagCounters, Renderer, StillTilePatch};
 use rc_types::{Error, PixelFormat, Rect, Result, Timestamp};
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, BOOL, FALSE, HANDLE, RECT, WAIT_TIMEOUT};
@@ -466,6 +469,16 @@ pub struct RendererWin {
     blend_state: Option<ID3D11BlendState>,
     raster_state: Option<ID3D11RasterizerState>,
     vsync: bool,
+    /// `vsync = false` 下的轻量防突发节拍平滑器（`None` 关闭）。
+    pacer: Option<pacing::AntiBurstPacer>,
+    /// 会话时钟原点（诊断/对齐用）。
+    session_start: Instant,
+    /// D7 本地叠加光标位置与可见性缓存。
+    cursor: CursorState,
+    /// D7 本地光标合成开关（`false` 时跳过光标叠加，仅呈现视频与静止补丁）。
+    cursor_compositing: bool,
+    /// D7 本地光标纹理缓存与 D3D11 合成叠加器（惰性初始化）。
+    cursor_overlay: cursor_overlay::CursorOverlay,
     pub(crate) video_size: (u32, u32),
     pub(crate) swap_size: (u32, u32),
     /// NV12 纹理裸指针到双平面着色器视图的缓存，避免每帧重复创建 COM 对象。
@@ -534,6 +547,13 @@ impl RendererWin {
     /// - `swapchain_raw`：UI 预分配的 `IDXGISwapChain1` COM 指针；
     ///   `None` 时自建 composition 交换链（诊断/测试路径）。
     pub fn new(swapchain_raw: Option<usize>) -> Result<Self> {
+        Self::new_with_offscreen_size(swapchain_raw, (640, 360))
+    }
+
+    fn new_with_offscreen_size(
+        swapchain_raw: Option<usize>,
+        offscreen_size: (u32, u32),
+    ) -> Result<Self> {
         let shared = SharedDevice::for_decode().map_err(Error::InvalidConfig)?;
         let device = shared.device();
 
@@ -549,10 +569,22 @@ impl RendererWin {
                 )
             }
             // 自建离屏诊断链使用独立私有 RenderControl，绝不抢占桌面会话的目标切换
-            None => (
-                create_composition_swapchain(&device, 640, 360)?,
-                Arc::new(RenderControl::default()),
-            ),
+            None => {
+                let w = if offscreen_size.0 > 0 {
+                    offscreen_size.0
+                } else {
+                    640
+                };
+                let h = if offscreen_size.1 > 0 {
+                    offscreen_size.1
+                } else {
+                    360
+                };
+                (
+                    create_composition_swapchain(&device, w, h)?,
+                    Arc::new(RenderControl::default()),
+                )
+            }
         };
 
         Self::from_outcome(shared, outcome, control)
@@ -609,6 +641,11 @@ impl RendererWin {
             blend_state,
             raster_state,
             vsync,
+            pacer: None,
+            session_start: Instant::now(),
+            cursor: CursorState::default(),
+            cursor_compositing: true,
+            cursor_overlay: cursor_overlay::CursorOverlay::new(),
             video_size: (0, 0),
             swap_size: (0, 0),
             srv_cache: Vec::with_capacity(SRV_CACHE_CAP),
@@ -799,6 +836,58 @@ impl RendererWin {
         self.stage_timing.snapshot(self.stale_frames())
     }
 
+    /// 应用构造配置（保留 `RC_PRESENT_MODE=vsync` 环境变量强制覆写）。
+    pub(crate) fn apply_config(&mut self, cfg: &D3d11RendererConfig) {
+        let env_force_vsync = matches!(PerfFlags::from_env().present_mode, PresentModePref::Vsync);
+        self.vsync = cfg.vsync || env_force_vsync;
+        self.cursor_compositing = cfg.cursor_compositing;
+        if let Some(start) = cfg.session_start {
+            self.session_start = start;
+        }
+    }
+
+    /// 当前已启用的轻量防突发节拍目标帧率（`None` 表示关闭）。
+    pub fn pacing_fps(&self) -> Option<u32> {
+        self.pacer.as_ref().map(pacing::AntiBurstPacer::fps)
+    }
+
+    /// 会话时钟原点。
+    pub fn session_start(&self) -> Instant {
+        self.session_start
+    }
+
+    /// 当前缓存的 D7 光标状态。
+    pub fn cursor_state(&self) -> CursorState {
+        self.cursor
+    }
+
+    /// 当前是否开启 D7 光标本地合成。
+    pub fn cursor_compositing_enabled(&self) -> bool {
+        self.cursor_compositing
+    }
+
+    /// 当前已缓存的 D7 光标形状 id。
+    pub fn cursor_shape_id(&self) -> Option<u64> {
+        self.cursor_overlay.shape_id()
+    }
+
+    /// D7 光标形状 GPU 纹理上传次数（同 id 命中缓存不递增）。
+    pub fn cursor_shape_uploads(&self) -> u64 {
+        self.cursor_overlay.upload_count()
+    }
+
+    /// 当前绑定交换链的 COM 指针地址（受管面板待接替期间回退返回面板强引用指针；无交换链返回 `0`）。
+    pub fn surface_ptr(&self) -> usize {
+        if let Some(sc) = self.swapchain.as_ref() {
+            return sc.as_raw() as usize;
+        }
+        self.managed
+            .as_ref()
+            .and_then(|m| m.panel_swapchain.as_ref())
+            .map(|sc| sc.as_raw() as usize)
+            .unwrap_or(0)
+    }
+
     fn active_still(&self) -> Option<&StillLayer> {
         self.still.as_ref().filter(|layer| layer.active)
     }
@@ -852,10 +941,21 @@ impl RendererWin {
                 ]),
             );
             self.context.Draw(3, 0);
-            // 画完就解绑：上下文不会替解码器的纹理环多攥着一份引用，后台缓冲也不再被占着
-            // （ResizeBuffers 要求它没有引用）
+            // 画完就解绑：上下文不会替解码器的纹理环多攥着一份引用
             self.context
                 .PSSetShaderResources(0, Some(&[None, None, None]));
+        }
+        // D7 本地光标叠加：仅当 cursor_compositing && visible && 已上传形状时绘制；返回前自动恢复默认混合状态。
+        self.cursor_overlay.draw_onto_bound_rtv(
+            &self.context,
+            &self.sampler,
+            self.blend_state.as_ref(),
+            self.swap_size,
+            self.cursor,
+            self.cursor_compositing,
+        );
+        // 后台缓冲不再被占着（ResizeBuffers 要求它没有引用）
+        unsafe {
             self.context.OMSetRenderTargets(None, None);
         }
     }
@@ -1440,6 +1540,17 @@ impl Renderer for RendererWin {
                 frame.texture
             )));
         };
+        // 防突发节拍等待必须在 `SharedDevice::lock_render()` 之外执行，绝不持共享渲染锁休眠阻塞其他窗口渲染器。
+        // 这里只读 `peek_wait`，锚点仅在 `CompositeOutcome::Presented` 后提交，避免跳过/过期/超时帧污染下一帧节拍。
+        if !self.vsync {
+            if let Some(pacer) = self.pacer.as_ref() {
+                let now = Instant::now();
+                let wait = pacer.peek_wait(now);
+                if !wait.is_zero() {
+                    pacing::pace_sleep_until(now + wait);
+                }
+            }
+        }
         self.with_render_lock(|this| {
             let holder = this.ensure_managed_holder_active_locked()?;
             if holder == panel_resize::HolderStatus::Superseded {
@@ -1524,6 +1635,11 @@ impl Renderer for RendererWin {
                         );
                     }
                     this.record_present_committed_locked(synced_desired, synced_buf_epoch);
+                    if !this.vsync {
+                        if let Some(pacer) = this.pacer.as_mut() {
+                            pacer.commit(Instant::now());
+                        }
+                    }
                     Ok(Timestamp(present_done_us))
                 }
                 panel_resize::CompositeOutcome::WaitTimeout => {
@@ -1583,10 +1699,31 @@ impl Renderer for RendererWin {
 
     fn set_vsync(&mut self, on: bool) {
         self.vsync = on;
+        if on {
+            if let Some(pacer) = self.pacer.as_mut() {
+                pacer.reset();
+            }
+        }
     }
 
-    fn set_cursor(&mut self, _pos: (i32, i32), _visible: bool) {
-        // D7 光标本地叠加：本端的光标在消息循环里接管（见 rc-ui `ui::cursor`）。
+    fn set_pacing_fps(&mut self, fps: Option<u32>) {
+        self.pacer = fps.filter(|&f| f > 0).map(pacing::AntiBurstPacer::new);
+    }
+
+    fn set_cursor(&mut self, pos: (i32, i32), visible: bool) {
+        self.cursor = CursorState { pos, visible };
+    }
+
+    fn set_cursor_shape(&mut self, shape: &CursorShape) -> Result<()> {
+        shape.validate()?;
+        // `ID3D11Device` 资源创建与 `D3DCompile` 均为线程安全且不触碰 `ID3D11DeviceContext`，
+        // 无需持 `SharedDevice::lock_render()`，避免冷编译/纹理上传阻塞同卡其他窗口渲染。
+        self.cursor_overlay.set_shape(&self.device, shape)?;
+        Ok(())
+    }
+
+    fn set_cursor_compositing(&mut self, on: bool) {
+        self.cursor_compositing = on;
     }
 
     fn apply_still_tile(&mut self, patch: &StillTilePatch) -> Result<()> {
@@ -1708,9 +1845,9 @@ pub struct D3d11RendererConfig {
     pub size: (u32, u32),
     /// 垂直同步。
     pub vsync: bool,
-    /// 会话起始时间（未使用，保留兼容）。
+    /// 会话起始时间（诊断/打点基准）。
     pub session_start: Option<std::time::Instant>,
-    /// 光标合成（未使用，保留兼容）。
+    /// D7 本地光标合成开关。
     pub cursor_compositing: bool,
 }
 
@@ -1725,31 +1862,30 @@ impl D3d11Renderer {
     /// 以前这里传的是空指针 `Some(0)`，渲染器必然报「交换链指针无效」，于是凡是没带表面的
     /// 会话都降级成假的解码 / 呈现栈。
     pub fn new(cfg: D3d11RendererConfig) -> Result<Self> {
-        let _ = cfg;
-        Ok(Self {
-            inner: RendererWin::new(None)?,
-        })
+        let mut inner = RendererWin::new_with_offscreen_size(None, cfg.size)?;
+        inner.apply_config(&cfg);
+        Ok(Self { inner })
     }
 
     /// 从已注册的受管桌面面板表面创建（`rc-platform-win` 专用；查表失败报错不回退）。
-    pub fn from_registered_panel(raw: usize, _cfg: D3d11RendererConfig) -> Result<Self> {
-        Ok(Self {
-            inner: RendererWin::from_registered_panel(raw)?,
-        })
+    pub fn from_registered_panel(raw: usize, cfg: D3d11RendererConfig) -> Result<Self> {
+        let mut inner = RendererWin::from_registered_panel(raw)?;
+        inner.apply_config(&cfg);
+        Ok(Self { inner })
     }
 
     /// 从预分配表面创建（外部兼容入口，领养交换链）。
-    pub fn from_raw_panel(raw: usize, _cfg: D3d11RendererConfig) -> Result<Self> {
-        Ok(Self {
-            inner: RendererWin::new(Some(raw))?,
-        })
+    pub fn from_raw_panel(raw: usize, cfg: D3d11RendererConfig) -> Result<Self> {
+        let mut inner = RendererWin::new(Some(raw))?;
+        inner.apply_config(&cfg);
+        Ok(Self { inner })
     }
 
     /// 为原生 Win32 窗口创建绑定到 `HWND` 的渲染器。
     pub fn from_hwnd(hwnd: usize, cfg: D3d11RendererConfig) -> Result<Self> {
-        Ok(Self {
-            inner: RendererWin::from_hwnd(hwnd, cfg.size.0, cfg.size.1)?,
-        })
+        let mut inner = RendererWin::from_hwnd(hwnd, cfg.size.0, cfg.size.1)?;
+        inner.apply_config(&cfg);
+        Ok(Self { inner })
     }
 
     /// 在指定 `SharedDevice` 上为原生 Win32 窗口创建绑定到 `HWND` 的渲染器。
@@ -1758,14 +1894,44 @@ impl D3d11Renderer {
         cfg: D3d11RendererConfig,
         shared: Arc<SharedDevice>,
     ) -> Result<Self> {
-        Ok(Self {
-            inner: RendererWin::from_hwnd_on(hwnd, cfg.size.0, cfg.size.1, shared)?,
-        })
+        let mut inner = RendererWin::from_hwnd_on(hwnd, cfg.size.0, cfg.size.1, shared)?;
+        inner.apply_config(&cfg);
+        Ok(Self { inner })
     }
 
-    /// 表面指针（诊断用）。
+    /// 当前绑定交换链的 COM 指针地址（诊断用）。
     pub fn surface_ptr(&self) -> usize {
-        0
+        self.inner.surface_ptr()
+    }
+
+    /// 当前已启用的轻量防突发节拍目标帧率（`None` 表示关闭）。
+    pub fn pacing_fps(&self) -> Option<u32> {
+        self.inner.pacing_fps()
+    }
+
+    /// 会话时钟原点。
+    pub fn session_start(&self) -> Instant {
+        self.inner.session_start()
+    }
+
+    /// 当前缓存的 D7 光标状态。
+    pub fn cursor_state(&self) -> CursorState {
+        self.inner.cursor_state()
+    }
+
+    /// 当前是否开启 D7 光标本地合成。
+    pub fn cursor_compositing_enabled(&self) -> bool {
+        self.inner.cursor_compositing_enabled()
+    }
+
+    /// 当前已缓存的 D7 光标形状 id。
+    pub fn cursor_shape_id(&self) -> Option<u64> {
+        self.inner.cursor_shape_id()
+    }
+
+    /// D7 光标形状 GPU 纹理上传次数。
+    pub fn cursor_shape_uploads(&self) -> u64 {
+        self.inner.cursor_shape_uploads()
     }
 
     /// 渲染器引用。
@@ -1794,6 +1960,12 @@ impl Renderer for D3d11Renderer {
     }
     fn set_cursor(&mut self, pos: (i32, i32), visible: bool) {
         self.inner.set_cursor(pos, visible)
+    }
+    fn set_cursor_shape(&mut self, shape: &CursorShape) -> Result<()> {
+        self.inner.set_cursor_shape(shape)
+    }
+    fn set_cursor_compositing(&mut self, on: bool) {
+        self.inner.set_cursor_compositing(on)
     }
     fn apply_still_tile(&mut self, patch: &StillTilePatch) -> Result<()> {
         self.inner.apply_still_tile(patch)
