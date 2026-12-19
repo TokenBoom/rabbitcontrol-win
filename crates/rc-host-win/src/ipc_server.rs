@@ -46,8 +46,10 @@ const MAX_CONNECT_TIMEOUT_MS: u64 = 10_000;
 const SERVER_IO_TIMEOUT_MS: u32 = 5_000;
 /// `CancelTable` 有界容量（防未匹配 `CancelConnect` 导致内存增长）。
 const MAX_CANCEL_TABLE_ENTRIES: usize = 64;
-/// 同用户调用方允许的同目录白名单可执行文件名。
+/// 同用户调用方允许的同目录白名单可执行文件名（完整后台管理权）。
 const ALLOWED_USER_CLIENTS: &[&str] = &["rabbitcontrol-win.exe", "rc-host-agent.exe"];
+/// 最小权限 CLI 客户端白名单（仅允许状态探测、出站建连代理、局域网查询与 UDP 租约）。
+const ALLOWED_CTL_CLIENTS: &[&str] = &["rcctl.exe"];
 
 /// 引擎状态出口：界面线程据此刷新托盘与审批窗。
 pub trait EventSink: Send + Sync {
@@ -387,21 +389,39 @@ fn handle_connection(conn: MessagePipeConnection, ctx: &WorkerCtx) {
             diag_log!("拒绝未授权管道访问：{reason}");
             Response::err(reason)
         }
-        Ok(caller) => match serde_json::from_str::<Request>(frame.trim_end_matches(['\n', '\r'])) {
-            Ok(request) => {
-                is_stop_op = matches!(request, Request::Shutdown { .. } | Request::Quit);
-                if matches!(
-                    request,
-                    Request::Snapshot | Request::DrainSignalEvents { .. } | Request::Ping
-                ) {
-                    tracing::trace!("管道请求：{request:?}");
-                } else {
-                    tracing::debug!("管道请求：{request:?}");
+        Ok((caller, is_ctl_client)) => {
+            match serde_json::from_str::<Request>(frame.trim_end_matches(['\n', '\r'])) {
+                Ok(request) => {
+                    let ctl_allowed = matches!(
+                        request,
+                        Request::Ping
+                            | Request::Snapshot
+                            | Request::RequestConnect { .. }
+                            | Request::CancelConnect { .. }
+                            | Request::SendConnectCancel { .. }
+                            | Request::LookupLanAddrs { .. }
+                            | Request::AcquireP2pUdpPort { .. }
+                            | Request::RenewP2pUdpPort { .. }
+                            | Request::ReleaseP2pUdpPort { .. }
+                    );
+                    if is_ctl_client && !ctl_allowed {
+                        Response::err("拒绝 rcctl.exe 访问该后台管理接口")
+                    } else {
+                        is_stop_op = matches!(request, Request::Shutdown { .. } | Request::Quit);
+                        if matches!(
+                            request,
+                            Request::Snapshot | Request::DrainSignalEvents { .. } | Request::Ping
+                        ) {
+                            tracing::trace!("管道请求：{request:?}");
+                        } else {
+                            tracing::debug!("管道请求：{request:?}");
+                        }
+                        handle_request(ctx, &caller, request)
+                    }
                 }
-                handle_request(ctx, &caller, request)
+                Err(err) => Response::err(format!("无法识别的请求：{err}")),
             }
-            Err(err) => Response::err(format!("无法识别的请求：{err}")),
-        },
+        }
     };
 
     let wire = serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string());
@@ -423,11 +443,11 @@ fn authorize_client(
     pipe: HANDLE,
     own_sid: Option<&[u8]>,
     enforce_same_dir: bool,
-) -> Result<ImpersonatedPipeClient, String> {
+) -> Result<(ImpersonatedPipeClient, bool), String> {
     let caller = impersonate_pipe_client_identity(pipe)
         .ok_or_else(|| "无法验证管道调用方身份".to_string())?;
     if caller.is_system || caller.is_admin {
-        return Ok(caller);
+        return Ok((caller, false));
     }
     if !caller.at_least_medium {
         return Err("拒绝低完整性进程访问后台代理".to_string());
@@ -450,11 +470,15 @@ fn authorize_client(
             return Err("调用方进程句柄无效".to_string());
         }
         let proc_guard = OwnedHandle(proc_raw);
-        if !verify_client_process_same_dir(proc_guard.0, ALLOWED_USER_CLIENTS) {
-            return Err("拒绝非同目录白名单进程访问后台代理".to_string());
+        if verify_client_process_same_dir(proc_guard.0, ALLOWED_USER_CLIENTS) {
+            return Ok((caller, false));
         }
+        if verify_client_process_same_dir(proc_guard.0, ALLOWED_CTL_CLIENTS) {
+            return Ok((caller, true));
+        }
+        return Err("拒绝非同目录白名单进程访问后台代理".to_string());
     }
-    Ok(caller)
+    Ok((caller, false))
 }
 
 fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Request) -> Response {

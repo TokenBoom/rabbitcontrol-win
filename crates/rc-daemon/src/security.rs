@@ -47,6 +47,11 @@ pub const ALLOWED_PRELOGIN_HELPER_EXES: [&str; 1] = ["rc-host-agent.exe"];
 /// 允许访问运维控制类 IPC（`ping`/`status`/`resume`/`stop-daemon`）的同目录守护进程自身。
 pub const ALLOWED_DAEMON_SELF_EXES: [&str; 1] = ["rc-daemon.exe"];
 
+/// 允许访问只读凭据读取接口（`binding-status`/`ensure-access-token`/`get-public-device-cert`）的最小 CLI 白名单。
+///
+/// 严禁进入 `ALLOWED_CLIENT_EXES`：不可访问 `desktop-helper`、`send-sas`、`install-update`、`vdd-*` 或改密/吊销接口。
+pub const ALLOWED_CTL_EXES: [&str; 1] = ["rcctl.exe"];
+
 /// RAII 进程句柄守卫（供单句柄鉴权 + `DuplicateHandle` 全链路复用，杜绝 PID 复用 TOCTOU）。
 pub struct OwnedProcessHandle(HANDLE);
 
@@ -107,6 +112,8 @@ pub struct CallerIdentity {
     pub same_dir_gui: bool,
     /// 可执行文件是否为同目录 `rc-daemon.exe`（仅用于 `setup`/`status`/`ping` 等运维控制自检）。
     pub same_dir_daemon: bool,
+    /// 可执行文件是否为同目录 `rcctl.exe`（最小权限：仅放行 `binding-status`/`ensure-access-token`/`get-public-device-cert`）。
+    pub same_dir_ctl: bool,
 }
 
 /// 已通过单句柄四重校验的桌面辅助器客户端（携带同一 `proc_handle` 供 `DuplicateHandle` 使用）。
@@ -269,6 +276,7 @@ fn process_identity(pid: u32) -> Option<CallerIdentity> {
     let same_dir_gui = verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_GUI_ONLY_EXES);
     let same_dir_daemon =
         verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_DAEMON_SELF_EXES);
+    let same_dir_ctl = verify_client_process_same_dir(proc_handle.raw(), &ALLOWED_CTL_EXES);
 
     Some(CallerIdentity {
         pid,
@@ -281,6 +289,7 @@ fn process_identity(pid: u32) -> Option<CallerIdentity> {
         same_dir_allowed,
         same_dir_gui,
         same_dir_daemon,
+        same_dir_ctl,
     })
 }
 

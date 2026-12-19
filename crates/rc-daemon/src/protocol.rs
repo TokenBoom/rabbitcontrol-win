@@ -168,6 +168,8 @@ pub enum Privilege {
     SameDirOwnerOnly,
     /// 同目录受控进程 + `owner_sid` 或提权管理员（`revoke-service-auth`；未绑定态幂等放行同目录交互用户）。
     SameDirOwnerOrAdmin,
+    /// 同目录受控进程（含最小权限 `rcctl.exe`）+ 交互用户或 `SYSTEM`（仅用于 `binding-status`）。
+    SameDirInteractiveOrCtl,
     /// 同目录受控进程 + 活跃控制台用户且为当前绑定 `owner_sid`（`begin-handoff-to-user` / `abort-handoff-resume`）。
     SameDirActiveConsoleOwner,
     /// 同目录受控进程 + `owner_sid`（含 RDP 同用户；未绑定态放行交互用户以支持平滑交接）。
@@ -185,8 +187,8 @@ impl Request {
             }
             Request::SendSas | Request::InstallUpdate { .. } => Privilege::SendSas,
             Request::StopDaemon => Privilege::Elevated,
-            Request::BindingStatus
-            | Request::VddStatus
+            Request::BindingStatus => Privilege::SameDirInteractiveOrCtl,
+            Request::VddStatus
             | Request::VddPlugSlot
             | Request::VddUnplugSlot { .. }
             | Request::VddUnplugAllOwned => Privilege::SameDirInteractiveOrSystem,
@@ -258,6 +260,16 @@ pub fn authorize_with_owner(
                 Err("需要管理员权限".to_string())
             }
         }
+        Privilege::SameDirInteractiveOrCtl => {
+            if !caller.same_dir_allowed && !caller.same_dir_ctl {
+                return Err("仅限同目录受控进程访问守护认证接口".to_string());
+            }
+            if caller.is_system || caller.session_id != 0 {
+                Ok(())
+            } else {
+                Err("仅限交互用户或登录前代理查询绑定状态".to_string())
+            }
+        }
         Privilege::SameDirInteractiveOrSystem => {
             if !caller.same_dir_allowed {
                 return Err("仅限同目录受控进程访问守护认证接口".to_string());
@@ -279,7 +291,7 @@ pub fn authorize_with_owner(
             }
         }
         Privilege::SameDirSystemOrOwner => {
-            if !caller.same_dir_allowed {
+            if !caller.same_dir_allowed && !caller.same_dir_ctl {
                 return Err("仅限同目录受控进程访问守护凭据接口".to_string());
             }
             if caller.is_system || is_owner {

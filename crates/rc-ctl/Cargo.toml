@@ -1,0 +1,28 @@
+[package]
+name = "rc-ctl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RabbitControl Agent 原生轻量 CLI（rcctl.exe）：无头多会话控制、本机实时监看与桌面服务协同。"
+
+[lib]
+name = "rc_ctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rcctl"
+path = "src/main.rs"
+
+[dependencies]
+rc-appcore = { path = "../rc-appcore" }
+rc-d3d11 = { path = "../rc-d3d11" }
+rc-platform-win = { path = "../rc-platform-win" }
+rc-win32core = { path = "../rc-win32core" }
+rc-capture = { workspace = true }
+rc-client-core = { workspace = true }
+rc-ctl-core = { workspace = true }
+rc-decode = { workspace = true }
+rc-session = { workspace = true }
+serde_json = { workspace = true }
+windows = { workspace = true }

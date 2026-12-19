@@ -63,7 +63,84 @@ fn caller(session_id: u32, sid: &[u8], elevated: bool, same_dir_allowed: bool) -
         same_dir_allowed,
         same_dir_gui: same_dir_allowed,
         same_dir_daemon: false,
+        same_dir_ctl: false,
     }
+}
+
+#[test]
+fn ctl_client_has_strict_least_privilege_on_daemon_ipc() {
+    let owner_sid = b"S-1-5-21-owner";
+    let mut ctl = caller(1, owner_sid, false, false);
+    ctl.same_dir_ctl = true;
+
+    // Allowed ONLY on BindingStatus + EnsureAccessToken + GetPublicDeviceCert (for owner).
+    assert!(authorize_with_owner(
+        &Request::BindingStatus,
+        Some(&ctl),
+        Some((1, owner_sid)),
+        Some(owner_sid)
+    )
+    .is_ok());
+    assert!(authorize_with_owner(
+        &Request::EnsureAccessToken {
+            failed_access_token: None
+        },
+        Some(&ctl),
+        Some((1, owner_sid)),
+        Some(owner_sid),
+    )
+    .is_ok());
+    assert!(authorize_with_owner(
+        &Request::GetPublicDeviceCert,
+        Some(&ctl),
+        Some((1, owner_sid)),
+        Some(owner_sid),
+    )
+    .is_ok());
+
+    // Non-owner ctl MUST be denied EnsureAccessToken / GetPublicDeviceCert.
+    assert!(authorize_with_owner(
+        &Request::EnsureAccessToken {
+            failed_access_token: None
+        },
+        Some(&ctl),
+        Some((1, owner_sid)),
+        Some(b"S-1-5-21-other"),
+    )
+    .is_err());
+
+    // High-privilege ops MUST be denied to rcctl.exe!
+    assert!(authorize_with_owner(
+        &Request::SendSas,
+        Some(&ctl),
+        Some((1, owner_sid)),
+        Some(owner_sid)
+    )
+    .is_err());
+    assert!(authorize_with_owner(
+        &Request::VddStatus,
+        Some(&ctl),
+        Some((1, owner_sid)),
+        Some(owner_sid)
+    )
+    .is_err());
+    assert!(authorize_with_owner(
+        &Request::VddPlugSlot,
+        Some(&ctl),
+        Some((1, owner_sid)),
+        Some(owner_sid)
+    )
+    .is_err());
+    assert!(authorize_with_owner(
+        &Request::RevokeServiceAuth {
+            notify_remote: false,
+            expected_auth_epoch: None
+        },
+        Some(&ctl),
+        Some((1, owner_sid)),
+        Some(owner_sid),
+    )
+    .is_err());
 }
 
 #[test]
