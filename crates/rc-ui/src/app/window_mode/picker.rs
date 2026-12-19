@@ -61,6 +61,7 @@ impl App {
         if open {
             self.render_app_picker()?;
             let _ = self.sync_security_popover_ui();
+            self.evaluate_desktop_auto_unlock();
         }
         Ok(())
     }

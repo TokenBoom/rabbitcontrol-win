@@ -6,6 +6,7 @@ pub mod agent_proxy;
 pub mod auth;
 pub mod autostart;
 pub mod daemon_auth;
+pub mod device_cred_worker;
 pub mod file_transfer;
 pub mod history;
 pub mod local_prefs;

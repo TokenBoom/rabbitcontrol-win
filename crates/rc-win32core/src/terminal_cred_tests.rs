@@ -100,3 +100,55 @@ fn rejects_empty_oversized_corrupted_and_invalid_utf8_credentials() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fallback_keys_and_delete_all_clean_all_credentials() {
+    let dir = unique_test_dir("fallback-delete-all");
+    let canonical = "123456789";
+    let legacy = "123 456 789";
+
+    // 不存在的目录调用 delete_all 幂等成功
+    delete_all_terminal_passwords_in(&dir).unwrap();
+
+    // 仅存在历史键时可通过回退命中
+    save_terminal_password_in(&dir, legacy, "legacy-secret").unwrap();
+    assert!(has_terminal_password_with_fallback_in(
+        &dir,
+        canonical,
+        Some(legacy)
+    ));
+    let loaded = load_terminal_password_with_fallback_in(&dir, canonical, Some(legacy))
+        .unwrap()
+        .expect("应回退读取历史键密码");
+    assert_eq!(loaded.as_str(), "legacy-secret");
+
+    // 写入规范键后优先返回规范键
+    save_terminal_password_in(&dir, canonical, "canonical-secret").unwrap();
+    let loaded2 = load_terminal_password_with_fallback_in(&dir, canonical, Some(legacy))
+        .unwrap()
+        .expect("应优先读取规范键密码");
+    assert_eq!(loaded2.as_str(), "canonical-secret");
+
+    // delete_with_fallback 同时清掉规范键与历史键
+    delete_terminal_password_with_fallback_in(&dir, canonical, Some(legacy)).unwrap();
+    assert!(!has_terminal_password_in(&dir, canonical));
+    assert!(!has_terminal_password_in(&dir, legacy));
+    assert!(!has_terminal_password_with_fallback_in(
+        &dir,
+        canonical,
+        Some(legacy)
+    ));
+
+    // 多台设备 + 非凭据文件：delete_all 仅删除 cred_*.dpapi* 文件
+    save_terminal_password_in(&dir, "111222333", "pw-a").unwrap();
+    save_terminal_password_in(&dir, "444555666", "pw-b").unwrap();
+    let unrelated = dir.join("terminal-creds").join("keep-me.txt");
+    fs::write(&unrelated, b"keep").unwrap();
+
+    delete_all_terminal_passwords_in(&dir).unwrap();
+    assert!(!has_terminal_password_in(&dir, "111222333"));
+    assert!(!has_terminal_password_in(&dir, "444555666"));
+    assert!(unrelated.exists(), "无关文件不应被 delete_all 误删");
+
+    let _ = fs::remove_dir_all(&dir);
+}

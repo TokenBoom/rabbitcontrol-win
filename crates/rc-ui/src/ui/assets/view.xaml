@@ -1280,6 +1280,19 @@
                 <ToggleSwitch x:Name="FileTransferToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
               </Grid>
             </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="已保存的被控端登录密码" Style="{StaticResource BodyText}"/>
+                  <TextBlock x:Name="SavedAutoUnlockSummary" Text="密码仅使用本机 Windows DPAPI 加密存储，不上传云端" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <Button x:Name="ClearAllDevicePasswordsBtn" Grid.Column="1" Content="清除全部" Style="{StaticResource SecondaryButton}" Height="32" VerticalAlignment="Center"/>
+              </Grid>
+            </Border>
             <TextBlock x:Name="SecurityStatus" Style="{StaticResource CaptionText}" TextWrapping="Wrap" Margin="18,2"/>
           </StackPanel>
 
@@ -1609,34 +1622,66 @@
                 </StackPanel>
               </StackPanel>
               <Border Height="1" Background="{ThemeResource DividerBrush}"/>
-              <TextBlock x:Name="DeviceInfoControllers" Text="" FontSize="13" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" MaxWidth="380" Visibility="Collapsed"/>
-              <Grid ColumnSpacing="20" RowSpacing="10">
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="72"/>
-                  <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                  <RowDefinition Height="Auto"/>
-                  <RowDefinition Height="Auto"/>
-                  <RowDefinition Height="Auto"/>
-                  <RowDefinition Height="Auto"/>
-                  <RowDefinition Height="Auto"/>
-                  <RowDefinition Height="Auto"/>
-                </Grid.RowDefinitions>
-                <TextBlock Text="处理器" Style="{StaticResource FieldLabel}"/>
-                <TextBlock x:Name="DeviceInfoCpu" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
-                <TextBlock Text="显卡" Grid.Row="1" Style="{StaticResource FieldLabel}"/>
-                <TextBlock x:Name="DeviceInfoGpu" Grid.Row="1" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
-                <TextBlock Text="内存" Grid.Row="2" Style="{StaticResource FieldLabel}"/>
-                <TextBlock x:Name="DeviceInfoMemory" Grid.Row="2" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
-                <TextBlock Text="系统" Grid.Row="3" Style="{StaticResource FieldLabel}"/>
-                <TextBlock x:Name="DeviceInfoOs" Grid.Row="3" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
-                <TextBlock Text="网卡" Grid.Row="4" Style="{StaticResource FieldLabel}"/>
-                <TextBlock x:Name="DeviceInfoMac" Grid.Row="4" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
-                <TextBlock Text="版本" Grid.Row="5" Style="{StaticResource FieldLabel}"/>
-                <TextBlock x:Name="DeviceInfoVersion" Grid.Row="5" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
-              </Grid>
-              <TextBlock Text="硬件信息在设备上次登录时上报；旧版客户端显示为「—」" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+              <ScrollViewer MaxHeight="380" VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="12">
+                  <TextBlock x:Name="DeviceInfoControllers" Text="" FontSize="13" Foreground="{ThemeResource TextSecondaryBrush}" TextWrapping="Wrap" MaxWidth="380" Visibility="Collapsed"/>
+                  <Grid ColumnSpacing="20" RowSpacing="10">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="72"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                      <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="处理器" Style="{StaticResource FieldLabel}"/>
+                    <TextBlock x:Name="DeviceInfoCpu" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
+                    <TextBlock Text="显卡" Grid.Row="1" Style="{StaticResource FieldLabel}"/>
+                    <TextBlock x:Name="DeviceInfoGpu" Grid.Row="1" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
+                    <TextBlock Text="内存" Grid.Row="2" Style="{StaticResource FieldLabel}"/>
+                    <TextBlock x:Name="DeviceInfoMemory" Grid.Row="2" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
+                    <TextBlock Text="系统" Grid.Row="3" Style="{StaticResource FieldLabel}"/>
+                    <TextBlock x:Name="DeviceInfoOs" Grid.Row="3" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
+                    <TextBlock Text="网卡" Grid.Row="4" Style="{StaticResource FieldLabel}"/>
+                    <TextBlock x:Name="DeviceInfoMac" Grid.Row="4" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
+                    <TextBlock Text="版本" Grid.Row="5" Style="{StaticResource FieldLabel}"/>
+                    <TextBlock x:Name="DeviceInfoVersion" Grid.Row="5" Grid.Column="1" Text="" Style="{StaticResource BodyText}" FontSize="13" TextWrapping="Wrap"/>
+                  </Grid>
+                  <TextBlock Text="硬件信息在设备上次登录时上报；旧版客户端显示为「—」" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                  <StackPanel x:Name="DeviceAutoUnlockSection" Spacing="8" Visibility="Collapsed">
+                    <Border Height="1" Background="{ThemeResource DividerBrush}"/>
+                    <Grid ColumnSpacing="12">
+                      <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                      </Grid.ColumnDefinitions>
+                      <StackPanel Spacing="2" VerticalAlignment="Center">
+                        <TextBlock Text="连接时自动解锁" Style="{StaticResource BodyText}" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="DeviceAutoUnlockStatus" Text="未保存系统密码" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                      </StackPanel>
+                      <ToggleSwitch x:Name="DeviceAutoUnlockToggle" Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"/>
+                    </Grid>
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                      <Button x:Name="DeviceAutoUnlockEditBtn" Content="配置密码" Style="{StaticResource SecondaryButton}" Height="30" Padding="12,0" FontSize="12"/>
+                      <Button x:Name="DeviceAutoUnlockClearBtn" Content="清除密码" Style="{StaticResource DangerLinkButton}" Height="30" Padding="10,0" FontSize="12" Visibility="Collapsed"/>
+                    </StackPanel>
+                    <StackPanel x:Name="DeviceAutoUnlockEditor" Spacing="6" Visibility="Collapsed">
+                      <PasswordBox x:Name="DeviceAutoUnlockPwBox" Style="{StaticResource SoftPasswordBox}" PlaceholderText="输入被控端系统登录密码" AutomationProperties.Name="被控端系统登录密码"/>
+                      <TextBox x:Name="DeviceAutoUnlockUserBox" Style="{StaticResource SoftTextBox}" PlaceholderText="系统用户名（可选，留空自动识别）" AutomationProperties.Name="系统用户名"/>
+                      <TextBlock x:Name="DeviceAutoUnlockVerifyHint" Text="仅使用当前 Windows 账户 DPAPI 加密保存在本机，不上传云端" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                      <TextBlock x:Name="DeviceAutoUnlockError" Text="" FontSize="12" Foreground="{ThemeResource DangerBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
+                      <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                        <Button x:Name="DeviceAutoUnlockCancelBtn" Content="取消" Style="{StaticResource SecondaryButton}" Height="30" Padding="12,0" FontSize="12"/>
+                        <Button x:Name="DeviceAutoUnlockSaveBtn" Content="保存" Style="{StaticResource PrimaryButton}" Height="30" Padding="14,0" FontSize="12"/>
+                      </StackPanel>
+                    </StackPanel>
+                  </StackPanel>
+                </StackPanel>
+              </ScrollViewer>
               <Grid Margin="0,4,0,0">
                 <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Left">
                   <Button x:Name="DeviceInfoCopyBtn" Content="复制信息" Style="{StaticResource SecondaryButton}" AutomationProperties.Name="复制设备信息"/>

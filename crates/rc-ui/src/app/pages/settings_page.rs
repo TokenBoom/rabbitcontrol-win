@@ -476,6 +476,7 @@ impl App {
         }
         if index == 1 {
             self.refresh_cert_status()?;
+            self.sync_saved_passwords_summary()?;
         }
         if index == 2 {
             self.settings_tab_current()?;
@@ -581,6 +582,7 @@ impl App {
         self.show_host_verify_mode(verify_mode)?;
         self.sync_log_settings_ui()?;
         self.sync_gpu_settings_ui()?;
+        self.sync_saved_passwords_summary()?;
         self.refresh_cert_status()
     }
 

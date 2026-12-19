@@ -6,6 +6,7 @@
 pub mod assist;
 pub mod chrome;
 pub mod client_lock;
+pub mod desktop_auto_unlock;
 pub mod devices;
 pub mod favorites;
 pub mod gpu_settings;

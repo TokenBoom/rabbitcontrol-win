@@ -139,6 +139,96 @@ pub fn delete_terminal_password_in(base_dir: &Path, device_key: &str) -> Result<
     }
 }
 
+/// 批量清除本机保存的全部设备系统密码文件（登出 / 切换服务器 / 手动一键清除使用）。
+///
+/// 目录不存在视作成功；仅清理 `terminal-creds/` 目录下本模块创建的 `cred_*.dpapi*` 文件。
+pub fn delete_all_terminal_passwords_in(base_dir: &Path) -> Result<(), String> {
+    let dir = base_dir.join("terminal-creds");
+    let entries = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("读取凭据目录失败：{e}")),
+    };
+    let mut first_err: Option<String> = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("遍历凭据目录失败：{e}"));
+                }
+                continue;
+            }
+        };
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let is_cred_file = name_str.starts_with("cred_")
+            && (name_str.ends_with(".dpapi") || name_str.contains(".dpapi.tmp."));
+        if !is_cred_file {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("删除已保存密码文件失败：{e}"));
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// 检查规范设备键或其历史回退键是否存在已保存的 DPAPI 系统密码。
+pub fn has_terminal_password_with_fallback_in(
+    base_dir: &Path,
+    canonical_key: &str,
+    legacy_key: Option<&str>,
+) -> bool {
+    if has_terminal_password_in(base_dir, canonical_key) {
+        return true;
+    }
+    if let Some(legacy) = legacy_key.filter(|k| *k != canonical_key) {
+        return has_terminal_password_in(base_dir, legacy);
+    }
+    false
+}
+
+/// 优先按规范设备键读取 DPAPI 系统密码，未命中时兼容读取历史回退键。
+pub fn load_terminal_password_with_fallback_in(
+    base_dir: &Path,
+    canonical_key: &str,
+    legacy_key: Option<&str>,
+) -> Result<Option<Zeroizing<String>>, String> {
+    if let Some(pw) = load_terminal_password_in(base_dir, canonical_key)? {
+        return Ok(Some(pw));
+    }
+    if let Some(legacy) = legacy_key.filter(|k| *k != canonical_key) {
+        return load_terminal_password_in(base_dir, legacy);
+    }
+    Ok(None)
+}
+
+/// 同时删除规范设备键与历史回退键对应的 DPAPI 系统密码文件（幂等）。
+pub fn delete_terminal_password_with_fallback_in(
+    base_dir: &Path,
+    canonical_key: &str,
+    legacy_key: Option<&str>,
+) -> Result<(), String> {
+    let primary_res = delete_terminal_password_in(base_dir, canonical_key);
+    let legacy_res = if let Some(legacy) = legacy_key.filter(|k| *k != canonical_key) {
+        delete_terminal_password_in(base_dir, legacy)
+    } else {
+        Ok(())
+    };
+    primary_res.and(legacy_res)
+}
+
 fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut last_err = None;
     for attempt in 0..RENAME_MAX_ATTEMPTS {

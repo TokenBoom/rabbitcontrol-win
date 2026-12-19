@@ -395,6 +395,8 @@ impl App {
         self.session_toast_until = None;
         // 锁定状态只在登录期间有意义：回登录页就清掉，关窗也不再被拦
         self.reset_client_lock();
+        // 登出 / 切服 / 认证失效：级联清空本机保存的所有被控端系统密码与自动解锁开关
+        self.clear_all_device_auto_unlock_and_creds(false);
         let _ = self.close_modal();
         let _ = self.set_title_bar_visible(false);
         self.set_visible("MainShell", false)?;

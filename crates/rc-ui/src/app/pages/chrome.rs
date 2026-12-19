@@ -94,13 +94,14 @@ const MODAL_PANELS: [(&str, Modal); 13] = [
 ];
 
 /// 关模态框时顺手清空的密码框（不清的话下次打开还留着上次输到一半的）。
-const MODAL_SECRETS: [&str; 6] = [
+const MODAL_SECRETS: [&str; 7] = [
     "PasswordCurrent",
     "PasswordNew",
     "PasswordNewConfirm",
     "LockKeyInput",
     "LockKeyConfirm",
     "LockUnlockInput",
+    "DeviceAutoUnlockPwBox",
 ];
 
 /// 更新弹窗此刻要显示的内容。
@@ -356,6 +357,19 @@ impl App {
         self.click("DeviceInfoCopyBtn", Action::DeviceInfoCopy)?;
         self.click("DeviceInfoRenameBtn", Action::DeviceInfoRename)?;
         self.click("DeviceInfoRemoveBtn", Action::DeviceInfoRemove)?;
+        self.switch_toggled_suppressed(
+            "DeviceAutoUnlockToggle",
+            Action::DeviceAutoUnlockToggled(false),
+            std::sync::Arc::clone(&self.auto_unlock.device_info_toggle_suppress),
+        )?;
+        self.click("DeviceAutoUnlockEditBtn", Action::DeviceAutoUnlockEditOpen)?;
+        self.click("DeviceAutoUnlockClearBtn", Action::DeviceAutoUnlockClear)?;
+        self.click(
+            "DeviceAutoUnlockCancelBtn",
+            Action::DeviceAutoUnlockEditCancel,
+        )?;
+        self.click("DeviceAutoUnlockSaveBtn", Action::DeviceAutoUnlockSave)?;
+        self.key_enter("DeviceAutoUnlockPwBox", Action::DeviceAutoUnlockSave)?;
         self.click("RemoveDeviceCancel", Action::ModalClose)?;
         self.click("RemoveDeviceConfirm", Action::RemoveDeviceConfirm)?;
         self.click("MoreToolFilesBtn", Action::MoreToolsPick(0))?;
@@ -460,6 +474,10 @@ impl App {
         if modal != Modal::VddDriverConfirm {
             self.vdd_confirm_mode = None;
         }
+        if modal != Modal::DeviceInfo && self.chrome.modal == Some(Modal::DeviceInfo) {
+            self.device_info_target = None;
+            self.on_device_info_modal_closed();
+        }
         self.chrome.modal = Some(modal);
         self.label("ModalTitle", title)?;
         for (name, panel) in MODAL_PANELS {
@@ -487,6 +505,7 @@ impl App {
         }
         self.takeover_watch_only = None;
         self.device_info_target = None;
+        self.on_device_info_modal_closed();
         self.remove_target = None;
         self.more_tools_target = None;
         self.vdd_confirm_mode = None;
@@ -594,6 +613,11 @@ impl App {
             }
         }
         self.chrome.device_info_copy_text = Some(copy_text);
+        self.init_device_info_auto_unlock(
+            device_id,
+            is_local,
+            super::devices::is_mobile_os(&device.os),
+        )?;
         self.open_modal(Modal::DeviceInfo, "设备信息")
     }
 

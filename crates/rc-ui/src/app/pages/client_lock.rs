@@ -17,7 +17,7 @@ use super::chrome::Modal;
 
 /// 锁定期间禁用的控件：设置页的开关与输入、本设备卡片上和验证有关的控件。
 /// 日志的「打开目录 / 导出 / 清空」不在其中——它们不改设置。
-const LOCKED_CONTROLS: [&str; 32] = [
+const LOCKED_CONTROLS: [&str; 37] = [
     "HostSwitch",
     "AssistRotateCode",
     "AssistVerifySettings",
@@ -50,6 +50,11 @@ const LOCKED_CONTROLS: [&str; 32] = [
     "VddInstallBtn",
     "VddManualDownloadBtn",
     "VddUninstallBtn",
+    "ClearAllDevicePasswordsBtn",
+    "DeviceAutoUnlockToggle",
+    "DeviceAutoUnlockEditBtn",
+    "DeviceAutoUnlockClearBtn",
+    "DeviceAutoUnlockSaveBtn",
 ];
 
 /// 设了安全密钥才有意义的两个开关。
@@ -199,6 +204,7 @@ impl App {
         self.client_lock.host_code_revealed = false;
         self.apply_client_lock_ui()?;
         let _ = self.sync_terminal_lock_ui();
+        self.on_client_locked_auto_unlock_cleanup();
         self.refresh_host_code()?;
         if auto {
             Ok(())
@@ -224,7 +230,10 @@ impl App {
         }
         self.apply_client_lock_ui()?;
         self.maybe_resume_terminal_auto_unlock();
+        self.evaluate_desktop_auto_unlock();
         let _ = self.sync_terminal_lock_ui();
+        let _ = self.sync_desktop_unlock_card();
+        let _ = self.sync_device_info_auto_unlock_ui();
         Ok(())
     }
 
@@ -460,8 +469,22 @@ impl App {
                             | "VddUninstallBtn"
                             | "AutoStartToggle"
                     );
+                let device_info_busy_disabled = self.auto_unlock.device_info_busy
+                    && matches!(
+                        name,
+                        "DeviceAutoUnlockToggle"
+                            | "DeviceAutoUnlockEditBtn"
+                            | "DeviceAutoUnlockClearBtn"
+                            | "DeviceAutoUnlockSaveBtn"
+                    );
                 control
-                    .SetIsEnabled(!locked && !busy_disabled && !no_gpu_disabled && !vdd_op_disabled)
+                    .SetIsEnabled(
+                        !locked
+                            && !busy_disabled
+                            && !no_gpu_disabled
+                            && !vdd_op_disabled
+                            && !device_info_busy_disabled,
+                    )
                     .ctx(|| format!("设置 {name} {}", if locked { "锁定禁用" } else { "启用" }))?;
             }
         }

@@ -29,6 +29,7 @@ impl App {
                         self.term.lock.reset_for_session(target_id);
                     }
                 }
+                self.record_auto_unlock_terminal_lock_hint(*required, *unlocked);
                 let tr = self.term.lock.apply_remote_lock_state(
                     self.tick,
                     *required,
@@ -237,17 +238,14 @@ impl App {
             return Ok(());
         }
         let sgen = self.term.lock.session_gen;
+        self.on_terminal_saved_password_cleared_sync(&dk);
         let events = self.sender();
-        let base_dir = rc_client_core::config_paths::config_dir();
-        let _ = std::thread::Builder::new()
-            .name("rc-ui-term-cred-del".to_string())
-            .spawn(move || {
-                let res = rc_win32core::terminal_cred::delete_terminal_password_in(&base_dir, &dk);
-                events.send(Event::TerminalCredDeleted {
-                    session_gen: sgen,
-                    result: res,
-                });
+        self.device_cred.delete(&dk, Some(&dk), move |res| {
+            events.send(Event::TerminalCredDeleted {
+                session_gen: sgen,
+                result: res,
             });
+        });
         Ok(())
     }
 
@@ -324,6 +322,8 @@ impl App {
         match result {
             Ok(()) => {
                 self.term.lock.has_saved_password = true;
+                let dk = self.term.lock.device_key.clone();
+                self.on_terminal_saved_password_synced(&dk);
             }
             Err(err) => {
                 let _ = self.show_terminal_toast(&format!("保存密码失败：{err}"));
@@ -354,49 +354,36 @@ impl App {
 
     fn spawn_check_saved_terminal_password(&self, sgen: u64, useq: u64, dk: String) {
         let events = self.sender();
-        let base_dir = rc_client_core::config_paths::config_dir();
-        let _ = std::thread::Builder::new()
-            .name("rc-ui-term-cred-chk".to_string())
-            .spawn(move || {
-                let has_saved =
-                    rc_win32core::terminal_cred::has_terminal_password_in(&base_dir, &dk);
-                events.send(Event::TerminalCredChecked {
-                    session_gen: sgen,
-                    unlock_seq: useq,
-                    has_saved,
-                });
+        self.device_cred.has(&dk, Some(&dk), move |has_saved| {
+            events.send(Event::TerminalCredChecked {
+                session_gen: sgen,
+                unlock_seq: useq,
+                has_saved,
             });
+        });
     }
 
     fn spawn_load_saved_terminal_password(&self, sgen: u64, useq: u64, dk: String) {
         let events = self.sender();
-        let base_dir = rc_client_core::config_paths::config_dir();
-        let _ = std::thread::Builder::new()
-            .name("rc-ui-term-cred-load".to_string())
-            .spawn(move || {
-                let res = rc_win32core::terminal_cred::load_terminal_password_in(&base_dir, &dk);
-                events.send(Event::TerminalCredLoaded {
-                    session_gen: sgen,
-                    unlock_seq: useq,
-                    device_key: dk,
-                    result: res,
-                });
+        let dk_reply = dk.clone();
+        self.device_cred.load(&dk, Some(&dk), move |res| {
+            events.send(Event::TerminalCredLoaded {
+                session_gen: sgen,
+                unlock_seq: useq,
+                device_key: dk_reply,
+                result: res,
             });
+        });
     }
 
     fn spawn_save_terminal_password(&self, sgen: u64, dk: String, pw: Zeroizing<String>) {
         let events = self.sender();
-        let base_dir = rc_client_core::config_paths::config_dir();
-        let _ = std::thread::Builder::new()
-            .name("rc-ui-term-cred-save".to_string())
-            .spawn(move || {
-                let res =
-                    rc_win32core::terminal_cred::save_terminal_password_in(&base_dir, &dk, &pw);
-                events.send(Event::TerminalCredSaved {
-                    session_gen: sgen,
-                    result: res,
-                });
+        self.device_cred.save(&dk, Some(&dk), pw, move |res| {
+            events.send(Event::TerminalCredSaved {
+                session_gen: sgen,
+                result: res,
             });
+        });
     }
 
     fn read_lock_password_input(&self) -> Zeroizing<String> {

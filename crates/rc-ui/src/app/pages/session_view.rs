@@ -20,7 +20,7 @@ use windows::core::HSTRING;
 use windows::System::VirtualKey;
 use windows::UI::Xaml::Controls::Control;
 use windows::UI::Xaml::Controls::Primitives::ToggleButton;
-use windows::UI::Xaml::Controls::{PasswordBox, SwapChainPanel, TextBox};
+use windows::UI::Xaml::Controls::{PasswordBox, SwapChainPanel};
 use windows::UI::Xaml::Media::Animation::Storyboard;
 use windows::UI::Xaml::{Controls::TextBlock, FocusState, UIElement};
 
@@ -1450,6 +1450,9 @@ impl App {
             self.session_switch_reconnect = None;
         }
         self.manual_disconnect = false;
+        self.host_unlock_caps = None;
+        self.desktop_unlock_in_flight = false;
+        self.on_auto_unlock_session_ended();
         let cancel = Arc::new(AtomicBool::new(false));
         self.connect_cancel_flag = Some(Arc::clone(&cancel));
         self.reset_terminal_for_new_connect(&target_id);
@@ -1633,6 +1636,9 @@ impl App {
         self.sync_pointer_context();
         // 取消连接：上个会话的冲突队列与占位记录一并作废（#38）
         self.host_screen_hint.reset();
+        self.host_unlock_caps = None;
+        self.desktop_unlock_in_flight = false;
+        self.on_auto_unlock_session_ended();
         self.reset_transfer_conflict_state();
         self.session_ended_busy_controlled = false;
         self.pending_launch_target = None;
@@ -1768,6 +1774,9 @@ impl App {
         self.initial_session_prefs_applied = false;
         self.unlock_privacy_default_init = false;
         self.privacy_image_op_seq = self.privacy_image_op_seq.wrapping_add(1);
+        self.host_unlock_caps = None;
+        self.desktop_unlock_in_flight = false;
+        self.on_auto_unlock_session_ended();
         self.render_p2_session_bar()?;
         if self.page == super::super::Page::DeviceDetail {
             self.render_p1()?;
@@ -1795,190 +1804,6 @@ impl App {
             return Ok(());
         }
         self.apply_privacy_mode_and_send(mode, None)
-    }
-
-    /// S2 安全盾：解锁卡片的显隐与状态（打开浮层、收到解锁回执、会话状态变化时同步）。
-    ///
-    /// 只在控**支持远程密码解锁**的被控端（macOS 辅助功能就绪或 Windows 后台服务就绪）且非观看模式、
-    /// 非登录前界面时显示；不具备锁屏输入权限时保持 fail-closed，不出现这张卡片。
-    pub(crate) fn sync_desktop_unlock_card(&mut self) -> Result<()> {
-        let caps = self.host_unlock_caps.clone();
-        let watch_only = self.session.as_ref().is_some_and(|s| s.watch_only);
-        let show = !watch_only
-            && self.session.as_ref().is_some_and(|s| s.handle.is_running())
-            && caps.as_ref().is_some_and(|c| c.supports && !c.login_window);
-        self.set_visible("SecUnlockPanel", show)?;
-        if !show {
-            return Ok(());
-        }
-        // 用户名预填一次：远端报了用户名而输入框还空着时
-        if let Some(box_) = self.find_opt::<TextBox>("SecUnlockUser") {
-            let empty = box_.Text().map(|t| t.is_empty()).unwrap_or(true);
-            if empty {
-                if let Some(name) = caps.as_ref().and_then(|c| c.username.clone()) {
-                    box_.SetText(HSTRING::from(&name))?;
-                }
-            }
-        }
-        // 解锁后联动开启防窥：每轮会话首次展示按持久化偏好初始化默认勾选，并同步文案
-        let saved_privacy_mode = self.prefs.lock().unwrap().privacy_mode.clone();
-        let norm_saved_mode = sess::normalize_privacy_mode(&saved_privacy_mode);
-        if !self.unlock_privacy_default_init {
-            let default_checked = norm_saved_mode != "off";
-            let _ = self.set_checked_named("SecUnlockPrivacyCheck", default_checked);
-            self.unlock_privacy_default_init = true;
-        }
-        if let Some(check) =
-            self.find_opt::<windows::UI::Xaml::Controls::ContentControl>("SecUnlockPrivacyCheck")
-        {
-            let label = if norm_saved_mode == "black" {
-                "解锁后立即开启黑屏防窥"
-            } else {
-                "解锁后立即开启隐私屏保"
-            };
-            if let Ok(text) = windows::Foundation::PropertyValue::CreateString(HSTRING::from(label))
-            {
-                let _ = check.SetContent(&text);
-            }
-        }
-        if let Some(control) = self.find_opt::<Control>("SecUnlockSubmit") {
-            control.SetIsEnabled(!self.desktop_unlock_in_flight)?;
-        }
-        Ok(())
-    }
-
-    /// S2 安全盾：提交本人自控的远程密码解锁（core 再做 owner-only / 非观看 / 非登录前二次校验）。
-    pub(crate) fn on_desktop_unlock_submit(&mut self) -> Result<()> {
-        if !self.session.as_ref().is_some_and(|s| s.handle.is_running()) {
-            return Ok(());
-        }
-        if self.desktop_unlock_in_flight {
-            return self.show_session_toast("正在解锁被控端桌面，请稍候");
-        }
-        let (watch_only, caps) = match self.session.as_ref() {
-            Some(active) => (active.watch_only, self.host_unlock_caps.clone()),
-            None => return Ok(()),
-        };
-        if watch_only {
-            return self.show_session_toast("观看模式下无法远程解锁桌面");
-        }
-        let Some(caps) = caps else {
-            return self.show_session_toast("当前会话不支持远程密码解锁桌面");
-        };
-        if !caps.supports || caps.login_window {
-            return self.show_session_toast(
-                "当前会话不支持远程密码解锁桌面（仅限本人账号自控且非登录前界面）",
-            );
-        }
-        let password = self
-            .find_opt::<PasswordBox>("SecUnlockPassword")
-            .and_then(|box_| box_.Password().ok())
-            .map(|text| text.to_string())
-            .unwrap_or_default();
-        if password.is_empty() {
-            self.set_visible("SecUnlockStatus", true)?;
-            return self.label("SecUnlockStatus", "请输入被控端的系统登录密码");
-        }
-        let username = self
-            .find_opt::<TextBox>("SecUnlockUser")
-            .and_then(|box_| box_.Text().ok())
-            .map(|text| text.to_string())
-            .filter(|text| !text.trim().is_empty());
-        let enable_privacy_after = self
-            .find_opt::<ToggleButton>("SecUnlockPrivacyCheck")
-            .and_then(|cb| cb.IsChecked().ok())
-            .and_then(|v| v.Value().ok())
-            .unwrap_or(false);
-        let privacy_cfg = if enable_privacy_after {
-            let (saved_mode, saved_preset, custom_file) = {
-                let p = self.prefs.lock().unwrap();
-                (
-                    p.privacy_mode.clone(),
-                    p.privacy_preset.clone(),
-                    p.privacy_custom_image.clone(),
-                )
-            };
-            let custom_bytes = custom_file.as_deref().and_then(|file| {
-                rc_client_core::app_prefs::load_privacy_custom_image(
-                    &rc_client_core::app_prefs::default_privacy_dir(),
-                    file,
-                )
-            });
-            sess::build_privacy_after_unlock_config(
-                true,
-                &saved_mode,
-                &saved_preset,
-                custom_bytes.as_deref(),
-            )
-        } else {
-            None
-        };
-        // 密码不落地：提交前就清掉输入框（core 侧封装进 RedactedSecret 后也会立即擦除原串）
-        if let Some(box_) = self.find_opt::<PasswordBox>("SecUnlockPassword") {
-            let _ = box_.SetPassword(HSTRING::new());
-        }
-        self.set_visible("SecUnlockStatus", true)?;
-        self.label("SecUnlockStatus", "正在提交解锁请求…")?;
-        // 会话句柄的借用限定在这个块里，避免与后面的字段赋值冲突
-        let submitted = {
-            let Some(active) = self.session.as_ref() else {
-                return Ok(());
-            };
-            active
-                .handle
-                .submit_desktop_unlock(password, username, privacy_cfg)
-        };
-        match submitted {
-            Ok(()) => {
-                self.desktop_unlock_in_flight = true;
-                if let Some(control) = self.find_opt::<Control>("SecUnlockSubmit") {
-                    control.SetIsEnabled(false)?;
-                }
-                Ok(())
-            }
-            Err(err) => {
-                if let Some(control) = self.find_opt::<Control>("SecUnlockSubmit") {
-                    control.SetIsEnabled(true)?;
-                }
-                self.label("SecUnlockStatus", &err)
-            }
-        }
-    }
-
-    /// 桌面解锁结果回执（core v0.2.63 `SessionUpdate::DesktopUnlockResult`）。
-    pub(crate) fn on_desktop_unlock_result(
-        &mut self,
-        ok: bool,
-        already_unlocked: bool,
-        invalid_password: bool,
-        error: Option<&str>,
-        retry_after_secs: u32,
-    ) -> Result<()> {
-        self.desktop_unlock_in_flight = false;
-        if let Some(control) = self.find_opt::<Control>("SecUnlockSubmit") {
-            control.SetIsEnabled(true)?;
-        }
-        if ok {
-            if let Some(box_) = self.find_opt::<PasswordBox>("SecUnlockPassword") {
-                let _ = box_.SetPassword(HSTRING::new());
-            }
-            self.set_visible("SecUnlockStatus", false)?;
-            return self.show_session_toast(if already_unlocked {
-                "远端桌面本就未锁屏"
-            } else {
-                "远端桌面已解锁"
-            });
-        }
-        let mut text = if invalid_password {
-            "系统密码不匹配，请重试".to_string()
-        } else {
-            error.unwrap_or("解锁失败").to_string()
-        };
-        if retry_after_secs > 0 {
-            text.push_str(&format!("（请等待 {retry_after_secs} 秒后再试）"));
-        }
-        self.set_visible("SecUnlockStatus", true)?;
-        self.label("SecUnlockStatus", &text)
     }
 
     /// S3 控制中心：切换本地/会话观看模式（只读不发送输入）。

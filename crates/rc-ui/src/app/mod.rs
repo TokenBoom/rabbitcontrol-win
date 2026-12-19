@@ -137,6 +137,10 @@ pub struct App {
     host_unlock_caps: Option<sess::HostUnlockCaps>,
     /// 桌面解锁请求在途标记（防重复提交；结果回执到达后清除）。
     desktop_unlock_in_flight: bool,
+    /// 单线程串行 FIFO 设备系统密码 DPAPI 工作线程（W3 终端与 S1 桌面自动解锁共享）。
+    device_cred: crate::biz::device_cred_worker::DeviceCredWorker,
+    /// 桌面自动解锁与已保存密码 UI 状态（实现见 `pages/desktop_auto_unlock.rs`）。
+    auto_unlock: pages::desktop_auto_unlock::DesktopAutoUnlockUiState,
     /// 设置页「被控验证方式」当前记着的模式；用来区分用户操作与载入设置时的拨动。
     host_verify_mode: Option<HostVerifyUiMode>,
     quality: sess::QualityState,
@@ -544,6 +548,8 @@ impl App {
             host_screen_hint: sess::HostScreenHintTracker::default(),
             host_unlock_caps: None,
             desktop_unlock_in_flight: false,
+            device_cred: crate::biz::device_cred_worker::DeviceCredWorker::spawn_default(),
+            auto_unlock: pages::desktop_auto_unlock::DesktopAutoUnlockUiState::default(),
             host_verify_mode: None,
             quality: sess::QualityState::default(),
             quality_fps_options: Vec::new(),
@@ -959,6 +965,10 @@ impl App {
         self.click("HostVerifySaveButton", Action::HostVerifySave)?;
         self.click("HostRotateCodeButton", Action::HostRotateCode)?;
         self.click("CertRenewButton", Action::CertRenew)?;
+        self.click(
+            "ClearAllDevicePasswordsBtn",
+            Action::ClearAllDevicePasswords,
+        )?;
         self.combo_changed("HostVerifyMode", Action::HostVerifyModeChanged)?;
         self.click("ProxyApplyButton", Action::ProxyApply)?;
         for (name, action) in [
@@ -1017,6 +1027,11 @@ impl App {
         self.click("SessionShieldBtn", Action::SessionShieldToggle)?;
         self.click("SecLockNowBtn", Action::SessionLockRemoteNow)?;
         self.click("SecUnlockSubmit", Action::SessionUnlockDesktopSubmit)?;
+        self.click(
+            "SecUnlockUseSavedBtn",
+            Action::SessionUnlockWithSavedPassword,
+        )?;
+        self.click("StageAutoUnlockCancelBtn", Action::SessionCancelAutoUnlock)?;
         self.click("SessionAddScreenBtn", Action::SessionAddVirtualDisplay)?;
         self.click("SessionWindowModeBtn", Action::SessionWindowModeOpen)?;
         self.click(
@@ -1650,6 +1665,10 @@ impl App {
                 // 程序回填开关时开关自己也会发事件（延迟到动画之后才到）：锁定状态下
                 // 这类回声在 login 后的一小段时间里静默丢弃，不该当成「有人想改设置」
                 Event::Click(action) if self.client_lock.silences(&action, self.tick) => {}
+                // 设备信息弹窗的自动解锁开关程序回填在 WinUI 延迟回声到达时，若与当前生效态一致直接忽略，
+                // 避免锁定态仅打开设备信息就误弹解锁框
+                Event::Click(Action::DeviceAutoUnlockToggled(on))
+                    if self.is_device_auto_unlock_toggle_noop(on) => {}
                 // 客户端安全锁定：会改动设置的操作一律拦下，弹解锁框说明原因
                 Event::Click(action)
                     if self.client_lock.locked && action.is_protected_by_lock() =>
@@ -1722,6 +1741,7 @@ impl App {
                             self.label("NetworkError", "服务器已保存并通过校验。")?;
                             self.sync_gate_registration(allow_reg)?;
                             if !self.logged_in {
+                                self.clear_all_device_auto_unlock_and_creds(false);
                                 self.show_login_form("")?;
                             } else if !self.auth.is_logged_in() {
                                 self.return_to_login("服务器地址已变更，请重新登录。".to_string())?;
@@ -1769,6 +1789,16 @@ impl App {
                     self.set_busy(false)?;
                     match result {
                         Ok(()) => self.on_click(Action::RefreshDevices)?,
+                        Err(message) => self.label("AssistError", &message)?,
+                    }
+                }
+                Event::DeviceRemoved(device_id, result) => {
+                    self.set_busy(false)?;
+                    match result {
+                        Ok(()) => {
+                            self.clear_single_device_saved_password_and_pref(&device_id, None);
+                            self.on_click(Action::RefreshDevices)?;
+                        }
                         Err(message) => self.label("AssistError", &message)?,
                     }
                 }
@@ -1821,10 +1851,11 @@ impl App {
                                 watch_only,
                                 tools_only: launch.tools_only,
                                 target_name,
-                                target_id,
+                                target_id: target_id.clone(),
                                 auto_bitrate_sent_bps: 0,
                                 still_refinement_enabled: initial_still_refinement,
                             });
+                            self.on_auto_unlock_session_started(&target_id);
                             self.tool_perms = tool_perms;
                             self.term.last_session_running = true;
                             self.session_view = SessionView::Connecting(if launch.tools_only {
@@ -1984,6 +2015,7 @@ impl App {
                     session_gen,
                     result,
                 } => self.on_terminal_cred_deleted(session_gen, result)?,
+                Event::AutoUnlock(ev) => self.handle_auto_unlock_event(ev)?,
                 Event::TerminalLocalFontsLoaded(result) => {
                     self.on_terminal_local_fonts_loaded(result)?;
                 }
@@ -2433,6 +2465,7 @@ impl App {
             return Ok(());
         }
         self.tick += 1;
+        self.tick_desktop_auto_unlock();
         // 日志按保留时间清理：跨了天清一次（内部每 10 秒才看一眼日期）
         self.daily_log_cleanup();
         self.tick_toast()?;
@@ -2558,6 +2591,7 @@ impl App {
         let mut window_mode_ui_dirty = false;
         let mut window_mode_toasts: Vec<String> = Vec::new();
         let mut should_try_apply_saved_privacy = false;
+        let mut should_evaluate_auto_unlock = false;
         for update in session_updates {
             self.apply_terminal_update(&update)?;
             if let Some(active) = self.session.as_ref() {
@@ -2598,6 +2632,9 @@ impl App {
             if matches!(update, SessionUpdate::Reconnecting { .. }) {
                 self.session_net_diag = None;
                 self.host_screen_hint.reset();
+                self.host_unlock_caps = None;
+                self.desktop_unlock_in_flight = false;
+                self.on_auto_unlock_session_reconnecting();
                 self.quality.codec_choice = None;
                 self.session_codec_feedback_key.clear();
                 self.initial_session_prefs_applied = false;
@@ -2638,6 +2675,7 @@ impl App {
                 }
                 // 会话就绪：把本机键盘锁定态对齐给被控端（core v0.2.76 SetLockState）
                 self.sync_lock_state_to_session();
+                should_evaluate_auto_unlock = true;
                 self.render_p2_session_bar()?;
                 if self.page == Page::DeviceDetail {
                     self.render_p1()?;
@@ -2866,6 +2904,7 @@ impl App {
                 self.sync_stage_rect();
                 // 画面恢复：键盘锁定态再对齐一次（core v0.2.76），并按持久化静音偏好无条件恢复音频状态
                 self.sync_lock_state_to_session();
+                should_evaluate_auto_unlock = true;
                 if let Some(active) = self.session.as_ref() {
                     active.handle.send(
                         rc_client_core::session_bridge::SessionCommand::SetAudioMuted {
@@ -2964,6 +3003,7 @@ impl App {
                 self.host_screen_hint.reset();
                 self.host_unlock_caps = None;
                 self.desktop_unlock_in_flight = false;
+                self.on_auto_unlock_session_ended();
                 self.quality.codec_choice = None;
                 self.session_codec_feedback_key.clear();
                 self.initial_session_prefs_applied = false;
@@ -3011,6 +3051,13 @@ impl App {
                     login_window: *login_window,
                     username: username.clone(),
                 });
+                self.record_auto_unlock_host_screen_state(
+                    *locked,
+                    *login_window,
+                    *supports_desktop_unlock,
+                    username.clone(),
+                );
+                should_evaluate_auto_unlock = true;
                 if self
                     .find_opt::<UIElement>("SecurityPopoverOverlay")
                     .and_then(|e| e.Visibility().ok())
@@ -3046,6 +3093,20 @@ impl App {
                 self.on_desktop_unlock_result(
                     *ok,
                     *already_unlocked,
+                    *invalid_password,
+                    error.as_deref(),
+                    *retry_after_secs,
+                )?;
+            }
+            if let SessionUpdate::VerifySystemPasswordResult {
+                ok,
+                invalid_password,
+                error,
+                retry_after_secs,
+            } = &update
+            {
+                self.on_verify_system_password_result(
+                    *ok,
                     *invalid_password,
                     error.as_deref(),
                     *retry_after_secs,
@@ -3110,6 +3171,9 @@ impl App {
                 self.session_switch_reconnect = None;
                 self.pending_reconnect_tick = None;
             }
+            if matches!(update, SessionUpdate::TerminalLockState { .. }) {
+                should_evaluate_auto_unlock = true;
+            }
             // 若 SessionSwitching 重试已经安排了下一轮等待，保持 Connecting 视图不闪退成 Ended
             if !(matches!(update, SessionUpdate::Ended { .. })
                 && self.session_switch_reconnect.is_some()
@@ -3118,9 +3182,12 @@ impl App {
                 self.session_view = sess::view_state_of(&update, &self.session_view);
             }
         }
-        // 在本拍所有 SessionUpdate 消费完毕并完成 session_view 迁移后，再判定是否自动补发已保存的防窥偏好
+        // 在本拍所有 SessionUpdate 消费完毕并完成 session_view 迁移后，再判定是否自动补发已保存的防窥偏好与桌面自动解锁
         if should_try_apply_saved_privacy && session_running {
             self.apply_saved_session_prefs_if_ready()?;
+        }
+        if should_evaluate_auto_unlock && session_running {
+            self.evaluate_desktop_auto_unlock();
         }
         // 舞台上的系统光标：仅会话状态变化时才刷新顶栏与控制中心，避免高频光标推送打断菜单交互
         if cursor_dirty || self.session_view != view_before {
@@ -3964,7 +4031,7 @@ impl App {
                     let events = self.sender();
                     thread::spawn(move || {
                         let result = auth::remove_device(&manager, &device_id);
-                        events.send(Event::DeviceActionFinished(result));
+                        events.send(Event::DeviceRemoved(device_id, result));
                     });
                 }
                 Ok(())
@@ -4087,11 +4154,20 @@ impl App {
                     active
                         .handle
                         .send(rc_client_core::session_bridge::SessionCommand::LockRemoteScreen);
+                    self.on_auto_unlock_user_locked_remote();
                     self.show_session_toast("已发送锁屏请求")?;
                 }
                 Ok(())
             }
             Action::SessionUnlockDesktopSubmit => self.on_desktop_unlock_submit(),
+            Action::SessionUnlockWithSavedPassword => self.on_desktop_unlock_with_saved_password(),
+            Action::SessionCancelAutoUnlock => self.on_cancel_auto_unlock(),
+            Action::DeviceAutoUnlockToggled(on) => self.on_device_auto_unlock_toggled(on),
+            Action::DeviceAutoUnlockEditOpen => self.on_device_auto_unlock_edit_open(),
+            Action::DeviceAutoUnlockEditCancel => self.on_device_auto_unlock_edit_cancel(),
+            Action::DeviceAutoUnlockSave => self.on_device_auto_unlock_save(),
+            Action::DeviceAutoUnlockClear => self.on_device_auto_unlock_clear(),
+            Action::ClearAllDevicePasswords => self.on_clear_all_device_passwords_clicked(),
             Action::SessionAutoLockExitToggle => {
                 let next = !self.prefs.lock().unwrap().lock_on_exit;
                 self.save_prefs_patch(|prefs| {

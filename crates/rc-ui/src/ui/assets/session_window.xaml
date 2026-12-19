@@ -235,13 +235,25 @@
         <TextBlock Text="观看模式" FontSize="11.5" FontWeight="SemiBold" Foreground="#DCE7FF"/>
       </Border>
 
-      <!-- 全屏顶部居中悬浮退出按钮：不占用布局高度，保持舞台 1:1 像素 -->
-      <Button x:Name="SessionExitFullscreenBtn" Content="退出全屏 (Esc)"
-              HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,8,0,0"
-              Padding="14,6" FontSize="12" CornerRadius="14"
-              Background="#CC121721" Foreground="#E7ECF4"
-              BorderBrush="#44FFFFFF" BorderThickness="1"
-              Visibility="Collapsed"/>
+      <!-- 顶部居中悬浮区：全屏退出按钮与自动解锁提示横幅垂直排布，互不遮挡 -->
+      <StackPanel HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,8,0,0" Spacing="6">
+        <Button x:Name="SessionExitFullscreenBtn" Content="退出全屏 (Esc)"
+                HorizontalAlignment="Center"
+                Padding="14,6" FontSize="12" CornerRadius="14"
+                Background="#CC121721" Foreground="#E7ECF4"
+                BorderBrush="#44FFFFFF" BorderThickness="1"
+                Visibility="Collapsed"/>
+
+        <!-- S1 自动解锁提示横幅（可实时取消，发送 DesktopUnlockCancel） -->
+        <Border x:Name="SessionAutoUnlockBanner" HorizontalAlignment="Center"
+                Background="#E6121721" BorderBrush="{ThemeResource DarkStrokeStrongBrush}" BorderThickness="1" CornerRadius="10" Padding="12,6"
+                Visibility="Collapsed">
+          <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+            <TextBlock x:Name="SessionAutoUnlockText" Text="正在使用已保存密码自动解锁…" FontSize="12.5" Foreground="{ThemeResource DarkTextBrush}" VerticalAlignment="Center"/>
+            <Button x:Name="StageAutoUnlockCancelBtn" Content="取消" Style="{StaticResource DarkSoftButton}" Height="24" Padding="10,0" FontSize="11.5"/>
+          </StackPanel>
+        </Border>
+      </StackPanel>
 
       <!-- S1 阶段常驻交互面板：连接中可取消 / 重连中可重试或断开 / 失败与被接管常驻保留且可切换连接模式或一键接管 -->
       <Border x:Name="SessionOverlay" HorizontalAlignment="Center" VerticalAlignment="Center"
@@ -392,8 +404,12 @@
           <TextBox x:Name="SecUnlockUser" Style="{StaticResource SoftTextBox}" PlaceholderText="系统用户名"/>
           <PasswordBox x:Name="SecUnlockPassword" Style="{StaticResource SoftPasswordBox}" PlaceholderText="系统登录密码"/>
           <CheckBox x:Name="SecUnlockPrivacyCheck" Content="解锁后立即开启隐私屏保" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" MinWidth="0"/>
+          <CheckBox x:Name="SecUnlockRememberCheck" Content="记住密码并在下次连接时自动解锁" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" MinWidth="0"/>
           <TextBlock x:Name="SecUnlockStatus" Text="" FontSize="12" Foreground="{ThemeResource DarkDangerBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>
-          <Button x:Name="SecUnlockSubmit" Content="解锁桌面" Style="{StaticResource DarkPrimaryButton}" HorizontalAlignment="Right" Height="28"/>
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+            <Button x:Name="SecUnlockUseSavedBtn" Content="使用已保存密码解锁" Style="{StaticResource DarkSoftButton}" Height="28" Visibility="Collapsed"/>
+            <Button x:Name="SecUnlockSubmit" Content="解锁桌面" Style="{StaticResource DarkPrimaryButton}" Height="28"/>
+          </StackPanel>
         </StackPanel>
       </StackPanel>
     </Border>

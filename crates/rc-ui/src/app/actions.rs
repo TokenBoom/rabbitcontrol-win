@@ -304,6 +304,22 @@ pub(crate) enum Action {
     SessionLockRemoteNow,
     /// 会话 S2 安全盾：提交本人自控的远程密码解锁（密码从解锁卡片读）。
     SessionUnlockDesktopSubmit,
+    /// 会话 S2 安全盾：使用本机 DPAPI 已保存密码立即解锁远程桌面。
+    SessionUnlockWithSavedPassword,
+    /// 会话 S1 舞台自动解锁横幅：取消当前在途自动解锁并向远端发送 `DesktopUnlockCancel`。
+    SessionCancelAutoUnlock,
+    /// 设备信息弹窗：切换该设备「连接时自动解锁」开关。
+    DeviceAutoUnlockToggled(bool),
+    /// 设备信息弹窗：展开/切换系统密码编辑区。
+    DeviceAutoUnlockEditOpen,
+    /// 设备信息弹窗：取消编辑系统密码。
+    DeviceAutoUnlockEditCancel,
+    /// 设备信息弹窗：保存（支持在线校验时先走 `VerifySystemPasswordRequest`）系统密码。
+    DeviceAutoUnlockSave,
+    /// 设备信息弹窗：清除该设备已保存的系统密码并关闭自动解锁。
+    DeviceAutoUnlockClear,
+    /// 设置页 → 安全：清除全部已保存的被控端登录密码。
+    ClearAllDevicePasswords,
     /// 会话 S3：切换退出后自动锁屏。
     SessionAutoLockExitToggle,
     /// 会话 S2：自动锁屏开关拨动。
@@ -450,6 +466,8 @@ pub(crate) enum Event {
     /// 静默刷新设备列表的结果（信令重新连上 / 回到前台时触发；不置忙碌，失败不打扰）。
     DevicesRefreshed(std::result::Result<Vec<MyDeviceInfo>, String>, u64, u64),
     DeviceActionFinished(std::result::Result<(), String>),
+    /// 移除设备完成（附目标设备 ID，便于成功后级联清理该设备的自动解锁偏好与 DPAPI 凭据）。
+    DeviceRemoved(String, std::result::Result<(), String>),
     /// 「断开远程连接」请求发出去的结果（后台线程，附带本地递增序号用于抑制乱序晚到结果）。
     DeviceDisconnectFinished(String, u64, std::result::Result<(), String>),
     SessionLaunched(Box<SessionLaunchOutcome>, String, String),
@@ -548,6 +566,8 @@ pub(crate) enum Event {
         session_gen: u64,
         result: std::result::Result<(), String>,
     },
+    /// 桌面自动解锁与已保存系统密码后台 DPAPI 回调事件。
+    AutoUnlock(AutoUnlockEvent),
     /// 异步扫描本机系统字体目录的结果。
     TerminalLocalFontsLoaded(std::result::Result<Vec<rc_tools::fonts::TerminalFontInfo>, String>),
     /// 异步检查远程字体本地 LRU 磁盘缓存的结果（零阻塞 UI 线程）。
@@ -577,6 +597,43 @@ pub(crate) enum Event {
 pub(crate) enum VddOpKind {
     Install,
     Uninstall,
+}
+
+/// 桌面自动解锁与已保存设备密码的异步 DPAPI 回调事件。
+pub(crate) enum AutoUnlockEvent {
+    CredChecked {
+        session_gen: u64,
+        clear_epoch: u64,
+        has_saved: bool,
+    },
+    CredLoaded {
+        session_gen: u64,
+        load_seq: u64,
+        manual_trigger: bool,
+        result: std::result::Result<Option<zeroize::Zeroizing<String>>, String>,
+    },
+    CredSaved {
+        device_key: String,
+        enable_pref: bool,
+        clear_epoch: u64,
+        from_device_info_seq: Option<u64>,
+        result: std::result::Result<(), String>,
+    },
+    CredDeleted {
+        device_key: String,
+        from_device_info_seq: Option<u64>,
+        result: std::result::Result<(), String>,
+    },
+    DeviceInfoCredChecked {
+        seq: u64,
+        clear_epoch: u64,
+        device_key: String,
+        has_saved: bool,
+    },
+    AllCredsCleared {
+        user_triggered: bool,
+        result: std::result::Result<(), String>,
+    },
 }
 
 /// 虚拟显示器驱动安装/卸载结果摘要。
@@ -720,6 +777,7 @@ impl Action {
             Action::SessionSecHostMuteToggled(_) => Some(Action::SessionSecHostMuteToggled(on)),
             Action::SessionSecAutoLockToggled(_) => Some(Action::SessionSecAutoLockToggled(on)),
             Action::UpnpToggled(_) => Some(Action::UpnpToggled(on)),
+            Action::DeviceAutoUnlockToggled(_) => Some(Action::DeviceAutoUnlockToggled(on)),
             _ => None,
         }
     }
@@ -743,6 +801,7 @@ impl Action {
                 | Action::SessionSecHostMuteToggled(_)
                 | Action::SessionSecAutoLockToggled(_)
                 | Action::UpnpToggled(_)
+                | Action::DeviceAutoUnlockToggled(_)
         )
     }
 
@@ -798,6 +857,12 @@ impl Action {
                 | Action::AssistRefreshId
                 | Action::TermWinFontSave
                 | Action::TermWinLockClearSaved
+                | Action::SessionUnlockWithSavedPassword
+                | Action::DeviceAutoUnlockToggled(_)
+                | Action::DeviceAutoUnlockEditOpen
+                | Action::DeviceAutoUnlockSave
+                | Action::DeviceAutoUnlockClear
+                | Action::ClearAllDevicePasswords
         )
     }
 }
