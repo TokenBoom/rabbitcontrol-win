@@ -248,8 +248,13 @@ fn confirmed_toast_suppresses_auto_and_mixed_order_preserves_av1_hevc_h264() {
 
     snap.desired_mode = CodecChoiceMode::Manual;
     snap.desired_codec = Some(StreamCodec::Hevc);
-    let (_, msg) = format_codec_choice_toast(&snap).expect("manual confirmed toast");
+    snap.client_rendered_codec = None;
+    let (key_paused, msg) = format_codec_choice_toast(&snap).expect("manual confirmed toast");
     assert_eq!(msg, "已确认切换至 HEVC (H.265)");
+    // 暂停态确认（client_rendered_codec=None）后切回桌面出画（Some(Hevc)）不得连弹两次 Toast
+    snap.client_rendered_codec = Some(StreamCodec::Hevc);
+    let (key_resumed, _) = format_codec_choice_toast(&snap).expect("manual confirmed toast 2");
+    assert_eq!(key_paused, key_resumed);
 
     // 混合支持：AV1 可用、HEVC 禁用、H.264 可用 -> [AV1, H.264, HEVC(沉底禁用)]
     snap.options[0].selectable = true;

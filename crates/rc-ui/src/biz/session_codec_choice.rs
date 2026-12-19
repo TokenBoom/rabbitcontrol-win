@@ -219,7 +219,7 @@ pub fn format_codec_choice_status_hint(snap: &CodecChoiceSnapshot) -> Option<Str
 
 /// 为两阶段终态切换生成去重键与 Toast 文本（非终态返回 `None`）。
 pub fn format_codec_choice_toast(snap: &CodecChoiceSnapshot) -> Option<(String, String)> {
-    // Fallback 的去重键仅绑定权威回退目标与原因，防止 desired_mode/client_rendered_codec 追平时连弹两次 Toast。
+    // Fallback / Confirmed 的去重键不绑定 client_rendered_codec（暂停/恢复瞬态 null <-> codec 不连弹两次 Toast）。
     let key = match snap.switch_state {
         CodecChoiceUiState::Fallback => {
             format!(
@@ -227,6 +227,10 @@ pub fn format_codec_choice_toast(snap: &CodecChoiceSnapshot) -> Option<(String, 
                 snap.host_actual_codec, snap.last_reason
             )
         }
+        CodecChoiceUiState::Confirmed => format!(
+            "Confirmed|{:?}|{:?}|{:?}",
+            snap.desired_mode, snap.desired_codec, snap.host_actual_codec
+        ),
         _ => format!(
             "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
             snap.switch_state,

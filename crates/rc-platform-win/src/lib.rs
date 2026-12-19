@@ -98,11 +98,18 @@ pub fn active_encoder_backend_choice() -> EncoderBackendChoice {
     }
 }
 
-/// 构造软件 Media Foundation 兜底编码器（窗口流硬编配额满或驱动限流时平滑降级）。
+/// 构造软件 Media Foundation 兜底编码器（仅限 `H.264`，窗口流硬编配额满或驱动限流时平滑降级；
+/// 严禁把 HEVC/AV1 静默穿透至高 CPU 软件 MFT）。
 fn create_sw_mf_guarded(
     enc_cfg: EncoderConfig,
     shared: Option<Arc<rc_d3d11::SharedDevice>>,
 ) -> Result<(Box<dyn Encoder>, &'static str)> {
+    if enc_cfg.codec != rc_encode::Codec::H264 {
+        return Err(Error::Encoder(format!(
+            "软件 Media Foundation 编码兜底仅允许 H.264，拒绝 {:?} 软编穿透",
+            enc_cfg.codec
+        )));
+    }
     let enc = rc_encode_mf::MfEncoder::with_tier_on_device(
         enc_cfg,
         rc_encode_mf::EncoderTier::Software,
@@ -154,7 +161,16 @@ pub fn create_encoder_for_attempt_on_device(
         SessionPriority::WindowMode => {
             if let Some(p) = budget.try_acquire(SessionPriority::WindowMode) {
                 Some(p)
-            } else if choice == EncoderBackendChoice::Auto && !policy.require_hardware {
+            } else if policy.require_hardware
+                || (choice == EncoderBackendChoice::Auto && enc_cfg.codec != rc_encode::Codec::H264)
+            {
+                return Err(Error::Encoder(format!(
+                    "窗口流并发硬件编码配额已满（{}/{}），拒绝 {:?} 软编或抢占主桌面硬编配额",
+                    budget.active_count(),
+                    budget.effective_limit(),
+                    enc_cfg.codec
+                )));
+            } else if choice == EncoderBackendChoice::Auto {
                 tracing::info!(
                     active = budget.active_count(),
                     limit = budget.effective_limit(),
@@ -207,6 +223,7 @@ pub fn create_encoder_for_attempt_on_device(
                         if priority == SessionPriority::WindowMode
                             && choice == EncoderBackendChoice::Auto
                             && !policy.require_hardware
+                            && enc_cfg.codec == rc_encode::Codec::H264
                         {
                             let (encoder, label) = create_sw_mf_guarded(enc_cfg, shared.clone())?;
                             return Ok(CreatedEncoder {
@@ -216,6 +233,9 @@ pub fn create_encoder_for_attempt_on_device(
                             });
                         }
                         last_err = Some(Error::Encoder(msg));
+                        if priority == SessionPriority::WindowMode {
+                            break;
+                        }
                     }
                     Err(err) => {
                         tracing::warn!("NVENC 编码器初始化失败，尝试后续候选：{err:?}");
@@ -255,6 +275,7 @@ pub fn create_encoder_for_attempt_on_device(
                         if priority == SessionPriority::WindowMode
                             && choice == EncoderBackendChoice::Auto
                             && !policy.require_hardware
+                            && enc_cfg.codec == rc_encode::Codec::H264
                         {
                             let (encoder, label) = create_sw_mf_guarded(enc_cfg, shared.clone())?;
                             return Ok(CreatedEncoder {
@@ -264,6 +285,9 @@ pub fn create_encoder_for_attempt_on_device(
                             });
                         }
                         last_err = Some(Error::Encoder(msg));
+                        if priority == SessionPriority::WindowMode {
+                            break;
+                        }
                     }
                     Err(err) => {
                         tracing::warn!("Intel oneVPL 编码器初始化失败，尝试后续候选：{err:?}");
@@ -301,6 +325,7 @@ pub fn create_encoder_for_attempt_on_device(
                         if priority == SessionPriority::WindowMode
                             && choice == EncoderBackendChoice::Auto
                             && !policy.require_hardware
+                            && enc_cfg.codec == rc_encode::Codec::H264
                         {
                             let (encoder, label) = create_sw_mf_guarded(enc_cfg, shared.clone())?;
                             return Ok(CreatedEncoder {
@@ -310,6 +335,9 @@ pub fn create_encoder_for_attempt_on_device(
                             });
                         }
                         last_err = Some(Error::Encoder(msg));
+                        if priority == SessionPriority::WindowMode {
+                            break;
+                        }
                     }
                     Err(err) => {
                         tracing::warn!("AMD AMF 编码器初始化失败，尝试后续候选：{err:?}");
@@ -318,7 +346,7 @@ pub fn create_encoder_for_attempt_on_device(
                 }
             }
             BackendKind::MediaFoundation => {
-                let tier = if policy.require_hardware {
+                let tier = if policy.require_hardware || enc_cfg.codec != rc_encode::Codec::H264 {
                     rc_encode_mf::EncoderTier::Hardware
                 } else {
                     rc_encode_mf::EncoderTier::Auto
@@ -371,6 +399,7 @@ pub fn create_encoder_for_attempt_on_device(
     if priority == SessionPriority::WindowMode
         && choice == EncoderBackendChoice::Auto
         && !policy.require_hardware
+        && enc_cfg.codec == rc_encode::Codec::H264
     {
         if let Ok((encoder, label)) = create_sw_mf_guarded(enc_cfg, shared) {
             return Ok(CreatedEncoder {
@@ -585,6 +614,19 @@ impl PlatformMediaProvider for WinMediaProvider {
         create_encoder_for_config(
             rc_pipeline::default_encoder_config(cfg),
             SessionPriority::WindowMode,
+        )
+    }
+
+    fn create_window_encoder_for_attempt(
+        &self,
+        cfg: &PipelineConfig,
+        policy: &CodecAttemptPolicy,
+    ) -> Result<CreatedEncoder> {
+        create_encoder_for_attempt_on_device(
+            rc_d3d11::SharedDevice::for_encode().ok(),
+            rc_pipeline::default_encoder_config(cfg),
+            SessionPriority::WindowMode,
+            policy,
         )
     }
 }
@@ -1123,54 +1165,4 @@ fn register_outbound_interface_binder() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::register_all;
-    use rc_client_core::net_iface::{apply_outbound_interface, LocalInterface};
-    use socket2::{Domain, Protocol, Type};
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    /// 整条链路：core 的 `apply_outbound_interface` → 本平台注册的钩子 → 套接字选项。
-    ///
-    /// 没注册钩子时 core 在 Windows 上返回 `Unsupported`，所以这一条通了就说明钩子挂上了、
-    /// IP 反查也对了。`register_all` 只登记、不探测显卡，没有 GPU 的 CI 上也能跑；
-    /// 套接字不绑定、不监听。
-    #[test]
-    fn core_reaches_the_windows_interface_binder() {
-        register_all();
-        let loopback = LocalInterface {
-            name: "Software Loopback Interface 1".into(),
-            // core 在 Windows 上拿不到索引（它解析 ipconfig 的输出，里面没有 ifindex），靠钩子按 IP 反查
-            index: None,
-            ipv4: Some(Ipv4Addr::LOCALHOST),
-            ipv6: Some(Ipv6Addr::LOCALHOST),
-        };
-        for (is_ipv6, family) in [(false, Domain::IPV4), (true, Domain::IPV6)] {
-            let known = rc_win32core::net::interface_index_for_ip(if is_ipv6 {
-                IpAddr::V6(Ipv6Addr::LOCALHOST)
-            } else {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            });
-            let (Some(_), Ok(socket)) = (
-                known,
-                socket2::Socket::new(family, Type::DGRAM, Some(Protocol::UDP)),
-            ) else {
-                continue; // IPv6 关着的机器跳过 v6 这一半
-            };
-            apply_outbound_interface(&socket, &loopback, is_ipv6)
-                .expect("core 应当经钩子把套接字绑到回环网卡");
-        }
-
-        // 不属于任何网卡的地址：钩子报错，core 退回默认路由
-        let nowhere = LocalInterface {
-            name: "没有这块网卡".into(),
-            index: None,
-            ipv4: Some(Ipv4Addr::new(203, 0, 113, 250)),
-            ipv6: None,
-        };
-        let socket =
-            socket2::Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("建套接字");
-        let err = apply_outbound_interface(&socket, &nowhere, false)
-            .expect_err("不存在的网卡应当报错，而不是悄悄成功");
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
-    }
-}
+mod tests;
