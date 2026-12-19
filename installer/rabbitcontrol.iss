@@ -69,7 +69,7 @@ Filename: "{app}\rabbitcontrol.exe"; Flags: nowait postinstall runasoriginaluser
 
 [UninstallRun]
 Filename: "{sys}\net.exe"; Parameters: "stop RabbitControlDaemon"; Flags: runhidden waituntilterminated; RunOnceId: "StopDaemon"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM rabbitcontrol-win.exe /IM rc-host-agent.exe /IM rabbitcontrol.exe /IM rc-daemon.exe /IM rc-cli.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillRunningProcesses"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM rabbitcontrol-win.exe /IM rc-host-agent.exe /IM rabbitcontrol.exe /IM rc-daemon.exe /IM rc-cli.exe /IM rcctl.exe"; Flags: runhidden waituntilterminated; RunOnceId: "KillRunningProcesses"
 Filename: "{app}\rc-daemon.exe"; Parameters: "teardown --purge"; Flags: runhidden waituntilterminated; RunOnceId: "TeardownDaemon"
 
 [UninstallDelete]
@@ -227,15 +227,17 @@ begin
   KillProcess('rabbitcontrol.exe');
   KillProcessNoTree('rc-daemon.exe');
   KillProcess('rc-cli.exe');
+  KillProcess('rcctl.exe');
 
-  // 轮询确认主进程、后台代理、守护/辅助器及诊断工具均已退出，释放全部句柄后再覆盖安装
+  // 轮询确认主进程、后台代理、守护/辅助器、诊断工具及 Agent CLI 均已退出，释放全部句柄后再覆盖安装
   for Retry := 1 to 15 do
   begin
     if (not IsProcessRunning('rabbitcontrol-win.exe')) and
        (not IsProcessRunning('rc-host-agent.exe')) and
        (not IsProcessRunning('rabbitcontrol.exe')) and
        (not IsProcessRunning('rc-daemon.exe')) and
-       (not IsProcessRunning('rc-cli.exe')) then
+       (not IsProcessRunning('rc-cli.exe')) and
+       (not IsProcessRunning('rcctl.exe')) then
       Break;
     Sleep(200);
   end;
