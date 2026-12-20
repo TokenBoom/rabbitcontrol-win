@@ -55,8 +55,10 @@ const TIMER_TRAY_RETRY: usize = 3;
 /// 托盘图标重试周期。
 const TRAY_RETRY_MS: u32 = 2_000;
 static DEMO_TRAY_MENU_AT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-/// 引擎驱动周期（与 UI 节拍对齐 50ms）。
-const TICK: Duration = Duration::from_millis(50);
+/// 引擎稳态兜底驱动周期（500ms / 2 Hz；异步事件到达时由 `Command::Wake` 0ms 立即唤醒）。
+const TICK: Duration = Duration::from_millis(500);
+/// `SignalRuntime::poll()` 遇后台锁占用跳过时的单拍短补读间隔（20ms，防 500ms 尾延迟）。
+const BUSY_RETRY_TICK: Duration = Duration::from_millis(20);
 
 struct OwnedMutex(HANDLE);
 
@@ -102,6 +104,8 @@ enum Command {
     Shutdown { session_switching: bool },
     /// 用户主动整体退出（`privileged=true` 表示高权限调用方豁免安全锁检查）。
     Quit { privileged: bool },
+    /// 合并去重后的异步事件唤醒（直接驱动本轮 `tick()`）。
+    Wake,
 }
 
 /// 进程级动作（由 `main` 注入）。
@@ -303,6 +307,20 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
     })
     .map_err(|_| "界面状态重复初始化".to_string())?;
 
+    let wake_pending = Arc::new(AtomicBool::new(false));
+    {
+        let wp = Arc::clone(&wake_pending);
+        let wake_tx = sender.clone();
+        engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_event_waker(Some(Arc::new(move || {
+                if !wp.swap(true, Ordering::SeqCst) {
+                    let _ = wake_tx.send(Command::Wake);
+                }
+            })));
+    }
+
     let ipc_thread = spawn_ipc(
         Arc::clone(&engine),
         open_gui,
@@ -317,6 +335,7 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
         hwnd.0 as isize,
         Arc::clone(&queue),
         Arc::clone(&stop_event),
+        wake_pending,
     );
 
     try_add_tray(hwnd, &view);
@@ -417,6 +436,7 @@ fn spawn_engine(
     hwnd_raw: isize,
     queue: Arc<UiQueue>,
     stop_event: Arc<OwnedEvent>,
+    wake_pending: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
     match std::thread::Builder::new()
         .name("rc-agent-engine".to_string())
@@ -424,12 +444,14 @@ fn spawn_engine(
             let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
             // 首次启动即在引擎锁外执行激活预检，彻底消除启动期阻塞 Ping/Snapshot
             run_lockfree_activation(&engine, &queue, &stop_event);
+            let mut retry_soon = false;
 
             loop {
                 if stop_event.is_signaled() || OS_SESSION_ENDING.load(Ordering::SeqCst) {
                     return;
                 }
-                match receiver.recv_timeout(TICK) {
+                let wait = if retry_soon { BUSY_RETRY_TICK } else { TICK };
+                match receiver.recv_timeout(wait) {
                     Ok(Command::Quit { privileged }) => {
                         let locked = !privileged && {
                             let guard = engine.lock().unwrap_or_else(|e| e.into_inner());
@@ -470,6 +492,7 @@ fn spawn_engine(
                             run_lockfree_activation(&engine, &queue, &stop_event);
                         }
                     }
+                    Ok(Command::Wake) => {}
                     Ok(command) => {
                         let mut guard = engine.lock().unwrap_or_else(|e| e.into_inner());
                         let events = apply(&mut guard, command);
@@ -482,9 +505,12 @@ fn spawn_engine(
                 if stop_event.is_signaled() || OS_SESSION_ENDING.load(Ordering::SeqCst) {
                     return;
                 }
+                // Dekker 消费者侧：必须在 `guard.tick()` 排空所有事件队列前 `SeqCst` 清零待唤醒标志。
+                wake_pending.swap(false, Ordering::SeqCst);
                 let needs_activate = {
                     let mut guard = engine.lock().unwrap_or_else(|e| e.into_inner());
                     let out = guard.tick();
+                    retry_soon = out.retry_soon;
                     publish_queue(&guard, &queue, out.events);
                     out.needs_activate
                 };
@@ -557,9 +583,10 @@ fn apply(engine: &mut Engine, command: Command) -> Vec<EngineEvent> {
             engine.prepare_for_update_restart();
             vec![EngineEvent::StateChanged]
         }
-        Command::ReloadAuthAndCerts { .. } | Command::Shutdown { .. } | Command::Quit { .. } => {
-            Vec::new()
-        }
+        Command::ReloadAuthAndCerts { .. }
+        | Command::Shutdown { .. }
+        | Command::Quit { .. }
+        | Command::Wake => Vec::new(),
     }
 }
 

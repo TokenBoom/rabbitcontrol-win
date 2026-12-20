@@ -191,3 +191,66 @@ fn sanitize_transfer_dir_filters_empty_and_whitespace() {
         Some(PathBuf::from("C:\\Users\\Demo\\Downloads"))
     );
 }
+
+#[test]
+fn engine_event_waker_compensates_pending_flags_and_clears_on_shutdown() {
+    let (mut engine, dir) = temp_engine("waker-compensate");
+
+    // 1) net_changed 已先置位再挂载 event_waker：必须立即补偿触发 1 次唤醒。
+    engine.net_changed.store(true, Ordering::Release);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    engine.set_event_waker(Some(Arc::new(move || {
+        c.fetch_add(1, Ordering::SeqCst);
+    })));
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "先置位 net_changed 再挂载 waker 必须补偿触发"
+    );
+
+    // 2) 非终态路径（重载配置 / 登出 / 认证受阻）绝不得清空 event_waker 槽位（重登后须自动延续）。
+    let _ = engine.begin_reload_auth_and_certs(false);
+    assert!(
+        engine.event_waker.lock().unwrap().is_some(),
+        "begin_reload_auth_and_certs(false) 不得清空 event_waker"
+    );
+    let _ = engine.begin_reload_auth_and_certs(true);
+    assert!(
+        engine.event_waker.lock().unwrap().is_some(),
+        "begin_reload_auth_and_certs(true) 不得清空 event_waker"
+    );
+    let _ = engine.go_idle_auth_blocked("token_revoked".to_string(), true);
+    assert!(
+        engine.event_waker.lock().unwrap().is_some(),
+        "go_idle_auth_blocked 不得清空 event_waker"
+    );
+
+    // 3) 仅终态 shutdown_with_reason 必须清空 event_waker 槽位（释放 mpsc::Sender 防孤儿挂死）。
+    engine.shutdown_with_reason(false);
+    assert!(
+        engine.event_waker.lock().unwrap().is_none(),
+        "shutdown_with_reason 必须清空 event_waker 槽位"
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn lan_codes_sync_timestamp_resets_on_network_change_and_stop_services() {
+    let (mut engine, dir) = temp_engine("lan-codes-reset");
+
+    engine.last_lan_codes_sync = Some(Instant::now());
+    engine.on_network_changed();
+    assert!(
+        engine.last_lan_codes_sync.is_none(),
+        "on_network_changed 必须重置 last_lan_codes_sync"
+    );
+
+    engine.last_lan_codes_sync = Some(Instant::now());
+    engine.stop_services();
+    assert!(
+        engine.last_lan_codes_sync.is_none(),
+        "stop_services 必须重置 last_lan_codes_sync"
+    );
+    cleanup(&dir);
+}

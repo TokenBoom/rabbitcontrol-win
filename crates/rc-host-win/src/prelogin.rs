@@ -38,8 +38,10 @@ use crate::win::wide;
 
 /// `SYSTEM + Builtin Administrators` 独占安全描述符。
 const SYSTEM_ADMIN_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
-/// 无头引擎驱动节拍（与用户态 50ms 对齐）。
-const TICK: Duration = Duration::from_millis(50);
+/// 无头引擎稳态兜底驱动节拍（500ms / 2 Hz；异步事件由 `PreloginCmd::Wake` 0ms 立即唤醒）。
+const TICK: Duration = Duration::from_millis(500);
+/// `SignalRuntime::poll()` 遇后台锁占用跳过时的单拍短补读间隔（20ms）。
+const BUSY_RETRY_TICK: Duration = Duration::from_millis(20);
 /// 控制管道单帧读写超时（毫秒）。
 const CTRL_IO_TIMEOUT_MS: u32 = 3_000;
 /// 控制管道最大并发实例数。
@@ -64,6 +66,7 @@ enum PreloginCmd {
         session_switching: bool,
         done_tx: mpsc::SyncSender<()>,
     },
+    Wake,
 }
 
 /// 入口：校验登录前特权边界后启动纯无头受限代理循环。
@@ -127,6 +130,19 @@ pub fn run(expected_session_id: u32) -> Result<(), String> {
         OwnedEvent::new_manual_reset().map_err(|e| format!("创建登录前停机事件失败：{e}"))?,
     );
     let (cmd_tx, cmd_rx) = mpsc::channel::<PreloginCmd>();
+    let wake_pending = Arc::new(AtomicBool::new(false));
+    {
+        let wp = Arc::clone(&wake_pending);
+        let wake_tx = cmd_tx.clone();
+        engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_event_waker(Some(Arc::new(move || {
+                if !wp.swap(true, Ordering::SeqCst) {
+                    let _ = wake_tx.send(PreloginCmd::Wake);
+                }
+            })));
+    }
 
     let pipe_name = prelogin_pipe_name(expected_session_id);
     let pipe_thread = std::thread::Builder::new()
@@ -156,6 +172,7 @@ pub fn run(expected_session_id: u32) -> Result<(), String> {
     run_headless_engine_loop(
         &engine,
         &cmd_rx,
+        &wake_pending,
         &stop_flag,
         &stop_session_switching,
         &graceful_stop_in_progress,
@@ -229,15 +246,18 @@ fn acquire_system_mutex(name: &str) -> Result<Option<OwnedMutex>, String> {
 fn run_headless_engine_loop(
     engine: &Arc<Mutex<Engine>>,
     cmd_rx: &mpsc::Receiver<PreloginCmd>,
+    wake_pending: &AtomicBool,
     stop_flag: &AtomicBool,
     stop_session_switching: &AtomicBool,
     graceful_stop_in_progress: &AtomicBool,
 ) {
     // 首次无锁预检并激活
     run_lockfree_activation(engine, stop_flag, graceful_stop_in_progress);
+    let mut retry_soon = false;
 
     while !stop_flag.load(Ordering::Acquire) {
-        match cmd_rx.recv_timeout(TICK) {
+        let wait = if retry_soon { BUSY_RETRY_TICK } else { TICK };
+        match cmd_rx.recv_timeout(wait) {
             Ok(PreloginCmd::ReloadConfig) => {
                 let mut guard = engine.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = guard.reload_prefs();
@@ -259,6 +279,7 @@ fn run_headless_engine_loop(
                 let _ = done_tx.try_send(());
                 return;
             }
+            Ok(PreloginCmd::Wake) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -266,9 +287,13 @@ fn run_headless_engine_loop(
         if stop_flag.load(Ordering::Acquire) || graceful_stop_in_progress.load(Ordering::Acquire) {
             continue;
         }
+        // Dekker 消费者侧：必须在 `guard.tick()` 排空事件队列之前 `SeqCst` 清零待唤醒标志。
+        wake_pending.swap(false, Ordering::SeqCst);
         let needs_activate = {
             let mut guard = engine.lock().unwrap_or_else(|e| e.into_inner());
-            guard.tick().needs_activate
+            let out = guard.tick();
+            retry_soon = out.retry_soon;
+            out.needs_activate
         };
         if needs_activate
             && !stop_flag.load(Ordering::Acquire)
@@ -324,6 +349,9 @@ fn serve_control_pipe(
         Ok(s) => s,
         Err(err) => {
             diag_log!("创建登录前控制管道失败（{pipe_name}）：{err}");
+            // `Engine` 持有 `cmd_tx` 唤醒克隆，早退前必须显式置位 `stop_flag` 并唤醒主循环防孤儿挂死。
+            stop_flag.store(true, Ordering::SeqCst);
+            let _ = cmd_tx.send(PreloginCmd::Wake);
             return;
         }
     };

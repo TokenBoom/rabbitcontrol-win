@@ -125,6 +125,18 @@ pub struct TickOutput {
     pub events: Vec<EngineEvent>,
     /// 为 `true` 时，调用方应先释放 `Engine` 锁，调用 [`run_activation_preflight`] 后再应用结果。
     pub needs_activate: bool,
+    /// 为 `true` 时表示 `SignalRuntime::poll()` 本拍遇锁占用跳过，外层应短拍（20ms）补读一次。
+    pub retry_soon: bool,
+}
+
+const LAN_CODES_SYNC_INTERVAL: Duration = Duration::from_secs(2);
+type EngineEventWaker = Arc<dyn Fn() + Send + Sync>;
+
+fn fire_waker_slot(slot: &Mutex<Option<EngineEventWaker>>) {
+    let cb = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(cb) = cb {
+        cb();
+    }
 }
 
 /// 信令被服务端踢掉后的处置。
@@ -237,6 +249,8 @@ pub struct Engine {
     net_changed: Arc<AtomicBool>,
     net_debounce: rc_appcore::net_debounce::NetworkDebounce,
     net_monitor: Option<rc_win32core::net_monitor::NetworkChangeMonitor>,
+    event_waker: Arc<Mutex<Option<EngineEventWaker>>>,
+    last_lan_codes_sync: Option<Instant>,
     hw_caps_probe_triggered: bool,
 }
 
@@ -380,14 +394,37 @@ impl Engine {
             net_changed: Arc::new(AtomicBool::new(false)),
             net_debounce: rc_appcore::net_debounce::NetworkDebounce::new(),
             net_monitor: None,
+            event_waker: Arc::new(Mutex::new(None)),
+            last_lan_codes_sync: None,
             hw_caps_probe_triggered: false,
         })
     }
 
+    /// 挂载或清除主循环事件驱动唤醒器，透传给 `SignalRuntime`/`HostRuntime` 并补偿唤醒已置位标志。
+    pub fn set_event_waker(&mut self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.event_waker.lock().unwrap_or_else(|e| e.into_inner()) = waker.clone();
+        self.runtime.set_event_waker(waker.clone());
+        self.host.set_event_waker(waker.clone());
+        if let Some(cb) = waker {
+            let pending = self.net_changed.load(Ordering::Acquire)
+                || self.cert_renewed.load(Ordering::Acquire)
+                || self
+                    .relogin
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+            if pending {
+                cb();
+            }
+        }
+    }
+
     fn spawn_net_monitor(&mut self) {
         let flag = Arc::clone(&self.net_changed);
+        let waker = Arc::clone(&self.event_waker);
         self.net_monitor = rc_win32core::net_monitor::NetworkChangeMonitor::spawn(move || {
             flag.store(true, Ordering::Release);
+            fire_waker_slot(&waker);
         })
         .ok();
     }
@@ -646,6 +683,8 @@ impl Engine {
         let is_prelogin = self.is_prelogin();
         let server_path = self.server_path.clone();
         let mgr_for_meta = Arc::clone(&self.manager);
+        let waker_relogin = Arc::clone(&self.event_waker);
+        let waker_meta = Arc::clone(&self.event_waker);
 
         let hooks = SignalRuntime::build_daemon_token_hooks(
             manager,
@@ -654,6 +693,7 @@ impl Engine {
                     return;
                 }
                 *relogin.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                fire_waker_slot(&waker_relogin);
             }),
             Arc::new(move |serial_opt, epoch| {
                 if gen_meta.load(Ordering::Acquire) != expected_gen {
@@ -669,6 +709,7 @@ impl Engine {
                         if is_prelogin {
                             *last_serial.lock().unwrap_or_else(|e| e.into_inner()) = Some(serial);
                             cert_flag.store(true, Ordering::Release);
+                            fire_waker_slot(&waker_meta);
                         } else if let Ok(pub_cert) = daemon_ipc::get_public_device_cert() {
                             if gen_meta.load(Ordering::Acquire) != expected_gen {
                                 return;
@@ -679,6 +720,7 @@ impl Engine {
                                 *last_serial.lock().unwrap_or_else(|e| e.into_inner()) =
                                     Some(pub_cert.meta.serial_hex);
                                 cert_flag.store(true, Ordering::Release);
+                                fire_waker_slot(&waker_meta);
                             }
                         }
                     }
@@ -697,23 +739,27 @@ impl Engine {
         let cert_flag = Arc::clone(&self.cert_renewed);
         let gen_cert = Arc::clone(&self.activation_gen);
         let gen_relogin = Arc::clone(&self.activation_gen);
+        let waker_cert = Arc::clone(&self.event_waker);
+        let waker_relogin = Arc::clone(&self.event_waker);
         self.maintainer = Some(self.manager.spawn_background_maintainer_with_callbacks(
             MAINTAINER_INTERVAL,
             move || manager.server_config().cached_device_id,
             move || {
                 if gen_cert.load(Ordering::Acquire) == expected_gen {
                     cert_flag.store(true, Ordering::Release);
+                    fire_waker_slot(&waker_cert);
                 }
             },
             move |reason| {
                 if gen_relogin.load(Ordering::Acquire) == expected_gen {
                     *relogin.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+                    fire_waker_slot(&waker_relogin);
                 }
             },
         ));
     }
 
-    /// 周期驱动（50ms 节拍）：绝不阻塞联网；若需重新激活，返回 `needs_activate = true` 交外层无锁预检。
+    /// 周期驱动（500ms 兜底 + 异步事件立即唤醒）：绝不阻塞联网；若需重新激活，返回 `needs_activate = true` 交外层无锁预检。
     pub fn tick(&mut self) -> TickOutput {
         let mut out = TickOutput::default();
         if self.net_changed.swap(false, Ordering::AcqRel) {
@@ -779,13 +825,14 @@ impl Engine {
                 }
             }
             RunState::Active => {
-                self.tick_active(&mut out.events);
+                out.retry_soon = self.tick_active(&mut out.events);
             }
         }
         out
     }
 
     fn on_network_changed(&mut self) {
+        self.last_lan_codes_sync = None;
         let fingerprint = rc_appcore::net_debounce::capture_network_fingerprint();
         let has_connectivity = fingerprint.has_connectivity();
         let triggered = self
@@ -813,7 +860,7 @@ impl Engine {
         }
     }
 
-    fn tick_active(&mut self, events: &mut Vec<EngineEvent>) {
+    fn tick_active(&mut self, events: &mut Vec<EngineEvent>) -> bool {
         let flagged = self
             .relogin
             .lock()
@@ -821,7 +868,7 @@ impl Engine {
             .take();
         if let Some(reason) = flagged {
             events.append(&mut self.go_idle_auth_blocked(reason, true));
-            return;
+            return false;
         }
         if self.cert_renewed.swap(false, Ordering::AcqRel) {
             if let Err(err) = self.refresh_mtls_now() {
@@ -836,10 +883,11 @@ impl Engine {
         }
 
         let rt = self.runtime.poll();
+        let poll_busy = rt.busy;
         if let Some(reason) = rt.kicked_reason {
             self.handle_kick(reason, events);
             if !self.is_active() {
-                return;
+                return false;
             }
         }
         if let Some(status) = rt.status {
@@ -868,6 +916,7 @@ impl Engine {
                 if online && !self.signal_online {
                     // 必须在消费同批首帧事件前重置旧代际，避免误清本批 device/wol 增量。
                     self.event_ring.reset_for_new_signal_epoch();
+                    self.last_lan_codes_sync = None;
                     if !self.is_prelogin() {
                         self.runtime.refresh_wol_address_async();
                     }
@@ -909,13 +958,19 @@ impl Engine {
             self.event_ring
                 .push_wol_event(wol_ev.device_id, wol_ev.wol_capable);
         }
-        let lan_codes: Vec<String> = self
-            .runtime
-            .lan_peers()
-            .into_iter()
-            .filter_map(|p| p.device_id)
-            .collect();
-        self.event_ring.set_lan_codes(lan_codes);
+        if self
+            .last_lan_codes_sync
+            .is_none_or(|t| t.elapsed() >= LAN_CODES_SYNC_INTERVAL)
+        {
+            let lan_codes: Vec<String> = self
+                .runtime
+                .lan_peers()
+                .into_iter()
+                .filter_map(|p| p.device_id)
+                .collect();
+            self.event_ring.set_lan_codes(lan_codes);
+            self.last_lan_codes_sync = Some(Instant::now());
+        }
 
         let mut host_stopped = false;
         for update in self.host.poll() {
@@ -1009,6 +1064,7 @@ impl Engine {
                 }
             }
         }
+        poll_busy
     }
 
     fn handle_kick(&mut self, reason: String, events: &mut Vec<EngineEvent>) {
@@ -1196,6 +1252,7 @@ impl Engine {
     /// 按指定告别原因优雅停机（`Shutdown { session_switching }` 与 `GracefulStop` 使用）。
     pub fn shutdown_with_reason(&mut self, session_switching: bool) {
         self.activation_gen.fetch_add(1, Ordering::AcqRel);
+        self.set_event_waker(None);
         *self.relogin.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.cert_renewed.store(false, Ordering::Release);
         let reason = if session_switching {
@@ -1445,6 +1502,7 @@ impl Engine {
         }
         self.p2p_port_leases.clear();
         self.event_ring.reset_for_new_signal_epoch();
+        self.last_lan_codes_sync = None;
         self.signal_online = false;
         self.signal_state = "disabled".to_string();
         self.signal_revision = 0;
