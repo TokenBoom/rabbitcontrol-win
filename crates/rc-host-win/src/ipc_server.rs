@@ -490,22 +490,7 @@ fn handle_connection(conn: MessagePipeConnection, ctx: &WorkerCtx) {
         Ok((caller, is_ctl_client)) => {
             match serde_json::from_str::<Request>(frame.trim_end_matches(['\n', '\r'])) {
                 Ok(request) => {
-                    let ctl_allowed = matches!(
-                        request,
-                        Request::Ping
-                            | Request::Snapshot
-                            | Request::RequestConnect { .. }
-                            | Request::CancelConnect { .. }
-                            | Request::SendConnectCancel { .. }
-                            | Request::GetSignalProxyActive
-                            | Request::ProbeTcpExternalAddr { .. }
-                            | Request::ExchangeTcpPunchCoord { .. }
-                            | Request::LookupLanAddrs { .. }
-                            | Request::AcquireP2pUdpPort { .. }
-                            | Request::RenewP2pUdpPort { .. }
-                            | Request::ReleaseP2pUdpPort { .. }
-                    );
-                    if is_ctl_client && !ctl_allowed {
+                    if is_ctl_client && !is_ctl_allowed(&request) {
                         Response::err("拒绝 rcctl.exe 访问该后台管理接口")
                     } else {
                         is_stop_op = matches!(request, Request::Shutdown { .. } | Request::Quit);
@@ -780,6 +765,47 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
                 Err(err) => Response::err(auth_text::ui_error_text(&err)),
             };
         }
+        Request::RequestPowerAction {
+            target_id,
+            action,
+            delay_secs,
+            force,
+            timeout_ms,
+        } => {
+            let signal = ctx
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .signal_client();
+            let Some(signal) = signal else {
+                return Response::err("信令未运行，请先登录");
+            };
+            let Some(kind) = rc_client_core::platform::PowerActionKind::parse(&action) else {
+                return Response::err("不支持的远程电源动作类型");
+            };
+            let timeout = Duration::from_millis(timeout_ms.clamp(1_000, 20_000));
+            return match signal.request_power_action(&target_id, kind, delay_secs, force, timeout) {
+                Ok(ack) => Response::ok(json!({ "ack": ack })),
+                Err(ui_error) => Response::ok(json!({ "ui_error": ui_error })),
+            };
+        }
+        Request::CancelPowerAction {
+            request_id,
+            target_id,
+        } => {
+            let signal = ctx
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .signal_client();
+            let Some(signal) = signal else {
+                return Response::err("信令未运行，请先登录");
+            };
+            return match signal.cancel_power_action(&target_id, &request_id) {
+                Ok(()) => Response::ok(serde_json::Value::Null),
+                Err(err) => Response::err(err),
+            };
+        }
         Request::ForceDisconnectRemote {
             target_id,
             controller_device_id,
@@ -925,6 +951,8 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
         | Request::ProbeTcpExternalAddr { .. }
         | Request::ExchangeTcpPunchCoord { .. }
         | Request::RequestWol { .. }
+        | Request::RequestPowerAction { .. }
+        | Request::CancelPowerAction { .. }
         | Request::ForceDisconnectRemote { .. } => unreachable!("handled before locking engine"),
     }
 }
@@ -981,6 +1009,24 @@ fn handle_request_connect(
         }
         Err(err) => Response::err(err),
     }
+}
+
+fn is_ctl_allowed(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Ping
+            | Request::Snapshot
+            | Request::RequestConnect { .. }
+            | Request::CancelConnect { .. }
+            | Request::SendConnectCancel { .. }
+            | Request::GetSignalProxyActive
+            | Request::ProbeTcpExternalAddr { .. }
+            | Request::ExchangeTcpPunchCoord { .. }
+            | Request::LookupLanAddrs { .. }
+            | Request::AcquireP2pUdpPort { .. }
+            | Request::RenewP2pUdpPort { .. }
+            | Request::ReleaseP2pUdpPort { .. }
+    )
 }
 
 #[cfg(test)]

@@ -527,6 +527,12 @@ impl App {
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("WolToggle") {
             toggle.SetIsOn(prefs.allow_wol)?;
         }
+        if let Some(toggle) = self.find_opt::<ToggleSwitch>("RemotePowerToggle") {
+            toggle.SetIsOn(prefs.allow_remote_power)?;
+        }
+        if let Some(toggle) = self.find_opt::<ToggleSwitch>("RemotePowerConfirmToggle") {
+            toggle.SetIsOn(prefs.confirm_remote_power_when_active)?;
+        }
         if let Some(toggle) = self.find_opt::<ToggleSwitch>("DebugLogToggle") {
             toggle.SetIsOn(prefs.debug_log_enabled)?;
         }
@@ -780,6 +786,51 @@ impl App {
         let on = self.prefs.lock().unwrap().allow_wol;
         let mac = rc_client_core::platform::primary_mac_address();
         self.label("WolCaption", &wol_caption(on, mac.as_deref()))
+    }
+
+    /// 「允许远程重启与关机本机」开关：落盘、同步后台代理与守护服务（含登录前态），并上报能力位。
+    pub(crate) fn on_remote_power_toggled(&mut self, on: bool) -> Result<()> {
+        if on == self.prefs.lock().unwrap().allow_remote_power {
+            return Ok(());
+        }
+        if !self.on_security_toggle(
+            "RemotePowerToggle",
+            |prefs| {
+                prefs.allow_remote_power = on;
+                Ok(())
+            },
+            "已保存远程电源控制设置",
+        )? {
+            return Ok(());
+        }
+        self.sync_standalone_power_capability();
+        self.show_toast(if on {
+            "已允许同账号设备远程重启或关机本机"
+        } else {
+            "已关闭远程重启与关机本机"
+        })
+    }
+
+    /// 「活跃桌面收到远程重启/关机时弹出倒计时确认」开关。
+    pub(crate) fn on_remote_power_confirm_toggled(&mut self, on: bool) -> Result<()> {
+        if on == self.prefs.lock().unwrap().confirm_remote_power_when_active {
+            return Ok(());
+        }
+        if !self.on_security_toggle(
+            "RemotePowerConfirmToggle",
+            |prefs| {
+                prefs.confirm_remote_power_when_active = on;
+                Ok(())
+            },
+            "已保存活跃桌面倒计时确认设置",
+        )? {
+            return Ok(());
+        }
+        self.show_toast(if on {
+            "活跃桌面收到远程重启/关机指令时将弹出可取消倒计时"
+        } else {
+            "已关闭活跃桌面倒计时弹窗（仍保留 3 秒优雅断开窗口）"
+        })
     }
 
     /// 「被控验证方式」下拉变了：临时验证码 / 自定义密码 / 无密码（仅机主审批）。
@@ -1462,7 +1513,7 @@ pub(crate) fn notify_agent_reload_prefs() {
     });
 }
 
-/// 异步通知后台代理重载偏好，并按需将 6 字段白名单与 `host_enabled` 同步至守护服务（纳管态）。
+/// 异步通知后台代理重载偏好，并按需将 7 字段白名单与 `host_enabled` 同步至守护服务（纳管态）。
 fn notify_agent_and_daemon_prefs(prefs: AppPrefs) {
     notify_agent_reload_prefs();
     let host_enabled = rc_appcore::agent_state::AgentState::load().host_enabled;

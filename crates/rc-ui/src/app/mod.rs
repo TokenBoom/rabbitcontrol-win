@@ -100,6 +100,10 @@ pub(crate) enum StandaloneSignalDelta {
         device_id: String,
         wol_capable: bool,
     },
+    PowerCapability {
+        device_id: String,
+        power_control_capable: bool,
+    },
 }
 
 pub struct App {
@@ -432,6 +436,8 @@ pub struct App {
     cert_renew_in_flight: bool,
     /// 开启「启动时自动锁定」且本次会话用户已手动解锁（12 项关窗守卫之一：点 × 降级隐藏避免重开重锁）。
     auto_lock_on_start_unlocked_this_session: bool,
+    /// 远程电源控制（二次确认 / 倒计时横幅 / 独立模式被控协调器）。
+    power_ctrl: pages::power_ctrl::PowerCtrlState,
     /// 走查用的视觉状态预览（仅调试构建，见 `preview.rs`）：命令文件上一次的修改时间。
     #[cfg(debug_assertions)]
     preview_stamp: Option<std::time::SystemTime>,
@@ -746,6 +752,7 @@ impl App {
             password_change_grace_until_tick: None,
             cert_renew_in_flight: false,
             auto_lock_on_start_unlocked_this_session: false,
+            power_ctrl: pages::power_ctrl::PowerCtrlState::default(),
             #[cfg(debug_assertions)]
             preview_stamp: None,
             #[cfg(debug_assertions)]
@@ -1017,6 +1024,11 @@ impl App {
         self.switch_toggled("HostSwitch", Action::HostToggle(true))?;
         self.switch_toggled("AutoStartToggle", Action::AutoStartToggled(true))?;
         self.switch_toggled("WolToggle", Action::WolToggled(true))?;
+        self.switch_toggled("RemotePowerToggle", Action::RemotePowerToggled(true))?;
+        self.switch_toggled(
+            "RemotePowerConfirmToggle",
+            Action::RemotePowerConfirmToggled(true),
+        )?;
         self.switch_toggled("FileTransferToggle", Action::FileTransferToggled(true))?;
         self.click("HostVerifySaveButton", Action::HostVerifySave)?;
         self.click("HostRotateCodeButton", Action::HostRotateCode)?;
@@ -2201,6 +2213,17 @@ impl App {
                         self.render_p1()?;
                     }
                 }
+                Event::PowerActionFinished {
+                    target_id,
+                    device_name,
+                    action,
+                    result,
+                } => {
+                    self.on_power_action_finished(target_id, device_name, action, result)?;
+                }
+                Event::PowerCancelFinished { request_id, result } => {
+                    self.on_power_cancel_finished(request_id, result)?;
+                }
                 Event::SilentUpdateFinished(result) => self.on_silent_update_finished(result)?,
                 Event::UpdateCheckFinished(result) => self.on_update_check_finished(result)?,
                 Event::UpdateProgress(progress) => self.on_update_progress(progress)?,
@@ -2648,6 +2671,7 @@ impl App {
         // 日志按保留时间清理：跨了天清一次（内部每 10 秒才看一眼日期）
         self.daily_log_cleanup();
         self.tick_toast()?;
+        self.tick_power_countdown_banner()?;
         if self.session_toast_until.is_some_and(|due| self.tick >= due) {
             self.session_toast_until = None;
             let _ = self.set_visible("SessionToastBorder", false);
@@ -2723,13 +2747,25 @@ impl App {
                 .as_deref()
                 .and_then(rc_client_core::server_config::parse_device_id_input);
             let mut list_dirty = false;
+            let mut went_offline = false;
             if !events.device_events.is_empty() {
                 for event in events.device_events {
-                    self.online_override
-                        .insert(event.device_id.clone(), event.online);
+                    let prev_online = self
+                        .online_override
+                        .insert(event.device_id.clone(), event.online)
+                        .or_else(|| {
+                            self.devices
+                                .iter()
+                                .find(|d| d.device_id == event.device_id)
+                                .map(|d| d.online)
+                        })
+                        .unwrap_or(false);
                     // 设备掉线后不可能还有人控制着它（服务端在它掉线时清空名单）
                     if !event.online {
                         self.controlled.remove(&event.device_id);
+                        if prev_online {
+                            went_offline = true;
+                        }
                     }
                     self.record_standalone_delta(StandaloneSignalDelta::DeviceStatus {
                         device_id: event.device_id.clone(),
@@ -2744,6 +2780,14 @@ impl App {
                         dev.online = event.online;
                         if !event.online {
                             dev.active_controllers.clear();
+                            dev.power_control_capable = false;
+                            if matches!(
+                                dev.wol_reachability_reason.as_str(),
+                                "online" | "already_online"
+                            ) {
+                                dev.wol_reachable = None;
+                                dev.wol_reachability_reason.clear();
+                            }
                         }
                         dev.allow_remote_control = event.allow_remote_control;
                     }
@@ -2772,6 +2816,26 @@ impl App {
                 }
                 list_dirty = true;
             }
+            if !events.power_events.is_empty() {
+                for pwr_ev in events.power_events {
+                    self.record_standalone_delta(StandaloneSignalDelta::PowerCapability {
+                        device_id: pwr_ev.device_id.clone(),
+                        power_control_capable: pwr_ev.power_control_capable,
+                    });
+                    if let Some(dev) = self
+                        .devices
+                        .iter_mut()
+                        .find(|d| d.device_id == pwr_ev.device_id)
+                    {
+                        dev.power_control_capable = pwr_ev.power_control_capable;
+                    }
+                }
+                list_dirty = true;
+            }
+            for st in events.power_statuses {
+                self.on_power_status_event(st)?;
+            }
+            self.pump_standalone_power(events.power_actions, events.power_cancels)?;
             // 同账号设备的「正在被谁控制」变了：更新标记；正要连的设备没人控制了，撤掉接管确认
             if !events.control_states.is_empty() {
                 for (device_id, controllers) in events.control_states {
@@ -2802,6 +2866,22 @@ impl App {
                 if self.page == Page::Favorites {
                     self.render_favorites()?;
                 }
+                if self.chrome.modal == Some(pages::chrome::Modal::MoreTools) {
+                    if let Some(target_id) = self.more_tools_target.clone() {
+                        if let Some(dev) = self
+                            .devices
+                            .iter()
+                            .find(|d| d.device_id == target_id)
+                            .cloned()
+                        {
+                            self.chrome.more_tools_ctx = Some(self.more_tools_ctx_for(&dev));
+                            let _ = self.sync_more_tools_reorder_mode();
+                        }
+                    }
+                }
+            }
+            if went_offline {
+                let _ = self.refresh_devices_silently();
             }
             if let Some(status) = events.status {
                 self.apply_status(&status, generation)?;
@@ -4176,6 +4256,9 @@ impl App {
             Action::ModalClose => match self.chrome.modal {
                 Some(pages::chrome::Modal::LockUnlock) => self.on_lock_dialog_dismissed(),
                 Some(pages::chrome::Modal::Update) if self.chrome.is_update_busy() => Ok(()),
+                Some(pages::chrome::Modal::HostPowerConfirm) => {
+                    self.on_host_power_confirm_decision(false)
+                }
                 // 冲突弹窗被 × / 遮罩关掉 = 全部跳过（失败记录保留，可从队列看到原因）
                 Some(pages::chrome::Modal::TransferConflict) => {
                     self.conflict_queue.clear();
@@ -4198,8 +4281,15 @@ impl App {
             Action::LockRecoverLogout => self.on_lock_recover_logout(),
             Action::LockAutoAssistToggled(on) => self.on_lock_auto_assist_toggled(on),
             Action::LockAutoStartToggled(on) => self.on_lock_auto_start_toggled(on),
-            // 设置页「允许远程唤醒本机」
+            // 设置页「允许远程唤醒本机」与远程电源控制开关
             Action::WolToggled(on) => self.on_wol_toggled(on),
+            Action::RemotePowerToggled(on) => self.on_remote_power_toggled(on),
+            Action::RemotePowerConfirmToggled(on) => self.on_remote_power_confirm_toggled(on),
+            Action::PowerConfirmSubmit => self.on_power_confirm_submit(),
+            Action::PowerConfirmCancel => self.close_modal(),
+            Action::PowerCountdownCancel => self.on_power_countdown_cancel(),
+            Action::HostPowerConfirmNow => self.on_host_power_confirm_decision(true),
+            Action::HostPowerConfirmCancel => self.on_host_power_confirm_decision(false),
             Action::ToggleHostCodeVisibility => self.on_toggle_host_code_visibility(),
             // 验证方式旁边的齿轮：去设置页的「安全」tab 改自定义密码
             Action::OpenVerifySettings => {

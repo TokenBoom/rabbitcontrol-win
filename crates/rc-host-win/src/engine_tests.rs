@@ -254,3 +254,29 @@ fn lan_codes_sync_timestamp_resets_on_network_change_and_stop_services() {
     );
     cleanup(&dir);
 }
+
+#[test]
+fn signal_event_ring_tracks_power_deltas_and_clears_on_epoch_reset() {
+    let mut ring = SignalEventRing::default();
+    ring.push_power_event("123456789".to_string(), true);
+    ring.push_power_status_event(rc_client_core::signal_client::PowerActionStatusEvent {
+        request_id: "pwr-1".to_string(),
+        target_device_id: "123456789".to_string(),
+        status: "cancelled_by_host".to_string(),
+        code: Some("power_cancelled".to_string()),
+        message: "已取消".to_string(),
+        ui_error: None,
+    });
+    let drained = ring.drain_since(0);
+    assert_eq!(drained.power_deltas.len(), 1);
+    assert!(drained.power_deltas[0].power_control_capable);
+    assert_eq!(drained.power_capable_snapshot.get("123456789"), Some(&true));
+    assert_eq!(drained.power_status_deltas.len(), 1);
+    assert_eq!(drained.power_status_deltas[0].event.request_id, "pwr-1");
+
+    ring.reset_for_new_signal_epoch();
+    let after = ring.drain_since(0);
+    assert!(after.power_deltas.is_empty());
+    assert!(after.power_capable_snapshot.is_empty());
+    assert!(after.power_status_deltas.is_empty());
+}

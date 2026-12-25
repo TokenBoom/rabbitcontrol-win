@@ -74,10 +74,14 @@ pub(crate) enum Modal {
     TransferConflict,
     /// 虚拟显示器驱动安装/卸载显式用户确认弹窗。
     VddDriverConfirm,
+    /// 远程重启 / 关机二次确认弹窗。
+    PowerConfirm,
+    /// 独立模式本机收到远程重启 / 关机时的本地倒计时确认弹窗。
+    HostPowerConfirm,
 }
 
 /// 模态框的面板与它的名字（XAML 里同名的 `StackPanel`）。
-const MODAL_PANELS: [(&str, Modal); 13] = [
+const MODAL_PANELS: [(&str, Modal); 15] = [
     ("ModalAccount", Modal::Account),
     ("ModalChangePassword", Modal::ChangePassword),
     ("ModalUpdate", Modal::Update),
@@ -91,6 +95,8 @@ const MODAL_PANELS: [(&str, Modal); 13] = [
     ("ModalMoreTools", Modal::MoreTools),
     ("ModalTransferConflict", Modal::TransferConflict),
     ("ModalVddDriverConfirm", Modal::VddDriverConfirm),
+    ("ModalPowerConfirm", Modal::PowerConfirm),
+    ("ModalHostPowerConfirm", Modal::HostPowerConfirm),
 ];
 
 /// 关模态框时顺手清空的密码框（不清的话下次打开还留着上次输到一半的）。
@@ -132,10 +138,18 @@ fn cap(key: &str) -> String {
 pub(crate) struct MoreToolsCtx {
     /// 目标设备当前是否在线。
     pub online: bool,
+    /// 目标设备是否为当前本机。
+    pub is_local: bool,
     /// 是否禁止观看模式（该设备已有活跃会话）。
     pub watch_forbid: bool,
-    /// 远程开机是否可尝试（被控端开启了远程唤醒）。
+    /// 远程开机是否可尝试（服务端权威 `wol_reachable` 或旧服本地回退判定）。
     pub wol_ready: bool,
+    /// 远程重启 / 关机是否可用（在线 + 非本机 + `allow_remote_control && power_control_capable`）。
+    pub power_ready: bool,
+    /// 远程开机悬停说明。
+    pub wol_hint: Option<&'static str>,
+    /// 远程重启 / 关机悬停说明。
+    pub power_hint: Option<&'static str>,
 }
 
 /// 「更多工具」里的一个工具在界面上的资料：键集合必须与
@@ -200,8 +214,18 @@ pub(crate) fn more_tool_enabled(key: &str, ctx: Option<MoreToolsCtx>) -> bool {
         "files" | "terminal" | "portmap" => ctx.online,
         "watch" => ctx.online && !ctx.watch_forbid,
         "wol" => ctx.wol_ready,
-        // 重启 / 关机：核心还没有远程电源指令（TODO，已提 core issue）
+        "reboot" | "shutdown" => ctx.online && !ctx.is_local && ctx.power_ready,
         _ => false,
+    }
+}
+
+/// 按工具键与设备上下文返回可选悬停说明（用于 O1 弹层行与预览台工具条槽位）。
+pub(crate) fn more_tool_tooltip(key: &str, ctx: Option<MoreToolsCtx>) -> Option<&'static str> {
+    let ctx = ctx?;
+    match key {
+        "wol" => ctx.wol_hint,
+        "reboot" | "shutdown" => ctx.power_hint,
+        _ => None,
     }
 }
 
@@ -343,6 +367,11 @@ impl App {
         self.menu_item("MenuQuitApp", Action::QuitApp)?;
         self.click("UpdateRestartNowBtn", Action::UpdateRestartNow)?;
         self.click("UpdateRestartDismissBtn", Action::UpdateRestartDismiss)?;
+        self.click("PowerCountdownCancelBtn", Action::PowerCountdownCancel)?;
+        self.click("PowerConfirmCancelBtn", Action::PowerConfirmCancel)?;
+        self.click("PowerConfirmSubmitBtn", Action::PowerConfirmSubmit)?;
+        self.click("HostPowerConfirmCancelBtn", Action::HostPowerConfirmCancel)?;
+        self.click("HostPowerConfirmNowBtn", Action::HostPowerConfirmNow)?;
         self.click("UiErrorBannerActionBtn", Action::UiErrorBannerTrigger)?;
         self.click("UiErrorBannerDismissBtn", Action::UiErrorBannerDismiss)?;
         // 账号弹窗（退出登录按钮也在这里，沿用原来的接线和名字）
@@ -388,7 +417,6 @@ impl App {
         self.click("MoreToolTerminalBtn", Action::MoreToolsPick(2))?;
         self.click("MoreToolPortmapBtn", Action::MoreToolsPick(3))?;
         self.click("MoreToolWolBtn", Action::MoreToolsPick(4))?;
-        // 重启 / 关机：等待核心提供远程电源指令，按钮恒定置灰（见 open_more_tools）
         self.click("MoreToolRebootBtn", Action::MoreToolsPick(5))?;
         self.click("MoreToolShutdownBtn", Action::MoreToolsPick(6))?;
         // 标题 ⋯ 下拉菜单（刷新 / 设备详情 / 修改备注 / 移除设备）
@@ -481,6 +509,10 @@ impl App {
 
     /// 打开模态框并切到指定面板。模态框本来没开时带一段入场（遮罩淡入、卡片放大到位）。
     pub(crate) fn open_modal(&mut self, modal: Modal, title: &str) -> Result<()> {
+        // 独立模式本机收到远程重启/关机倒计时期间，禁止其他非关键弹窗静默覆盖倒计时确认窗
+        if self.chrome.modal == Some(Modal::HostPowerConfirm) && modal != Modal::HostPowerConfirm {
+            return Ok(());
+        }
         let was_open = self.chrome.modal.is_some();
         if modal != Modal::VddDriverConfirm {
             self.vdd_confirm_mode = None;
@@ -524,6 +556,7 @@ impl App {
         self.remove_target = None;
         self.more_tools_target = None;
         self.vdd_confirm_mode = None;
+        self.power_ctrl.confirm_draft = None;
         self.chrome.notice_error_action = None;
         self.chrome.notice_error_copy_text.clear();
         for name in MODAL_SECRETS {
@@ -774,6 +807,18 @@ impl App {
             if let Ok(control) = row.row.cast::<windows::UI::Xaml::Controls::Control>() {
                 control.SetIsEnabled(enabled)?;
             }
+            if !reorder {
+                if let Some(tip) = more_tool_tooltip(row.key, ctx) {
+                    if let Ok(val) =
+                        windows::Foundation::PropertyValue::CreateString(HSTRING::from(tip))
+                    {
+                        let _ =
+                            windows::UI::Xaml::Controls::ToolTipService::SetToolTip(&row.row, val);
+                    }
+                } else {
+                    let _ = windows::UI::Xaml::Controls::ToolTipService::SetToolTip(&row.row, None);
+                }
+            }
             let mode = if reorder {
                 windows::UI::Xaml::Visibility::Visible
             } else {
@@ -825,17 +870,34 @@ impl App {
             .session
             .as_ref()
             .is_some_and(|s| s.target_id == device.device_id && s.handle.is_running());
+        let online = self
+            .online_override
+            .get(&device.device_id)
+            .copied()
+            .unwrap_or(device.online);
+        let is_local = self.auth.server_config().cached_device_id.as_deref()
+            == Some(device.device_id.as_str());
+        let local_ips = if device.wol_reachable.is_none() && !device.last_lan_addrs.is_empty() {
+            super::power_ctrl::local_private_ipv4_addrs()
+        } else {
+            Vec::new()
+        };
+        let (wol_ready, wol_hint) = super::power_ctrl::wol_reachability_for_device(
+            device,
+            online,
+            active_on_device,
+            &local_ips,
+        );
+        let (power_ready, power_hint) =
+            super::power_ctrl::power_ready_for_device(device, online, is_local);
         MoreToolsCtx {
-            online: self
-                .online_override
-                .get(&device.device_id)
-                .copied()
-                .unwrap_or(device.online),
+            online,
+            is_local,
             watch_forbid: active_on_device,
-            // 远程开机的置灰条件：被控端开启了「允许远程唤醒本机」（wol_capable）。
-            // TODO(同网段判定)：控制端 / 服务端与被控端是否同网段目前没有数据
-            // 可判（被控端不下发 IP），等核心 / 服务端提供后再收紧，见 core issue。
-            wol_ready: device.wol_capable && !active_on_device,
+            wol_ready,
+            power_ready,
+            wol_hint,
+            power_hint,
         }
     }
 
@@ -2099,7 +2161,7 @@ impl Toolbar {
             let Some(slot) = slot else {
                 continue;
             };
-            if let Err(err) = self.sync_slot(root, index, &slot) {
+            if let Err(err) = self.sync_slot(root, index, &slot, ctx) {
                 // 系统错误文案自带换行，压成一行
                 let err = err.to_string().replace(['\r', '\n'], " ");
                 failures.push(format!("第 {} 个槽位（{}）：{err}", index + 1, slot.key));
@@ -2125,9 +2187,21 @@ impl Toolbar {
         root: &FrameworkElement,
         index: usize,
         slot: &ToolbarSlot,
+        ctx: Option<MoreToolsCtx>,
     ) -> Result<()> {
         let button: Control = tree_element(root, SLOT_BUTTONS[index])?;
         button.SetIsEnabled(slot.enabled)?;
+        if let Ok(el) = button.cast::<windows::UI::Xaml::UIElement>() {
+            if let Some(tip) = more_tool_tooltip(&slot.key, ctx) {
+                if let Ok(val) =
+                    windows::Foundation::PropertyValue::CreateString(HSTRING::from(tip))
+                {
+                    let _ = windows::UI::Xaml::Controls::ToolTipService::SetToolTip(&el, val);
+                }
+            } else {
+                let _ = windows::UI::Xaml::Controls::ToolTipService::SetToolTip(&el, None);
+            }
+        }
         // 内容没变就到此为止（设备控制页每次渲染都会走到这里，不去动图标与文字）
         if self.slots[index] == Some(slot.key.as_str()) {
             return Ok(());
@@ -2282,8 +2356,12 @@ mod tests {
         use super::{toolbar_plan, MoreToolsCtx, ToolbarSlot, TOOLBAR_SLOTS};
         let online = Some(MoreToolsCtx {
             online: true,
+            is_local: false,
             watch_forbid: false,
-            wol_ready: true,
+            wol_ready: false,
+            power_ready: true,
+            wol_hint: None,
+            power_hint: None,
         });
         let order = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
         fn shown(plan: &[Option<ToolbarSlot>; TOOLBAR_SLOTS]) -> Vec<(&str, bool)> {
@@ -2302,15 +2380,37 @@ mod tests {
             [
                 ("terminal", true),
                 ("files", true),
-                ("wol", true),
+                ("wol", false),
                 ("watch", true)
             ]
         );
-        // 电源类排进前四也上得了工具条，只是现在用不了（核心还没有远程电源指令）
+        // 电源类排进前四：在线且 power_ready 时可点
         assert_eq!(
             shown(&toolbar_plan(
                 &order(&["shutdown", "reboot", "portmap", "files", "watch", "terminal", "wol"]),
                 online
+            )),
+            [
+                ("shutdown", true),
+                ("reboot", true),
+                ("portmap", true),
+                ("files", true)
+            ]
+        );
+        // 本机或无电源能力时重启/关机置灰
+        let no_power = Some(MoreToolsCtx {
+            online: true,
+            is_local: false,
+            watch_forbid: false,
+            wol_ready: false,
+            power_ready: false,
+            wol_hint: None,
+            power_hint: None,
+        });
+        assert_eq!(
+            shown(&toolbar_plan(
+                &order(&["shutdown", "reboot", "portmap", "files"]),
+                no_power
             )),
             [
                 ("shutdown", false),
@@ -2342,12 +2442,16 @@ mod tests {
         };
         // 没有设备上下文：全部置灰
         assert_eq!(enabled_of(None), [false, false, false, false]);
-        // 离线：在线才能用的全部置灰，远程开机只看被控端有没有开
+        // 离线：在线才能用的全部置灰，远程开机看 wol_ready
         assert_eq!(
             enabled_of(Some(MoreToolsCtx {
                 online: false,
+                is_local: false,
                 watch_forbid: false,
-                wol_ready: true
+                wol_ready: true,
+                power_ready: false,
+                wol_hint: None,
+                power_hint: None,
             })),
             [false, false, true, false]
         );
@@ -2355,8 +2459,12 @@ mod tests {
         assert_eq!(
             enabled_of(Some(MoreToolsCtx {
                 online: true,
+                is_local: false,
                 watch_forbid: true,
-                wol_ready: false
+                wol_ready: false,
+                power_ready: true,
+                wol_hint: None,
+                power_hint: None,
             })),
             [true, false, false, true]
         );
@@ -2571,13 +2679,21 @@ mod toolbar_xaml_tests {
         let root = load_real_view();
         let online = Some(MoreToolsCtx {
             online: true,
+            is_local: false,
             watch_forbid: false,
             wol_ready: true,
+            power_ready: true,
+            wol_hint: None,
+            power_hint: None,
         });
         let offline = Some(MoreToolsCtx {
             online: false,
+            is_local: false,
             watch_forbid: false,
             wol_ready: false,
+            power_ready: false,
+            wol_hint: None,
+            power_hint: None,
         });
         let mut toolbar = Toolbar::default();
         let sync = |toolbar: &mut Toolbar, ctx: Option<MoreToolsCtx>, keys: &[&str]| {
@@ -2622,7 +2738,7 @@ mod toolbar_xaml_tests {
                 ("portmap", true),
             ],
         );
-        // 电源类排进前四：上得了工具条，但核心还没有远程电源指令，置灰
+        // 电源类排进前四：在线且 power_ready 时可用
         sync(
             &mut toolbar,
             online,
@@ -2633,8 +2749,8 @@ mod toolbar_xaml_tests {
         assert_slots(
             &root,
             &[
-                ("reboot", false),
-                ("shutdown", false),
+                ("reboot", true),
+                ("shutdown", true),
                 ("terminal", true),
                 ("wol", true),
             ],

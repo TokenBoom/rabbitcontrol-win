@@ -199,6 +199,7 @@ fn cancelled_connect_aborts_immediately_before_signaling() {
 fn wol_success_text_follows_method() {
     assert_eq!(wol_success_text("already_online"), "设备已在线，无需唤醒");
     assert!(wol_success_text("lan_peer").starts_with("已通过局域网"));
+    assert!(wol_success_text("self_lan").contains("同局域网直接发送唤醒包"));
     assert!(wol_success_text("server").contains("服务端"));
     assert_eq!(wol_success_text(""), "唤醒请求已发送，等待设备上线…");
 }

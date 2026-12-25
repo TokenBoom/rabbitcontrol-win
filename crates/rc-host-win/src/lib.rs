@@ -28,6 +28,7 @@ pub mod engine;
 pub mod engine_events;
 pub mod gui_probe;
 pub mod ipc_server;
+pub mod power_window;
 pub mod prelogin;
 pub mod tray;
 pub mod win;

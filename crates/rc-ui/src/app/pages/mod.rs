@@ -12,6 +12,7 @@ pub mod favorites;
 pub mod gpu_settings;
 pub mod log_settings;
 pub mod login;
+pub mod power_ctrl;
 pub mod proxy_sync;
 pub mod reconnect_events;
 pub mod remote_update;

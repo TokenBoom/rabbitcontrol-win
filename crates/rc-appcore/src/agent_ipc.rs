@@ -11,7 +11,7 @@ mod types;
 
 pub use types::{
     AgentIpcError, ConnectGrantReply, ControlStateDelta, DeviceStatusDelta, LocalInterfaceDto,
-    SignalEventsDrain, WolStatusDelta,
+    PowerCapabilityDelta, PowerStatusDelta, SignalEventsDrain, WolStatusDelta,
 };
 
 use std::fmt;
@@ -172,6 +172,28 @@ pub enum Request {
         target_id: String,
         /// 超时毫秒数。
         timeout_ms: u64,
+    },
+    /// 代理 `rc-ui` 发送远程重启 / 关机指令。
+    RequestPowerAction {
+        /// 目标设备 9 位码。
+        target_id: String,
+        /// 动作类型（`"reboot"` 或 `"shutdown"`）。
+        action: String,
+        /// 期望延迟秒数（`0..=300`）。
+        #[serde(default)]
+        delay_secs: u16,
+        /// 是否强制关闭应用。
+        #[serde(default)]
+        force: bool,
+        /// 超时毫秒数。
+        timeout_ms: u64,
+    },
+    /// 代理 `rc-ui` 取消在途远程重启 / 关机倒计时。
+    CancelPowerAction {
+        /// 目标设备 9 位码。
+        target_id: String,
+        /// 请求唯一 ID。
+        request_id: String,
     },
     /// 代理 `rc-ui` 强制断开同账号其他设备的指定或全部活跃控制端。
     ForceDisconnectRemote {

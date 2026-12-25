@@ -31,6 +31,13 @@ fn proxy_view_records_deltas_and_filters_by_base_seq() {
             wol_capable: true,
         }],
         wol_capable_snapshot: std::collections::HashMap::from([("222222222".to_string(), true)]),
+        power_deltas: vec![PowerCapabilityDelta {
+            seq: 3,
+            device_id: "222222222".to_string(),
+            power_control_capable: true,
+        }],
+        power_capable_snapshot: std::collections::HashMap::from([("222222222".to_string(), true)]),
+        power_status_deltas: Vec::new(),
         lan_codes: vec!["222222222".to_string()],
     });
 
@@ -40,6 +47,9 @@ fn proxy_view_records_deltas_and_filters_by_base_seq() {
     assert_eq!(dev[0].device_id, "222222222");
     assert_eq!(ctrl.len(), 1);
     assert_eq!(ctrl[0].seq, 2);
+    let pwr = view.power_deltas_after(1);
+    assert_eq!(pwr.len(), 1);
+    assert!(pwr[0].power_control_capable);
 
     // 新信令代际必须清空旧增量缓存
     view.record_drain(&SignalEventsDrain {
@@ -54,6 +64,9 @@ fn proxy_view_records_deltas_and_filters_by_base_seq() {
         control_state_deltas: Vec::new(),
         wol_deltas: Vec::new(),
         wol_capable_snapshot: std::collections::HashMap::new(),
+        power_deltas: Vec::new(),
+        power_capable_snapshot: std::collections::HashMap::new(),
+        power_status_deltas: Vec::new(),
         lan_codes: Vec::new(),
     });
     assert_eq!(view.signal_epoch, 2);
@@ -61,6 +74,7 @@ fn proxy_view_records_deltas_and_filters_by_base_seq() {
     assert_eq!(dev2.len(), 1);
     assert_eq!(dev2[0].device_id, "333333333");
     assert!(ctrl2.is_empty());
+    assert!(view.power_deltas_after(0).is_empty());
 }
 
 #[test]

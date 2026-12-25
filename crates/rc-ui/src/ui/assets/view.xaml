@@ -389,6 +389,21 @@
           </Grid>
         </Border>
 
+        <!-- 远程重启 / 关机倒计时横幅（控制端可在倒计时结束前一键取消） -->
+        <Border x:Name="PowerCountdownBanner" CornerRadius="12" Margin="24,12,24,0" Padding="16,10" Background="#FFF8E6" BorderBrush="#F2D28B" BorderThickness="1" Visibility="Collapsed">
+          <Grid ColumnSpacing="10">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <Viewbox VerticalAlignment="Center" HorizontalAlignment="Center" Width="14" Height="14"><PathIcon Data="{StaticResource Geo.power}" Foreground="#9A6700"/></Viewbox>
+              <TextBlock x:Name="PowerCountdownText" Text="" FontSize="13" Foreground="{ThemeResource TextPrimaryBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
+            <Button x:Name="PowerCountdownCancelBtn" Grid.Column="1" Content="取消执行" Style="{StaticResource OutlineButton}" Height="28" Padding="12,0" FontSize="12" VerticalAlignment="Center"/>
+          </Grid>
+        </Border>
+
         <!-- 统一结构化错误常驻横幅（core 错误目录 ErrorPresentation::Banner，按严重级别着色且带动作按钮） -->
         <Border x:Name="UiErrorBanner" CornerRadius="12" Margin="24,12,24,0" Padding="16,10" Background="#FFF5F5" BorderBrush="#F5C2C7" BorderThickness="1" Visibility="Collapsed">
           <Grid ColumnSpacing="12">
@@ -1027,6 +1042,32 @@
                   <TextBlock x:Name="WolCaption" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
                 </StackPanel>
                 <ToggleSwitch x:Name="WolToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="允许同账号设备远程重启或关机本机" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="关闭后将拒绝其他同账号设备下发的远程重启与关机指令（含登录前后台服务）" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="RemotePowerToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
+              </Grid>
+            </Border>
+            <Border Style="{StaticResource SettingRowBorder}">
+              <Grid ColumnSpacing="16">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Spacing="2">
+                  <TextBlock Text="活跃桌面收到远程重启/关机时弹出倒计时确认" Style="{StaticResource BodyText}"/>
+                  <TextBlock Text="桌面未锁屏时弹出 15 秒可取消确认窗；锁屏或登录界面将自动跳过弹窗直接执行" Style="{StaticResource CaptionText}" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch x:Name="RemotePowerConfirmToggle" Grid.Column="1" OnContent="" OffContent="" Margin="0"/>
               </Grid>
             </Border>
             <Border Style="{StaticResource SettingRowBorder}">
@@ -1729,6 +1770,26 @@
               <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,6,0,0">
                 <Button x:Name="RemoveDeviceCancel" Content="取消" Style="{StaticResource SecondaryButton}" MinWidth="88"/>
                 <Button x:Name="RemoveDeviceConfirm" Content="确认移除" Style="{StaticResource PrimaryButton}" MinWidth="104"/>
+              </StackPanel>
+            </StackPanel>
+
+            <!-- 远程重启 / 关机二次确认（控制端） -->
+            <StackPanel x:Name="ModalPowerConfirm" Spacing="12" Visibility="Collapsed">
+              <TextBlock x:Name="PowerConfirmMessage" Text="" FontSize="14" Foreground="{ThemeResource TextPrimaryBrush}" FontWeight="SemiBold" TextWrapping="Wrap" MaxWidth="380"/>
+              <TextBlock x:Name="PowerConfirmHint" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap" MaxWidth="380"/>
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,6,0,0">
+                <Button x:Name="PowerConfirmCancelBtn" Content="取消" Style="{StaticResource SecondaryButton}" MinWidth="88"/>
+                <Button x:Name="PowerConfirmSubmitBtn" Content="确认执行" Style="{StaticResource PrimaryButton}" MinWidth="104"/>
+              </StackPanel>
+            </StackPanel>
+
+            <!-- 独立模式本机收到远程重启 / 关机指令时的倒计时确认弹窗 -->
+            <StackPanel x:Name="ModalHostPowerConfirm" Spacing="12" Visibility="Collapsed">
+              <TextBlock x:Name="HostPowerConfirmMessage" Text="" FontSize="14" Foreground="{ThemeResource TextPrimaryBrush}" FontWeight="SemiBold" TextWrapping="Wrap" MaxWidth="380"/>
+              <TextBlock x:Name="HostPowerConfirmCountdown" Text="" Style="{StaticResource CaptionText}" TextWrapping="Wrap" MaxWidth="380"/>
+              <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,6,0,0">
+                <Button x:Name="HostPowerConfirmCancelBtn" Content="取消" Style="{StaticResource SecondaryButton}" MinWidth="88"/>
+                <Button x:Name="HostPowerConfirmNowBtn" Content="立即执行" Style="{StaticResource PrimaryButton}" MinWidth="104"/>
               </StackPanel>
             </StackPanel>
 

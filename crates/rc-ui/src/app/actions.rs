@@ -167,6 +167,20 @@ pub(crate) enum Action {
     AutoStartToggled(bool),
     /// 设置页「允许远程唤醒本机」开关。
     WolToggled(bool),
+    /// 设置页「允许远程重启与关机本机」开关。
+    RemotePowerToggled(bool),
+    /// 设置页「活跃桌面收到远程重启/关机时弹出倒计时确认」开关。
+    RemotePowerConfirmToggled(bool),
+    /// 远程电源二次确认弹窗：提交发送指令。
+    PowerConfirmSubmit,
+    /// 远程电源二次确认弹窗：取消。
+    PowerConfirmCancel,
+    /// 主窗口顶部远程电源倒计时横幅：取消执行。
+    PowerCountdownCancel,
+    /// 独立模式本机收到远程电源指令时的确认弹窗：立即执行。
+    HostPowerConfirmNow,
+    /// 独立模式本机收到远程电源指令时的确认弹窗：取消。
+    HostPowerConfirmCancel,
     /// 设置页「记录运行日志」开关。
     LogToggled(bool),
     /// 设置页「帧级对账调试日志」开关（core v0.2.26：1 秒双端帧计数与网络事件）。
@@ -586,6 +600,21 @@ pub(crate) enum Event {
     /// 解锁校验的结果（后台线程）：密钥对不对。
     LockVerified(bool),
     WolFinished(String, std::result::Result<String, String>),
+    /// 发起远程重启 / 关机指令的异步结果。
+    PowerActionFinished {
+        target_id: String,
+        device_name: String,
+        action: rc_client_core::platform::PowerActionKind,
+        result: std::result::Result<
+            rc_client_core::signal_client::PowerActionAckResult,
+            Box<rc_client_core::ui_error::UiError>,
+        >,
+    },
+    /// 控制端取消在途远程电源倒计时的异步结果。
+    PowerCancelFinished {
+        request_id: String,
+        result: std::result::Result<(), String>,
+    },
     /// 设备证书续签结果（后台线程）。
     CertRenewFinished(std::result::Result<String, String>),
     /// P2 更换本机设备 ID 结果（后台线程，返回新设备码与刷新后的设备列表）。
@@ -825,6 +854,8 @@ impl Action {
             Action::HostToggle(_) => Some(Action::HostToggle(on)),
             Action::AutoStartToggled(_) => Some(Action::AutoStartToggled(on)),
             Action::WolToggled(_) => Some(Action::WolToggled(on)),
+            Action::RemotePowerToggled(_) => Some(Action::RemotePowerToggled(on)),
+            Action::RemotePowerConfirmToggled(_) => Some(Action::RemotePowerConfirmToggled(on)),
             Action::LogToggled(_) => Some(Action::LogToggled(on)),
             Action::DebugLogToggled(_) => Some(Action::DebugLogToggled(on)),
             Action::FileTransferToggled(_) => Some(Action::FileTransferToggled(on)),
@@ -855,6 +886,8 @@ impl Action {
                 | Action::FileTransferToggled(_)
                 | Action::UpdateAutoCheckToggled(_)
                 | Action::WolToggled(_)
+                | Action::RemotePowerToggled(_)
+                | Action::RemotePowerConfirmToggled(_)
                 | Action::LogToggled(_)
                 | Action::DebugLogToggled(_)
                 | Action::SessionSecHostMuteToggled(_)
@@ -912,6 +945,8 @@ impl Action {
                 | Action::LockAutoAssistToggled(_)
                 | Action::LockAutoStartToggled(_)
                 | Action::WolToggled(_)
+                | Action::RemotePowerToggled(_)
+                | Action::RemotePowerConfirmToggled(_)
                 | Action::LogToggled(_)
                 | Action::DebugLogToggled(_)
                 | Action::LogLevelChanged
@@ -1069,6 +1104,18 @@ mod switch_tests {
         );
         assert!(Action::DebugLogToggled(true).is_light_toggle());
         assert!(Action::DebugLogToggled(true).is_protected_by_lock());
+        assert!(Action::RemotePowerToggled(true).is_light_toggle());
+        assert!(Action::RemotePowerToggled(true).is_protected_by_lock());
+        assert!(Action::RemotePowerConfirmToggled(true).is_light_toggle());
+        assert!(Action::RemotePowerConfirmToggled(true).is_protected_by_lock());
+        assert!(matches!(
+            Action::from_switch(&Action::RemotePowerToggled(false), true),
+            Some(Action::RemotePowerToggled(true))
+        ));
+        assert!(matches!(
+            Action::from_switch(&Action::RemotePowerConfirmToggled(false), true),
+            Some(Action::RemotePowerConfirmToggled(true))
+        ));
     }
 
     #[test]

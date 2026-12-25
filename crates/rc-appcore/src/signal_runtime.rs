@@ -15,11 +15,15 @@ use std::time::Duration;
 
 use rc_client_core::auth_client::AuthSessionManager;
 use rc_client_core::lan_discovery::LanDiscoveryHandle;
+use rc_client_core::platform::PowerActionKind;
 use rc_client_core::server_config::ServerStatusSnapshot;
 use rc_client_core::signal_client::{
-    ActiveControllerSummary, ConnectGrant, DeviceStatusEvent, DeviceWolCapabilityEvent,
-    RelayIncoming, SignalClientHandle, SignalClientOptions, TokenProvider, TokenRefresher,
+    ActiveControllerSummary, ConnectGrant, DevicePowerCapabilityEvent, DeviceStatusEvent,
+    DeviceWolCapabilityEvent, PowerActionAckResult, PowerActionCancelEvent, PowerActionEvent,
+    PowerActionStatusEvent, RelayIncoming, SignalClientHandle, SignalClientOptions, TokenProvider,
+    TokenRefresher,
 };
+use rc_client_core::ui_error::{self, codes, ErrorPlatform, UiError};
 
 use crate::auth_text;
 use crate::daemon_ipc::{self, DaemonAuthError};
@@ -39,6 +43,14 @@ pub struct RuntimeEvents {
     pub control_states: Vec<(String, Vec<ActiveControllerSummary>)>,
     /// 同账号设备远程唤醒（WoL）能力实时变化事件。
     pub wol_events: Vec<DeviceWolCapabilityEvent>,
+    /// 同账号设备远程重启 / 关机能力实时变化事件。
+    pub power_events: Vec<DevicePowerCapabilityEvent>,
+    /// 本机作为被控端收到的远程重启 / 关机指令。
+    pub power_actions: Vec<PowerActionEvent>,
+    /// 本机作为被控端收到的取消远程重启 / 关机指令。
+    pub power_cancels: Vec<PowerActionCancelEvent>,
+    /// 本机作为控制端收到的在途远程电源状态更新。
+    pub power_statuses: Vec<PowerActionStatusEvent>,
     /// `inner` 互斥锁本次正被后台阻塞请求短暂占用（`try_lock()` 失败），外层循环可缩至短拍补读避免 500ms 尾延迟。
     pub busy: bool,
 }
@@ -413,6 +425,19 @@ impl SignalRuntime {
             while let Some(wol_ev) = signal.try_recv_device_wol_status() {
                 events.wol_events.push(wol_ev);
             }
+            // 同账号设备的远程电源能力变化与收发事件
+            while let Some(power_ev) = signal.try_recv_device_power_status() {
+                events.power_events.push(power_ev);
+            }
+            while let Some(in_power) = signal.try_recv_power_action() {
+                events.power_actions.push(in_power);
+            }
+            while let Some(cancel) = signal.try_recv_power_action_cancel() {
+                events.power_cancels.push(cancel);
+            }
+            while let Some(status) = signal.try_recv_power_action_status() {
+                events.power_statuses.push(status);
+            }
         }
         events
     }
@@ -427,6 +452,67 @@ impl SignalRuntime {
                 .map(|signal| signal.device_wol_capable_snapshot())
                 .unwrap_or_default(),
         )
+    }
+
+    /// 返回当前信令连接缓存的同账号设备远程电源能力快照；锁忙返回 `None`。
+    pub fn device_power_capable_snapshot(&self) -> Option<HashMap<String, bool>> {
+        let inner = self.inner.try_lock().ok()?;
+        Some(
+            inner
+                .signal
+                .as_ref()
+                .map(|signal| signal.device_power_capable_snapshot())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// 实时同步本机是否具备并允许远程重启 / 关机能力。
+    pub fn set_power_control_capable(&self, capable: bool) -> Result<(), String> {
+        let signal = self.inner.lock().expect("信令运行时锁").signal.clone();
+        match signal {
+            Some(signal) => signal.set_power_control_capable(capable),
+            None => Err("信令未运行，请先登录".into()),
+        }
+    }
+
+    /// 向同账号在线目标设备发起远程重启 / 关机请求（阻塞 ≤ `timeout`，须在工作线程调用）。
+    #[allow(clippy::result_large_err)]
+    pub fn request_power_action(
+        &self,
+        target_id: &str,
+        action: PowerActionKind,
+        delay_secs: u16,
+        force: bool,
+        timeout: Duration,
+    ) -> Result<PowerActionAckResult, UiError> {
+        let signal = self
+            .inner
+            .lock()
+            .expect("信令运行时锁")
+            .signal
+            .clone()
+            .ok_or_else(|| {
+                ui_error::resolve_ui_error(
+                    codes::NETWORK_UNREACHABLE,
+                    ErrorPlatform::Windows,
+                    &[],
+                    None,
+                    Some("信令未运行，请先登录".to_string()),
+                )
+            })?;
+        signal.request_power_action(target_id, action, delay_secs, force, timeout)
+    }
+
+    /// 取消在途远程重启 / 关机倒计时（不阻塞等待回执）。
+    pub fn cancel_power_action(&self, target_id: &str, request_id: &str) -> Result<(), String> {
+        let signal = self
+            .inner
+            .lock()
+            .expect("信令运行时锁")
+            .signal
+            .clone()
+            .ok_or_else(|| "信令未运行，请先登录".to_string())?;
+        signal.cancel_power_action(target_id, request_id)
     }
 
     /// 实时切换「允许他人远程协助」门控。
@@ -752,11 +838,15 @@ impl SignalRuntime {
 /// 远程开机请求等待服务端确认的上限。
 pub const WOL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// 远程电源请求等待服务端确认的上限。
+pub const POWER_ACTION_TIMEOUT: Duration = Duration::from_secs(18);
+
 /// 远程开机成功文案（按服务端报告的唤醒方式）。
 pub fn wol_success_text(method: &str) -> String {
     let how = match method {
         "already_online" => return "设备已在线，无需唤醒".to_string(),
         "lan_peer" => "已通过局域网内的同账号设备发送唤醒包",
+        "self_lan" => "已由本机在同局域网直接发送唤醒包",
         "server" => "服务端已转发唤醒请求",
         _ => "唤醒请求已发送",
     };

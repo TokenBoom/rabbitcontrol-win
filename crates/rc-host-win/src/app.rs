@@ -35,6 +35,7 @@ use crate::diag_log;
 use crate::engine::{run_activation_preflight, Engine, EngineEvent, TrayView};
 use crate::gui_probe;
 use crate::ipc_server::{self, EventSink, Hooks as IpcHooks};
+use crate::power_window::{self, PowerPrompt};
 use crate::tray::{self, MenuState, TrayCommand, TrayEvent, TrayIcon};
 use crate::win;
 
@@ -94,6 +95,11 @@ enum Command {
     SetHostEnabled(bool),
     /// 应答审批请求。
     RespondApproval { generation: u64, accept: bool },
+    /// 应答远程重启/关机本地倒计时确认窗。
+    RespondPowerPrompt {
+        request_id: String,
+        confirm_now: bool,
+    },
     /// 断开当前远端。
     Disconnect,
     /// 远程更新重启前向控制端发送 `ByeReason::SessionSwitching` 优雅收口。
@@ -253,6 +259,7 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
     )
     .map_err(|err| format!("创建后台主窗口失败：{err}"))?;
     approval_window::set_agent_window(hwnd);
+    power_window::set_agent_window(hwnd);
 
     let engine = Arc::new(Mutex::new(engine));
     let (view, snapshot, locked) = {
@@ -366,6 +373,7 @@ pub fn run(engine: Engine, hooks: Hooks) -> Result<(), String> {
         let _ = KillTimer(hwnd, TIMER_TRAY_RETRY);
     }
     approval_window::hide();
+    power_window::hide();
     *TRAY.lock().unwrap_or_else(|e| e.into_inner()) = UiOnly(None);
     if !OS_SESSION_ENDING.load(Ordering::SeqCst) {
         // 先置位被控启动取消标志，再通知引擎线程有序停机（发 ByeReason 并 stop_services，同步中断在途信令请求），
@@ -575,6 +583,10 @@ fn apply(engine: &mut Engine, command: Command) -> Vec<EngineEvent> {
             }
             engine.respond_approval(generation, accept)
         }
+        Command::RespondPowerPrompt {
+            request_id,
+            confirm_now,
+        } => engine.respond_power_prompt(&request_id, confirm_now),
         Command::Disconnect => {
             let _ = engine.disconnect_controllers(None);
             vec![EngineEvent::StateChanged]
@@ -654,6 +666,23 @@ unsafe extern "system" fn agent_wndproc(
             let _ = state
                 .commands
                 .send(Command::RespondApproval { generation, accept });
+            LRESULT(0)
+        }
+        power_window::RESULT_MSG => {
+            while let Some((request_id, confirm_now)) = power_window::take_result() {
+                diag_log!(
+                    "远程电源确认窗结果：{}（request_id={request_id}）",
+                    if confirm_now {
+                        "立即执行"
+                    } else {
+                        "取消"
+                    }
+                );
+                let _ = state.commands.send(Command::RespondPowerPrompt {
+                    request_id,
+                    confirm_now,
+                });
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -755,6 +784,31 @@ fn drain(state: &UiState) {
                 balloon("RabbitControl", &format!("远端已连接：{peer}"))
             }
             EngineEvent::SessionEnded => balloon("RabbitControl", "远端已断开"),
+            EngineEvent::PowerConfirmRequested {
+                request_id,
+                requester_label,
+                action,
+                countdown_secs,
+            } => {
+                let prompt = PowerPrompt {
+                    request_id,
+                    requester_label,
+                    action,
+                    remaining_secs: countdown_secs,
+                };
+                if let Err(err) = power_window::show(prompt) {
+                    diag_log!("电源倒计时确认窗弹出失败：{err}");
+                }
+            }
+            EngineEvent::PowerConfirmCountdown {
+                request_id,
+                remaining_secs,
+            } => {
+                power_window::update_countdown(&request_id, remaining_secs);
+            }
+            EngineEvent::PowerConfirmDismissed { request_id } => {
+                power_window::hide_matching(Some(&request_id));
+            }
         }
     }
 }

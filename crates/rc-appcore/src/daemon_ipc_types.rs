@@ -72,9 +72,13 @@ pub struct PreloginControlResponse {
     pub error: Option<String>,
 }
 
-/// 同步给守护服务与登录前代理的 6 字段白名单偏好（稳定 `< 4 KiB`，绝不携带 `file_transfer_dir`、
+fn default_true() -> bool {
+    true
+}
+
+/// 同步给守护服务与登录前代理的 7 字段白名单偏好（稳定 `< 4 KiB`，绝不携带 `file_transfer_dir`、
 /// `client_lock_*`、`device_snapshots` 或 `saved_portmaps`）。
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServicePrefs {
     /// 是否允许他人远程协助（登录前仅在配合非空固定自定义密码时生效）。
@@ -89,6 +93,23 @@ pub struct ServicePrefs {
     pub debug_log_enabled: bool,
     /// 他人远程协助时是否允许文件互传。
     pub allow_assist_file_transfer: bool,
+    /// 是否允许同账号远程重启 / 关机本机（覆盖登录前无头代理，桌面端默认 `true`）。
+    #[serde(default = "default_true")]
+    pub allow_remote_power: bool,
+}
+
+impl Default for ServicePrefs {
+    fn default() -> Self {
+        Self {
+            allow_remote_assist: false,
+            custom_host_password: None,
+            effective_proxy: ProxyConfig::default(),
+            upnp_enabled: false,
+            debug_log_enabled: false,
+            allow_assist_file_transfer: false,
+            allow_remote_power: true,
+        }
+    }
 }
 
 impl fmt::Debug for ServicePrefs {
@@ -109,6 +130,7 @@ impl fmt::Debug for ServicePrefs {
                 "allow_assist_file_transfer",
                 &self.allow_assist_file_transfer,
             )
+            .field("allow_remote_power", &self.allow_remote_power)
             .finish()
     }
 }
@@ -134,7 +156,7 @@ impl ServicePrefs {
         })
     }
 
-    /// 从用户态完整 `AppPrefs` 提取精简 6 字段白名单，并将 `ProxyMode::System` 解析为具体快照。
+    /// 从用户态完整 `AppPrefs` 提取精简 7 字段白名单，并将 `ProxyMode::System` 解析为具体快照。
     pub fn from_app_prefs(prefs: &AppPrefs, resolved_system_proxy: Option<ProxyConfig>) -> Self {
         let effective_proxy = match prefs.proxy.mode {
             ProxyMode::System => resolved_system_proxy.unwrap_or_default(),
@@ -147,6 +169,7 @@ impl ServicePrefs {
             upnp_enabled: prefs.upnp_enabled,
             debug_log_enabled: prefs.debug_log_enabled,
             allow_assist_file_transfer: prefs.allow_assist_file_transfer,
+            allow_remote_power: prefs.allow_remote_power,
         }
     }
 
@@ -159,6 +182,7 @@ impl ServicePrefs {
             upnp_enabled: self.upnp_enabled,
             debug_log_enabled: self.debug_log_enabled,
             allow_assist_file_transfer: self.allow_assist_file_transfer,
+            allow_remote_power: self.allow_remote_power,
             ..AppPrefs::default()
         }
     }
@@ -214,7 +238,7 @@ pub struct EnrollBundle {
     pub auth_session: StoredAuthSession,
     /// 设备密钥与证书束。
     pub certs: DaemonCertBundle,
-    /// 6 字段白名单服务偏好。
+    /// 7 字段白名单服务偏好。
     pub prefs: ServicePrefs,
     /// 「允许本机被控」开关。
     pub host_enabled: bool,
@@ -614,4 +638,32 @@ pub struct DaemonVddSlot {
     pub slot: u32,
     /// 守护服务分配的单调递增显示序号（`1..`）。
     pub serial: u32,
+}
+
+#[cfg(test)]
+mod service_prefs_tests {
+    use super::*;
+
+    #[test]
+    fn service_prefs_defaults_allow_remote_power_to_true() {
+        assert!(ServicePrefs::default().allow_remote_power);
+        // 兼容旧版未含 allow_remote_power 字段的 JSON
+        let legacy: ServicePrefs = serde_json::from_str(
+            r#"{"allow_remote_assist":true,"upnp_enabled":true,"debug_log_enabled":false,"allow_assist_file_transfer":true}"#,
+        )
+        .expect("legacy ServicePrefs JSON should deserialize");
+        assert!(legacy.allow_remote_power);
+    }
+
+    #[test]
+    fn service_prefs_roundtrips_allow_remote_power_with_app_prefs() {
+        let app = AppPrefs {
+            allow_remote_power: false,
+            ..AppPrefs::default()
+        };
+        let sp = ServicePrefs::from_app_prefs(&app, None);
+        assert!(!sp.allow_remote_power);
+        let clean = sp.to_clean_app_prefs();
+        assert!(!clean.allow_remote_power);
+    }
 }

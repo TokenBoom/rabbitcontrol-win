@@ -211,3 +211,20 @@ fn missing_pipe_is_reported_as_not_running() {
     let err = agent_ipc::call_pipe(&missing, &Request::Ping, 5_000).unwrap_err();
     assert_eq!(err, "后台被控进程未运行");
 }
+
+#[test]
+fn ctl_client_cannot_invoke_remote_power_actions() {
+    assert!(is_ctl_allowed(&Request::Ping));
+    assert!(is_ctl_allowed(&Request::Snapshot));
+    assert!(!is_ctl_allowed(&Request::RequestPowerAction {
+        target_id: "123456789".to_string(),
+        action: "reboot".to_string(),
+        delay_secs: 0,
+        force: false,
+        timeout_ms: 5_000,
+    }));
+    assert!(!is_ctl_allowed(&Request::CancelPowerAction {
+        request_id: "pwr-1".to_string(),
+        target_id: "123456789".to_string(),
+    }));
+}

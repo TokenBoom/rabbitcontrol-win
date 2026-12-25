@@ -632,9 +632,13 @@ pub fn logout(manager: &AuthSessionManager, proxy_mode: bool) -> Result<(), Stri
 }
 
 /// 查询当前账号绑定的所有设备列表，遇未授权时自动轮换 Token 重试一次。
+/// 携带本机 9 位设备码（`X-RC-Device-Id`）供服务端精确计算同局域网 WoL 可达性。
 pub fn list_my_devices(manager: &AuthSessionManager) -> Result<Vec<MyDeviceInfo>, String> {
-    with_valid_token(manager, |client, token| client.list_my_devices(token))
-        .map_err(format_auth_error)
+    let local_device_id = manager.server_config().cached_device_id;
+    with_valid_token(manager, |client, token| {
+        client.list_my_devices_for_device(token, local_device_id.as_deref())
+    })
+    .map_err(format_auth_error)
 }
 
 /// 重命名设备（对齐 iOS `renameDevice`）。

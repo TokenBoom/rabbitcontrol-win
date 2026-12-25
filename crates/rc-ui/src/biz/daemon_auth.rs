@@ -486,7 +486,7 @@ pub fn enroll_session_to_daemon(
     Ok(Some(sanitized))
 }
 
-/// 异步将 6 字段白名单偏好与 `host_enabled` 同步至 `rc-daemon`（仅当前用户 `BoundSelf` 时执行）。
+/// 异步将 7 字段白名单偏好与 `host_enabled` 同步至 `rc-daemon`（仅当前用户 `BoundSelf` 时执行）。
 pub fn sync_prefs_to_daemon_async(prefs: AppPrefs, host_enabled: bool) {
     if !is_standard_user_config_dir() {
         return;

@@ -294,14 +294,19 @@ impl App {
         self.proxy_view.record_drain(&drain);
         let mut list_dirty = false;
         let mut control_changed = false;
+        let mut went_offline = false;
 
         enum LiveProxyDelta<'a> {
             Device(&'a rc_appcore::agent_ipc::DeviceStatusDelta),
             Control(&'a rc_appcore::agent_ipc::ControlStateDelta),
             Wol(&'a rc_appcore::agent_ipc::WolStatusDelta),
+            Power(&'a rc_appcore::agent_ipc::PowerCapabilityDelta),
         }
         let mut ordered: Vec<(u64, LiveProxyDelta<'_>)> = Vec::with_capacity(
-            drain.device_deltas.len() + drain.control_state_deltas.len() + drain.wol_deltas.len(),
+            drain.device_deltas.len()
+                + drain.control_state_deltas.len()
+                + drain.wol_deltas.len()
+                + drain.power_deltas.len(),
         );
         for ev in &drain.device_deltas {
             ordered.push((ev.seq, LiveProxyDelta::Device(ev)));
@@ -312,16 +317,31 @@ impl App {
         for wol in &drain.wol_deltas {
             ordered.push((wol.seq, LiveProxyDelta::Wol(wol)));
         }
+        for pwr in &drain.power_deltas {
+            ordered.push((pwr.seq, LiveProxyDelta::Power(pwr)));
+        }
         ordered.sort_by_key(|(seq, _)| *seq);
 
         if !ordered.is_empty() {
             for (_seq, item) in ordered {
                 match item {
                     LiveProxyDelta::Device(ev) => {
-                        self.online_override.insert(ev.device_id.clone(), ev.online);
+                        let prev_online = self
+                            .online_override
+                            .insert(ev.device_id.clone(), ev.online)
+                            .or_else(|| {
+                                self.devices
+                                    .iter()
+                                    .find(|d| d.device_id == ev.device_id)
+                                    .map(|d| d.online)
+                            })
+                            .unwrap_or(false);
                         if !ev.online {
                             self.controlled.remove(&ev.device_id);
                             control_changed = true;
+                            if prev_online {
+                                went_offline = true;
+                            }
                         }
                         if let Some(dev) = self
                             .devices
@@ -331,6 +351,14 @@ impl App {
                             dev.online = ev.online;
                             if !ev.online {
                                 dev.active_controllers.clear();
+                                dev.power_control_capable = false;
+                                if matches!(
+                                    dev.wol_reachability_reason.as_str(),
+                                    "online" | "already_online"
+                                ) {
+                                    dev.wol_reachable = None;
+                                    dev.wol_reachability_reason.clear();
+                                }
                             }
                             if let Some(allow) = ev.allow_remote_control {
                                 dev.allow_remote_control = allow;
@@ -357,9 +385,21 @@ impl App {
                             dev.wol_capable = wol.wol_capable;
                         }
                     }
+                    LiveProxyDelta::Power(pwr) => {
+                        if let Some(dev) = self
+                            .devices
+                            .iter_mut()
+                            .find(|d| d.device_id == pwr.device_id)
+                        {
+                            dev.power_control_capable = pwr.power_control_capable;
+                        }
+                    }
                 }
             }
             list_dirty = true;
+        }
+        for st in drain.power_status_deltas {
+            self.on_power_status_event(st.event)?;
         }
         if control_changed
             && self
@@ -383,6 +423,22 @@ impl App {
             if self.page == Page::Favorites {
                 self.render_favorites()?;
             }
+            if self.chrome.modal == Some(super::chrome::Modal::MoreTools) {
+                if let Some(target_id) = self.more_tools_target.clone() {
+                    if let Some(dev) = self
+                        .devices
+                        .iter()
+                        .find(|d| d.device_id == target_id)
+                        .cloned()
+                    {
+                        self.chrome.more_tools_ctx = Some(self.more_tools_ctx_for(&dev));
+                        let _ = self.sync_more_tools_reorder_mode();
+                    }
+                }
+            }
+        }
+        if went_offline {
+            let _ = self.refresh_devices_silently();
         }
         Ok(())
     }
@@ -419,6 +475,14 @@ impl App {
                             dev.online = *online;
                             if !*online {
                                 dev.active_controllers.clear();
+                                dev.power_control_capable = false;
+                                if matches!(
+                                    dev.wol_reachability_reason.as_str(),
+                                    "online" | "already_online"
+                                ) {
+                                    dev.wol_reachable = None;
+                                    dev.wol_reachability_reason.clear();
+                                }
                             }
                             dev.allow_remote_control = *allow_remote_control;
                         }
@@ -439,6 +503,14 @@ impl App {
                             dev.wol_capable = *wol_capable;
                         }
                     }
+                    crate::app::StandaloneSignalDelta::PowerCapability {
+                        device_id,
+                        power_control_capable,
+                    } => {
+                        if let Some(dev) = devices.iter_mut().find(|d| d.device_id == *device_id) {
+                            dev.power_control_capable = *power_control_capable;
+                        }
+                    }
                 }
             }
             return self.install_devices(devices);
@@ -453,13 +525,16 @@ impl App {
         };
         let (dev_deltas, ctrl_deltas) = self.proxy_view.deltas_after(effective_base);
         let wol_deltas = self.proxy_view.wol_deltas_after(effective_base);
+        let power_deltas = self.proxy_view.power_deltas_after(effective_base);
         enum UnifiedProxyDelta {
             Device(rc_appcore::agent_ipc::DeviceStatusDelta),
             Control(rc_appcore::agent_ipc::ControlStateDelta),
             Wol(rc_appcore::agent_ipc::WolStatusDelta),
+            Power(rc_appcore::agent_ipc::PowerCapabilityDelta),
         }
-        let mut ordered: Vec<(u64, UnifiedProxyDelta)> =
-            Vec::with_capacity(dev_deltas.len() + ctrl_deltas.len() + wol_deltas.len());
+        let mut ordered: Vec<(u64, UnifiedProxyDelta)> = Vec::with_capacity(
+            dev_deltas.len() + ctrl_deltas.len() + wol_deltas.len() + power_deltas.len(),
+        );
         for ev in dev_deltas {
             ordered.push((ev.seq, UnifiedProxyDelta::Device(ev)));
         }
@@ -468,6 +543,9 @@ impl App {
         }
         for wol in wol_deltas {
             ordered.push((wol.seq, UnifiedProxyDelta::Wol(wol)));
+        }
+        for pwr in power_deltas {
+            ordered.push((pwr.seq, UnifiedProxyDelta::Power(pwr)));
         }
         ordered.sort_by_key(|(seq, _)| *seq);
         for (_seq, item) in ordered {
@@ -478,6 +556,14 @@ impl App {
                         dev.online = ev.online;
                         if !ev.online {
                             dev.active_controllers.clear();
+                            dev.power_control_capable = false;
+                            if matches!(
+                                dev.wol_reachability_reason.as_str(),
+                                "online" | "already_online"
+                            ) {
+                                dev.wol_reachable = None;
+                                dev.wol_reachability_reason.clear();
+                            }
                         }
                         if let Some(allow) = ev.allow_remote_control {
                             dev.allow_remote_control = allow;
@@ -492,6 +578,11 @@ impl App {
                 UnifiedProxyDelta::Wol(wol) => {
                     if let Some(dev) = devices.iter_mut().find(|d| d.device_id == wol.device_id) {
                         dev.wol_capable = wol.wol_capable;
+                    }
+                }
+                UnifiedProxyDelta::Power(pwr) => {
+                    if let Some(dev) = devices.iter_mut().find(|d| d.device_id == pwr.device_id) {
+                        dev.power_control_capable = pwr.power_control_capable;
                     }
                 }
             }
@@ -534,6 +625,8 @@ impl App {
             || self.password_change_in_flight
             || self.cert_renew_in_flight
             || self.is_vdd_op_busy()
+            || self.power_ctrl.inflight
+            || self.power_ctrl.countdown.is_some()
             || self.auto_lock_on_start_unlocked_this_session;
         crate::ui::shell::set_hide_instead_of_close_ui(hide_instead);
     }

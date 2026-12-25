@@ -11,7 +11,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use rc_appcore::agent_ipc::{ControlStateDelta, DeviceStatusDelta, SignalEventsDrain};
+use rc_appcore::agent_ipc::{
+    ControlStateDelta, DeviceStatusDelta, PowerCapabilityDelta, PowerStatusDelta, SignalEventsDrain,
+};
 use rc_appcore::agent_state::AgentState;
 use rc_appcore::auth_text::format_auth_error;
 use rc_appcore::client_lock::LockStore;
@@ -24,7 +26,7 @@ use rc_client_core::auth_client::{self, AuthClientError, AuthSessionManager};
 use rc_client_core::cert_manager::DeviceCertMetadata;
 use rc_client_core::config_paths::acquire_file_lock;
 use rc_client_core::server_config::{self, parse_device_id_input};
-use rc_client_core::signal_client::ActiveControllerSummary;
+use rc_client_core::signal_client::{ActiveControllerSummary, PowerActionStatusEvent};
 
 use crate::diag_log;
 
@@ -185,6 +187,9 @@ pub struct SignalEventRing {
     control_state_deltas: VecDeque<ControlStateDelta>,
     wol_deltas: VecDeque<rc_appcore::agent_ipc::WolStatusDelta>,
     wol_capable_snapshot: std::collections::HashMap<String, bool>,
+    power_deltas: VecDeque<PowerCapabilityDelta>,
+    power_capable_snapshot: std::collections::HashMap<String, bool>,
+    power_status_deltas: VecDeque<PowerStatusDelta>,
     lan_codes: Vec<String>,
 }
 
@@ -206,6 +211,9 @@ impl SignalEventRing {
         self.control_state_deltas.clear();
         self.wol_deltas.clear();
         self.wol_capable_snapshot.clear();
+        self.power_deltas.clear();
+        self.power_capable_snapshot.clear();
+        self.power_status_deltas.clear();
         self.lan_codes.clear();
     }
 
@@ -247,6 +255,33 @@ impl SignalEventRing {
     /// 同步全量设备 WoL 能力快照（覆盖更新）。
     pub fn set_wol_capable_snapshot(&mut self, snapshot: std::collections::HashMap<String, bool>) {
         self.wol_capable_snapshot = snapshot;
+    }
+
+    /// 记入一条设备远程电源控制能力增量并更新本地快照。
+    pub fn push_power_event(&mut self, device_id: String, power_control_capable: bool) {
+        self.latest_seq = self.latest_seq.saturating_add(1);
+        if self.power_deltas.len() >= MAX_EVENT_RING_ITEMS {
+            self.power_deltas.pop_front();
+        }
+        self.power_capable_snapshot
+            .insert(device_id.clone(), power_control_capable);
+        self.power_deltas.push_back(PowerCapabilityDelta {
+            seq: self.latest_seq,
+            device_id,
+            power_control_capable,
+        });
+    }
+
+    /// 记入一条远程电源指令后续状态增量（`executing` / `cancelled_*` / `failed`）。
+    pub fn push_power_status_event(&mut self, event: PowerActionStatusEvent) {
+        self.latest_seq = self.latest_seq.saturating_add(1);
+        if self.power_status_deltas.len() >= MAX_EVENT_RING_ITEMS {
+            self.power_status_deltas.pop_front();
+        }
+        self.power_status_deltas.push_back(PowerStatusDelta {
+            seq: self.latest_seq,
+            event,
+        });
     }
 
     /// 记入一条同账号设备被控名单增量。
@@ -294,6 +329,18 @@ impl SignalEventRing {
             .filter(|item| item.seq > since_seq)
             .cloned()
             .collect();
+        let power_deltas = self
+            .power_deltas
+            .iter()
+            .filter(|item| item.seq > since_seq)
+            .cloned()
+            .collect();
+        let power_status_deltas = self
+            .power_status_deltas
+            .iter()
+            .filter(|item| item.seq > since_seq)
+            .cloned()
+            .collect();
         SignalEventsDrain {
             signal_epoch: self.signal_epoch,
             latest_seq: self.latest_seq,
@@ -301,6 +348,9 @@ impl SignalEventRing {
             control_state_deltas,
             wol_deltas,
             wol_capable_snapshot: self.wol_capable_snapshot.clone(),
+            power_deltas,
+            power_capable_snapshot: self.power_capable_snapshot.clone(),
+            power_status_deltas,
             lan_codes: self.lan_codes.clone(),
         }
     }
@@ -662,7 +712,7 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// 异步合并同步用户态 `host_enabled` 与 6 字段白名单偏好至 `rc-daemon`（零 `Engine` 锁阻塞、单工人防风暴）。
+/// 异步合并同步用户态 `host_enabled` 与 7 字段白名单偏好至 `rc-daemon`（零 `Engine` 锁阻塞、单工人防风暴）。
 ///
 /// 并发不变量：
 /// - 仅在标准用户配置目录生效（隔离自定义 `RC_CONFIG_DIR` 诊断模式）；

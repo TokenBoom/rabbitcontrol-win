@@ -308,6 +308,7 @@ impl App {
                 )?;
             }
             self.reset_standalone_signal_deltas();
+            self.sync_standalone_power_capability();
             // 信令换了句柄：被控服务手里的那份跟着换，同时补齐本机设备码至 LAN 发现
             self.sync_host_signal_client();
             self.runtime.set_lan_local_device_id(
@@ -362,6 +363,7 @@ impl App {
             let _ = self.set_visible("HostApprovalOverlay", false);
         }
         self.logged_in = false;
+        self.reset_power_ctrl_on_logout();
         self.known_auth_epoch = 0;
         self.password_change_grace_until_tick = None;
         self.daemon_managed_cached = false;

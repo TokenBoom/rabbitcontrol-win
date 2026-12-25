@@ -290,6 +290,20 @@ impl App {
         self.label("DevicesEmptyTitle", title)?;
         self.label("DevicesEmptyHint", hint)?;
 
+        let needs_local_wol_fallback = filtered.iter().any(|d| {
+            let is_online = self
+                .online_override
+                .get(&d.device_id)
+                .copied()
+                .unwrap_or(d.online);
+            !is_online && d.wol_capable && d.wol_reachable.is_none() && !d.last_lan_addrs.is_empty()
+        });
+        let local_ips = if needs_local_wol_fallback {
+            super::power_ctrl::local_private_ipv4_addrs()
+        } else {
+            Vec::new()
+        };
+
         let (desktops, mobiles): (Vec<MyDeviceInfo>, Vec<MyDeviceInfo>) =
             filtered.into_iter().partition(|d| !is_mobile_os(&d.os));
 
@@ -298,7 +312,7 @@ impl App {
         self.sync_p3_group_visual(false)?;
         let desktop_children = panel_children(&desktop_list)?;
         for device in &desktops {
-            let row = self.build_p3_row(device, &local_id)?;
+            let row = self.build_p3_row(device, &local_id, &local_ips)?;
             desktop_children.Append(&as_ui_element(&row)?)?;
         }
 
@@ -307,7 +321,7 @@ impl App {
         self.sync_p3_group_visual(true)?;
         let mobile_children = panel_children(&mobile_list)?;
         for device in &mobiles {
-            let row = self.build_p3_row(device, &local_id)?;
+            let row = self.build_p3_row(device, &local_id, &local_ips)?;
             mobile_children.Append(&as_ui_element(&row)?)?;
         }
         Ok(())
@@ -348,6 +362,7 @@ impl App {
         &self,
         device: &MyDeviceInfo,
         local_id: &Option<String>,
+        local_ips: &[String],
     ) -> Result<FrameworkElement> {
         let is_local = local_id.as_deref() == Some(device.device_id.as_str());
         let name = self.device_name_of(device);
@@ -488,6 +503,8 @@ impl App {
             }
         }
         let favorite = self.history.lock().unwrap().is_favorite(&device.device_id);
+        let (wol_ready, wol_hint) =
+            super::power_ctrl::wol_reachability_for_device(device, online, false, local_ips);
         let wol_visible = !online && device.wol_capable;
         for (name, visible, label, action) in [
             (
@@ -528,11 +545,26 @@ impl App {
             ),
         ] {
             let item = widgets::find_menu_item(&row, name)?;
-            as_ui_element(&item)?.SetVisibility(if visible {
+            let item_el = as_ui_element(&item)?;
+            item_el.SetVisibility(if visible {
                 windows::UI::Xaml::Visibility::Visible
             } else {
                 windows::UI::Xaml::Visibility::Collapsed
             })?;
+            if name == "RowWolItem" {
+                if let Ok(ctrl) = item.cast::<windows::UI::Xaml::Controls::Control>() {
+                    let _ = ctrl.SetIsEnabled(wol_ready);
+                }
+                if let Some(tip) = wol_hint {
+                    if let Ok(val) =
+                        windows::Foundation::PropertyValue::CreateString(HSTRING::from(tip))
+                    {
+                        let _ = ToolTipService::SetToolTip(&item_el, val);
+                    }
+                } else {
+                    let _ = ToolTipService::SetToolTip(&item_el, None);
+                }
+            }
             if let Some(text) = label {
                 item.SetText(HSTRING::from(text))?;
             }
@@ -772,6 +804,17 @@ impl App {
         self.label("P1PreviewHint", hint)?;
         self.set_visible("P1PreviewHint", show_stage_text)?;
         self.set_visible("P1SessionActiveBadge", has_desktop_session)?;
+        let local_ips = if device.wol_reachable.is_none() && !device.last_lan_addrs.is_empty() {
+            super::power_ctrl::local_private_ipv4_addrs()
+        } else {
+            Vec::new()
+        };
+        let (wol_ready, wol_hint) = super::power_ctrl::wol_reachability_for_device(
+            &device,
+            online,
+            has_active_session,
+            &local_ips,
+        );
         let show_wol = !online && !has_active_session && device.wol_capable;
         self.set_visible(
             "P1EnterDesktopBtn",
@@ -782,13 +825,15 @@ impl App {
         self.set_visible("P1WolBtn", show_wol)?;
         if show_wol {
             if let Some(btn) = self.find_opt::<windows::UI::Xaml::Controls::Control>("P1WolBtn") {
-                let _ = btn.SetIsEnabled(!wol_inflight);
+                let _ = btn.SetIsEnabled(!wol_inflight && wol_ready);
             }
             if let Some(btn) =
                 self.find_opt::<windows::UI::Xaml::Controls::ContentControl>("P1WolBtn")
             {
                 let label = if wol_inflight {
                     "唤醒中…"
+                } else if !wol_ready {
+                    "暂不可唤醒"
                 } else {
                     "唤醒此设备"
                 };
@@ -796,6 +841,7 @@ impl App {
                     HSTRING::from(label),
                 )?);
             }
+            let _ = self.tooltip("P1WolBtn", wol_hint.unwrap_or(""));
         }
 
         // 底部工具条：4 个通用槽位填「更多工具」排序的前四名（内容与置灰都在
@@ -1248,6 +1294,7 @@ mod tests {
             wol_capable: true,
             allow_remote_control,
             active_controllers: Vec::new(),
+            ..Default::default()
         }
     }
 

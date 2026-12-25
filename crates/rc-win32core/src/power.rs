@@ -24,8 +24,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{GUID, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
+use windows::core::{GUID, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_SUCCESS, HANDLE, LUID};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+    SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
 use windows::Win32::System::Power::{
     PowerClearRequest, PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired,
     PowerSetRequest, PowerSettingRegisterNotification, SetThreadExecutionState,
@@ -36,9 +40,12 @@ use windows::Win32::System::RemoteDesktop::{
     WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
 };
-use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::Shutdown::{
+    InitiateSystemShutdownExW, LockWorkStation, SHTDN_REASON_FLAG_PLANNED,
+    SHTDN_REASON_MAJOR_APPLICATION, SHTDN_REASON_MINOR_MAINTENANCE,
+};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+    GetCurrentProcess, OpenProcessToken, ProcessPowerThrottling, SetProcessInformation,
     POWER_REQUEST_CONTEXT_SIMPLE_STRING, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     PROCESS_POWER_THROTTLING_STATE, REASON_CONTEXT, REASON_CONTEXT_0,
@@ -593,6 +600,87 @@ impl Drop for PowerThrottlingGuard {
             }
         }
     }
+}
+
+struct OwnedTokenHandle(HANDLE);
+
+#[deny(clippy::undocumented_unsafe_blocks)]
+impl Drop for OwnedTokenHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was opened by `OpenProcessToken` and is uniquely owned here.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// 启用当前进程的 `SE_SHUTDOWN_NAME` 特权并调用 `InitiateSystemShutdownExW` 执行本机重启或关机。
+///
+/// 交互式普通用户与 `LocalSystem` 服务（含登录前会话）默认均具备关机特权（默认未启用）；
+/// 本函数先显式调整令牌特权并检查 `GetLastError() == ERROR_SUCCESS`（防止
+/// `ERROR_NOT_ALL_ASSIGNED` 静默通过），再以计划内维护原因发起电源操作。
+#[deny(clippy::undocumented_unsafe_blocks)]
+pub fn initiate_system_power_action(reboot: bool, force: bool) -> Result<(), String> {
+    let mut raw_token = HANDLE::default();
+    // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle and `raw_token` is a valid out-pointer.
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut raw_token,
+        )
+    }
+    .map_err(|e| format!("打开当前进程访问令牌失败：{e}"))?;
+    let token = OwnedTokenHandle(raw_token);
+
+    let mut luid = LUID::default();
+    // SAFETY: `SE_SHUTDOWN_NAME` is a valid NUL-terminated static wide string and `luid` is valid.
+    unsafe { LookupPrivilegeValueW(PCWSTR::null(), SE_SHUTDOWN_NAME, &mut luid) }
+        .map_err(|e| format!("查询 SE_SHUTDOWN_NAME 特权失败：{e}"))?;
+
+    let tp = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: `token.0` is a valid handle opened with `TOKEN_ADJUST_PRIVILEGES` and `tp` is initialized.
+    unsafe { AdjustTokenPrivileges(token.0, false, Some(&tp), 0, None, None) }
+        .map_err(|e| format!("启用关机特权失败：{e}"))?;
+    // SAFETY: `GetLastError` reads the calling thread's last Win32 error set by `AdjustTokenPrivileges`.
+    let last_err = unsafe { GetLastError() };
+    if last_err != ERROR_SUCCESS {
+        return Err(format!(
+            "当前进程缺少系统关机权限（SE_SHUTDOWN_NAME 未分配：{last_err:?}）"
+        ));
+    }
+
+    let msg = if reboot {
+        "RabbitControl 远程重启指令正在执行"
+    } else {
+        "RabbitControl 远程关机指令正在执行"
+    };
+    let msg_wide: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    let reason =
+        SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_MAINTENANCE | SHTDN_REASON_FLAG_PLANNED;
+    // SAFETY: `msg_wide` is NUL-terminated and outlives the `InitiateSystemShutdownExW` call.
+    unsafe {
+        InitiateSystemShutdownExW(
+            PCWSTR::null(),
+            PCWSTR(msg_wide.as_ptr()),
+            0,
+            force,
+            reboot,
+            reason,
+        )
+    }
+    .map_err(|e| {
+        let verb = if reboot { "重启" } else { "关机" };
+        format!("调用系统{verb}接口失败：{e}")
+    })
 }
 
 #[cfg(test)]

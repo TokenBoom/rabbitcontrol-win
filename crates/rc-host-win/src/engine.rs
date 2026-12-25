@@ -8,6 +8,7 @@
 //! - 被控服务启动失败与运行中停止均走 `1s→2s→5s→15s` 自动重试梯队；证书续签自动热刷 `host.refresh_mtls`；
 //! - 登录前模式绝不碰 `auth.json`、不启本地 `AuthMaintainer`、跳过 `set_wol_enabled` 与 `trigger_default_hardware_caps_probe`。
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,6 +28,11 @@ use rc_client_core::app_prefs::{self, AppPrefs};
 use rc_client_core::auth_client::{self, AuthMaintainerHandle, AuthSessionManager};
 use rc_client_core::cert_manager::CertManager;
 use rc_client_core::host_bridge::{HostApprovalPrompt, HostUpdate};
+use rc_client_core::platform::{PowerActionCapability, PowerActionKind};
+use rc_client_core::power_coordinator::{
+    CoordinatorEffect, HostPowerCoordinator, HostPowerPhase, HostPowerPolicyContext,
+    IncomingPowerRequest,
+};
 use rc_client_core::server_config::{self, ServerConnectionState};
 use rc_client_core::signal_client::SignalClientHandle;
 use rc_session::proto::ByeReason;
@@ -85,6 +91,29 @@ pub enum EngineEvent {
     },
     /// 远端会话结束。
     SessionEnded,
+    /// 活跃桌面收到远程重启/关机指令，需要弹出本地置顶倒计时确认窗。
+    PowerConfirmRequested {
+        /// 请求唯一 ID。
+        request_id: String,
+        /// 发起方可读名称。
+        requester_label: String,
+        /// 电源动作类型（重启或关机）。
+        action: PowerActionKind,
+        /// 初始倒计时秒数。
+        countdown_secs: u16,
+    },
+    /// 更新本地电源倒计时确认窗剩余秒数。
+    PowerConfirmCountdown {
+        /// 请求唯一 ID。
+        request_id: String,
+        /// 剩余秒数。
+        remaining_secs: u16,
+    },
+    /// 关闭本地电源倒计时确认窗。
+    PowerConfirmDismissed {
+        /// 请求唯一 ID。
+        request_id: String,
+    },
 }
 
 /// 托盘展示状态。
@@ -252,6 +281,8 @@ pub struct Engine {
     event_waker: Arc<Mutex<Option<EngineEventWaker>>>,
     last_lan_codes_sync: Option<Instant>,
     hw_caps_probe_triggered: bool,
+    power_coordinator: HostPowerCoordinator,
+    power_exec_outcomes: Arc<Mutex<VecDeque<(String, Result<(), String>)>>>,
 }
 
 impl Engine {
@@ -397,6 +428,8 @@ impl Engine {
             event_waker: Arc::new(Mutex::new(None)),
             last_lan_codes_sync: None,
             hw_caps_probe_triggered: false,
+            power_coordinator: HostPowerCoordinator::new(),
+            power_exec_outcomes: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -574,7 +607,13 @@ impl Engine {
 
         // 递增代次使之前可能仍在排队的旧回调失效，并清空陈旧 relogin/cert 标志
         let next_gen = self.activation_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.stop_services();
+        let dismissed_power_id = self.stop_services();
+        let with_dismissed = |mut events: Vec<EngineEvent>| -> Vec<EngineEvent> {
+            if let Some(request_id) = dismissed_power_id.clone() {
+                events.push(EngineEvent::PowerConfirmDismissed { request_id });
+            }
+            events
+        };
         *self.relogin.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.cert_renewed.store(false, Ordering::Release);
         self.last_error = None;
@@ -588,10 +627,12 @@ impl Engine {
         self.host_enabled = AgentState::load_from(&self.state_path).host_enabled;
 
         match outcome.result {
-            ActivationResult::NotLoggedIn => return self.go_idle_not_logged_in(),
-            ActivationResult::Transient(reason) => return self.go_idle_transient(reason),
+            ActivationResult::NotLoggedIn => return with_dismissed(self.go_idle_not_logged_in()),
+            ActivationResult::Transient(reason) => {
+                return with_dismissed(self.go_idle_transient(reason))
+            }
             ActivationResult::AuthBlocked(reason) => {
-                return self.go_idle_auth_blocked(reason, true)
+                return with_dismissed(self.go_idle_auth_blocked(reason, true))
             }
             ActivationResult::DaemonManaged { session } => {
                 self.daemon_epoch
@@ -621,8 +662,11 @@ impl Engine {
             self.prefs.upnp_enabled,
             effective_wol,
         ) {
-            return self.go_idle_transient(format!("信令启动失败：{err}"));
+            return with_dismissed(self.go_idle_transient(format!("信令启动失败：{err}")));
         }
+        let _ = self
+            .runtime
+            .set_power_control_capable(self.compute_power_control_capable());
 
         self.host.set_signal_client(self.runtime.signal_client());
         self.runtime
@@ -657,7 +701,7 @@ impl Engine {
             self.sync_lan_advertising();
             diag_log!("已激活：信令已启动，被控服务关闭");
         }
-        vec![EngineEvent::StateChanged]
+        with_dismissed(vec![EngineEvent::StateChanged])
     }
 
     fn effective_allow_remote_assist(&self) -> bool {
@@ -958,6 +1002,85 @@ impl Engine {
             self.event_ring
                 .push_wol_event(wol_ev.device_id, wol_ev.wol_capable);
         }
+        for pwr_ev in rt.power_events {
+            self.event_ring
+                .push_power_event(pwr_ev.device_id, pwr_ev.power_control_capable);
+        }
+        for st_ev in rt.power_statuses {
+            self.event_ring.push_power_status_event(st_ev);
+        }
+
+        // 处理后台线程返回的本地电源执行结果
+        let finished_outcomes: Vec<(String, Result<(), String>)> = {
+            let mut q = self
+                .power_exec_outcomes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            q.drain(..).collect()
+        };
+        for (req_id, res) in finished_outcomes {
+            match res {
+                Ok(()) => {
+                    diag_log!("系统电源操作已提交至操作系统（request_id={req_id}）");
+                    self.power_coordinator.mark_execution_dispatched(&req_id);
+                }
+                Err(err) => {
+                    diag_log!("系统电源操作执行失败（request_id={req_id}）：{err}");
+                    let effects = self.power_coordinator.mark_execution_failed(&req_id, &err);
+                    self.apply_power_effects(effects, events);
+                }
+            }
+        }
+
+        // 处理入站远程重启/关机请求与取消帧
+        let now = Instant::now();
+        let allow_power_now = self.prefs.allow_remote_power && self.host_enabled;
+        if !rt.power_actions.is_empty() {
+            let policy = HostPowerPolicyContext {
+                allow_remote_power: allow_power_now,
+                confirm_remote_power_when_active: self.prefs.confirm_remote_power_when_active,
+                is_locked_or_prelogin: self.is_prelogin() || rc_win32core::screen_is_locked(),
+                capability: rc_client_core::platform::power_action_capability(),
+            };
+            for req in rt.power_actions {
+                let Some(action) = PowerActionKind::parse(&req.action) else {
+                    if let Some(sig) = self.runtime.signal_client() {
+                        let target_id = self.local_device_id_for_power();
+                        let _ = sig.send_power_action_ack(
+                            &req.request_id,
+                            &target_id,
+                            false,
+                            "rejected",
+                            0,
+                            Some("invalid_input"),
+                            "不支持的电源动作类型",
+                        );
+                    }
+                    continue;
+                };
+                let effects = self.power_coordinator.on_incoming_request(
+                    IncomingPowerRequest {
+                        request_id: req.request_id,
+                        requester_device_id: req.requester_device_id,
+                        requester_hostname: req.requester_hostname,
+                        action,
+                        delay_secs: req.delay_secs,
+                        force: req.force,
+                    },
+                    &policy,
+                    now,
+                );
+                self.apply_power_effects(effects, events);
+            }
+        }
+        for cancel in rt.power_cancels {
+            let effects = self
+                .power_coordinator
+                .cancel_by_controller(&cancel.request_id);
+            self.apply_power_effects(effects, events);
+        }
+        let tick_effects = self.power_coordinator.tick(now, allow_power_now);
+        self.apply_power_effects(tick_effects, events);
         if self
             .last_lan_codes_sync
             .is_none_or(|t| t.elapsed() >= LAN_CODES_SYNC_INTERVAL)
@@ -1095,6 +1218,9 @@ impl Engine {
         let mut events = vec![EngineEvent::StateChanged];
         if self.is_active() {
             let _ = self.runtime.set_allow_remote_control(on);
+            let _ = self
+                .runtime
+                .set_power_control_capable(self.compute_power_control_capable());
             self.host.set_allow_owner_control(on);
             if on {
                 let _ = self.start_host();
@@ -1109,6 +1235,193 @@ impl Engine {
             }
         }
         Ok(events)
+    }
+
+    /// 响应本地电源倒计时确认窗的「取消」或「立即执行」按钮。
+    pub fn respond_power_prompt(
+        &mut self,
+        request_id: &str,
+        confirm_now: bool,
+    ) -> Vec<EngineEvent> {
+        let mut events = Vec::new();
+        let allow_now = self.prefs.allow_remote_power && self.host_enabled;
+        let effects = if confirm_now {
+            self.power_coordinator
+                .confirm_now_by_host(request_id, allow_now)
+        } else {
+            self.power_coordinator.cancel_by_host(request_id)
+        };
+        self.apply_power_effects(effects, &mut events);
+        events
+    }
+
+    fn compute_power_control_capable(&self) -> bool {
+        self.prefs.allow_remote_power
+            && self.host_enabled
+            && matches!(
+                rc_client_core::platform::power_action_capability(),
+                PowerActionCapability::Supported
+            )
+    }
+
+    fn local_device_id_for_power(&self) -> String {
+        self.device_id
+            .clone()
+            .or_else(|| self.manager.server_config().cached_device_id)
+            .unwrap_or_default()
+    }
+
+    fn apply_power_effects(
+        &mut self,
+        effects: Vec<CoordinatorEffect>,
+        events: &mut Vec<EngineEvent>,
+    ) {
+        if effects.is_empty() {
+            return;
+        }
+        let target_id = self.local_device_id_for_power();
+        let sig = self.runtime.signal_client();
+        for effect in effects {
+            match effect {
+                CoordinatorEffect::SendAck {
+                    request_id,
+                    ok,
+                    status,
+                    effective_delay_secs,
+                    code,
+                    message,
+                } => {
+                    if let Some(ref client) = sig {
+                        let _ = client.send_power_action_ack(
+                            &request_id,
+                            &target_id,
+                            ok,
+                            status,
+                            effective_delay_secs,
+                            code,
+                            &message,
+                        );
+                    }
+                }
+                CoordinatorEffect::SendStatus {
+                    request_id,
+                    status,
+                    code,
+                    message,
+                } => {
+                    if let Some(ref client) = sig {
+                        let _ = client.send_power_action_status(
+                            &request_id,
+                            &target_id,
+                            status,
+                            code,
+                            &message,
+                        );
+                    }
+                }
+                CoordinatorEffect::ShowConfirmDialog {
+                    request_id,
+                    requester_label,
+                    action,
+                    countdown_secs,
+                } => {
+                    if !self.is_prelogin() {
+                        events.push(EngineEvent::PowerConfirmRequested {
+                            request_id,
+                            requester_label,
+                            action,
+                            countdown_secs,
+                        });
+                    }
+                }
+                CoordinatorEffect::UpdateConfirmCountdown {
+                    request_id,
+                    remaining_secs,
+                } => {
+                    if !self.is_prelogin() {
+                        events.push(EngineEvent::PowerConfirmCountdown {
+                            request_id,
+                            remaining_secs,
+                        });
+                    }
+                }
+                CoordinatorEffect::DismissConfirmDialog { request_id } => {
+                    if !self.is_prelogin() {
+                        events.push(EngineEvent::PowerConfirmDismissed { request_id });
+                    }
+                }
+                CoordinatorEffect::CommitExecute {
+                    request_id,
+                    action,
+                    force,
+                } => {
+                    let bye = match action {
+                        PowerActionKind::Reboot => ByeReason::SessionSwitching,
+                        PowerActionKind::Shutdown => ByeReason::Normal,
+                    };
+                    diag_log!(
+                        "远程电源指令开始提交执行（request_id={request_id}, action={}, force={force}），先刷出 Bye={bye:?}",
+                        action.as_str()
+                    );
+                    self.host.stop_with_reason(bye);
+                    let outcomes = Arc::clone(&self.power_exec_outcomes);
+                    let waker = Arc::clone(&self.event_waker);
+                    let req_for_thread = request_id.clone();
+                    if std::thread::Builder::new()
+                        .name("rc-host-power-exec".to_string())
+                        .spawn(move || {
+                            // 留出 120ms 让已入队的 `power_action_status(executing)` 与 `Bye` 帧刷出网络套接字。
+                            std::thread::sleep(Duration::from_millis(120));
+                            let res = rc_client_core::platform::execute_power_action(action, force);
+                            outcomes
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push_back((req_for_thread, res));
+                            fire_waker_slot(&waker);
+                        })
+                        .is_err()
+                    {
+                        let fail_effects = self
+                            .power_coordinator
+                            .mark_execution_failed(&request_id, "无法启动电源执行线程");
+                        for fe in fail_effects {
+                            if let CoordinatorEffect::SendStatus {
+                                request_id,
+                                status,
+                                code,
+                                message,
+                            } = fe
+                            {
+                                if let Some(ref client) = sig {
+                                    let _ = client.send_power_action_status(
+                                        &request_id,
+                                        &target_id,
+                                        status,
+                                        code,
+                                        &message,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn reset_power_coordinator(&mut self) -> Option<String> {
+        let active_id = match self.power_coordinator.phase(Instant::now()) {
+            HostPowerPhase::PendingConfirm { request_id, .. }
+            | HostPowerPhase::PendingGrace { request_id, .. }
+            | HostPowerPhase::Committing { request_id, .. } => Some(request_id),
+            HostPowerPhase::Idle => None,
+        };
+        self.power_coordinator = HostPowerCoordinator::new();
+        self.power_exec_outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        active_id
     }
 
     /// 应答待审批的连接请求（代次不符则忽略）。
@@ -1164,6 +1477,7 @@ impl Engine {
         let upnp_changed = next.upnp_enabled != self.prefs.upnp_enabled;
         let assist_changed = next.allow_remote_assist != self.prefs.allow_remote_assist;
         let wol_changed = next.allow_wol != self.prefs.allow_wol;
+        let power_changed = next.allow_remote_power != self.prefs.allow_remote_power;
         let file_transfer_changed =
             next.allow_assist_file_transfer != self.prefs.allow_assist_file_transfer;
         let transfer_dir_changed = next.file_transfer_dir != self.prefs.file_transfer_dir;
@@ -1203,6 +1517,11 @@ impl Engine {
             if !self.is_prelogin() && wol_changed {
                 let _ = self.runtime.set_wol_enabled(self.prefs.allow_wol);
             }
+            if power_changed {
+                let _ = self
+                    .runtime
+                    .set_power_control_capable(self.compute_power_control_capable());
+            }
             if file_transfer_changed {
                 self.host
                     .set_allow_assist_file_transfer(self.prefs.allow_assist_file_transfer);
@@ -1234,12 +1553,16 @@ impl Engine {
         self.cert_renewed.store(false, Ordering::Release);
         if logout {
             self.host.stop_for_logout();
-            self.stop_services();
+            let dismissed_power_id = self.stop_services();
             let _ = self.manager.take_logout_context_and_wipe();
             self.kicked_reason = None;
             self.auth_relogin_reason = None;
             self.not_logged_in_announced = false;
-            return (false, self.go_idle_not_logged_in());
+            let mut events = self.go_idle_not_logged_in();
+            if let Some(request_id) = dismissed_power_id {
+                events.push(EngineEvent::PowerConfirmDismissed { request_id });
+            }
+            return (false, events);
         }
         (true, Vec::new())
     }
@@ -1491,8 +1814,9 @@ impl Engine {
         diag_log!("后台代理定时保持唤醒已到期，已恢复默认电源策略");
     }
 
-    fn stop_services(&mut self) {
+    fn stop_services(&mut self) -> Option<String> {
         self.clear_keep_awake();
+        let dismissed_power_id = self.reset_power_coordinator();
         self.host.clear_allow_owner_control_override();
         self.host.stop();
         self.sync_lan_advertising();
@@ -1513,6 +1837,7 @@ impl Engine {
         self.temp_code = None;
         self.connected_peer = None;
         self.pending_approval = None;
+        dismissed_power_id
     }
 
     fn go_idle_not_logged_in(&mut self) -> Vec<EngineEvent> {
@@ -1537,7 +1862,7 @@ impl Engine {
             return Vec::new();
         }
         diag_log!("进入等待：未登录或未配置服务器");
-        self.stop_services();
+        let dismissed_power_id = self.stop_services();
         if !self.is_prelogin() {
             // 同步清理守护模式/外部注销后可能残留在内存的会话（绝不写盘、零网络 I/O）
             let _ = self.manager.sync_external_wipe_from_disk();
@@ -1550,7 +1875,11 @@ impl Engine {
             last_check: now,
         };
         self.not_logged_in_announced = true;
-        vec![EngineEvent::StateChanged]
+        let mut events = vec![EngineEvent::StateChanged];
+        if let Some(request_id) = dismissed_power_id {
+            events.push(EngineEvent::PowerConfirmDismissed { request_id });
+        }
+        events
     }
 
     fn go_idle_transient(&mut self, reason: String) -> Vec<EngineEvent> {
@@ -1564,7 +1893,7 @@ impl Engine {
         let idx = prev_step.min(TRANSIENT_BACKOFF_SECS.len() - 1);
         let delay = Duration::from_secs(TRANSIENT_BACKOFF_SECS[idx]);
         diag_log!("瞬态受阻（{}s 后重试）：{reason}", delay.as_secs());
-        self.stop_services();
+        let dismissed_power_id = self.stop_services();
         self.last_error = Some(reason.clone());
         self.signal_state = "error".to_string();
         self.signal_error = Some(reason.clone());
@@ -1579,12 +1908,16 @@ impl Engine {
             auth_stamps: auth_disk_stamps(&self.manager.auth_path()),
             last_check: now,
         };
-        vec![EngineEvent::StateChanged]
+        let mut events = vec![EngineEvent::StateChanged];
+        if let Some(request_id) = dismissed_power_id {
+            events.push(EngineEvent::PowerConfirmDismissed { request_id });
+        }
+        events
     }
 
     fn go_idle_auth_blocked(&mut self, reason: String, bump_relogin: bool) -> Vec<EngineEvent> {
         diag_log!("认证受阻，等待重新登录：{reason}");
-        self.stop_services();
+        let dismissed_power_id = self.stop_services();
         // 递增代次并清空残留回调标志，防止已退役信令线程的晚到 on_relogin/on_meta 二次触发 AuthBlocked
         self.activation_gen.fetch_add(1, Ordering::AcqRel);
         *self.relogin.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1601,7 +1934,11 @@ impl Engine {
             auth_stamps: auth_disk_stamps(&self.manager.auth_path()),
             last_check: now,
         };
-        vec![EngineEvent::StateChanged]
+        let mut events = vec![EngineEvent::StateChanged];
+        if let Some(request_id) = dismissed_power_id {
+            events.push(EngineEvent::PowerConfirmDismissed { request_id });
+        }
+        events
     }
 }
 

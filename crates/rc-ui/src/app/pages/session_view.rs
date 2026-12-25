@@ -1226,7 +1226,12 @@ impl App {
             // 远程开机：复用 WolWake（经信令转发唤醒请求；入口的置灰条件已经确认
             // 被控端开启了远程开机）
             "wol" => self.on_click(Action::WolWake(code.to_string())),
-            // 重启 / 关机：等待核心提供远程电源指令（入口置灰，见 TODO）
+            "reboot" => {
+                self.open_power_confirm(code, rc_client_core::platform::PowerActionKind::Reboot)
+            }
+            "shutdown" => {
+                self.open_power_confirm(code, rc_client_core::platform::PowerActionKind::Shutdown)
+            }
             _ => Ok(()),
         }
     }

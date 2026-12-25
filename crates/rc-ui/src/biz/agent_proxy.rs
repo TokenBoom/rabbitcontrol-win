@@ -15,11 +15,13 @@ use std::time::Duration;
 
 use rc_appcore::agent_ipc::{
     self, AgentIpcError, AgentSnapshot, ConnectGrantReply, ControlStateDelta, DeviceStatusDelta,
-    Request, SignalEventsDrain,
+    PowerCapabilityDelta, PowerStatusDelta, Request, SignalEventsDrain,
 };
 use rc_appcore::daemon_ipc;
 use rc_client_core::app_prefs::ConnectionMode;
-use rc_client_core::signal_client::ConnectGrant;
+use rc_client_core::platform::PowerActionKind;
+use rc_client_core::signal_client::{ConnectGrant, PowerActionAckResult};
+use rc_client_core::ui_error::UiError;
 
 use crate::biz::daemon_auth;
 
@@ -61,6 +63,12 @@ pub struct AgentProxyView {
     pub recent_wol_deltas: VecDeque<agent_ipc::WolStatusDelta>,
     /// 后台信令最新全量 WoL 能力快照。
     pub wol_capable_snapshot: std::collections::HashMap<String, bool>,
+    /// 近期同账号设备远程电源能力增量。
+    pub recent_power_deltas: VecDeque<PowerCapabilityDelta>,
+    /// 后台信令最新全量远程电源能力快照。
+    pub power_capable_snapshot: std::collections::HashMap<String, bool>,
+    /// 近期远程电源指令后续状态增量。
+    pub recent_power_status_deltas: VecDeque<PowerStatusDelta>,
     /// 连续 `AgentIpcError::NotFound` 拍数（`ProxyQuitWatchdog` 用）。
     pub consecutive_not_found: u32,
     /// 当前在途的代理出站建连请求 ID（供 `CancelConnect` 定向打断）。
@@ -86,6 +94,9 @@ impl AgentProxyView {
             self.recent_control_deltas.clear();
             self.recent_wol_deltas.clear();
             self.wol_capable_snapshot.clear();
+            self.recent_power_deltas.clear();
+            self.power_capable_snapshot.clear();
+            self.recent_power_status_deltas.clear();
         }
         self.events_seq = drain.latest_seq;
         for item in &drain.device_deltas {
@@ -113,6 +124,26 @@ impl AgentProxyView {
                 self.wol_capable_snapshot
                     .insert(item.device_id.clone(), item.wol_capable);
             }
+        }
+        for item in &drain.power_deltas {
+            if self.recent_power_deltas.len() >= MAX_CACHED_DELTAS {
+                self.recent_power_deltas.pop_front();
+            }
+            self.recent_power_deltas.push_back(item.clone());
+        }
+        if !drain.power_capable_snapshot.is_empty() {
+            self.power_capable_snapshot = drain.power_capable_snapshot.clone();
+        } else {
+            for item in &drain.power_deltas {
+                self.power_capable_snapshot
+                    .insert(item.device_id.clone(), item.power_control_capable);
+            }
+        }
+        for item in &drain.power_status_deltas {
+            if self.recent_power_status_deltas.len() >= MAX_CACHED_DELTAS {
+                self.recent_power_status_deltas.pop_front();
+            }
+            self.recent_power_status_deltas.push_back(item.clone());
         }
     }
 
@@ -145,6 +176,15 @@ impl AgentProxyView {
             .collect()
     }
 
+    /// 取出 `seq > base_events_seq` 的设备远程电源能力增量。
+    pub fn power_deltas_after(&self, base_events_seq: u64) -> Vec<PowerCapabilityDelta> {
+        self.recent_power_deltas
+            .iter()
+            .filter(|p| p.seq > base_events_seq)
+            .cloned()
+            .collect()
+    }
+
     /// 登录页重置代理状态镜像（保留单调 ID 分配器）。
     pub fn reset_for_logout(&mut self) {
         self.initial_synced = false;
@@ -156,6 +196,9 @@ impl AgentProxyView {
         self.recent_control_deltas.clear();
         self.recent_wol_deltas.clear();
         self.wol_capable_snapshot.clear();
+        self.recent_power_deltas.clear();
+        self.power_capable_snapshot.clear();
+        self.recent_power_status_deltas.clear();
     }
 }
 
@@ -483,6 +526,78 @@ pub fn proxy_request_wol(target_id: &str, timeout: Duration) -> Result<String, S
     }
     let method = resp.get::<String>("method").unwrap_or_default();
     Ok(rc_appcore::signal_runtime::wol_success_text(&method))
+}
+
+/// 经后台代理发送远程重启 / 关机指令（阻塞，须在工作线程调用）。
+#[allow(clippy::result_large_err)]
+pub fn proxy_request_power_action(
+    target_id: &str,
+    action: PowerActionKind,
+    delay_secs: u16,
+    force: bool,
+    timeout: Duration,
+) -> Result<PowerActionAckResult, UiError> {
+    let platform = rc_client_core::ui_error::current_platform();
+    let timeout_ms = (timeout.as_millis() as u64).clamp(1_000, 20_000);
+    let resp = agent_ipc::call_typed(
+        &Request::RequestPowerAction {
+            target_id: target_id.to_string(),
+            action: action.as_str().to_string(),
+            delay_secs,
+            force,
+            timeout_ms,
+        },
+        (timeout_ms as u32).saturating_add(2_000),
+    )
+    .map_err(|e| {
+        rc_client_core::ui_error::resolve_ui_error(
+            rc_client_core::ui_error::codes::NETWORK_UNREACHABLE,
+            platform,
+            &[],
+            None,
+            Some(format!("向后台代理发送远程电源指令失败：{e}")),
+        )
+    })?;
+    if !resp.ok {
+        return Err(rc_client_core::ui_error::resolve_ui_error(
+            rc_client_core::ui_error::codes::POWER_FAILED,
+            platform,
+            &[],
+            None,
+            resp.error,
+        ));
+    }
+    if let Some(ui_err) = resp.get::<UiError>("ui_error") {
+        return Err(ui_err);
+    }
+    resp.get::<PowerActionAckResult>("ack").ok_or_else(|| {
+        rc_client_core::ui_error::resolve_ui_error(
+            rc_client_core::ui_error::codes::POWER_FAILED,
+            platform,
+            &[],
+            None,
+            Some("后台代理返回的电源响应格式异常".to_string()),
+        )
+    })
+}
+
+/// 经后台代理取消在途远程重启 / 关机指令（阻塞，须在工作线程调用）。
+pub fn proxy_cancel_power_action(target_id: &str, request_id: &str) -> Result<(), String> {
+    let resp = agent_ipc::call_typed(
+        &Request::CancelPowerAction {
+            request_id: request_id.to_string(),
+            target_id: target_id.to_string(),
+        },
+        5_000,
+    )
+    .map_err(|e| format!("向后台代理发送取消电源指令失败：{e}"))?;
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(resp
+            .error
+            .unwrap_or_else(|| "取消远程电源指令失败".to_string()))
+    }
 }
 
 /// 经后台代理强制断开同账号其他设备的活跃控制端（阻塞，须在工作线程调用）。

@@ -5,7 +5,9 @@ use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use rc_client_core::net_iface::LocalInterface;
-use rc_client_core::signal_client::{ActiveControllerSummary, ConnectGrant};
+use rc_client_core::signal_client::{
+    ActiveControllerSummary, ConnectGrant, PowerActionStatusEvent,
+};
 use serde::{Deserialize, Serialize};
 
 /// 跨 IPC 透传 `ConnectGrant::local_udp_outbound_interface`（Core 中带 `#[serde(skip)]`）的 4 字段 DTO。
@@ -116,6 +118,26 @@ pub struct WolStatusDelta {
     pub wol_capable: bool,
 }
 
+/// 一条带单调序号的同账号设备远程电源能力增量事件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerCapabilityDelta {
+    /// 单调递增事件序号。
+    pub seq: u64,
+    /// 目标设备 9 位码。
+    pub device_id: String,
+    /// 当前是否支持并允许远程重启 / 关机。
+    pub power_control_capable: bool,
+}
+
+/// 一条带单调序号的在途远程电源请求状态更新增量事件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerStatusDelta {
+    /// 单调递增事件序号。
+    pub seq: u64,
+    /// 信令回传的远程电源状态事件。
+    pub event: PowerActionStatusEvent,
+}
+
 /// 一条带单调序号的同账号设备被控名单增量事件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlStateDelta {
@@ -145,6 +167,15 @@ pub struct SignalEventsDrain {
     /// 后台信令当前缓存的全量设备 WoL 能力快照（用于 REST 刷新或代际切换时补齐）。
     #[serde(default)]
     pub wol_capable_snapshot: HashMap<String, bool>,
+    /// `since_seq` 之后的设备远程电源能力增量。
+    #[serde(default)]
+    pub power_deltas: Vec<PowerCapabilityDelta>,
+    /// 后台信令当前缓存的全量设备远程电源能力快照。
+    #[serde(default)]
+    pub power_capable_snapshot: HashMap<String, bool>,
+    /// `since_seq` 之后的在途远程电源状态更新增量。
+    #[serde(default)]
+    pub power_status_deltas: Vec<PowerStatusDelta>,
     /// 当前局域网已发现的设备码列表（供 UI 展示 LAN 徽标）。
     pub lan_codes: Vec<String>,
 }

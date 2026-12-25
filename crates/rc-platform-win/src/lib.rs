@@ -17,6 +17,7 @@ mod decoder_factory;
 mod desktop_unlock;
 pub mod media_caps;
 mod net_iface_win;
+mod power_hooks;
 mod probe_runner;
 mod virtual_display_injector;
 mod window_mode;
@@ -1027,6 +1028,18 @@ impl ClientPlatformHooks for WinClientPlatformHooks {
     /// core 的默认实现返回的是 `rc-client-core` 自己的版本号，不是本应用的。
     fn current_app_version(&self) -> String {
         env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    fn power_action_capability(&self) -> rc_client_core::platform::PowerActionCapability {
+        power_hooks::power_action_capability()
+    }
+
+    fn execute_power_action(
+        &self,
+        action: rc_client_core::platform::PowerActionKind,
+        force: bool,
+    ) -> std::result::Result<(), String> {
+        power_hooks::execute_power_action(action, force)
     }
 }
 
