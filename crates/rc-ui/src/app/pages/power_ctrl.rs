@@ -147,6 +147,9 @@ pub(crate) struct ActivePowerCountdown {
     pub cancelling: bool,
 }
 
+pub(crate) type StandalonePowerOutcomeQueue =
+    Arc<Mutex<VecDeque<(String, std::result::Result<(), String>)>>>;
+
 /// `App` 持有的远程电源控制与独立模式被控协调状态。
 #[derive(Default)]
 pub(crate) struct PowerCtrlState {
@@ -154,7 +157,7 @@ pub(crate) struct PowerCtrlState {
     pub inflight: bool,
     pub countdown: Option<ActivePowerCountdown>,
     pub standalone_coordinator: HostPowerCoordinator,
-    pub standalone_exec_outcomes: Arc<Mutex<VecDeque<(String, std::result::Result<(), String>)>>>,
+    pub standalone_exec_outcomes: StandalonePowerOutcomeQueue,
     pub standalone_prompt_request_id: Option<String>,
 }
 

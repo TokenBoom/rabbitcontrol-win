@@ -208,7 +208,7 @@ pub enum AgentSyncUpdate {
     /// 成功拉取到最新精简快照（及可选增量事件）。
     Synced {
         snapshot: Box<AgentSnapshot>,
-        drain: Option<SignalEventsDrain>,
+        drain: Option<Box<SignalEventsDrain>>,
     },
     /// 管道明确返回 [`AgentIpcError::NotFound`]（仅此分支触发离线/退出看门狗）。
     AgentNotFound {
@@ -327,7 +327,7 @@ impl AgentSyncHandle {
                             }
                             on_update(AgentSyncUpdate::Synced {
                                 snapshot: Box::new(snapshot),
-                                drain,
+                                drain: drain.map(Box::new),
                             });
                         }
                         Ok(resp) => {

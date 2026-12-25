@@ -229,6 +229,8 @@ fn keep_awake_duration(mode: &str) -> Option<Duration> {
     }
 }
 
+type PowerExecOutcomeQueue = Arc<Mutex<VecDeque<(String, Result<(), String>)>>>;
+
 /// 后台被控引擎（支持用户态常驻代理与登录前受限代理）。
 pub struct Engine {
     mode: EngineMode,
@@ -282,7 +284,7 @@ pub struct Engine {
     last_lan_codes_sync: Option<Instant>,
     hw_caps_probe_triggered: bool,
     power_coordinator: HostPowerCoordinator,
-    power_exec_outcomes: Arc<Mutex<VecDeque<(String, Result<(), String>)>>>,
+    power_exec_outcomes: PowerExecOutcomeQueue,
 }
 
 impl Engine {

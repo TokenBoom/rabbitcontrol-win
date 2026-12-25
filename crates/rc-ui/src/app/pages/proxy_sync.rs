@@ -91,6 +91,7 @@ impl App {
                 if !self.logged_in {
                     return Ok(());
                 }
+                let drain = drain.map(|d| *d);
                 if !self.proxy_view.initial_synced {
                     self.proxy_view.baseline_kick_seq = snapshot.kick_seq;
                     self.proxy_view.baseline_auth_relogin_seq = snapshot.auth_relogin_seq;
