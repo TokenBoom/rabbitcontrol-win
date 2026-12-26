@@ -442,9 +442,9 @@
              SessionHandle::submit_desktop_unlock，owner-only 与防爆破由 core 与被控端二次校验 -->
         <StackPanel x:Name="SecUnlockPanel" Spacing="6" Visibility="Collapsed">
           <TextBlock Text="本人自控解锁" FontSize="13" Foreground="{ThemeResource DarkTextBrush}"/>
-          <TextBlock Text="被控端锁屏时，输入它的系统登录密码远程解锁桌面" FontSize="11.5" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
+          <TextBlock Text="被控端锁屏时，输入它的系统登录密码或 Windows Hello PIN 远程解锁桌面" FontSize="11.5" Foreground="{ThemeResource DarkText3Brush}" TextWrapping="Wrap"/>
           <TextBox x:Name="SecUnlockUser" Style="{StaticResource SoftTextBox}" PlaceholderText="系统用户名"/>
-          <PasswordBox x:Name="SecUnlockPassword" Style="{StaticResource SoftPasswordBox}" PlaceholderText="系统登录密码"/>
+          <PasswordBox x:Name="SecUnlockPassword" Style="{StaticResource SoftPasswordBox}" PlaceholderText="系统登录密码或 Windows Hello PIN"/>
           <CheckBox x:Name="SecUnlockPrivacyCheck" Content="解锁后立即开启隐私屏保" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" MinWidth="0"/>
           <CheckBox x:Name="SecUnlockRememberCheck" Content="记住密码并在下次连接时自动解锁" FontSize="12" Foreground="{ThemeResource DarkText2Brush}" MinWidth="0"/>
           <TextBlock x:Name="SecUnlockStatus" Text="" FontSize="12" Foreground="{ThemeResource DarkDangerBrush}" TextWrapping="Wrap" Visibility="Collapsed"/>

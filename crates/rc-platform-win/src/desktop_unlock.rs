@@ -4,7 +4,9 @@
 //! 1. 拒绝登录前受限模式（`--prelogin`）与普通桌面 UAC 提权弹窗（优先核查 `WTS_SESSIONSTATE_LOCK`，
 //!    消除解锁竞态误判 UAC）；
 //! 2. 确认当前会话 `LocalSystem` `desktop-helper` 在线；
-//! 3. 调用 `LogonUserW` 预校验系统密码（支持本地 / AD 域 / Entra ID 账号，错密绝不触碰键盘）；
+//! 3. 经 `preflight_system_password` 分类预校验：确认正确的密码绝不触碰键盘；但被控端启用
+//!    无密码登录 / Windows Hello 默认凭据（`LogonUserW` 校验不了 PIN）或校验通道不可用
+//!    （离线 AD 缓存凭据）时**不中止**，转由锁屏原生校验（同 UU 远程：直接注入）；
 //! 4. 可取消唤醒可能熄屏的显示器并持有 RAII 电源请求守卫；
 //! 5. 经 `rc_input_win::type_password_into_lock_screen` 附带服务端 `WinlogonLocked` 原子门禁逐字符注入并提交；
 //! 6. 最长 5 秒（每 100 ms 步进）轮询确认 `is_wts_session_locked()` 与 `is_secure_desktop_or_locked_fresh()`
@@ -68,11 +70,29 @@ pub(crate) fn unlock_desktop_screen(
         );
     }
 
-    // Stage 1: 先经 LogonUserW 预校验系统账号密码，密码错误绝不触碰锁屏键盘。
-    match rc_win32core::auth_win::verify_system_password(username, password) {
-        Ok(true) => {}
-        Ok(false) => return DesktopUnlockOutcome::InvalidPassword,
-        Err(err) => return DesktopUnlockOutcome::Failed(err),
+    // Stage 1: 先经 LogonUserW 分类预校验系统账号密码，确认的错密绝不触碰锁屏键盘。
+    // 但「无密码登录 / Windows Hello 默认凭据」机器上 LogonUserW 连正确 PIN（无密码模式下连
+    // 正确密码）都会拒绝，校验通道不可用（离线 AD 缓存凭据）也不代表密码错误——这两种情况
+    // 不中止，继续注入、由锁屏原生校验（锁屏上的原生错误提示可从远控画面看到，Windows 自身的
+    // 防爆破限流仍然生效）。
+    let mut native_only = false;
+    match rc_win32core::auth_win::preflight_system_password(username, password) {
+        rc_win32core::auth_win::SystemPasswordPreflight::Verified => {}
+        rc_win32core::auth_win::SystemPasswordPreflight::InvalidPassword => {
+            return DesktopUnlockOutcome::InvalidPassword;
+        }
+        rc_win32core::auth_win::SystemPasswordPreflight::HelloCannotVerify => {
+            native_only = true;
+            tracing::info!(
+                "[desktop-unlock] 被控端启用无密码登录 / Windows Hello 默认凭据，LogonUserW 无法校验，转由锁屏原生校验"
+            );
+        }
+        rc_win32core::auth_win::SystemPasswordPreflight::Unavailable(err) => {
+            native_only = true;
+            tracing::warn!(
+                "[desktop-unlock] 系统凭据校验通道不可用（{err}），不代表密码错误，转由锁屏原生校验"
+            );
+        }
     }
     if cancel.load(Ordering::Acquire) {
         return DesktopUnlockOutcome::Failed("解锁已取消".to_string());
@@ -134,6 +154,11 @@ pub(crate) fn unlock_desktop_screen(
     if !rc_win32core::is_wts_session_locked() {
         let _ = rc_win32core::is_secure_desktop_or_locked_fresh();
         DesktopUnlockOutcome::Unlocked
+    } else if native_only {
+        DesktopUnlockOutcome::Failed(
+            "凭据已提交给被控端锁屏但未能在时限内确认解锁：若被控端默认使用 Windows Hello，请确认输入的是 PIN 而非微软账号密码（锁屏上的原生错误提示可在远控画面中查看），或点击「进入完整桌面」手动解锁"
+                .to_string(),
+        )
     } else {
         DesktopUnlockOutcome::Failed(
             "系统密码已校验通过，但未能自动完成锁屏解锁（若锁屏当前默认停留在 Windows Hello PIN / 生物识别或需要 Ctrl+Alt+Del，请点击「进入完整桌面」手动解锁）"

@@ -82,8 +82,8 @@ pub fn send_sas_from_service() -> Result<bool, String> {
     outcome
 }
 
-/// 读取 `HKLM` 下指定子键的 `REG_DWORD` 值（仅只读，失败返回 `None`）。
-fn read_hklm_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
+/// 读取 `HKLM` 下指定子键的 `REG_DWORD` 值（仅只读，失败返回 `None`；供 crate 内其它模块复用）。
+pub(crate) fn read_hklm_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
     let mut hkey = HKEY::default();
     let opened = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_READ, &mut hkey) };
     if opened != ERROR_SUCCESS || hkey.is_invalid() {
@@ -115,8 +115,8 @@ fn read_hklm_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
     }
 }
 
-/// 读取 `HKLM` 下指定子键的 `REG_SZ` 值（仅只读，失败返回 `None`）。
-fn read_hklm_string(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
+/// 读取 `HKLM` 下指定子键的 `REG_SZ` 值（仅只读，失败返回 `None`；供 crate 内其它模块复用）。
+pub(crate) fn read_hklm_string(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
     let mut hkey = HKEY::default();
     let opened = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_READ, &mut hkey) };
     if opened != ERROR_SUCCESS || hkey.is_invalid() {
