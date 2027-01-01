@@ -203,6 +203,25 @@ pub(crate) fn call_prelogin_control_pipe(
     serde_json::from_str(&reply).map_err(|e| format!("解析登录前控制响应失败：{e}"))
 }
 
+/// 通知受管用户态代理非阻塞唤醒热刷 mTLS 设备证书（`SQOS=IDENTIFICATION` + 同目录服务端 PID 校验，不阻塞停服）。
+pub(crate) fn notify_user_agent_cert_renewed(
+    session_id: u32,
+    cancel_event: Option<&OwnedEvent>,
+) -> Result<(), String> {
+    let pipe = agent_ipc::pipe_name_for_session(session_id);
+    let cancel_slice = cancel_event.map(|ev| [ev.raw()]);
+    let cancel = cancel_slice.as_ref().map_or(&[][..], |a| &a[..]);
+    agent_ipc::call_pipe_from_system_cancellable(
+        &pipe,
+        &AgentRequest::RefreshDeviceCert,
+        CTRL_IPC_TIMEOUT_MS,
+        &[AGENT_EXE],
+        cancel,
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 /// 优雅停止登录前代理（`GracefulStop` IPC 与进程等待共享单一 2.5s 总截止时间，超时强杀并等待句柄回收）：
 /// 1) 置位 `Global\RabbitControlPreloginRevoked-s{S}`（令 `desktop-helper` 毫秒级熔断）；
 /// 2) 持有 `PreloginStoppingGuard`（令在途 `ensure-access-token` 毫秒级返 `Stopping`）；

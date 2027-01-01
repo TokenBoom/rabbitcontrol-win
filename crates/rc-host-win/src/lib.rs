@@ -23,6 +23,7 @@
 
 pub mod app;
 pub mod approval_window;
+pub mod daemon_cert_watcher;
 pub mod diag;
 pub mod engine;
 pub mod engine_events;

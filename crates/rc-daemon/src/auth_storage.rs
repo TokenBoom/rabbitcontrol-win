@@ -27,8 +27,8 @@ pub trait SupervisorControl: Send + Sync {
     fn ensure_user_agent(&self);
     /// 通知正在运行的登录前代理重载 `service-config/prefs.json`（非阻塞/短超时）。
     fn notify_prelogin_reload_config(&self);
-    /// 通知正在运行的登录前代理热刷 mTLS 证书（非阻塞/短超时）。
-    fn notify_prelogin_cert_renewed(&self);
+    /// 通知正在运行的被控代理（登录前或已登录绑定机主用户态）热刷 mTLS 证书（非阻塞/短超时）。
+    fn notify_cert_renewed(&self);
     /// 读取监管当前模式名与登录前就绪态。
     fn status_snapshot(&self) -> (String, bool);
 }
@@ -42,7 +42,7 @@ impl SupervisorControl for NoopSupervisorControl {
     fn stop_prelogin(&self, _session_switching: bool) {}
     fn ensure_user_agent(&self) {}
     fn notify_prelogin_reload_config(&self) {}
-    fn notify_prelogin_cert_renewed(&self) {}
+    fn notify_cert_renewed(&self) {}
     fn status_snapshot(&self) -> (String, bool) {
         ("idle".to_string(), false)
     }

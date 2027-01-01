@@ -32,9 +32,10 @@ use windows::Win32::System::Threading::WaitForMultipleObjects;
 use crate::auth_service::{DaemonAuthService, PreloginBindingSnapshot};
 use crate::auth_storage::SupervisorControl;
 use spawn::{
-    call_prelogin_control_pipe, process_is_alive, spawn_desktop_helper, spawn_prelogin_agent,
-    spawn_user_agent, stop_helper_gracefully, stop_prelogin_agent_gracefully,
-    stop_user_agent_gracefully, takeover_unmanaged_portable_agent, AgentSlot, HelperChild,
+    call_prelogin_control_pipe, notify_user_agent_cert_renewed, process_is_alive,
+    spawn_desktop_helper, spawn_prelogin_agent, spawn_user_agent, stop_helper_gracefully,
+    stop_prelogin_agent_gracefully, stop_user_agent_gracefully, takeover_unmanaged_portable_agent,
+    AgentSlot, HelperChild,
 };
 
 /// 稳态常规巡检周期（Event 唤醒为主，仅作兜底健康检查）。
@@ -121,8 +122,8 @@ pub enum SupervisorCmd {
     EnsureUserAgent,
     /// 通知运行中的登录前代理重载 `service-config/prefs.json`。
     NotifyPreloginReloadConfig,
-    /// 通知运行中的登录前代理热刷设备证书 mTLS。
-    NotifyPreloginCertRenewed,
+    /// 通知运行中的登录前代理或绑定机主用户态代理热刷设备证书 mTLS。
+    NotifyCertRenewed,
 }
 
 /// 跨线程监管唤醒控制（供 SCM `control_handler` 与 IPC `Standdown`/`Resume` 共享）。
@@ -262,8 +263,8 @@ impl SupervisorControl for SupervisorHandle {
         let _ = self.try_send_cmd(SupervisorCmd::NotifyPreloginReloadConfig);
     }
 
-    fn notify_prelogin_cert_renewed(&self) {
-        let _ = self.try_send_cmd(SupervisorCmd::NotifyPreloginCertRenewed);
+    fn notify_cert_renewed(&self) {
+        let _ = self.try_send_cmd(SupervisorCmd::NotifyCertRenewed);
     }
 
     fn status_snapshot(&self) -> (String, bool) {
@@ -665,8 +666,8 @@ fn drain_pending_commands(
                     }
                 }
             }
-            Ok(SupervisorCmd::NotifyPreloginCertRenewed) => {
-                if let Some(AgentSlot::PreLogin(c)) = agent.as_ref() {
+            Ok(SupervisorCmd::NotifyCertRenewed) => match agent.as_ref() {
+                Some(AgentSlot::PreLogin(c)) => {
                     if let Err(err) = call_prelogin_control_pipe(
                         c.session_id,
                         &PreloginControlRequest::CertRenewed,
@@ -676,10 +677,35 @@ fn drain_pending_commands(
                         tracing::debug!("[rc-daemon] 通知登录前代理热刷证书失败：{err}");
                     }
                 }
-            }
+                Some(AgentSlot::User(c)) => {
+                    let binding = auth.prelogin_binding_snapshot();
+                    if should_notify_user_agent_cert_renewed(binding.as_ref(), &c.user_sid) {
+                        if let Err(err) =
+                            notify_user_agent_cert_renewed(c.session_id, Some(stop_event))
+                        {
+                            tracing::debug!(
+                                "[rc-daemon] 通知用户态代理(session={})热刷证书失败：{err}",
+                                c.session_id
+                            );
+                        }
+                    }
+                }
+                None => {}
+            },
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
         }
     }
+}
+
+/// 判定是否应向当前受管用户态代理推送证书续签热刷通知：
+/// 仅当守护服务已绑定且活动用户会话 SID 与绑定机主 SID 精确一致时放行，
+/// 严禁向多用户场景下的非绑定用户（`BoundOtherUser` 独立模式代理）误推。
+pub(crate) fn should_notify_user_agent_cert_renewed(
+    binding: Option<&PreloginBindingSnapshot>,
+    session_user_sid: &[u8],
+) -> bool {
+    !session_user_sid.is_empty()
+        && binding.is_some_and(|b| b.owner_sid_bytes.as_slice() == session_user_sid)
 }
 
 fn drain_commands_on_shutdown(cmd_rx: &Receiver<SupervisorCmd>) {

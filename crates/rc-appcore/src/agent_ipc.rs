@@ -218,6 +218,8 @@ pub enum Request {
         /// 是否为退出登录。
         logout: bool,
     },
+    /// 通知后台代理守护服务已续签设备证书，非阻塞唤醒热刷 mTLS（不断开会话、不重连信令）。
+    RefreshDeviceCert,
     /// 卸载虚拟显示器驱动前请后台代理将所有虚拟屏窗口救援回主屏并立即释放驱动句柄（无锁快路径）。
     RescueAndCloseVirtualDisplays,
     /// 自更新安装程序启动前通知后台向在途被控会话发送 `ByeReason::SessionSwitching`。

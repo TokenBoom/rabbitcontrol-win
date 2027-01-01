@@ -234,3 +234,26 @@ fn prelogin_env_block_is_sorted_minimal_and_has_no_userprofile() {
     assert!(entries.contains(&r"RC_CONFIG_DIR=C:\ProgramData\RabbitControl\service-config"));
     assert!(entries.contains(&"COMPUTERNAME=TEST-PC"));
 }
+
+#[test]
+fn notify_user_agent_cert_renewed_enforces_owner_sid_isolation() {
+    let owner_binding = PreloginBindingSnapshot {
+        owner_sid_bytes: b"sid-owner".to_vec(),
+        owner_sid_str: "S-1-5-21-owner".to_string(),
+        device_id: "123456789".to_string(),
+        eligible: true,
+    };
+    assert!(should_notify_user_agent_cert_renewed(
+        Some(&owner_binding),
+        b"sid-owner"
+    ));
+    assert!(!should_notify_user_agent_cert_renewed(
+        Some(&owner_binding),
+        b"sid-other-user"
+    ));
+    assert!(!should_notify_user_agent_cert_renewed(
+        Some(&owner_binding),
+        b""
+    ));
+    assert!(!should_notify_user_agent_cert_renewed(None, b"sid-owner"));
+}

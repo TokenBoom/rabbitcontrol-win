@@ -113,7 +113,7 @@ impl DaemonAuthService {
         match outcome {
             Ok((res, renewed_ok)) => {
                 if renewed_ok {
-                    supervisor.notify_prelogin_cert_renewed();
+                    supervisor.notify_cert_renewed();
                 } else {
                     self.wake_maintainer();
                 }
@@ -241,7 +241,7 @@ impl DaemonAuthService {
         match outcome {
             Ok(cert) => {
                 supervisor.notify_prelogin_reload_config();
-                supervisor.notify_prelogin_cert_renewed();
+                supervisor.notify_cert_renewed();
                 Ok(cert)
             }
             Err(recorded) => {
@@ -302,7 +302,7 @@ impl DaemonAuthService {
 
         match outcome {
             Ok(cert) => {
-                supervisor.notify_prelogin_cert_renewed();
+                supervisor.notify_cert_renewed();
                 Ok(cert)
             }
             Err(recorded) => self.finish_recorded_err(recorded, supervisor),
@@ -426,7 +426,7 @@ impl DaemonAuthService {
         if stop_prelogin {
             supervisor.stop_prelogin(false);
         } else if notify_cert_renewed {
-            supervisor.notify_prelogin_cert_renewed();
+            supervisor.notify_cert_renewed();
         }
         next_wait
     }

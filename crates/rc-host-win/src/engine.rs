@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 use rc_appcore::agent_ipc::{AgentSnapshot, PendingApproval, SignalEventsDrain};
 use rc_appcore::agent_state::AgentState;
 use rc_appcore::client_lock::LockStore;
-use rc_appcore::daemon_ipc;
 use rc_appcore::host::{
     bridge_relay_incoming, parse_host_password_mode, HostOptions, HostPasswordMode, HostRuntime,
 };
@@ -37,11 +36,13 @@ use rc_client_core::server_config::{self, ServerConnectionState};
 use rc_client_core::signal_client::SignalClientHandle;
 use rc_session::proto::ByeReason;
 
+use crate::daemon_cert_watcher::{
+    CertSyncTarget, DaemonCertSyncer, DaemonCertWatcher, WatcherContext,
+};
 use crate::diag_log;
 use crate::engine_events::{
     auth_disk_stamps, file_stamp, sanitize_transfer_dir, sync_host_enabled_to_daemon_async,
-    sync_public_cert_to_user_disk, ActivationResult, AuthDiskStamps, LockStoreCache,
-    SignalEventRing,
+    ActivationResult, AuthDiskStamps, LockStoreCache, SignalEventRing,
 };
 pub use crate::engine_events::{
     run_activation_preflight, ActivationInputs, ActivationOutcome, EngineMode,
@@ -246,6 +247,8 @@ pub struct Engine {
     cert_renewed: Arc<AtomicBool>,
     daemon_epoch: Arc<AtomicU64>,
     last_synced_cert_serial: Arc<Mutex<Option<String>>>,
+    daemon_cert_syncer: Arc<DaemonCertSyncer>,
+    daemon_cert_watcher: Option<DaemonCertWatcher>,
     maintainer: Option<AuthMaintainerHandle>,
     runtime: SignalRuntime,
     host: HostRuntime,
@@ -387,6 +390,8 @@ impl Engine {
             cert_renewed: Arc::new(AtomicBool::new(false)),
             daemon_epoch: Arc::new(AtomicU64::new(0)),
             last_synced_cert_serial: Arc::new(Mutex::new(initial_serial)),
+            daemon_cert_syncer: Arc::new(DaemonCertSyncer::new()),
+            daemon_cert_watcher: None,
             maintainer: None,
             runtime: SignalRuntime::new(manager),
             host: HostRuntime::new(),
@@ -639,15 +644,16 @@ impl Engine {
             ActivationResult::DaemonManaged { session } => {
                 self.daemon_epoch
                     .store(session.auth_epoch, Ordering::Release);
-                if let Some(serial) = session.cert_serial_hex.clone() {
-                    *self
-                        .last_synced_cert_serial
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(serial);
-                }
+                *self
+                    .last_synced_cert_serial
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = session.cert_serial_hex.clone();
                 self.manager
                     .apply_external_session(session.into_memory_stored_session());
                 self.install_daemon_token_hooks(next_gen);
+                if !self.is_prelogin() {
+                    self.spawn_daemon_cert_watcher(next_gen);
+                }
             }
             ActivationResult::PortableLocal => {
                 self.daemon_epoch.store(0, Ordering::Release);
@@ -729,6 +735,7 @@ impl Engine {
         let is_prelogin = self.is_prelogin();
         let server_path = self.server_path.clone();
         let mgr_for_meta = Arc::clone(&self.manager);
+        let syncer_for_meta = Arc::clone(&self.daemon_cert_syncer);
         let waker_relogin = Arc::clone(&self.event_waker);
         let waker_meta = Arc::clone(&self.event_waker);
 
@@ -742,38 +749,50 @@ impl Engine {
                 fire_waker_slot(&waker_relogin);
             }),
             Arc::new(move |serial_opt, epoch| {
-                if gen_meta.load(Ordering::Acquire) != expected_gen {
-                    return;
-                }
-                epoch_atomic.store(epoch, Ordering::Release);
-                if let Some(serial) = serial_opt {
-                    let changed = {
-                        let guard = last_serial.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.as_deref() != Some(serial.as_str())
-                    };
-                    if changed {
-                        if is_prelogin {
-                            *last_serial.lock().unwrap_or_else(|e| e.into_inner()) = Some(serial);
-                            cert_flag.store(true, Ordering::Release);
-                            fire_waker_slot(&waker_meta);
-                        } else if let Ok(pub_cert) = daemon_ipc::get_public_device_cert() {
-                            if gen_meta.load(Ordering::Acquire) != expected_gen {
-                                return;
-                            }
-                            if sync_public_cert_to_user_disk(&mgr_for_meta, &server_path, &pub_cert)
-                                .is_ok()
-                            {
-                                *last_serial.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(pub_cert.meta.serial_hex);
-                                cert_flag.store(true, Ordering::Release);
-                                fire_waker_slot(&waker_meta);
-                            }
-                        }
-                    }
-                }
+                let target = CertSyncTarget {
+                    manager: &mgr_for_meta,
+                    server_path: &server_path,
+                    activation_gen: &gen_meta,
+                    expected_gen,
+                    daemon_epoch: &epoch_atomic,
+                    last_synced_cert_serial: &last_serial,
+                    cert_renewed: &cert_flag,
+                    event_waker: &waker_meta,
+                };
+                syncer_for_meta.handle_token_meta_update(is_prelogin, &target, serial_opt, epoch);
             }),
         );
         self.runtime.set_token_hooks(Some(hooks));
+    }
+
+    fn spawn_daemon_cert_watcher(&mut self, expected_gen: u64) {
+        if let Some(old) = self.daemon_cert_watcher.take() {
+            old.stop_nonblocking();
+        }
+        self.daemon_cert_watcher = Some(DaemonCertWatcher::spawn(WatcherContext {
+            syncer: Arc::clone(&self.daemon_cert_syncer),
+            manager: Arc::clone(&self.manager),
+            server_path: self.server_path.clone(),
+            activation_gen: Arc::clone(&self.activation_gen),
+            expected_gen,
+            daemon_epoch: Arc::clone(&self.daemon_epoch),
+            last_synced_cert_serial: Arc::clone(&self.last_synced_cert_serial),
+            cert_renewed: Arc::clone(&self.cert_renewed),
+            relogin: Arc::clone(&self.relogin),
+            event_waker: Arc::clone(&self.event_waker),
+        }));
+    }
+
+    /// 非阻塞触发一次守护证书同步核对与 mTLS 热刷（仅用户态活跃守护纳管模式下生效，`< 1ms` 返回）。
+    pub fn trigger_daemon_cert_sync(&self) -> bool {
+        let active = self.mode == EngineMode::User
+            && matches!(self.state, RunState::Active)
+            && self.daemon_epoch.load(Ordering::Acquire) != 0;
+        active
+            && self.daemon_cert_watcher.as_ref().is_some_and(|w| {
+                w.trigger_now();
+                true
+            })
     }
 
     fn spawn_local_maintainer(&mut self, expected_gen: u64) {
@@ -1606,6 +1625,9 @@ impl Engine {
     /// Windows `WM_ENDSESSION` 极速非阻塞收尾：不阻塞等待远端网络超时，避免被系统强杀或误判 `ManualStop`。
     pub fn fast_stop_for_os_session_end(&mut self, is_logoff: bool) {
         self.activation_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(watcher) = self.daemon_cert_watcher.take() {
+            watcher.stop_nonblocking();
+        }
         let reason = if is_logoff {
             ByeReason::SessionSwitching
         } else {
@@ -1826,6 +1848,14 @@ impl Engine {
         if let Some(mut handle) = self.maintainer.take() {
             handle.stop();
         }
+        if let Some(watcher) = self.daemon_cert_watcher.take() {
+            watcher.stop_nonblocking();
+        }
+        self.daemon_epoch.store(0, Ordering::Release);
+        *self
+            .last_synced_cert_serial
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.p2p_port_leases.clear();
         self.event_ring.reset_for_new_signal_epoch();
         self.last_lan_codes_sync = None;

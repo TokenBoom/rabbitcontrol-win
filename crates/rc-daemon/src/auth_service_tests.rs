@@ -30,7 +30,7 @@ impl SupervisorControl for MockSupervisor {
     fn notify_prelogin_reload_config(&self) {
         self.reload_calls.fetch_add(1, Ordering::SeqCst);
     }
-    fn notify_prelogin_cert_renewed(&self) {}
+    fn notify_cert_renewed(&self) {}
     fn status_snapshot(&self) -> (String, bool) {
         ("prelogin".to_string(), true)
     }

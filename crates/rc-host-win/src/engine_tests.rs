@@ -280,3 +280,75 @@ fn signal_event_ring_tracks_power_deltas_and_clears_on_epoch_reset() {
     assert!(after.power_capable_snapshot.is_empty());
     assert!(after.power_status_deltas.is_empty());
 }
+
+#[test]
+fn trigger_daemon_cert_sync_gates_mode_state_and_resets_on_stop() {
+    use std::sync::mpsc;
+
+    use rc_appcore::daemon_ipc::{BindingState, BindingStatus};
+
+    let (mut engine, dir) = temp_engine("cert-sync-gate");
+    // 1) Idle 态拒绝触发
+    assert!(!engine.trigger_daemon_cert_sync());
+
+    // 2) PortableLocal（daemon_epoch == 0）或无 watcher 时拒绝触发
+    engine.state = RunState::Active;
+    engine.daemon_epoch.store(0, Ordering::Release);
+    assert!(!engine.trigger_daemon_cert_sync());
+
+    // 3) User + Active + DaemonManaged 时非阻塞唤醒 watcher，且不改变 activation_gen
+    let (poll_tx, poll_rx) = mpsc::channel();
+    let gen_before = engine.activation_gen.load(Ordering::Acquire);
+    engine.daemon_epoch.store(3, Ordering::Release);
+    *engine.last_synced_cert_serial.lock().unwrap() = Some("s-1".to_string());
+    engine.daemon_cert_watcher = Some(DaemonCertWatcher::spawn_with_backend(
+        WatcherContext {
+            syncer: Arc::clone(&engine.daemon_cert_syncer),
+            manager: Arc::clone(&engine.manager),
+            server_path: engine.server_path.clone(),
+            activation_gen: Arc::clone(&engine.activation_gen),
+            expected_gen: gen_before,
+            daemon_epoch: Arc::clone(&engine.daemon_epoch),
+            last_synced_cert_serial: Arc::clone(&engine.last_synced_cert_serial),
+            cert_renewed: Arc::clone(&engine.cert_renewed),
+            relogin: Arc::clone(&engine.relogin),
+            event_waker: Arc::clone(&engine.event_waker),
+        },
+        Duration::from_secs(3_600),
+        move || {
+            let _ = poll_tx.send(());
+            Ok(BindingStatus {
+                state: BindingState::BoundSelf,
+                auth_epoch: 3,
+                cert_serial_hex: Some("s-1".to_string()),
+                ..BindingStatus::default()
+            })
+        },
+        || unreachable!("unchanged serial must not fetch cert"),
+        |_, _, _| Ok(false),
+    ));
+
+    assert!(engine.trigger_daemon_cert_sync());
+    poll_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("trigger_daemon_cert_sync must wake watcher promptly");
+    assert_eq!(
+        engine.activation_gen.load(Ordering::Acquire),
+        gen_before,
+        "热刷触发绝不得递增 activation_gen 或重启信令"
+    );
+
+    // 4) PreLogin 模式下严禁走 User watcher 路径
+    engine.mode = EngineMode::PreLogin {
+        downloads_dir: dir.join("downloads"),
+    };
+    assert!(!engine.trigger_daemon_cert_sync());
+    engine.mode = EngineMode::User;
+
+    // 5) stop_services 必须非阻塞停 watcher 并清零 daemon_epoch / last_synced_cert_serial
+    engine.stop_services();
+    assert!(engine.daemon_cert_watcher.is_none());
+    assert_eq!(engine.daemon_epoch.load(Ordering::Acquire), 0);
+    assert!(engine.last_synced_cert_serial.lock().unwrap().is_none());
+    cleanup(&dir);
+}

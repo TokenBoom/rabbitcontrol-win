@@ -63,6 +63,7 @@ fn new_proxy_requests_serialize_and_deserialize() {
         },
         Request::RotateTempCode,
         Request::ReloadAuthAndCerts { logout: false },
+        Request::RefreshDeviceCert,
         Request::PrepareUpdateRestart,
         Request::Shutdown {
             session_switching: true,

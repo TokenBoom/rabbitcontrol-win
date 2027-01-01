@@ -589,6 +589,14 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
             (ctx.hooks.reload_auth_and_certs)(logout);
             return Response::ok(serde_json::Value::Null);
         }
+        Request::RefreshDeviceCert => {
+            let triggered = ctx
+                .engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .trigger_daemon_cert_sync();
+            return Response::ok(json!({ "triggered": triggered }));
+        }
         Request::Shutdown { session_switching } => {
             ctx.stop_flag.store(true, Ordering::Release);
             ctx.cancel_all_tcp_punches();
@@ -941,6 +949,7 @@ fn handle_request(ctx: &WorkerCtx, caller: &ImpersonatedPipeClient, request: Req
         | Request::CancelConnect { .. }
         | Request::OpenGui
         | Request::ReloadAuthAndCerts { .. }
+        | Request::RefreshDeviceCert
         | Request::Shutdown { .. }
         | Request::RescueAndCloseVirtualDisplays
         | Request::ReloadMediaCaps

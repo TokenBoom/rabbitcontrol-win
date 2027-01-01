@@ -227,4 +227,5 @@ fn ctl_client_cannot_invoke_remote_power_actions() {
         request_id: "pwr-1".to_string(),
         target_id: "123456789".to_string(),
     }));
+    assert!(!is_ctl_allowed(&Request::RefreshDeviceCert));
 }
